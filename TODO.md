@@ -638,6 +638,11 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     and filtered callbacks alongside ordinary aggregates. All 72 combinations
     pass on each core under both cost limits, including path, input count,
     result and accounting checks.
+  - [x] Bind aggregate inputs independently across projected layouts.
+    The [combined matrix](spec/design/benchmarks.md#aggregate-combinations)
+    covers mixed exact and floating-point operands, narrow host inputs,
+    unused slots and composite grouping keys. All 320 cases pass on
+    each core with both cost ceilings enabled.
   - [ ] _follow-on:_ batch index-driven streaming scans, streaming joins and join conditions,
     filters evaluated inside tree walks, filtered operands without a ready selection,
     spilled aggregate operands, remaining

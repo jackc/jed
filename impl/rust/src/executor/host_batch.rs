@@ -29,7 +29,7 @@ pub(crate) const HOST_BATCH_ROWS: usize = 1024;
 #[derive(Clone, Copy)]
 enum BatchSource<'a, 'r> {
     Held(&'a dyn Fn(usize) -> &'r [Value]),
-    Projected(pipeline::IntegerColumns<'a>, Option<&'a [bool]>),
+    Projected(pipeline::BoundColumns<'a>, Option<&'a [bool]>),
     Leaf(&'a crate::pmap::Node, usize, &'a Selection<'a>),
 }
 
@@ -571,7 +571,7 @@ impl HostBatch {
 
     pub(super) fn set_projected(
         &self,
-        cols: pipeline::IntegerColumns<'_>,
+        cols: pipeline::BoundColumns<'_>,
         selected: Option<&[bool]>,
         env: &EvalEnv,
         meter: &Meter,
@@ -969,9 +969,11 @@ fn gather_lanes(
                     members,
                     slot.strict,
                 )?,
-                BatchSource::Projected(cols, _) => {
-                    lane.fill_integers(form, members.iter().map(|&i| cols.get(*c, i)))?
-                }
+                BatchSource::Projected(cols, _) => lane.fill_words(
+                    form,
+                    cols.types[*c].scalar(),
+                    members.iter().map(|&i| cols.get(*c, i)),
+                )?,
                 BatchSource::Held(_) => unreachable!(),
             }
         } else {
@@ -1855,6 +1857,7 @@ fn selected_rows_reach_fold_callbacks() {
     thread_local! {
         static SUBMITTED: Cell<usize> = const { Cell::new(0) };
         static LARGEST: Cell<usize> = const { Cell::new(0) };
+        static LAST: Cell<i32> = const { Cell::new(0) };
     }
     let path = std::env::temp_dir().join(format!("{}-jed-fold-calls.jed", std::process::id()));
     let _ = std::fs::remove_file(&path);
@@ -1959,6 +1962,48 @@ fn selected_rows_reach_fold_callbacks() {
                     Ok(())
                 }),
             )
+            .volatility(Volatility::Immutable),
+        )
+        .unwrap();
+    let builder = builder
+        .register_function(
+            HostFunction::lanes(
+                "lane_mixed",
+                vec!["i32", "f32", "f64", "bool", "bool"],
+                "f64",
+                Box::new(|ctx, a, out| {
+                    let n = a[0].len();
+                    assert!((1..=256).contains(&n));
+                    LARGEST.set(LARGEST.get().max(n));
+                    for (i, &id) in a[0].as_i32().iter().enumerate() {
+                        assert!(id > LAST.replace(id), "row {id} replayed");
+                        assert!(id % 5 < 2, "FILTER rejected {id}");
+                        SUBMITTED.set(SUBMITTED.get() + 1);
+                        let null = |c| ctx.lane_nulls(c).is_some_and(|m| m[i]);
+                        assert_eq!(null(1), id % 3 == 0);
+                        assert_eq!(null(2), id % 7 == 0);
+                        assert_eq!(null(3), id % 4 == 0);
+                        if !null(1) {
+                            assert_eq!(a[1].as_f32()[i], id as f32);
+                        }
+                        if !null(2) {
+                            assert_eq!(a[2].as_f64()[i], -f64::from(id));
+                        }
+                        if !null(3) {
+                            assert_eq!(a[3].as_bool()[i], id % 2 == 0);
+                        }
+                        if id == 11 && a[4].as_bool()[i] {
+                            return Err(LaneError::new(
+                                i,
+                                EngineError::new(SqlState::DataException, "mixed failure"),
+                            ));
+                        }
+                        out.as_f64()[i] = 1.0;
+                    }
+                    Ok(())
+                }),
+            )
+            .strict(false)
             .volatility(Volatility::Immutable),
         )
         .unwrap();
@@ -2181,6 +2226,55 @@ fn selected_rows_reach_fold_callbacks() {
     // and width, including the suffix handed to a spilling group table.
     db.set_max_query_memory_bytes(crate::Limit::At(8 << 20))
         .unwrap();
+    db.execute(
+        "CREATE TABLE m(id i32 PRIMARY KEY, k i32, x f32, y f64, b bool)",
+        &[],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO m SELECT g, g%5, CASE WHEN g%3<>0 THEN g::f32 END,
+        CASE WHEN g%7<>0 THEN -g::f64 END, CASE WHEN g%4<>0 THEN g%2=0 END
+        FROM generate_series(1,600) g",
+        &[],
+    )
+    .unwrap();
+    // Interleaved NULLs, repeated aliases and two keys exercise both the
+    // compact lane and the ordered suffix after a callback failure.
+    for (cte, input) in [
+        (
+            "",
+            "(SELECT y,x,id,b,k,x AS duplicate FROM m WHERE k>=0 LIMIT 600) d",
+        ),
+        (
+            "WITH c AS MATERIALIZED (SELECT b,k,id,y,x FROM m WHERE k>=0)",
+            "(SELECT y,x,id,b,k,x AS duplicate FROM c WHERE k<5) d",
+        ),
+    ] {
+        for fail in [false, true] {
+            LAST.set(0);
+            LARGEST.set(0);
+            SUBMITTED.set(0);
+            let sql = format!(
+                "{cte} SELECT sum(lane_mixed(id,duplicate,y,b,{fail})) FILTER (WHERE k<2),
+                count(x) FROM {input} GROUP BY k,b"
+            );
+            let result = db.query_outcome(&sql, &[]);
+            if fail {
+                let Err(e) = result else {
+                    panic!("missing mixed failure")
+                };
+                assert_eq!(e.message(), "mixed failure");
+                assert_eq!(LAST.get(), 11);
+            } else {
+                let Outcome::Query { rows, .. } = result.unwrap() else {
+                    unreachable!()
+                };
+                assert_eq!(rows.len(), 15);
+                assert_eq!(SUBMITTED.get(), 240, "{sql}");
+            }
+            assert!(LARGEST.get() > 1, "{sql}");
+        }
+    }
     for (cte, input, spill) in [
         ("", "(SELECT v,id,k FROM t WHERE k>=0 LIMIT 600) d", false),
         (

@@ -1592,28 +1592,48 @@ impl LaneCols {
         self.has_nulls.then_some(&self.null_mask[..])
     }
 
-    /// Already-decoded integer columns can be compacted without
+    /// Already-decoded fixed-width words can be compacted without
     /// constructing SQL values or re-reading their originating leaf.
-    pub(crate) fn fill_integers(
+    pub(crate) fn fill_words(
         &mut self,
         form: LaneForm,
+        ty: ScalarType,
         col: impl Iterator<Item = Option<i64>> + Clone,
     ) -> Option<()> {
         use crate::layout_gen::LayoutClass as C;
+        let stored = ty.layout().class;
         self.set_nulls(col.clone().map(|x| x.is_none()));
         let values = col.map(Option::unwrap_or_default);
         match form.class {
-            C::Int16 => {
+            C::Int16 if stored == C::Int16 => {
                 self.i16s.clear();
                 self.i16s.extend(values.map(|x| x as i16));
             }
-            C::Int32 => {
+            C::Int32 if matches!(stored, C::Int16 | C::Int32) => {
                 self.i32s.clear();
                 self.i32s.extend(values.map(|x| x as i32));
             }
-            C::Int64 => {
+            C::Int64 if ty.class_integer() => {
                 self.i64s.clear();
                 self.i64s.extend(values);
+            }
+            C::Bool if stored == C::Bool => {
+                self.bools.clear();
+                self.bools.extend(values.map(|x| x != 0));
+            }
+            C::Float32 if stored == C::Float32 => {
+                self.f32s.clear();
+                self.f32s.extend(values.map(|x| f32::from_bits(x as u32)));
+            }
+            C::Float64 if matches!(stored, C::Float32 | C::Float64) => {
+                self.f64s.clear();
+                self.f64s.extend(values.map(|x| {
+                    if stored == C::Float32 {
+                        f64::from(f32::from_bits(x as u32))
+                    } else {
+                        f64::from_bits(x as u64)
+                    }
+                }));
             }
             _ => return None,
         }

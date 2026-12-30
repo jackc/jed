@@ -330,6 +330,7 @@ import {
 import { bindSelection } from "./integer_selection.ts";
 import { bindCardinalities, bindCardinality, bindWholeFold, safeLaneSums, TextLength } from "./whole_fold.ts";
 import { bindIntegerFold, INTEGER_BATCH, integerColumn, integerPredicate } from "./integer_pipeline.ts";
+import { bindTupleProbe } from "./integer_groups.ts";
 import { mutationFilter } from "./mutation_scan.ts";
 import { BatchDeadline } from "./idle_flush.ts";
 import {
@@ -33766,10 +33767,12 @@ export class Engine {
     const accs = plan.aggSpecs.map((spec) => newAccFromSpec(spec, this.session.timeZone));
     const input = sequenceSteps(this.pipelineRows(plan, chain, env, meter, params, group, accs));
     let result: Row;
+    let inputs = 0;
     try {
       for (;;) {
         const row = yield* input.nextSteps();
         if (row.done) break;
+        inputs++;
         meter.guard();
         for (let i = 0; i < accs.length; i++) {
           const spec = plan.aggSpecs[i]!;
@@ -33780,6 +33783,7 @@ export class Engine {
           foldAcc(accs[i]!, value, meter);
         }
       }
+      meter.paths?.record("aggregate/row", inputs);
       result = accs.map((a) => finalizeAcc(a));
     } finally {
       group.releaseAll();
@@ -33809,12 +33813,14 @@ export class Engine {
     const index = new Map<string, Acc[]>();
     const groups: { keys: Row; accs: Acc[] }[] = [];
     let groupCount = 0;
+    let inputs = 0;
     let resident = 0;
     let result: LaneGroups;
     try {
       for (;;) {
         const row = yield* input.nextSteps();
         if (row.done) break;
+        inputs++;
         meter.guard();
         const keys: Row = [];
         for (const col of plan.groupKeys) {
@@ -33876,6 +33882,7 @@ export class Engine {
       }
       // Inline group entry charges settle after the last input, as on
       // the typed path. Memory admission still precedes each operand.
+      meter.paths?.record("group/row", inputs);
       meter.charge(BigInt(groupCount) * COSTS.stateEntry);
       result = yield* this.finishLaneGroupsSteps(plan, groups, spilled, bounded, charge, resources);
     } catch (error) {
@@ -36788,8 +36795,7 @@ export class Engine {
         const callbacks = exprOps ? HostBatch.forFold(plan.groupExprs, plan.aggSpecs, env, colTypes, filters) : null;
         // An integer key owes only the possible insertion charge. More
         // general keys may perform variable-size work or call host code.
-        const fixedKey = !grouped ||
-          (gset.keyCols.length === 1 && integerColumn(keyType) && !plan.groupExprs.length);
+        const fixedKey = !plan.groupExprs.length && gset.keyCols.every(c => integerColumn(colTypes[c]));
         const ordinary = !callbacks && exprOps && !spillable && fixedKey;
         const selectable = (callbacks || ordinary) && plan.filter
           ? bindFoldSelection(plan.filter, colTypes, params) : null;
@@ -36891,8 +36897,14 @@ export class Engine {
         // The cache owns no group state. Misses and exact wide keys use
         // the same indexes as the individual record path.
         const ordered = reduction?.kind === "ordered" ? reduction : undefined;
-        if (ordered?.group && selection && selection.column === key) selection.keys = new Float64Array(INTEGER_BATCH);
-        const recent = ordered?.group ? new Uint32Array(INTEGER_BATCH) : undefined;
+        const tupleProbe = ordered && gset.keyCols.length > 1
+          ? bindTupleProbe(gset.keyCols, colTypes, ordered.column, id => groups[id]!.keys, values => {
+              const k = distinctRowKey(values);
+              return index.get(k) ?? insertGroup(values, Number.NaN, k);
+            }) : undefined;
+        if (!tupleProbe && ordered?.group && selection && selection.column === key)
+          selection.keys = new Float64Array(INTEGER_BATCH);
+        const recent = !tupleProbe && ordered?.group ? new Uint32Array(INTEGER_BATCH) : undefined;
         const recentKeys = recent ? new Float64Array(recent.length) : undefined;
         const lookup = (key: bigint | number | null) => {
           const kn = typeof key === "number" ? key : Number.NaN;
@@ -36925,14 +36937,15 @@ export class Engine {
           window: Extract<typeof reduction, { kind: "ordered" }>, size: number,
           selected: typeof selection, offset: number, debit: FoldCharges,
         ) => {
-          const keys = window.group && window.decodeKeys(size, selected, meter);
+          const keys = !tupleProbe && window.group && window.decodeKeys(size, selected, meter);
           const base = selected?.keys ? offset : 0;
           for (let j = 0; j < size; j++) {
             visited++;
             debit.pending += debit.filter;
             if (selected && !selected.keep[j + offset]) continue;
             nsurv++;
-            const id = keys ? groupId(keys[base + j]!) : window.group ? lookup(window.group(j)) : -1;
+            const id = tupleProbe ? tupleProbe(j)
+              : keys ? groupId(keys[base + j]!) : window.group ? lookup(window.group(j)) : -1;
             const accs = id >= 0 ? groups[id]!.accs : whole;
             if (compact) compact.add(id, accs, j);
             else apply!(accs, j);
@@ -39243,7 +39256,8 @@ export class Engine {
   ): Steps<Emitter | null> {
     const grouped = plan.groupKeys.length > 0;
     const typedWhole = !grouped && plan.aggSpecs.some(s =>
-      s.plan === "sumDecimal" || s.plan === "avg" || !fusedSpecEligible(s));
+      s.plan === "sumDecimal" || s.plan === "avg" || s.plan === "sumFloat" ||
+      s.plan === "avgFloat" || !fusedSpecEligible(s));
     let source: ChainSource;
     let producers: SelectPlan[];
     if (chain) {

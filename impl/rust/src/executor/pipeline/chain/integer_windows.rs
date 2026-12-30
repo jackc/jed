@@ -1,4 +1,4 @@
-//! Integer projection windows shared by inline folds, sealed readers and
+//! Fixed-width projection windows shared by inline folds, sealed readers and
 //! materialization. Positions always refer to the input window. Forward
 //! an alias by its slot, even through a permutation or duplicate output.
 use super::*;
@@ -10,7 +10,8 @@ const MAX_SLOTS: usize = 64;
 
 #[derive(Clone, Copy)]
 enum ValueRef {
-    Source(IntegerInput),
+    Column(usize, ScalarType),
+    Literal(i64),
     Slot(usize),
 }
 
@@ -65,17 +66,14 @@ impl<'a> Bind<'a> {
     fn resolve(&self, c: usize) -> Option<ValueRef> {
         match &self.aliases {
             Some(aliases) => *aliases.get(c)?,
-            None => Some(ValueRef::Source(IntegerInput::Column(
-                c,
-                integer_slot(self.types.get(c)?)?,
-            ))),
+            None => Some(ValueRef::Column(c, word_carrier(self.types.get(c)?)?)),
         }
     }
 
     fn input(&self, input: IntegerInput) -> Option<ValueRef> {
         match input {
             IntegerInput::Column(c, _) => self.resolve(c),
-            IntegerInput::Literal(_) => Some(ValueRef::Source(input)),
+            IntegerInput::Literal(n) => Some(ValueRef::Literal(n)),
         }
     }
 
@@ -99,8 +97,8 @@ impl<'a> Bind<'a> {
     fn slot(&mut self, value: ValueRef) -> Option<usize> {
         match value {
             ValueRef::Slot(i) => Some(i),
-            ValueRef::Source(IntegerInput::Literal(n)) => self.push(Operation::Literal, Some(n)),
-            ValueRef::Source(IntegerInput::Column(c, ty)) => {
+            ValueRef::Literal(n) => self.push(Operation::Literal, Some(n)),
+            ValueRef::Column(c, ty) => {
                 if let Some(&(_, slot)) = self.inputs.iter().find(|(column, _)| *column == c) {
                     return Some(slot);
                 }
@@ -183,6 +181,58 @@ impl Program {
         }
         let out = &mut scratch[..span.len()];
         selection::decode(node.packed.as_ref()?, c, span, out, log).then_some(out)
+    }
+
+    // A column's stored width governs the read, regardless of its
+    // consumers. Read floats as bits (including signed zero and NaNs).
+    // The same gather feeds transient projections and owned CTE blocks.
+    #[inline]
+    fn gather(
+        selection: Option<&selection::Selection>,
+        node: &Node,
+        c: usize,
+        ty: ScalarType,
+        span: Range<usize>,
+        rows: &[u8],
+        scratch: &mut [i64; INTEGER_BATCH],
+        log: Option<&paths::PathLog>,
+        mut write: impl FnMut(usize, Option<i64>),
+    ) -> std::result::Result<(), ()> {
+        let start = span.start;
+        if ty.is_float() {
+            let column = node.packed.as_ref().and_then(|p| p.float_column(c));
+            for &j in rows {
+                let j = usize::from(j);
+                let x = if let Some(col) = &column {
+                    col.bits(start + j)
+                } else {
+                    node.float_bits_at(start + j, c)?
+                };
+                write(j, x);
+            }
+        } else if ty.is_bool() {
+            for &j in rows {
+                let j = usize::from(j);
+                let x = match node.col_at(start + j, c).map_err(|_| ())? {
+                    Value::Bool(b) => Some(i64::from(b)),
+                    Value::Null => None,
+                    _ => return Err(()),
+                };
+                write(j, x);
+            }
+        } else if let Some(xs) = Self::decoded(selection, node, c, span, scratch, log) {
+            let wide = ty.class_body_width() == 8;
+            for &j in rows {
+                let j = usize::from(j);
+                write(j, integer_groups::decoded(xs[j], node, start + j, c, wide));
+            }
+        } else {
+            for &j in rows {
+                let j = usize::from(j);
+                write(j, node.integer_at(start + j, c, ty));
+            }
+        }
+        Ok(())
     }
 
     fn run<'a>(
@@ -278,32 +328,17 @@ impl Program {
                         Operation::Read(c, ty) => match &source {
                             SourceWindow::Block(cols) => &cols[c],
                             SourceWindow::Leaf(node, span, _) => {
-                                let decoded = Self::decoded(
+                                Self::gather(
                                     self.selection.as_ref(),
                                     node,
                                     c,
+                                    ty,
                                     span.clone(),
+                                    rows,
                                     &mut scratch,
                                     log,
-                                );
-                                if let Some(xs) = decoded {
-                                    let wide = ty.class_body_width() == 8;
-                                    for &j in rows {
-                                        let j = j as usize;
-                                        values[j] = integer_groups::decoded(
-                                            xs[j],
-                                            node,
-                                            span.start + j,
-                                            c,
-                                            wide,
-                                        );
-                                    }
-                                } else {
-                                    for &j in rows {
-                                        let j = j as usize;
-                                        values[j] = node.integer_at(span.start + j, c, ty);
-                                    }
-                                }
+                                    |j, x| values[j] = x,
+                                )?;
                                 values
                             }
                         },
@@ -362,8 +397,7 @@ impl<'a> Bind<'a> {
         let mut exact_slots = vec![None; fold.totals.len()];
         for (i, stage) in fold.stages.iter().enumerate() {
             let terminal = i == plans.len();
-            if !stage.words.is_empty()
-                || !stage.branches.is_empty()
+            if !stage.branches.is_empty()
                 || !stage.bytes.is_empty()
                 || (!terminal && !stage.decimal_ops.is_empty())
                 || stage.exprs.len() > MAX_SLOTS
@@ -377,11 +411,18 @@ impl<'a> Bind<'a> {
             }
             bind.program.steps.push(Step::Window(i));
             let mut aliases = Vec::with_capacity(stage.exprs.len());
-            for expr in &stage.exprs {
+            for (c, expr) in stage.exprs.iter().enumerate() {
                 aliases.push(match expr {
                     Some(p) => Some(bind.project(p)?),
-                    None if terminal => None,
-                    _ => return None,
+                    None if !terminal => {
+                        // A forwarded word needs no producer work. Computed
+                        // projections may trap, even when nobody reads them.
+                        let RExpr::Column(source) = plans[i].projections[c] else {
+                            return None;
+                        };
+                        bind.resolve(source)
+                    }
+                    None => None,
                 });
             }
             // A private terminal projection can bind a checked series over
@@ -577,18 +618,23 @@ pub(in crate::executor::pipeline) struct Writer {
 }
 
 impl Writer {
-    pub fn bind(plan: &SelectPlan, exprs: &[IntegerProjection], types: &[ColType]) -> Option<Self> {
-        let bare = exprs
+    pub fn bind(plan: &SelectPlan, types: &[ColType]) -> Option<Self> {
+        let bare = plan
+            .projections
             .iter()
-            .all(|p| matches!(p.left, IntegerInput::Column(..)) && p.arithmetic.is_none());
+            .all(|p| matches!(p, RExpr::Column(_)));
         let mut bind = Bind::new(types, !bare);
         if let Some(filter) = plan.filter.get() {
             bind.program.selection = Some(selection::Selection::bind(filter, types, &[])?);
         }
         let mut outputs = Vec::new();
-        let mut aliases = Vec::with_capacity(exprs.len());
-        for p in exprs {
-            let x = bind.project(p)?;
+        let mut aliases = Vec::with_capacity(plan.projections.len());
+        for p in &plan.projections {
+            let x = if let RExpr::Column(c) = p {
+                bind.resolve(*c)?
+            } else {
+                bind.project(&IntegerProjection::bind(p, types)?)?
+            };
             let slot = bind.slot(x)?;
             let physical = outputs.iter().position(|&s| s == slot).unwrap_or_else(|| {
                 outputs.push(slot);
@@ -648,8 +694,9 @@ impl Writer {
         node: &Node,
         span: Range<usize>,
         log: Option<&paths::PathLog>,
-    ) {
+    ) -> std::result::Result<(), ()> {
         let mut scratch = [0; INTEGER_BATCH];
+        let mut status = Ok(());
         owned::Block::append(
             blocks,
             &self.aliases,
@@ -665,28 +712,19 @@ impl Writer {
                 if self.bare
                     && let Operation::Read(c, ty) = *op
                 {
-                    let wide = ty.class_body_width() == 8;
-                    if let Some(xs) = Program::decoded(
+                    let mut out = here.iter_mut().chain(there);
+                    let read = Program::gather(
                         self.program.selection.as_ref(),
                         node,
                         c,
+                        ty,
                         span.clone(),
+                        &self.rows[..n],
                         &mut scratch,
                         log,
-                    ) {
-                        for (rows, out) in [(first, here), (second, there)] {
-                            for (&j, v) in rows.iter().zip(out) {
-                                let j = j as usize;
-                                *v = integer_groups::decoded(xs[j], node, span.start + j, c, wide);
-                            }
-                        }
-                    } else {
-                        for (rows, out) in [(first, here), (second, there)] {
-                            for (&j, v) in rows.iter().zip(out) {
-                                *v = node.integer_at(span.start + j as usize, c, ty);
-                            }
-                        }
-                    }
+                        |_, x| *out.next().unwrap() = x,
+                    );
+                    status = status.and(read);
                 } else if self.rows[0] as usize + n - 1 == self.rows[n - 1] as usize {
                     // Selections are strictly ordered. An ascending run
                     // can cross a block boundary without a scalar gather.
@@ -703,6 +741,7 @@ impl Writer {
                 }
             },
         );
+        status
     }
 }
 
@@ -710,7 +749,7 @@ impl Writer {
 /// consumer directly, without an eager terminal operand projection.
 pub(super) struct Projected<'a> {
     program: Program,
-    slots: Vec<usize>,
+    slots: Vec<Option<usize>>,
     types: Vec<ColType>,
     pub consumer: exec_scan::ProjectedFold<'a>,
     // A spilling map commits a new entry only after its first row.
@@ -749,11 +788,16 @@ impl<'a> Projected<'a> {
             Some(p) => projected_types(p)?,
             None => types.to_vec(),
         };
-        if types.len() > MAX_SLOTS {
-            return None;
-        }
+        // Preserve producer ordinals, but bind physical slots only for
+        // columns demanded by the aggregate, its keys and predicates.
         let slots = (0..types.len())
-            .map(|c| bind.column(c))
+            .map(|c| {
+                if plan.rel_masks[0][c] {
+                    Some(Some(bind.column(c)?))
+                } else {
+                    Some(None)
+                }
+            })
             .collect::<Option<_>>()?;
         let detailed = leaf
             && (fold.stages.len() != 1
@@ -808,7 +852,7 @@ impl<'a> Projected<'a> {
             p[..n].fill(0);
         }
         let w = Self::produce(&mut self.program, fold, source, env, prices.as_deref_mut())?;
-        let input = IntegerColumns {
+        let input = BoundColumns {
             columns: &w.columns,
             slots: &self.slots,
             rows: &w.rows[..w.count],

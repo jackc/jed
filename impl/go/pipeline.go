@@ -9,12 +9,45 @@ type pipelineWindow struct {
 // A single pull scan feeds the stages in producer order. Each stage
 // owns its window and output scratch until the next pull.
 type pipelineStage struct {
-	plan *selectPlan
-	env  *evalEnv
-	row  storedRow
+	plan    *selectPlan
+	env     *evalEnv
+	row     storedRow
+	outputs projectionDemand
 	pipelineWindow
 	filterCost, cost int64
 	passed, produced int64
+}
+
+// Demand is local to the physical pipeline. Never change the plan's
+// touched masks: they still determine page and decompression charges.
+type projectionDemand []bool
+
+func (d projectionDemand) unused(j int, e *rExpr) bool {
+	return j < len(d) && !d[j] && e.kind == reColumn
+}
+
+// Walk back through permutations and aliases. Each filter and every
+// computed projection still runs, even with no downstream reader.
+func (p *inlinePipeline) bindDemand() projectionDemand {
+	needed := projectionDemand(p.plan.relMasks[0])
+	for i := len(p.stages) - 1; i >= 0; i-- {
+		stage := &p.stages[i]
+		stage.outputs = needed
+		plan := stage.plan
+		if !slices.Contains(needed, false) {
+			needed = plan.relMasks[0]
+			continue
+		}
+		inputs := make([]bool, len(plan.relMasks[0]))
+		collectTouched(plan.filter, 0, inputs)
+		for j, e := range plan.projections {
+			if !needed.unused(j, e) {
+				collectTouched(e, 0, inputs)
+			}
+		}
+		needed = inputs
+	}
+	return needed
 }
 
 // The consumer reads the last stage's output, or the scan itself.

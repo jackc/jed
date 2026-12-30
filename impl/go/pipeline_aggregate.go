@@ -118,7 +118,7 @@ func (p *inlinePipeline) runBatches(accs []*acc, groups *pipelineGroups, dest *t
 		tools.relationsOff || tools.ceilingOff && !m.canBatchCosts() {
 		return nil
 	}
-	scan := compileTypedScan(c.plan, c.scan.store, c.env, c.offset)
+	scan := compileTypedScan(c.plan, c.scan.store, c.env, c.offset, p.bindDemand())
 	if scan == nil {
 		tools.typed.declinedExpression++
 		return nil
@@ -372,7 +372,7 @@ func (p *inlinePipeline) bindChain(scan *typedScan, groups *pipelineGroups) []ba
 	for i := range chain {
 		// The batch can still replay. Its bound slots are sufficient even
 		// when no fixed width can be guaranteed for every possible row.
-		types := batchSchema(producer, func(j int) (uint8, int16) {
+		types := batchSchema(producer, roots, func(j int) (uint8, int16) {
 			c := &source.columns[roots[j].slot]
 			if len(c.i64) > typedBatchRows {
 				return 16, c.decScale
@@ -384,14 +384,16 @@ func (p *inlinePipeline) bindChain(scan *typedScan, groups *pipelineGroups) []ba
 		}
 		link := &chain[i]
 		plan, env := p.plan, p.env
+		var demand projectionDemand
 		if i < len(p.stages) {
 			stage := &p.stages[i]
 			link.window = &stage.pipelineWindow
+			demand = stage.outputs
 			plan, env = stage.plan, stage.env
 		} else if !plan.isAgg {
 			link.window = &p.pipelineWindow
 		}
-		r := bindTypedReader(plan, env, types)
+		r := bindStageReader(plan, env, types, demand)
 		// A residual needs ordered pulls across all stages. A block-wide
 		// pass could expose a later predicate error before an earlier fold.
 		if r == nil || r.mixed != nil || r.needsOrderedFilter(plan.postJoinFilter()) {
@@ -402,6 +404,9 @@ func (p *inlinePipeline) bindChain(scan *typedScan, groups *pipelineGroups) []ba
 		}
 		link.reader = r
 		for _, in := range r.inputs {
+			if roots[in.column] == nil {
+				return nil
+			}
 			src := &source.columns[roots[in.column].slot]
 			dst := &r.batch.columns[in.expr.slot]
 			// Reverse reads and widened constants gather into scratch

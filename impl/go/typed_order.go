@@ -63,7 +63,7 @@ func typedConsumerShape(p *selectPlan, env *evalEnv, m *costMeter) bool {
 		}
 		for i, e := range p.groupExprs {
 			// A separate key pass has its own cancellation checkpoints.
-			t, ok := groupExpressionType(p.groupExprTypes[i])
+			t, ok := batchExpressionType(p.groupExprTypes[i])
 			if !ok || m.cancel != nil || !discardSafe(e) {
 				return false
 			}

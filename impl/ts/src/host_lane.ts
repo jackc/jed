@@ -23,7 +23,7 @@ import { classBodyWidth, classInteger, scalarLayout } from "./layout.ts";
 import { TAG_INLINE_BARE } from "./leaf_compact.ts";
 import type { PackedLeaf, Span } from "./pmap.ts";
 import type { FoldSelection } from "./span_filter.ts";
-import type { ProjectedIntegers } from "./integer_window.ts";
+import type { ProjectedColumns } from "./integer_window.ts";
 import { isTextLike } from "./types.ts";
 import { decodeUtf8Text, utf8CodePoints } from "./utf8_text.ts";
 import type { LayoutClass } from "./layout_gen.ts";
@@ -901,7 +901,7 @@ export class HostLaneScratch {
   projected(
     forms: readonly LaneForm[],
     sources: (number | Value)[],
-    input: ProjectedIntegers,
+    input: ProjectedColumns,
     member: number[],
     strict: boolean,
     selected?: FoldSelection,
@@ -927,7 +927,15 @@ export class HostLaneScratch {
       let mask: Uint8Array | null = null;
       if (typeof src === "number") {
         const wide = form.cls === "int64";
-        const lane = wide ? b.i64Of(n) : form.cls === "int32" ? b.i32Of(n) : b.i16Of(n);
+        const lane = wide
+          ? b.i64Of(n)
+          : form.cls === "int32"
+            ? b.i32Of(n)
+            : form.cls === "float32"
+              ? b.f32Of(n)
+              : form.cls === "float64"
+                ? b.f64Of(n)
+                : b.i16Of(n);
         for (let k = 0; k < member.length; k++) {
           const i = member[k]!;
           if (i < 0) continue;

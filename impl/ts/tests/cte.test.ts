@@ -8,7 +8,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { EngineError, type Session } from "../src/tooling.ts";
-import { integerBlockWriter, type IntegerBlocks } from "../src/integer_cte.ts";
+import { integerBlockWriter, type FloatLane, type IntegerBlocks } from "../src/integer_cte.ts";
 import { INTEGER_BATCH, NULL_INTEGER } from "../src/integer_pipeline.ts";
 import { type Handle, dbWith, queryOutcome } from "./util.ts";
 import { memDb } from "./mem_db.ts";
@@ -53,6 +53,41 @@ test("sealed integer blocks own selected slots across windows and share aliases"
   }
   assert.deepEqual([...result.blocks[0]![0]!.slice(-3)], [INTEGER_BATCH - 3, -1, 100]);
   assert.deepEqual([...result.blocks[1]![1]!], [NULL_INTEGER, NULL_INTEGER, NULL_INTEGER]);
+});
+
+test("sealed mixed blocks keep independent validity through compaction and a split tail", () => {
+  const a: FloatLane = { kind: "float", width: "f32", missing: [] };
+  const b: FloatLane = { kind: "float", width: "f64", missing: [] };
+  const data: IntegerBlocks = {
+    blocks: [],
+    rowBytes: 128,
+    length: 0,
+    mixed: { lanes: [a, undefined, b], payload: 0 },
+  };
+  const x = new Float64Array(INTEGER_BATCH).fill(Number.NaN);
+  const ids = Float64Array.from({ length: INTEGER_BATCH }, (_, i) => i);
+  const y = new Float64Array(INTEGER_BATCH).fill(Number.POSITIVE_INFINITY);
+  const mx = new Uint8Array(INTEGER_BATCH);
+  const my = new Uint8Array(INTEGER_BATCH);
+  const writer = integerBlockWriter(
+    data,
+    [x, ids, y],
+    [{ width: "f32", missing: mx }, undefined, { width: "f64", missing: my }],
+  );
+  writer.append(Uint8Array.from(ids), INTEGER_BATCH - 2);
+  mx[2] = mx[17] = 1;
+  my[9] = 1;
+  writer.append(Uint8Array.of(2, 5, 9, 17), 4);
+  writer.seal();
+  mx.fill(0);
+  my.fill(0);
+  assert.equal(a.missing[0]![INTEGER_BATCH - 2], 1);
+  assert.equal(b.missing[0], undefined);
+  assert.deepEqual([...a.missing[1]!.subarray(0, 2)], [0, 1]);
+  assert.deepEqual([...b.missing[1]!.subarray(0, 2)], [1, 0]);
+  assert.deepEqual([...data.blocks[1]![1]!], [9, 17]);
+  assert.ok(Number.isNaN(data.blocks[1]![0]![0]));
+  assert.equal(data.blocks[1]![2]![1], Number.POSITIVE_INFINITY);
 });
 
 test("MATERIALIZED / NOT MATERIALIZED hints force the mode", () => {

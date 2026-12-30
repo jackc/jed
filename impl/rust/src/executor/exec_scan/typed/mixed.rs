@@ -5,12 +5,12 @@
 
 use super::*;
 use expressions::{ROWS, SLOTS};
-use pipeline::{IntegerColumns, Word, WordProjection};
+use pipeline::{BoundColumns, Word, WordProjection};
 
 #[derive(Clone, Copy)]
 enum Source<'a> {
     Leaf(&'a Node, usize),
-    Projected(IntegerColumns<'a>),
+    Projected(BoundColumns<'a>),
 }
 
 use span_filter::FoldFilter;
@@ -24,6 +24,7 @@ struct Filter {
 
 enum Operand {
     Star,
+    Present(usize),
     Integer(Program),
     Float(WordProjection, Box<[Option<i64>]>),
 }
@@ -77,7 +78,12 @@ impl MixedWindow {
             units = units.checked_add(filter_units)?;
             let calls = filter.as_ref().map_or(batch, |f| f.batch.as_ref());
             let mut float_units = 0;
-            let operand = if let Some(e) = &spec.operand {
+            let operand = if let Some(RExpr::Column(c)) = &spec.operand
+                && matches!(spec.plan, AggPlan::Count)
+                && pipeline::word_carrier(types.get(*c)?).is_some()
+            {
+                Operand::Present(*c)
+            } else if let Some(e) = &spec.operand {
                 let word = WordProjection::bind_with(e, types, |item| {
                     let (slot, ty) = calls?.numeric_input(item, db, &mut float_units)?;
                     Some((slot, Word::bind(&ColType::Scalar(ty))?))
@@ -225,7 +231,7 @@ impl MixedWindow {
                 None => (keep, batch),
             };
             let result = match &mut input.operand {
-                Operand::Star => continue,
+                Operand::Star | Operand::Present(_) => continue,
                 Operand::Integer(program) => {
                     let slots = calls.map(|b| (b, env.exec));
                     match source {
@@ -236,9 +242,6 @@ impl MixedWindow {
                     }
                 }
                 Operand::Float(expr, values) => {
-                    let Source::Leaf(node, start) = source else {
-                        return false;
-                    };
                     let mut positions = [0; ROWS];
                     let mut count = n;
                     let selected = selected.map(|bits| {
@@ -249,9 +252,14 @@ impl MixedWindow {
                         }
                         &positions[..count]
                     });
-                    expr.window(node, start, selected, &mut values[..count], |id, dst| {
+                    let call = |id, dst: &mut [Option<i64>]| {
                         calls.ok_or(())?.read_numeric(id, env.exec, selected, dst)
-                    })
+                    };
+                    let dst = &mut values[..count];
+                    match source {
+                        Source::Leaf(node, start) => expr.window(node, start, selected, dst, call),
+                        Source::Projected(cols) => expr.projected(cols, selected, dst, call),
+                    }
                 }
             };
             if result.is_err() {
@@ -315,13 +323,9 @@ impl MixedWindow {
                         Source::Leaf(node, start) => {
                             keys.group(groups, node, start + offset, offset, meter, &mut rejected)?
                         }
-                        Source::Projected(cols) => keys.cached(
-                            groups,
-                            cols.get(keys.col, offset),
-                            meter,
-                            &mut rejected,
-                            |c| Ok(cols.value(c, offset)),
-                        )?,
+                        Source::Projected(cols) => {
+                            keys.projected(groups, cols, offset, meter, &mut rejected)?
+                        }
                     }
                 } else {
                     0
@@ -344,6 +348,16 @@ impl MixedWindow {
                             unreachable!("count star")
                         };
                         *n += 1;
+                    }
+                    Operand::Present(c) => {
+                        let Acc::Count(n) = acc else {
+                            unreachable!("count column")
+                        };
+                        let present = match source {
+                            Source::Leaf(node, start) => !node.col_is_null(start + offset, *c),
+                            Source::Projected(cols) => cols.get(*c, offset).is_some(),
+                        };
+                        *n += i64::from(present);
                     }
                     Operand::Integer(program) => {
                         if let Some(v) = program.read(0, pos, &mut progress.work) {
@@ -408,13 +422,6 @@ impl<'a> ProjectedFold<'a> {
         }
         let host = HostBatch::for_fold(plan, env);
         let window = MixedWindow::bind(plan, types, host.as_ref(), env)?;
-        if window
-            .inputs
-            .iter()
-            .any(|i| matches!(i.operand, Operand::Float(..)))
-        {
-            return None;
-        }
         let mut table = GroupTable::new(env.exec, plan, meter);
         if sealed {
             // The eager reader accounts for all overlapping structures,
@@ -448,7 +455,7 @@ impl<'a> ProjectedFold<'a> {
 
     pub fn consume(
         &mut self,
-        input: IntegerColumns<'_>,
+        input: BoundColumns<'_>,
         env: &EvalEnv,
         meter: &mut Meter,
         mut pending: i64,

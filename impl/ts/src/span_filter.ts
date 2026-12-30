@@ -37,7 +37,7 @@ import {
   NULL_INTEGER,
 } from "./integer_pipeline.ts";
 import { decodeWindow } from "./integer_selection.ts";
-import type { ProjectedIntegers } from "./integer_window.ts";
+import type { ProjectedColumns } from "./integer_window.ts";
 import { flipCompare } from "./operator_facts.ts";
 import {
   type AggSpec,
@@ -205,7 +205,7 @@ export type FoldSelection = {
   column?: number;
   keys?: Float64Array;
   cost: bigint;
-  projected?(input: ProjectedIntegers, j: number): boolean;
+  projected?(input: ProjectedColumns, j: number): boolean;
   select(p: PackedLeaf, first: number, end: number, meter: Meter): boolean;
 };
 
@@ -331,7 +331,7 @@ export class AggregateFilters {
 
   // Every position in this view has already passed the producer's
   // predicates. A mask belongs to one aggregate and its own callbacks.
-  selectProjected(input: ProjectedIntegers, count: number) {
+  selectProjected(input: ProjectedColumns, count: number) {
     this.first = 0;
     this.rejected = 0;
     for (const mask of this.masks) {

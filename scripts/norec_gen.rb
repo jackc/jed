@@ -9486,7 +9486,7 @@ def gen_host_fold(seed)
            host.types host.lane_kernels host.class_lanes types.i32 types.i64 types.boolean types.decimal
            types.f32 types.f64 cast.string_literal cast.explicit
            null.three_valued resource.cost_limit resource.query_memory]
-  req += %w[query.derived_table query.table_alias query.cte query.order_by_pk_scan query.limit query.offset]
+  req += %w[query.derived_table query.table_alias query.cte query.order_by_pk_scan query.order_by_keys query.limit query.offset types.i16]
   out = header(seed, req, "host kernels over direct and projected inputs")
   out.insert(-2, "# load-extension: layouts")
   stmt(out, "CREATE TABLE t(id i32 PRIMARY KEY, k i32, v i64, f flag, keep bool)")
@@ -9704,7 +9704,7 @@ def gen_host_fold(seed)
   # Power-of-two divisors make each quotient and sum exact. Rejected
   # rows have a zero divisor. Surviving rows have independent NULLs
   # and one group that accepts no inputs at all.
-  stmt(out, "CREATE TABLE ratios(id i32 PRIMARY KEY, k i32, x f32, y f64, keep bool, spaced i64, z f64)")
+  stmt(out, "CREATE TABLE ratios(id i32 PRIMARY KEY, k i32, x f32, y f64, keep bool, spaced i64, z f64, w i32, o ord16)")
   samples = Array.new(821) do |id|
     k = [nil, -1, 0, 1, 2].sample(random: rng)
     x = k == 2 || rng.rand(7).zero? ? nil : rng.rand(-64..64)
@@ -9716,9 +9716,12 @@ def gen_host_fold(seed)
   # all key differences above the low 32 bits of a wide integer.
   spaced = ->(k) { k && 9_007_199_254_740_993 + (k << 32) }
   other = ->(id) { id % 3 == 0 ? nil : 4 }
+  bucket = ->(id) { id % 7 == 0 ? nil : id % 3 }
   samples.each_slice(128) do |chunk|
     tuples = chunk.map do |row|
-      "(#{(row + [spaced.call(row[1]), other.call(row.first)]).map { |v| v.nil? ? 'NULL' : v }.join(',')})"
+      host = row[1] && "'##{row[1]}'"
+      slots = [spaced.call(row[1]), other.call(row.first), bucket.call(row.first), host]
+      "(#{(row + slots).map { |v| v.nil? ? 'NULL' : v }.join(',')})"
     end
     stmt(out, "INSERT INTO ratios VALUES #{tuples.join(',')}")
   end
@@ -9750,6 +9753,30 @@ def gen_host_fold(seed)
     end
   end
   kept = samples.select(&:last)
+  # Reverse the input ordinals. The extra column is unused, and a
+  # NULL second key must not suppress the other operands. Use the
+  # original integers as an independent reference for the host input.
+  [true, false].each do |grouped|
+    groups = kept.group_by { |id, k, *| grouped ? [k, bucket.call(id)] : [] }
+    expected = groups.sort_by { |keys,| keys.map { |k| k || 9 } }.flat_map do |keys, members|
+      integers = members.filter_map { |_, k, *| k }
+      ratios = members.filter_map { |_, _, x, y, _| x.fdiv(y) if x && y }
+      [*keys, members.size, integers.empty? ? nil : integers.sum { |k| spaced.call(k) * 3 },
+       ratios.empty? ? nil : ratios.sum, integers.empty? ? nil : -integers.sum,
+       members.count { |r| r[2] }].map { |v| v.nil? ? "NULL" : v.to_s }
+    end
+    source = "SELECT y AS d,w,o,x AS f,spaced AS v,k,z FROM ratios WHERE keep"
+    [["NOT MATERIALIZED", "lane_scale(v,3)", "lane_ratio(x,y)", "lane_ord(o)", ""],
+     ["MATERIALIZED", "lane_scale(v,3)", "lane_ratio(x,y)", "lane_ord(o)", ""],
+     ["MATERIALIZED", "v*3", "x::f64/y", "-k", ROW_FOLD_FILTER]].each do |mode, product, ratio, narrow, guard|
+      sql = "WITH p AS #{mode} (#{source}) SELECT #{'k,w,' if grouped}count(*)#{guard}," \
+            "sum(#{product}),sum(#{ratio}),sum(#{narrow}),count(x) " \
+            "FROM (SELECT k,v,f AS x,o,w,d AS y,z FROM p) q"
+      sql += " GROUP BY k,w ORDER BY k,w" if grouped
+      out << "# max_cost: 80000" << "# max_query_memory_bytes: 1048576"
+      q(out, grouped ? "IIITRII" : "ITRII", sql, expected)
+    end
+  end
   [nil, "k", "spaced"].each do |key|
     grouped = !key.nil?
     groups = kept.group_by { |r| r[1] if grouped }

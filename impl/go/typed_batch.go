@@ -202,6 +202,17 @@ func typedValueLayout(t *colType) (layoutClass, bool) {
 	return typedLayout(t)
 }
 
+// An expression has the registered value width even when its stored
+// source used a narrower typmod. Preserve the SQL tag across projections
+// and grouped output, then check the operation's layout separately.
+func batchExpressionType(t resolvedType) (colType, bool) {
+	if t.kind == rtHost && t.host.isIntClass() {
+		return colType{Scalar: t.host.carrier(), Host: t.host}, true
+	}
+	st, ok := resolvedToScalar(t)
+	return colType{Scalar: st}, ok && t.kind != rtHost
+}
+
 type executionPaths struct {
 	packedProjectionRows, mixedProjectionRows, residualRows, joinCTEInputs   uint64
 	ordered, grouped, joined, conditional, distinct, countDistinct, unionAll uint64

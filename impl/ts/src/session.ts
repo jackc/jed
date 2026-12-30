@@ -601,12 +601,13 @@ export function vectorizedSpecEligible(spec: AggSpec): boolean {
   }
 }
 
-// Only the fused reductions omit independent selections and callback dispatch.
+// Fused reductions omit independent selections and callback dispatch.
+// Checked unary arithmetic is bound by the ordered expression reader.
 export function fusedSpecEligible(spec: AggSpec): boolean {
   return (
     !spec.filter &&
     vectorizedSpecEligible(spec) &&
-    (!spec.operand || !exprCallsHostFunction(spec.operand))
+    (!spec.operand || (spec.operand.kind !== "neg" && !exprCallsHostFunction(spec.operand)))
   );
 }
 

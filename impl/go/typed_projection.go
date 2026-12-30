@@ -31,7 +31,7 @@ type mixedProjection struct {
 	charges []*[typedBatchRows]int64
 }
 
-func (r *typedReader) bindOutputs(types []colType) bool {
+func (r *typedReader) bindOutputs(types []colType, demand projectionDemand) bool {
 	outputs := r.plan.projections
 	if len(outputs) > maxTypedSlots {
 		return false
@@ -39,6 +39,10 @@ func (r *typedReader) bindOutputs(types []colType) bool {
 	var touched []bool
 	var conditional uint64
 	for j, e := range outputs {
+		if demand.unused(j, e) {
+			r.roots = append(r.roots, nil)
+			continue
+		}
 		// A failed bind may have allocated child slots or added branch costs.
 		// Restore the shared inputs and slot budget for subsequent siblings.
 		saved := r.typedExpressions

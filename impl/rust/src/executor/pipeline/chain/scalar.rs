@@ -218,23 +218,49 @@ impl WordProjection {
         start: usize,
         selected: Option<&[u8]>,
         dst: &mut [Option<i64>],
+        call: impl FnMut(usize, &mut [Option<i64>]) -> std::result::Result<(), ()>,
+    ) -> std::result::Result<(), ()> {
+        self.evaluate(dst, call, |c, values| {
+            let column = node.packed.as_ref().and_then(|p| p.float_column(c));
+            for (j, v) in values.iter_mut().enumerate() {
+                let i = start + selected.map_or(j, |rows| usize::from(rows[j]));
+                *v = if let Some(col) = &column {
+                    col.bits(i)
+                } else {
+                    node.float_bits_at(i, c)?
+                };
+            }
+            Ok(())
+        })
+    }
+
+    pub fn projected(
+        &self,
+        input: BoundColumns<'_>,
+        selected: Option<&[u8]>,
+        dst: &mut [Option<i64>],
+        call: impl FnMut(usize, &mut [Option<i64>]) -> std::result::Result<(), ()>,
+    ) -> std::result::Result<(), ()> {
+        self.evaluate(dst, call, |c, values| {
+            for (j, v) in values.iter_mut().enumerate() {
+                *v = input.get(c, selected.map_or(j, |rows| usize::from(rows[j])));
+            }
+            Ok(())
+        })
+    }
+
+    #[inline]
+    fn evaluate(
+        &self,
+        dst: &mut [Option<i64>],
         mut call: impl FnMut(usize, &mut [Option<i64>]) -> std::result::Result<(), ()>,
+        mut read_column: impl FnMut(usize, &mut [Option<i64>]) -> std::result::Result<(), ()>,
     ) -> std::result::Result<(), ()> {
         let mut read = |source, values: &mut [Option<i64>]| {
             match source {
                 WordInput::Literal(x) => values.fill(Some(x)),
                 WordInput::Call(slot) | WordInput::WidenCall(slot) => call(slot, values)?,
-                WordInput::Column(c) | WordInput::Widen(c) => {
-                    let column = node.packed.as_ref().and_then(|p| p.float_column(c));
-                    for (j, v) in values.iter_mut().enumerate() {
-                        let i = start + selected.map_or(j, |rows| usize::from(rows[j]));
-                        *v = if let Some(col) = &column {
-                            col.bits(i)
-                        } else {
-                            node.float_bits_at(i, c)?
-                        };
-                    }
-                }
+                WordInput::Column(c) | WordInput::Widen(c) => read_column(c, values)?,
             }
             if matches!(source, WordInput::Widen(_) | WordInput::WidenCall(_)) {
                 for bits in values.iter_mut().flatten() {

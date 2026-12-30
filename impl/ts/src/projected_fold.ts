@@ -1,4 +1,4 @@
-// Adapt the producer's current integer slots to the ordered aggregate
+// Adapt the producer's current numeric slots to the ordered aggregate
 // consumer used by packed scans. A selection is local to one window.
 // Neither a row buffer nor a second projection of the operands is needed.
 import { hostColType, scalarColType, type ColType } from "./catalog.ts";
@@ -17,15 +17,15 @@ import {
 import { HostBatch, bindOrderedFold } from "./host_batch.ts";
 import { intEntryValue } from "./host_type.ts";
 import { integerColumn } from "./integer_pipeline.ts";
-import type { ProjectedIntegers } from "./integer_window.ts";
+import type { ProjectedColumns } from "./integer_window.ts";
 import { AggregateFilters } from "./span_filter.ts";
 import { minOf } from "./types.ts";
-import { intValue, nullValue } from "./value.ts";
+import { float32Value, float64Value, intValue, nullValue } from "./value.ts";
 
 export function bindProjectedFold(
   plan: SelectPlan,
   producer: SelectPlan | undefined,
-  input: ProjectedIntegers,
+  input: ProjectedColumns,
   env: EvalEnv,
   meter: Meter,
   streamed: boolean,
@@ -36,21 +36,24 @@ export function bindProjectedFold(
   const columns =
     producer?.columnTypes ?? (source?.kind === "query" ? source.plan.columnTypes : undefined);
   if (!columns || plan.groupExprs.length) return null;
-  const types: ColType[] = [];
-  for (const col of columns) {
+  const types: ColType[] = new Array(columns.length);
+  for (const [i, col] of columns.entries()) {
+    if (!plan.relMasks[0]![i]) continue;
     const t =
-      col.kind === "int"
+      col.kind === "int" || col.kind === "float"
         ? scalarColType(col.ty)
         : col.kind === "host"
           ? hostColType(col.t)
           : undefined;
-    if (!t || !integerColumn(t)) return null;
-    types.push(t);
+    if (!t || (col.kind === "float" ? col.ty !== input.floats[i]?.width : !integerColumn(t)))
+      return null;
+    types[i] = t;
   }
   // Sealed blocks contain exact compact keys. The streamed adapter can
   // carry wide operands but the integer group index needs exact numbers.
-  if (streamed) {
-    for (const c of plan.groupKeys) {
+  for (const c of plan.groupKeys) {
+    if (!integerColumn(types[c])) return null;
+    if (streamed) {
       const t = types[c]!;
       if (t.kind !== "scalar" || !Number.isSafeInteger(Number(minOf(t.scalar)))) return null;
     }
@@ -88,12 +91,14 @@ export function bindProjectedFold(
   const at = (j: number, c: number) => {
     const x = input.read(c, j);
     if (x === null) return nullValue();
+    const f = input.floats[c];
+    if (f) return f.width === "f32" ? float32Value(Number(x)) : float64Value(Number(x));
     const t = types[c]!;
     return t.kind === "scalar" && t.host ? intEntryValue(t.host, BigInt(x)) : intValue(BigInt(x));
   };
   let complete = false;
   let end = 0;
-  function start(columns: ProjectedIntegers["columns"], count: number) {
+  function start(columns: ProjectedColumns["columns"], count: number) {
     input.columns = columns;
     end = count;
     filters?.selectProjected(input, count);

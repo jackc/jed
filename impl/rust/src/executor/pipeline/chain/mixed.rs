@@ -5,6 +5,7 @@ use std::rc::Rc;
 
 enum Lane {
     Integer,
+    Host(HostEntry),
     Word(Word),
     Text(Vec<Option<String>>),
     Decimal(Vec<Option<i128>>),
@@ -31,49 +32,16 @@ impl Mixed {
         i: usize,
         col: &[Option<i64>],
     ) -> Value {
-        let j = self.starts[b] + i;
         match &self.lanes[c] {
             Lane::Integer => col[i].map_or(Value::Null, Value::Int),
+            Lane::Host(h) => col[i].map_or(Value::Null, |v| host_int_value_of(h, v)),
             Lane::Word(ty) => col[i].map_or(Value::Null, |v| ty.value(v)),
-            Lane::Text(v) => v[j].clone().map_or(Value::Null, Value::Text),
-            Lane::Decimal(v) => self.slots[c].unwrap().value(v[j]),
+            Lane::Text(v) => v[self.starts[b] + i]
+                .clone()
+                .map_or(Value::Null, Value::Text),
+            Lane::Decimal(v) => self.slots[c].unwrap().value(v[self.starts[b] + i]),
         }
     }
-}
-
-// A bare, fixed-width projection can fill each owned column from a
-// bounded leaf window. No row scratch or per-cell memory admission.
-fn numeric_block(
-    columns: &[(usize, ScalarType)],
-    node: &crate::pmap::Node,
-    span: std::ops::Range<usize>,
-    reverse: bool,
-    log: Option<&paths::PathLog>,
-) -> Option<Vec<Vec<Option<i64>>>> {
-    let page = node.packed.as_ref()?;
-    let mut scratch = [0; INTEGER_BATCH];
-    let mut block = Vec::with_capacity(columns.len());
-    for &(c, ty) in columns {
-        let mut col: Vec<Option<i64>> = if ty.is_float() {
-            let input = page.float_column(c)?;
-            span.clone().map(|i| input.bits(i)).collect()
-        } else if selection::decode(page, c, span.clone(), &mut scratch[..span.len()], log) {
-            span.clone()
-                .enumerate()
-                .map(|(j, i)| {
-                    let x = scratch[j];
-                    (x != i64::MAX || !node.col_is_null(i, c)).then_some(x)
-                })
-                .collect()
-        } else {
-            span.clone().map(|i| node.integer_at(i, c, ty)).collect()
-        };
-        if reverse {
-            col.reverse();
-        }
-        block.push(col);
-    }
-    Some(block)
 }
 
 pub(in crate::executor::pipeline) fn mixed_cte(
@@ -89,16 +57,17 @@ pub(in crate::executor::pipeline) fn mixed_cte(
     let gather = !streaming_scan_eligible(plan);
     if gather
         && (!vectorized_project_eligible(plan)
-            || plan.filter.get().is_some()
+            || plan.pushed_local_filter(0).is_some()
             || plan.limit.is_some()
             || plan.offset.is_some())
     {
         return Ok(None);
     }
     let source = store.col_types();
-    let (cols, mut aliases) = text_inputs(source, Some(plan));
+    let (cols, mut aliases) = text_inputs(source, &plan.rel_masks[0]);
     let mut fixed = fixed::Program::default();
-    let Some(mut p) = Project::bind(plan, source, &mut aliases, &mut fixed, true, None) else {
+    let Some(mut p) = Project::bind(plan, source, &mut aliases, &mut fixed, true, None, None)
+    else {
         return Ok(None);
     };
     let mut lanes = Vec::new();
@@ -117,6 +86,8 @@ pub(in crate::executor::pipeline) fn mixed_cte(
             Lane::Decimal(vec![])
         } else if let Some(ty) = p.word(c) {
             Lane::Word(ty)
+        } else if let ColType::Host(h) = &types[c] {
+            Lane::Host(h.entry.clone())
         } else {
             Lane::Integer
         });
@@ -135,19 +106,19 @@ pub(in crate::executor::pipeline) fn mixed_cte(
         width: fixed.values.len(),
         payload: 0,
     };
-    let numeric = if p.test.is_none() && p.skip == 0 && plan.limit.is_none() {
-        plan.projections
-            .iter()
-            .map(|expr| {
-                let RExpr::Column(c) = expr else { return None };
-                let ColType::Scalar(ty) = source[*c] else {
-                    return None;
-                };
-                (ty.is_float() || ty.is_integer()).then_some((*c, ty))
-            })
-            .collect::<Option<Vec<_>>>()
+    // Fixed-width bare projections use the ordinary writer, including
+    // filtered and permuted CTEs. Keep variable payloads on the path
+    // that admits the logical sizes before taking an owned copy.
+    let mut writer = if gather && !m.variable() {
+        Writer::bind(plan, source)
     } else {
         None
+    };
+    let predicate = match &p.test {
+        None => 0,
+        Some(Test::Integer(_, _, unit)) if writer.is_some() && store.is_file_backed() => *unit,
+        _ if gather => return Ok(None),
+        _ => 0,
     };
     let row_bytes = MEMORY_ROW + MEMORY_VALUE * types.len() as i64;
     let mut data = owned::IntegerBlocks {
@@ -168,31 +139,26 @@ pub(in crate::executor::pipeline) fn mixed_cte(
         INTEGER_BATCH,
         &mut |node, span| {
             meter.checkpoint()?;
-            if let Some(cols) = &numeric
-                && node.packed.is_some()
-            {
-                let n = span.len();
-                if !meter.query.try_reserve((row_bytes + extra) * n as i64) {
-                    declined = true;
-                    return Ok(false);
-                }
-                let Some(block) = numeric_block(
-                    cols,
-                    node,
-                    span,
-                    plan.phys.pk_reverse,
-                    engine.paths.as_deref(),
-                ) else {
+            if let Some(writer) = &mut writer {
+                let read = span.len();
+                let log = engine.paths.as_deref();
+                let Ok(n) = writer.project(node, span.clone(), plan.phys.pk_reverse, log) else {
                     declined = true;
                     return Ok(false);
                 };
-                m.starts.push(data.len);
-                data.blocks.push(owned::Block::Columns(block));
+                if !meter.query.try_reserve((row_bytes + extra) * n as i64)
+                    || (n != 0 && writer.append(&mut data.blocks, n, node, span, log).is_err())
+                {
+                    declined = true;
+                    return Ok(false);
+                }
                 data.len += n;
-                scanned += n;
+                scanned += read;
                 kept += n;
-                scan += COSTS.storage_row_read * n as i64;
-                meter.charge((COSTS.storage_row_read + p.unit) * n as i64);
+                scan += COSTS.storage_row_read * read as i64;
+                filter += predicate * read as i64;
+                meter
+                    .charge((COSTS.storage_row_read + predicate) * read as i64 + p.unit * n as i64);
                 return Ok(true);
             }
             let mut text = vec![None; cols.len()];
@@ -243,7 +209,7 @@ pub(in crate::executor::pipeline) fn mixed_cte(
                     .iter()
                     .enumerate()
                     .map(|(c, lane)| match lane {
-                        Lane::Integer | Lane::Word(_) => 0,
+                        Lane::Integer | Lane::Word(_) | Lane::Host(_) => 0,
                         Lane::Text(_) => text[aliases[c].unwrap()].map_or(0, str::len),
                         Lane::Decimal(_) => {
                             fixed.values[m.slots[c].unwrap().index].map_or(0, fixed::payload)
@@ -259,7 +225,7 @@ pub(in crate::executor::pipeline) fn mixed_cte(
                 }
                 for (c, lane) in m.lanes.iter_mut().enumerate() {
                     match lane {
-                        Lane::Integer | Lane::Word(_) => {}
+                        Lane::Integer | Lane::Word(_) | Lane::Host(_) => {}
                         Lane::Decimal(v) => v.push(fixed.values[m.slots[c].unwrap().index]),
                         Lane::Text(v) => v.push(text[aliases[c].unwrap()].map(str::to_owned)),
                     }

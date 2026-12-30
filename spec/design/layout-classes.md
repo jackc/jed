@@ -479,8 +479,31 @@ adapter can map positions or gather a column for a bounded window.
 Fused reductions can still specialize cases with stronger guarantees.
 Whether the input came from a base table is insufficient reason to
 reject an eligible filter or callback. Apply the same rule to whole
-and grouped aggregation. The minimum coverage for projected integers
+and grouped aggregation. The minimum coverage across layouts
 is the [combined benchmark matrix](benchmarks.md#aggregate-combinations).
+
+**Column binding.** Resolve each demanded input independently by its
+ordinal in the immediate producer, carrying the resolved SQL type,
+layout capabilities, validity and mapping back to source positions.
+Follow aliases and permutations at each projection boundary. A group
+key, predicate, COUNT argument or callback can require different views
+of the same slot. A validity-only consumer needs no numeric conversion.
+Trace demand backwards through inline projections. Include predicates
+and every computed projection, even one with no downstream user. An
+unrelated bare slot that can be forwarded without accessing its value
+does not require a reader. Keep required storage validation, deferred
+reads, error order and logical charges. Stop at a materialization
+boundary. The producer still owes the complete owned result, including
+payloads a particular reader ignores.
+
+Allow exact integers, floating-point inputs and host-defined layouts
+in the same window. Bind by capability, including for narrow signed
+host inputs. Preserve the declared width and semantics at each operation.
+Do not pass an exact integer through a floating-point representation
+or reassociate floating-point transitions. Bind each component of a
+grouping tuple independently and use normal grouping equality, including
+NULLs. Keep column views and gather buffers bounded by the window, with
+the same ownership and memory handover as a single-layout input.
 
 **Independent aggregate inputs.** Resolve each surviving row's group once,
 including when no aggregate accepts it. A whole-table fold uses its

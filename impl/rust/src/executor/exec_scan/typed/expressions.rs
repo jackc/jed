@@ -271,7 +271,7 @@ impl Program {
 
     pub(super) fn prepare_projected(
         &mut self,
-        input: pipeline::IntegerColumns<'_>,
+        input: pipeline::BoundColumns<'_>,
         keep: Option<&[bool]>,
         calls: Option<(&HostBatch, &Engine)>,
     ) -> std::result::Result<(), ()> {

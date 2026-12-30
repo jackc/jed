@@ -9,6 +9,7 @@ type typedScan struct {
 	typedExpressions
 	filter               *leafPredicate
 	output               []typedOutput
+	unused               []int // bare pipeline outputs requiring only validation
 	maxCost, projectCost int64
 	offset, stop         int64
 	node                 *pnode
@@ -22,7 +23,7 @@ type typedOutput struct {
 	test *leafPredicate
 }
 
-func compileTypedScan(plan *selectPlan, store *tableStore, env *evalEnv, offset int64) *typedScan {
+func compileTypedScan(plan *selectPlan, store *tableStore, env *evalEnv, offset int64, demand projectionDemand) *typedScan {
 	if store.paging == nil || plan.distinct || plan.distinctOn != 0 || len(plan.projections) > maxTypedSlots {
 		return nil
 	}
@@ -38,6 +39,10 @@ func compileTypedScan(plan *selectPlan, store *tableStore, env *evalEnv, offset 
 	}
 	s.output = make([]typedOutput, len(plan.projections))
 	for j, e := range plan.projections {
+		if demand.unused(j, e) {
+			s.unused = append(s.unused, e.index)
+			continue
+		}
 		o := &s.output[j]
 		switch e.kind {
 		case reAnd, reOr, reNot, reCompare, reIsNull, reLike:
@@ -99,6 +104,18 @@ func (s *typedScan) acceptsLeaf(n *pnode) bool {
 		return false
 	}
 	l := n.packed.dirs
+	// No value lane is needed, but skipping a bare projection must
+	// never hide validation errors or reads of deferred payloads.
+	for _, j := range s.unused {
+		t := &n.packed.colTypes[j]
+		if class, ok := typedValueLayout(t); ok && l.acceptsTyped(j, class) {
+			continue
+		}
+		if !leafBinaryKey(t) || t.Host.class() != layoutVarbytes || t.Host.valueKind != 0 ||
+			t.Host.storedValid != nil || !l.groupSpans(j, t) {
+			return false
+		}
+	}
 	if !s.accepts(l) || s.filter != nil && !s.filter.bind(l) {
 		return false
 	}
@@ -152,7 +169,7 @@ func (s *typedScan) prepare(first, rows int, reverse bool, passed int64) bool {
 				if b.failed {
 					return false
 				}
-			} else if o.expr.eval(&s.batch, &active) == nil {
+			} else if o.expr != nil && o.expr.eval(&s.batch, &active) == nil {
 				return false
 			}
 		}
@@ -241,10 +258,10 @@ func bindStreamingScan(plan *selectPlan, store *tableStore, env *evalEnv, offset
 		if s := compileLeafStream(plan, store, env); s != nil {
 			return nil, s
 		}
-	} else if s := compileTypedScan(plan, store, env, offset); s != nil {
+	} else if s := compileTypedScan(plan, store, env, offset, nil); s != nil {
 		return s, nil
 	} else {
 		return nil, compileLeafStream(plan, store, env)
 	}
-	return compileTypedScan(plan, store, env, offset), nil
+	return compileTypedScan(plan, store, env, offset, nil), nil
 }

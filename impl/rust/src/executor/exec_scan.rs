@@ -4445,7 +4445,18 @@ impl Engine {
         } else {
             None
         };
-        let mut fold_filter = if filtered || host.is_some() || program.is_some() {
+        let mixed_operands = plan.agg_specs.iter().any(|s| {
+            matches!(
+                s.operand,
+                Some(
+                    RExpr::Arith { .. }
+                        | RExpr::Neg { .. }
+                        | RExpr::Cast { .. }
+                        | RExpr::Coalesce { .. }
+                )
+            )
+        });
+        let mut fold_filter = if filtered || host.is_some() || program.is_some() || mixed_operands {
             span.as_ref()
                 .and_then(|f| span_filter::FoldFilter::bind(f, col_types, env.params))
         } else {
@@ -4680,10 +4691,9 @@ impl Engine {
             // operands instead bind a selection and reader per consumer.
             let mut mixed = if !spillable
                 && (filtered
-                    || (host.is_some()
+                    || ((host.is_some() || mixed_operands)
                         && !direct
                         && floats.is_none()
-                        && plan.agg_specs.len() > 1
                         && integers.is_none()))
             {
                 typed::MixedWindow::bind(plan, col_types, host.as_ref(), env)

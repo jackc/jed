@@ -12,14 +12,6 @@ type groupOutput struct {
 	computed *groupSortKeys
 }
 
-func groupExpressionType(t resolvedType) (colType, bool) {
-	if t.kind == rtHost && t.host.isIntClass() {
-		return colType{Scalar: t.host.carrier(), Host: t.host}, true
-	}
-	st, ok := resolvedToScalar(t)
-	return colType{Scalar: st}, ok && t.kind != rtHost
-}
-
 func groupResultTypes(p *selectPlan, input []colType) []colType {
 	width := len(p.groupKeys) + len(p.aggSpecs)
 	if len(input) == 0 || width > maxTypedSlots {
@@ -37,7 +29,7 @@ func groupResultTypes(p *selectPlan, input []colType) []colType {
 		if expr >= len(p.groupExprTypes) {
 			return nil
 		}
-		t, ok := groupExpressionType(p.groupExprTypes[expr])
+		t, ok := batchExpressionType(p.groupExprTypes[expr])
 		if !ok {
 			return nil
 		}
@@ -188,7 +180,7 @@ func typedGroupOutput(p *selectPlan, input []colType, n int, env *evalEnv, m *co
 			return groupOutput{}
 		}
 	}
-	if !r.bindOutputs(types) {
+	if !r.bindOutputs(types, nil) {
 		return groupOutput{}
 	}
 	return groupOutput{reader: r, order: order, computed: computed}

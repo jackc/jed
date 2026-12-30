@@ -779,11 +779,23 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 			}
 			return nil
 		}
+		// A fixed tuple lookup interns the next ordinal on a miss.
+		// Both typed and ordinary positions must agree after a handoff.
+		var fixedKeys *fixedGroupIndex
+		findGroup := func() (int, bool) {
+			if fixedKeys == nil {
+				return index.lookup(keys)
+			}
+			id := fixedKeys.internValues(keys, len(groups), nil, nil)
+			return id, id != len(groups)
+		}
 		// The packed index can defer registration until the first record
 		// callback. Decimal and floating-point folds need live accumulators.
 		registerGroup := func(gi int) {
 			g := &groups[gi]
-			index.insert(g.keys(), gi)
+			if fixedKeys == nil {
+				index.insert(g.keys(), gi)
+			}
 			if index.compact != nil {
 				index.compact.add(gi)
 			} else if g.accs == nil {
@@ -833,7 +845,7 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 				return err
 			}
 			spilled = sp
-			groupedFold = nil
+			groupedFold, fixedKeys = nil, nil
 			if index.compact != nil {
 				// The leaf closure can outlive the in-memory group table.
 				*index.compact = hostWindowGroups{}
@@ -1236,12 +1248,21 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 				if window != nil && grouped {
 					label = "group/typed"
 					index.compact = window.group
-					index.compact.lookup = func(v Value) (int, bool, error) {
-						key := []Value{v}
-						if gi, found := index.lookup(key); found {
+					if len(keys) == 2 || len(keys) == 3 {
+						var classes [3]layoutClass
+						for j, slot := range window.group.slots {
+							classes[j] = window.batch.columns[slot].class
+						}
+						fixedKeys = newFixedGroupIndex(classes[:len(keys)])
+					}
+					index.compact.lookup = func(row int) (int, bool, error) {
+						for j, slot := range window.group.slots {
+							keys[j] = window.batch.columns[slot].value(row)
+						}
+						if gi, found := findGroup(); found {
 							return gi, true, nil
 						}
-						gi, err := admitGroup(key)
+						gi, err := admitGroup(keys)
 						return gi, !bounded || resizeGroup(0), err
 					}
 					if bounded {
@@ -1440,7 +1461,7 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 				return spilled.groups.put(keys, state)
 			}
 			if !found {
-				gi, found = index.lookup(keys)
+				gi, found = findGroup()
 			}
 			if !found {
 				var err error

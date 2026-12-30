@@ -256,7 +256,7 @@ impl FoldFilter {
 
     pub(super) fn select_projected(
         &self,
-        input: pipeline::IntegerColumns<'_>,
+        input: pipeline::BoundColumns<'_>,
         selected: &mut [bool],
     ) -> Option<()> {
         for (i, keep) in selected.iter_mut().enumerate() {
@@ -271,7 +271,7 @@ impl FoldFilter {
                     })
                     .ok()?,
                 ),
-                Self::Boolean(_) => return None,
+                Self::Boolean(c) => input.get(*c, i) == Some(1),
             };
         }
         Some(())

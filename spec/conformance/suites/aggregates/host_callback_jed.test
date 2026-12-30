@@ -422,6 +422,61 @@ SELECT min(lane_scale(v,w)),max(lane_scale(v,w)),count(lane_scale(v,w)),max(lane
 388
 513
 
+# The same consumer binds exact, floating and host slots after two
+# permutations. The spare label must not change those bindings.
+# max_cost: 50000
+# max_query_memory_bytes: 1048576
+query TRIII nosort
+WITH p AS MATERIALIZED (SELECT y AS d,o,t,x AS f,w,id,v FROM slots)
+SELECT sum(lane_scale(v,w)),sum(lane_ratio(x,y)),sum(lane_ord(o)),count(x),count(*)
+FROM (SELECT t,v,w,f AS x,d AS y,o FROM p WHERE id<516) q
+----
+4593671619917906430
+388
+29182
+514
+515
+
+# An unused expression is still evaluated. Only a safe, bare forwarded
+# slot can be left without a reader.
+# max_cost: 50000
+statement error 22003 lane_ord out of range
+SELECT sum(lane_scale(v,w)) FROM (SELECT w,lane_ord(o) AS unused,v FROM slots) q
+
+# Resolve the group even when a component is NULL or no ratio is
+# selected. The zero divisor on row 513 has a strict NULL numerator.
+# max_cost: 50000
+query IIITRI nosort
+SELECT w,id,count(x),sum(lane_scale(v,w)),sum(lane_ratio(x,y)) FILTER (WHERE w>1),sum(lane_ord(o))
+FROM (SELECT id,x,o,w,y,v FROM (SELECT v,y,w,o,x,id FROM slots WHERE id<516 LIMIT 515) p WHERE id>512) q
+GROUP BY w,id ORDER BY w,id
+----
+2
+514
+1
+-18014398509481986
+NULL
+NULL
+3
+513
+0
+NULL
+NULL
+32767
+NULL
+515
+1
+NULL
+NULL
+-1
+
+# A narrow host error precedes the later floating-point failure,
+# even when the ratio appears first in the aggregate list.
+# max_cost: 50000
+statement error 22003 lane_ord out of range
+WITH p AS MATERIALIZED (SELECT y,o,x FROM slots)
+SELECT sum(lane_ratio(x,y)),sum(lane_ord(o)) FROM p
+
 # Widen a primary key and a floating-point slot to their argument types.
 # max_cost: 50000
 query TR nosort

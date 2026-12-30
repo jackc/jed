@@ -987,10 +987,10 @@ test("ordered reductions keep compact positions across groups and spill handover
     const take = t.mock.method(HostBatch.prototype, "takeFold");
     const sql =
       "SELECT k,count(host_twice(id)),sum(host_twice(v)-host_twice(id)+v) FROM t WHERE keep GROUP BY k ORDER BY k";
-    const observe = () => {
+    const observe = (query = sql) => {
       calls.length = 0;
       take.mock.resetCalls();
-      const rows = s.query(sql, []);
+      const rows = s.query(query, []);
       const values = [...rows].map((row) => row.map(show));
       rows.close();
       const typed = rows.stats.paths.find((p) => p.path === "group/typed");
@@ -1017,6 +1017,12 @@ test("ordered reductions keep compact positions across groups and spill handover
     assert.deepEqual(observe(), resident);
     assert.ok(take.mock.calls.length > 0);
     s.setLifetimeMaxCost(1_000_000n);
+    // Both key components can be NULL. The tuple probe must agree
+    // with the spill reader on neighboring exact keys above 2^53.
+    const tuple = sql
+      .replace("SELECT k,", "SELECT k,v,")
+      .replace("GROUP BY k ORDER BY k", "GROUP BY k,v ORDER BY k,v");
+    const pairs = observe(tuple);
     // All 20 rows fit one packed window. The first result skips the
     // entire k=0 group. The second has different holes. Neither may
     // be evaluated again when the first admitted row triggers spill.
@@ -1065,6 +1071,7 @@ test("ordered reductions keep compact positions across groups and spill handover
     assert.equal(observeFiltered(1n), filtered);
     assert.deepEqual(observeFloats(1n), floating);
     assert.deepEqual(observe(), resident);
+    assert.deepEqual(observe(tuple), pairs);
     assert.ok(take.mock.calls.length > 0);
     s.setMaxCost(500n);
     assert.equal(errOf(() => rowsOf(s, sql))?.code, "54P01");
@@ -1192,6 +1199,64 @@ test("projected folds compact independent callback selections under both ceiling
     s.setWorkMem(1);
     rowsOf(s, sql);
     assert.deepEqual(submitted.map(Number), accepted);
+  } finally {
+    s.close();
+    db.close();
+  }
+});
+
+test("mixed projected arguments keep their widths, NULLs and source positions under both ceilings", () => {
+  const sizes: number[] = [];
+  const submitted: number[] = [];
+  const b = Environment.builder();
+  b.registerFunction({
+    name: "mixed_input",
+    argTypes: ["i32", "f32", "f64"],
+    result: "f64",
+    volatility: "immutable",
+    strict: false,
+    cost: 3n,
+    laneKernel: (_ctx, args, out, masks) => {
+      const [id, x, y] = args;
+      assert.ok(id instanceof Int32Array && x instanceof Float32Array && y instanceof Float64Array);
+      sizes.push(id.length);
+      for (let i = 0; i < id.length; i++) {
+        const g: number = id[i]!;
+        submitted.push(g);
+        assert.equal(!!masks[1]?.[i], g % 5 === 0);
+        assert.equal(!!masks[2]?.[i], g % 7 === 0);
+        (out as Float64Array)[i] = (masks[1]?.[i] ? 0 : x[i]!) + (masks[2]?.[i] ? 0 : y[i]!);
+      }
+      // Subsequent consumers still read the original projection.
+      x.fill(-1);
+      y.fill(-1);
+    },
+  });
+  const db = createMemoryDatabase({ environment: b.build() });
+  const s = db.session({ maxCost: 100_000n, lifetimeMaxCost: 1_000_000n, capturePaths: true });
+  try {
+    s.execute("CREATE TABLE t(id i32 PRIMARY KEY, k i32, w i32, x f32, y f64)");
+    s.execute(
+      "INSERT INTO t SELECT g,g%4,CASE WHEN g%3<>0 THEN g%8 END," +
+        "CASE WHEN g%5<>0 THEN g::f32 END,CASE WHEN g%7<>0 THEN g::f64 END FROM generate_series(1,777) g",
+    );
+    const accepted = Array.from({ length: 777 }, (_, i) => i + 1).filter(
+      (g) => g % 4 === 1 || g % 4 === 2,
+    );
+    for (const mode of ["NOT MATERIALIZED", "MATERIALIZED"]) {
+      const sql = (expr: string) =>
+        `WITH p AS ${mode} (SELECT y,w,x,id,k FROM t WHERE k>0 LIMIT 1024)
+         SELECT k,w,sum(${expr}+y) FILTER (WHERE k<3),count(x),sum(id),sum(x::f64+y)
+         FROM (SELECT k,id,x,w,y FROM p WHERE id>0) d GROUP BY k,w ORDER BY k,w`;
+      const expected = rowsOf(s, sql("coalesce(x::f64,0::f64)+coalesce(y,0::f64)"));
+      submitted.length = sizes.length = 0;
+      const q = s.query(sql("mixed_input(id,x,y)"), []);
+      assert.deepEqual([...q], expected);
+      q.close();
+      assert.deepEqual(submitted, accepted);
+      assert.ok(largest(sizes) > 1 && largest(sizes) <= 256);
+      assert.equal(q.stats.paths.find((p) => p.path === "group/typed")?.materializedRows, 0n);
+    }
   } finally {
     s.close();
     db.close();

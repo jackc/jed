@@ -11,7 +11,9 @@ import { canonFloat, floatTotalCmp } from "./value.ts";
 
 type Width = "f32" | "f64";
 export type FloatRead = (i: number) => number | null;
-export type FloatBind = (p: PackedLeaf) => FloatRead | undefined;
+// A binding only needs the resolved column view. The checked floating
+// tree is shared by packed leaves, inline slots and sealed readers.
+export type FloatBind = (p: Pick<PackedLeaf, "bindFloatSlot">) => FloatRead | undefined;
 type FloatCalls = {
   bind: (call: Extract<RExpr, { kind: "hostFunc" }>) => FloatRead | undefined;
   charge: (units: number) => void;

@@ -35,7 +35,7 @@ import { HostLaneScratch, laneResultValue, PackedInput } from "./host_lane.ts";
 import type { HostSig } from "./host_type.ts";
 import { integerColumn, numberOp, NULL_INTEGER } from "./integer_pipeline.ts";
 import { decodeWindow } from "./integer_selection.ts";
-import type { ProjectedIntegers } from "./integer_window.ts";
+import type { ProjectedColumns } from "./integer_window.ts";
 import { floatProjection, type FloatBind, type FloatRead } from "./pipeline_float.ts";
 import type { PackedLeaf } from "./pmap.ts";
 import type { AggregateFilters, FoldSelection } from "./span_filter.ts";
@@ -355,7 +355,7 @@ export function bindOrderedFold(
   filter: bigint,
   conditions = 0n,
   callbacks?: { slots: Slot[]; charges: FoldCharges; floats?: FloatPrograms },
-  projected?: ProjectedIntegers,
+  projected?: ProjectedColumns,
 ) {
   let leaf: PackedLeaf;
   let first = 0;
@@ -507,6 +507,17 @@ export function bindOrderedFold(
       continue;
     }
     if (!spec.operand) return;
+    if (spec.plan === "count" && spec.operand.kind === "column") {
+      const c = spec.operand.index;
+      // COUNT only needs validity. In particular neither NaN nor either
+      // infinity can stand in for SQL NULL in a floating-point slot.
+      reads.push(
+        projected
+          ? projected.bindCount(c)
+          : (offset) => (leaf.isNull(first + offset, c) ? null : 1),
+      );
+      continue;
+    }
     if (spec.plan === "sumDecimal" || spec.plan === "avg") bound += 9n * COSTS.decimalWork;
     if (callbacks && spec.operand.kind === "hostFunc") {
       const slot = callbacks.slots[next++];
@@ -528,9 +539,15 @@ export function bindOrderedFold(
           })
         : null;
     const packed = projection?.packed ?? sql?.packed;
-    if (packed && !projected) {
+    if (packed) {
       next += projection?.slots ?? 0;
       bound += sql?.cost ?? 0n;
+      if (projected) {
+        const read = packed(projected);
+        if (!read) return;
+        reads.push(read);
+        continue;
+      }
       let read: FloatRead | undefined;
       binders.push((p) => {
         read = packed(p);
@@ -579,6 +596,7 @@ export function bindOrderedFold(
     kind: "ordered" as const,
     start,
     reads,
+    column,
     group,
     decodeKeys,
     charges,
@@ -788,10 +806,9 @@ export class HostBatch {
     types: ColType[],
     params: Value[],
     key?: number,
-    projected?: ProjectedIntegers,
+    projected?: ProjectedColumns,
   ) {
     if (!this.charges) return;
-    if (projected && this.floatPrograms) return;
     let repeated = false;
     for (const slot of this.slots) {
       if (!slot.lanes.numeric) return;
@@ -803,7 +820,10 @@ export class HostBatch {
         if (t?.kind !== "scalar" || t.host?.storedValid) return;
         if (projected) {
           const cls = slot.node.fn.laneForms!.args[j]!.cls;
-          if (!integerColumn(t) || (cls !== "int16" && cls !== "int32" && cls !== "int64")) return;
+          if (cls === "float32" || cls === "float64") {
+            if (!projected.floats[arg.index] || t.host || !isFloat(t.scalar)) return;
+          } else if (!integerColumn(t) || (cls !== "int16" && cls !== "int32" && cls !== "int64"))
+            return;
         }
       }
     }
@@ -1205,7 +1225,7 @@ export class HostBatch {
     start: number,
     env: EvalEnv,
     selected?: FoldSelection,
-    projected?: ProjectedIntegers,
+    projected?: ProjectedColumns,
   ): number | null {
     const call = slot.node;
     const hf = call.fn;
@@ -1316,7 +1336,7 @@ export class HostBatch {
     headroom: bigint | undefined,
     leaf?: PackedLeaf,
     selected?: FoldSelection,
-    projected?: ProjectedIntegers,
+    projected?: ProjectedColumns,
   ): boolean {
     const call = slot.node;
     const hf = call.fn;

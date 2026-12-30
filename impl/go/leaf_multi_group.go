@@ -118,24 +118,33 @@ func (t *tupleGroups) appendValue(k Value, width int) int64 {
 	return 0
 }
 
+// Typed windows and the record visitor normalize the same words.
+// A packed index uses the source widths for its integer sign bias.
+func (f *fixedGroupIndex) internValues(keys []Value, id int, regions []paxRegion, cols []int) int {
+	var key fixedGroupKey
+	for j, v := range keys {
+		if v.IsNull() {
+			key[3] |= 1 << j
+			continue
+		}
+		width := 8
+		if regions != nil {
+			width = regions[cols[j]].width
+		}
+		key[j] = packedGroupWord(v, width)
+	}
+	return f.intern(key, id)
+}
+
 // A record callback may have created groups on an earlier leaf.
 func (t *tupleGroups) seed(keys []Value, id int, regions []paxRegion, typed bool) {
 	// Keep probes in the same index as an existing record prefix.
 	t.short = nil
 	if t.fixed != nil {
-		var key fixedGroupKey
-		for j, v := range keys {
-			if v.IsNull() {
-				key[3] |= 1 << j
-				continue
-			}
-			width := 8
-			if !typed {
-				width = regions[t.cols[j]].width
-			}
-			key[j] = packedGroupWord(v, width)
+		if typed {
+			regions = nil
 		}
-		t.fixed.intern(key, id)
+		t.fixed.internValues(keys, id, regions, t.cols)
 		return
 	}
 	t.scratch = t.scratch[:0]

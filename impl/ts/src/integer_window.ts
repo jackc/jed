@@ -1,4 +1,4 @@
-// A bounded run of successive integer projections. Keep positions relative
+// A bounded run of successive numeric projections. Keep positions relative
 // to one source window. Bare columns forward their slot, even across a
 // permutation, while arithmetic owns just its checked result window.
 import type { ColType } from "./catalog.ts";
@@ -14,9 +14,13 @@ import {
 } from "./integer_pipeline.ts";
 import { decodeWindow, selectedWindow } from "./integer_selection.ts";
 import { colAtNow, type PackedLeaf, type PNode } from "./pmap.ts";
+import { isFloat } from "./types.ts";
 
-type Slot = { values: Float64Array; first?: number };
-type Projection = { filter: RExpr | null; expressions: RExpr[] };
+// A sealed reader advances the validity view along with the values.
+// Packed input uses one reader-owned mask per requested float column.
+export type FloatView = { width: "f32" | "f64"; missing?: Uint8Array };
+type Slot = { values: Float64Array; first?: number; float?: FloatView };
+type Projection = { filter: RExpr | null; expressions: RExpr[]; required?: boolean[] };
 type Test = { column: Slot; low: number; high: number; invert: boolean };
 type Step = { test?: Test; calculations: ((rows: Uint8Array, n: number) => boolean)[] };
 type Slots = (Float64Array | undefined)[];
@@ -38,10 +42,29 @@ function selectPositions(test: Test, rows: Uint8Array, n: number, first: boolean
 // The consumer indexes surviving positions, while its input columns stay
 // in the producer's original order. Wide integers occur only in a packed
 // or decoded scan. Preserve their exact carriers for an ordered consumer.
-export class ProjectedIntegers {
+export class ProjectedColumns {
   columns: Slots = [];
   rows = new Uint8Array(0);
   readonly wide = new Map<Float64Array, bigint[]>();
+  floats: (FloatView | undefined)[] = [];
+
+  bindCount(c: number) {
+    const f = this.floats[c];
+    return f
+      ? (j: number) => (f.missing?.[this.rows[j]!] ? null : 1)
+      : (j: number) => (this.columns[c]![this.rows[j]!] === NULL_INTEGER ? null : 1);
+  }
+
+  // Match the packed float reader contract. Bind once by logical
+  // ordinal, then follow its source through each block and selection.
+  bindFloatSlot(c: number, width: "f32" | "f64") {
+    const f = this.floats[c];
+    if (f?.width !== width) return;
+    return (j: number) => {
+      const r = this.rows[j]!;
+      return f.missing?.[r] ? null : this.columns[c]![r]!;
+    };
+  }
 
   // A projected callback must never require restarting a previous
   // window. Decoded leaves and i64 values outside the compact range
@@ -74,20 +97,48 @@ export class ProjectedIntegers {
     const col = this.columns[c]!;
     const row = this.rows[j]!;
     const x = col[row]!;
+    const f = this.floats[c];
+    if (f) return f.missing?.[row] ? null : x;
     if (x === NULL_INTEGER) return null;
     return Number.isSafeInteger(x) ? x : this.wide.get(col)![row]!;
   }
 }
 
+function selectedFloat(
+  s: Slot & { col: number },
+  f: FloatView,
+  node: PNode,
+  first: number,
+  rows: Uint8Array,
+  count: number,
+) {
+  const read = node.packed?.bindFloatSlot(s.col, f.width);
+  for (let j = 0; j < count; j++) {
+    const r = rows[j]!;
+    let x: number | null;
+    if (read) x = read(first + r);
+    else {
+      const v = colAtNow(node, first + r, s.col);
+      if (v?.kind === f.width) x = v.value;
+      else if (v?.kind === "null") x = null;
+      else return false;
+    }
+    f.missing![r] = Number(x === null);
+    s.values[r] = x ?? 0;
+  }
+  return true;
+}
+
 // Bind only fixed-cost expressions already accepted by the ordinary
 // typed reader. NULL represents the absence of a packed source (a sealed
 // integer block). A sealed reader owns all bindings, never the input.
-export function bindIntegerWindow(
+export function bindColumnWindow(
   types: ColType[] | null,
   projections: Projection[],
   residual: RExpr | null,
   sourceAliases?: number[],
-  projected?: ProjectedIntegers,
+  projected?: ProjectedColumns,
+  sealedFloats?: (FloatView | undefined)[],
 ) {
   let remaining = 32;
   const sources = new Map<number, Slot & { col: number }>();
@@ -97,13 +148,22 @@ export function bindIntegerWindow(
     col = sourceAliases?.[col] ?? col;
     let slot = sources.get(col);
     if (!slot) {
-      if (!remaining-- || (types && !integerColumn(types[col]))) return null;
-      slot = { col, values: new Float64Array(types ? INTEGER_BATCH : 0) };
+      if (!remaining--) return null;
+      let float = sealedFloats?.[col];
+      const t = types?.[col];
+      if (types && !integerColumn(t)) {
+        if (t?.kind !== "scalar" || t.host || !isFloat(t.scalar)) return null;
+        float = {
+          width: t.scalar === "f32" ? "f32" : "f64",
+          missing: new Uint8Array(INTEGER_BATCH),
+        };
+      }
+      slot = { col, float, values: new Float64Array(types ? INTEGER_BATCH : 0) };
       sources.set(col, slot);
     }
     return slot;
   }
-  function atom(e: RExpr) {
+  function atom(e: RExpr): Slot | null | undefined {
     if (e.kind === "column") return column(e.index);
     const literal = integerConstant(e);
     if (literal === null || !remaining--) return null;
@@ -113,7 +173,7 @@ export function bindIntegerWindow(
     const t = integerPredicate(e);
     if (!t) return null;
     const slot = column(t.lhs.index);
-    if (!slot) return null;
+    if (!slot || slot.float) return null;
     // The input and constant are exact integers. The adjacent endpoints
     // beyond the safe range are still exact and describe an empty range.
     const { op, k } = t;
@@ -122,12 +182,16 @@ export function bindIntegerWindow(
     return { column: slot, low, high, invert: op === "ne" };
   }
   const steps: Step[] = [];
-  for (const { filter, expressions } of projections) {
+  for (const { filter, expressions, required } of projections) {
     const test = filter && comparison(filter);
     if (filter && !test) return null;
     const calculations: Step["calculations"] = [];
     const output: Slot[] = [];
     for (const e of expressions) {
+      if (e.kind === "column" && required && !required[output.length]) {
+        output.length++;
+        continue;
+      }
       if (e.kind !== "arith") {
         const slot = atom(e);
         if (!slot) return null;
@@ -137,7 +201,7 @@ export function bindIntegerWindow(
       const apply = integerOp(e)?.apply;
       const left = atom(e.lhs);
       const right = atom(e.rhs);
-      if (!apply || !left || !right || !remaining--) return null;
+      if (!apply || !left || !right || left.float || right.float || !remaining--) return null;
       const values = new Float64Array(INTEGER_BATCH);
       output.push({ values });
       calculations.push((rows, n) => {
@@ -193,7 +257,11 @@ export function bindIntegerWindow(
   }
   const output = prior;
   const values = output?.map((slot) => slot.values);
-  if (projected) projected.rows = rows;
+  const floats = output?.map((s) => s.float) ?? sealedFloats;
+  if (projected) {
+    projected.rows = rows;
+    projected.floats = floats ?? [];
+  }
   // Bind by slot identity at the last projection. Separate computations
   // get distinct slots even if the first block happens to compare equal.
   const aliases = !types && output ? output.map((slot, i) => (slot.first ??= i)) : sourceAliases;
@@ -209,7 +277,10 @@ export function bindIntegerWindow(
   ) {
     if (block) {
       for (const s of source) s.values = block[s.col]!;
-      if (output) for (let i = 0; i < output.length; i++) values![i] = output[i]!.values;
+      if (output)
+        for (let i = 0; i < output.length; i++) {
+          if (output[i]) values![i] = output[i]!.values;
+        }
     } else if (firstTest) {
       if (
         (!packed || !decodeWindow(packed, firstTest.col, first, end, firstTest.values, meter)) &&
@@ -235,6 +306,10 @@ export function bindIntegerWindow(
       if (!n) continue;
       if (i === 0 && !block) {
         for (const s of source) {
+          if (s.float) {
+            if (!node || !selectedFloat(s, s.float, node, first, rows, n)) return -1;
+            continue;
+          }
           if (
             s !== firstTest &&
             (!packed || !selectedWindow(s, packed, first, end, rows, n, meter)) &&
@@ -247,5 +322,5 @@ export function bindIntegerWindow(
     }
     return n;
   }
-  return { run, rows, counts, values, aliases, prefix };
+  return { run, rows, counts, values, floats, aliases, prefix };
 }

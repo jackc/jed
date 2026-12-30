@@ -82,3 +82,80 @@ func TestAggregateConsumer(t *testing.T) {
 		}
 	}
 }
+
+// Each slot has its own validity. A reordered host integer is also a
+// nullable grouping key, so mutating the callback's input must not affect
+// group admission. Neither the width nor a second submission is visible
+// in an SQL result.
+func TestMixedAggregateConsumer(t *testing.T) {
+	t.Parallel()
+	const n = 513
+	var submitted [n + 1]bool
+	var largestBatch int
+	b := kernelTypesBuilder(t)
+	f := NewHostLaneFunction("blend", []string{"small", "f32", "i32"}, "f64",
+		func(_ *HostContext, args []Lane, out *LaneOut) error {
+			h, x := args[0], args[1]
+			largestBatch = max(largestBatch, len(out.Float64))
+			for i, id := range args[2].Int32 {
+				if id < 1 || id > n || submitted[id] ||
+					(h.Nulls != nil && h.Nulls[i]) != (id%7 == 0) ||
+					(x.Nulls != nil && x.Nulls[i]) != (id%5 == 0) {
+					t.Fatalf("unexpected callback position %d for id %d", i, id)
+				}
+				submitted[id] = true
+				out.Float64[i] = float64(h.Int16[i]) + float64(x.Float32[i])
+				h.Int16[i] = 1000
+			}
+			return nil
+		}).WithStrict(false).WithVolatility(VolatilityImmutable)
+	if err := b.RegisterFunction(f); err != nil {
+		t.Fatal(err)
+	}
+	path, env := filepath.Join(t.TempDir(), "mixed.jed"), b.Build()
+	createGeoFile(t, path, env,
+		"CREATE TABLE t(id i32 PRIMARY KEY, k i32, h small, x f32, v i64)",
+		"INSERT INTO t SELECT g,g%4,CASE WHEN g%7<>0 THEN (g%3-1)::text::small END,CASE WHEN g%5<>0 THEN g::f32 END,9007199254740993::i64+g FROM generate_series(1,513) g")
+	db := openGeoFile(t, path, env)
+	t.Cleanup(func() { db.Close() })
+	s := mustSession(db, SessionOptions{MaxCost: 1_000_000, LifetimeMaxCost: 10_000_000, CapturePaths: true})
+	s.setMaxQueryMemoryBytesRaw(1 << 24)
+	const head = "SELECT k,h,sum(blend(h,x,id)),sum(v*3),count(x) FROM "
+	const tail = " WHERE k>0 GROUP BY k,h ORDER BY k,h"
+	var want [][]Value
+	for _, tc := range []struct {
+		sql    string
+		budget int
+	}{
+		{head + "t" + tail, defaultWorkMem},
+		{head + "(SELECT x,id,h,v,k FROM t LIMIT 513) d" + tail, defaultWorkMem},
+		{"WITH d AS MATERIALIZED (SELECT h,x,k,id,v FROM t) " + head + "d" + tail, defaultWorkMem},
+		{head + "t" + tail, 1},
+	} {
+		s.setWorkMemRaw(tc.budget)
+		clear(submitted[:])
+		largestBatch = 0
+		rows, err := s.Query(context.Background(), tc.sql)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := drainOutcome(rows)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for id, seen := range submitted {
+			if seen != (id%4 != 0) {
+				t.Fatalf("%s: id %d submitted %t", tc.sql, id, seen)
+			}
+		}
+		if want == nil {
+			want = got.Rows
+		}
+		if len(got.Rows) != 12 || !reflect.DeepEqual(got.Rows, want) || largestBatch < 2 || largestBatch > typedBatchRows ||
+			!slices.ContainsFunc(rows.Stats().Paths, func(p ExecutionPath) bool {
+				return p.Path == "group/typed" && p.Rows > 0 && p.MaterializedRows == 0
+			}) {
+			t.Fatalf("%s: %d rows, largest batch %d, paths %+v", tc.sql, len(got.Rows), largestBatch, rows.Stats().Paths)
+		}
+	}
+}

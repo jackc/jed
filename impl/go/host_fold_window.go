@@ -25,26 +25,28 @@ type hostFoldColumn struct {
 }
 
 func (b *hostBatch) bindWindow(keys []int, types []colType, specs []aggSpec, env *evalEnv) *hostFoldWindow {
-	if len(specs) > maxTypedSlots || len(keys) > 1 || len(keys) == 1 && !foldIntegerType(&types[keys[0]]) {
+	if len(specs) > maxTypedSlots || len(keys) > maxTypedSlots {
 		return nil
 	}
 	w := &hostFoldWindow{typedExpressions: &typedExpressions{}, roots: make([]*typedExpr, len(b.outputs)), floatRun: len(keys) == 0}
-	var key *typedExpr
-	if len(keys) != 0 {
-		c := keys[0]
-		class, ok := typedValueLayout(&types[c])
-		if !ok {
+	// Stored keys share their input slots with FILTER and operands. The
+	// scan still owns the key tuple, lookup, memory admission and spill.
+	slots := make([]int, len(keys))
+	for j, c := range keys {
+		x := w.bindColumn(c, types)
+		if x == nil {
 			return nil
 		}
-		key = w.input(c, class)
-		w.batch.columns[key.slot].host = types[c].Host
+		slots[j] = x.slot
 	}
-	if !w.bindOperands(b, types, specs, env, key != nil) {
+	if !w.bindOperands(b, types, specs, env, len(keys) != 0) {
 		return nil
 	}
-	if key != nil {
-		// Bind column pointers only after the final scratch slot is added.
-		w.group = &hostWindowGroups{key: &w.batch.columns[key.slot]}
+	if len(keys) != 0 {
+		w.group = &hostWindowGroups{slots: slots}
+		if len(keys) == 1 && layoutClasses[w.batch.columns[slots[0]].class].integer {
+			w.group.key = &w.batch.columns[slots[0]]
+		}
 		w.group.bind(w, b.outputs, specs, env.exec.session.timeZone)
 		for i := range b.selections {
 			if b.selections[i].filter != nil {

@@ -788,6 +788,9 @@ always true and the row constructor is outside the direct fold's
   operands and selected rows spanning multiple checkpoints. Compare
   interleaved, repeated argument tuples with distinct NULL positions
   against independent arithmetic and aggregate FILTER evaluation.
+  Permute projected columns across inline and materialized producers.
+  Compare exact, real and narrow host operands in the same reduction
+  against a guarded reference, including two nullable grouping keys.
   Cross a reverse scan with OFFSET and LIMIT, renamed inputs and a
   second selection. Use the same callback under disjoint filters in
   grouped and whole folds. Compare inline and materialized inputs

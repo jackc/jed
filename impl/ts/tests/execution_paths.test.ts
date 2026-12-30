@@ -464,6 +464,7 @@ test("typed floating groups agree with the ordinary spill path under both ceilin
       "WITH c AS MATERIALIZED (SELECT k,v FROM r ORDER BY id LIMIT 900 OFFSET 10) SELECT (k/2)::text,count(*),sum(v) FROM c WHERE v>=3 GROUP BY 1 ORDER BY 1",
       "WITH c AS MATERIALIZED (SELECT k,y FROM r) SELECT k,count(y),sum(y),avg(y),min(y),max(y) FROM c GROUP BY k ORDER BY k",
       "WITH c AS MATERIALIZED (SELECT k,v,x,y FROM r) SELECT k,count(*),sum(x),avg(y),min(x),max(y),sum(v) FROM c GROUP BY k ORDER BY k LIMIT 10",
+      "WITH c AS MATERIALIZED (SELECT y,v,k,x FROM r) SELECT k,sum(v*3),sum(x::f64+y),count(x) FROM c GROUP BY k ORDER BY k",
       "WITH c AS MATERIALIZED (SELECT k,v,x,x AS a FROM r ORDER BY id DESC LIMIT 900 OFFSET 20) SELECT k,count(a),avg(x),sum(a),sum(v) FROM c GROUP BY k ORDER BY k",
       "WITH c AS MATERIALIZED (SELECT k,y FROM r) SELECT k,count(z),sum(z),avg(z),min(z),max(z) FROM (SELECT k,y+y AS z FROM c) d GROUP BY k ORDER BY k",
       "SELECT k,count(z),sum(z),avg(z),min(z),max(z) FROM (SELECT k,y+y AS z FROM r) d GROUP BY k ORDER BY k",

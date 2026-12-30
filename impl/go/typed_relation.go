@@ -24,26 +24,30 @@ type typedRelation struct {
 }
 
 // Borrowed and owned results use the same resolved layouts.
-func batchSchema(p *selectPlan, decimal func(int) (uint8, int16)) []colType {
+func batchSchema(p *selectPlan, roots []*typedExpr, decimal func(int) (uint8, int16)) []colType {
 	types := p.columnTypes
 	if len(types) == 0 || len(types) > maxTypedSlots {
 		return nil
 	}
 	out := make([]colType, len(types))
 	for i, t := range types {
-		st, ok := resolvedToScalar(t)
-		if !ok || t.kind == rtHost {
+		if roots != nil && roots[i] == nil {
+			out[i].Scalar = scalarNone // unused, retain the original slot numbering
+			continue
+		}
+		slot, ok := batchExpressionType(t)
+		if !ok {
 			return nil
 		}
-		out[i].Scalar = st
-		if st.isClass(layoutDecimal) {
+		out[i] = slot
+		if slot.Scalar.isClass(layoutDecimal) {
 			out[i].DecSlot, out[i].DecScale = decimal(i)
 			if out[i].DecSlot == 0 {
 				return nil
 			}
 			continue
 		}
-		if _, ok := typedLayout(&out[i]); !ok {
+		if _, ok := typedValueLayout(&out[i]); !ok {
 			return nil
 		}
 	}
@@ -296,7 +300,7 @@ func (db *engine) relationSchema(q *queryPlan, ctes *cteCtx) []colType {
 		return nil
 	}
 	var inputs []colType
-	types := batchSchema(p, func(i int) (uint8, int16) {
+	types := batchSchema(p, nil, func(i int) (uint8, int16) {
 		if i >= len(p.projections) {
 			return 0, 0
 		}
@@ -669,6 +673,10 @@ func filterScratch(f *rExpr, width int) *typedRowScratch {
 
 // Bind consumer slots independently of who owns the incoming columns.
 func bindTypedReader(p *selectPlan, env *evalEnv, types []colType) *typedReader {
+	return bindStageReader(p, env, types, nil)
+}
+
+func bindStageReader(p *selectPlan, env *evalEnv, types []colType, demand projectionDemand) *typedReader {
 	r := &typedReader{plan: p, env: env}
 	r.nativeInputs = true
 	// A single-source reader points directly into an owned or upstream
@@ -696,7 +704,7 @@ func bindTypedReader(p *selectPlan, env *evalEnv, types []colType) *typedReader 
 			}
 			types = rowNumberTypes(types)
 		}
-		if !r.bindOutputs(types) {
+		if !r.bindOutputs(types, demand) {
 			return nil
 		}
 	}

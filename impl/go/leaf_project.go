@@ -87,8 +87,13 @@ func (g *projectionLanes) keyBytes() int64 {
 
 func (g *projectionLanes) accepts(pk *packedLeaf) bool {
 	for _, c := range g.gather {
-		class, ok := typedLayout(&pk.colTypes[c])
+		class, ok := typedValueLayout(&pk.colTypes[c])
 		if !ok || !pk.dirs.acceptsTyped(c, class) {
+			return false
+		}
+		// appendFixed decodes into the destination's physical lane.
+		// A host typmod can require widening at the projection boundary.
+		if o := g.owned; o != nil && pk.colTypes[c].Host != nil && o.dest.types[o.output[c]].Scalar != pk.colTypes[c].Scalar {
 			return false
 		}
 	}

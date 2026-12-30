@@ -132,19 +132,25 @@ func (p *typedExpressions) bindValue(e *rExpr, types []colType, env *evalEnv) *t
 	return p.bindScalar(e, types, env)
 }
 
+// A fixed word can be shared by a key, a predicate and a callback. Its
+// representation belongs to the source column, not to the first reader.
+func (p *typedExpressions) bindColumn(column int, types []colType) *typedExpr {
+	t := &types[column]
+	class, ok := typedValueLayout(t)
+	if !ok || class == layoutVarbytes || class == layoutDecimal {
+		return nil
+	}
+	x := p.input(column, class)
+	if x != nil {
+		p.batch.columns[x.slot].host = t.Host
+	}
+	return x
+}
+
 func (p *typedExpressions) bindScalar(e *rExpr, types []colType, env *evalEnv) *typedExpr {
 	switch e.kind {
 	case reColumn:
-		t := &types[e.index]
-		class, ok := typedValueLayout(t)
-		if !ok || class == layoutVarbytes || class == layoutDecimal {
-			return nil
-		}
-		x := p.input(e.index, class)
-		if x != nil {
-			p.batch.columns[x.slot].host = t.Host
-		}
-		return x
+		return p.bindColumn(e.index, types)
 	case reConstBool:
 		x := p.add(layoutBool)
 		if x != nil && e.cBool {

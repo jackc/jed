@@ -14,19 +14,21 @@ mod predicate;
 pub(super) mod selection;
 pub(crate) use owned::CteBuffer;
 /// Logical columns at a producer boundary. Slots are borrowed, and
-/// the position vector orders just the survivors of this window.
+/// the position vector orders just the survivors of this window. Each
+/// fixed-width slot preserves its unconverted bits and separate validity.
+/// An unrequested logical column has no slot, including on a slow suffix.
 #[derive(Clone, Copy)]
-pub(super) struct IntegerColumns<'a> {
+pub(super) struct BoundColumns<'a> {
     columns: &'a [&'a [Option<i64>]],
-    slots: &'a [usize],
+    slots: &'a [Option<usize>],
     pub rows: &'a [u8],
     pub types: &'a [ColType],
 }
 
-impl IntegerColumns<'_> {
+impl BoundColumns<'_> {
     #[inline]
     pub fn get(self, c: usize, i: usize) -> Option<i64> {
-        self.columns[self.slots[c]][self.rows[i] as usize]
+        self.columns[self.slots[c]?][self.rows[i] as usize]
     }
 
     pub fn value(self, c: usize, i: usize) -> Value {
@@ -34,7 +36,7 @@ impl IntegerColumns<'_> {
             None => Value::Null,
             Some(x) => match &self.types[c] {
                 ColType::Host(h) => crate::host_type::host_int_value_of(&h.entry, x),
-                _ => Value::Int(x),
+                ty => Word::bind(ty).map_or(Value::Int(x), |w| w.value(x)),
             },
         }
     }
@@ -602,6 +604,15 @@ pub(super) fn integer_slot(ty: &ColType) -> Option<ScalarType> {
             Some(h.carrier())
         }
         _ => None,
+    }
+}
+
+// Physical reads use the stored carrier. Consumers still bind their
+// own operations and output widths against the logical SQL type.
+pub(super) fn word_carrier(ty: &ColType) -> Option<ScalarType> {
+    match ty {
+        ColType::Scalar(t) if t.is_float() || t.is_bool() => Some(*t),
+        _ => integer_slot(ty),
     }
 }
 

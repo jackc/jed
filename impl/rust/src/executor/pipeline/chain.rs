@@ -85,18 +85,41 @@ impl FloatTest {
 
 // Only touched text columns need a borrowed slot. Every alias of a
 // column keeps this index, even across multiple projection stages.
-fn text_inputs(types: &[ColType], base: Option<&SelectPlan>) -> (Vec<usize>, Vec<Option<usize>>) {
+fn text_inputs(types: &[ColType], mask: &[bool]) -> (Vec<usize>, Vec<Option<usize>>) {
     let mut cols = Vec::new();
     let mut slots = vec![None; types.len()];
-    if let Some(plan) = base {
-        for (c, ty) in types.iter().enumerate() {
-            if matches!(ty, ColType::Scalar(t) if t.is_text()) && plan.rel_masks[0][c] {
-                slots[c] = Some(cols.len());
-                cols.push(c);
-            }
+    for (c, ty) in types.iter().enumerate() {
+        if matches!(ty, ColType::Scalar(t) if t.is_text()) && mask[c] {
+            slots[c] = Some(cols.len());
+            cols.push(c);
         }
     }
     (cols, slots)
+}
+
+// Trace demand from the aggregate back through each permutation. A bare
+// alias does no work. Every predicate and computed expression still needs
+// all of its inputs, even if nobody consumes the result. These physical
+// masks never replace the logical touched sets used to price the scan.
+fn column_demands(producers: &[&SelectPlan], plan: &SelectPlan) -> Vec<Vec<bool>> {
+    if producers.is_empty() {
+        return Vec::new();
+    }
+    let mut masks = vec![plan.rel_masks[0].clone()];
+    for p in producers.iter().rev() {
+        let mut input = vec![false; p.rel_masks[0].len()];
+        if let Some(filter) = p.filter.get() {
+            collect_touched(filter, 0, &mut input);
+        }
+        for (expr, &needed) in p.projections.iter().zip(masks.last().unwrap()) {
+            if needed || !matches!(expr, RExpr::Column(_)) {
+                collect_touched(expr, 0, &mut input);
+            }
+        }
+        masks.push(input);
+    }
+    masks.reverse();
+    masks
 }
 
 fn projected_types(plan: &SelectPlan) -> Option<Vec<ColType>> {
@@ -104,6 +127,12 @@ fn projected_types(plan: &SelectPlan) -> Option<Vec<ColType>> {
         .iter()
         .map(|t| match t {
             ResolvedType::Int(t) | ResolvedType::Float(t) => Some(ColType::Scalar(*t)),
+            ResolvedType::Bool => Some(ColType::Scalar(ScalarType::Bool)),
+            ResolvedType::Host(h)
+                if !h.preloaded() && h.stored_range.is_none() && h.stored_valid.is_none() =>
+            {
+                Some(ColType::Host(crate::host_type::HostUse::of(h.clone())))
+            }
             ResolvedType::Decimal => Some(ColType::Scalar(ScalarType::Decimal)),
             ResolvedType::Text => Some(ColType::Scalar(ScalarType::Text)),
             _ => None,
@@ -300,7 +329,7 @@ impl Project {
             };
             operands.push(Some(index));
         }
-        let mut stage = Self::bind(plan, types, text, fixed, leaf, Some(&fields))?;
+        let mut stage = Self::bind(plan, types, text, fixed, leaf, Some(&fields), None)?;
         stage.unit += render_cost;
         // Bind each occurrence for its charge before sharing the
         // projection. The ordered program includes widths and literal
@@ -339,6 +368,7 @@ impl Project {
         fixed: &mut fixed::Program,
         leaf: bool,
         direct: Option<&[(&RExpr, bool)]>,
+        demand: Option<&[bool]>,
     ) -> Option<Self> {
         let test = Test::bind(plan, types, text, leaf, fixed)?;
         let width = direct.map_or(plan.projections.len(), <[_]>::len);
@@ -359,6 +389,15 @@ impl Project {
                     matches!(plan.column_types[c], ResolvedType::Decimal),
                 ),
             };
+            if demand.is_some_and(|needed| !needed[c]) && matches!(expr, RExpr::Column(_)) {
+                exprs.push(None);
+                continue;
+            }
+            if direct.is_none()
+                && matches!(&plan.column_types[c], ResolvedType::Host(h) if !h.is_int())
+            {
+                return None;
+            }
             if exact {
                 decimal[c] = Some(if direct.is_some() {
                     fixed.bind_group(expr, types, &mut bindings)?
@@ -461,6 +500,7 @@ impl Project {
 // A terminal window borrows one position at a time. Reuse the projection
 // binder and slots, but publish no window changes until the input is safe.
 pub(super) struct Window {
+    output_types: Vec<ColType>,
     fixed: fixed::Program,
     text_cols: Vec<usize>,
     aliases: Vec<Option<usize>>,
@@ -482,7 +522,7 @@ impl Window {
     ) -> Option<Self> {
         let mut stages = Vec::with_capacity(inputs.len() + 1);
         let mut schema = None;
-        let (text_cols, mut text) = text_inputs(types, Some(inputs[0].plan));
+        let (text_cols, mut text) = text_inputs(types, &inputs[0].plan.rel_masks[0]);
         let mut fixed = fixed::Program::default();
         for p in inputs.iter().map(|i| i.plan).chain(std::iter::once(plan)) {
             let output = projected_types(p)?;
@@ -493,11 +533,13 @@ impl Window {
                 &mut fixed,
                 schema.is_none(),
                 None,
+                None,
             )?);
             schema = Some(output);
         }
         let done = stages.iter().any(|s| s.left == 0);
         Some(Self {
+            output_types: schema?,
             fixed,
             text_cols,
             aliases: text,
@@ -546,6 +588,8 @@ impl Window {
                     self.fixed.output(slot)
                 } else if let Some(ty) = stage.word(i) {
                     value.map_or(Value::Null, |v| ty.value(v))
+                } else if let ColType::Host(h) = &self.output_types[i] {
+                    value.map_or(Value::Null, |v| host_int_value_of(&h.entry, v))
                 } else {
                     value.map_or(Value::Null, Value::Int)
                 }
@@ -1081,8 +1125,9 @@ impl Chain {
         if plan.agg_specs.is_empty() {
             return None;
         }
-        let base = producers.first().copied().unwrap_or(plan);
-        let (text_cols, mut text) = text_inputs(types, Some(base));
+        let demand = column_demands(producers, plan);
+        let (text_cols, mut text) =
+            text_inputs(types, demand.first().unwrap_or(&plan.rel_masks[0]));
         let mut fixed = fixed::Program::default();
         if let Some(m) = data.and_then(|d| d.mixed.as_ref()) {
             fixed.columns = m.slots.clone();
@@ -1090,7 +1135,7 @@ impl Chain {
         }
         let mut stages = Vec::new();
         let mut projected = None;
-        for p in producers {
+        for (i, p) in producers.iter().enumerate() {
             stages.push(Project::bind(
                 p,
                 projected.as_deref().unwrap_or(types),
@@ -1098,6 +1143,7 @@ impl Chain {
                 &mut fixed,
                 data.is_none() && projected.is_none(),
                 None,
+                Some(&demand[i + 1]),
             )?);
             projected = Some(projected_types(p)?);
         }
@@ -1106,12 +1152,14 @@ impl Chain {
         // one final projection after the consumer's residual WHERE.
         // A FILTER or callback binds against the final producer, never
         // an eager terminal projection of every aggregate argument.
-        let mixed = !direct && !plan.agg_specs.iter().all(vectorized_spec_eligible);
+        let mixed = !direct
+            && plan.agg_specs.iter().any(|s| {
+                !vectorized_spec_eligible(s)
+                    || matches!(s.operand, Some(RExpr::Neg { .. } | RExpr::Cast { .. }))
+            });
         if mixed
             && (!plan.group_exprs.is_empty()
-                || plan.group_keys.len() > 1
-                || data.is_some_and(|d| d.mixed.is_some())
-                || !schema.iter().all(|t| integer_slot(t).is_some()))
+                || data.is_some_and(|d| d.mixed.as_ref().is_some_and(Mixed::variable)))
         {
             return None;
         }

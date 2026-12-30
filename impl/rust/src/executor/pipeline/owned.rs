@@ -278,7 +278,11 @@ impl Engine {
             && plan.column_types.iter().any(|t| {
                 matches!(
                     t,
-                    ResolvedType::Decimal | ResolvedType::Text | ResolvedType::Float(_)
+                    ResolvedType::Decimal
+                        | ResolvedType::Text
+                        | ResolvedType::Float(_)
+                        | ResolvedType::Bool
+                        | ResolvedType::Host(_)
                 )
             })
         {
@@ -413,7 +417,7 @@ impl Engine {
         let mut input_bytes = 0;
         let mut keep = vec![0; INTEGER_BATCH];
         let mut windows = if sink.is_none() {
-            chain::Writer::bind(plan, &cols, store.col_types())
+            chain::Writer::bind(plan, store.col_types())
         } else {
             None
         };
@@ -505,7 +509,13 @@ impl Engine {
             held = peak;
             if n > 0 {
                 if let Some(writer) = output {
-                    writer.append(&mut data.blocks, n, node, span, self.paths.as_deref());
+                    if writer
+                        .append(&mut data.blocks, n, node, span, self.paths.as_deref())
+                        .is_err()
+                    {
+                        declined = true;
+                        return Ok(false);
+                    }
                 } else {
                     let mut block = Vec::with_capacity(writers.len());
                     for expr in writers {
@@ -583,8 +593,14 @@ impl Engine {
             return Ok(None);
         };
         if !plan.group_keys.is_empty()
+            || rel.cte.is_none()
             || plan.agg_specs.iter().any(|s| {
-                !vectorized_spec_eligible(s) || matches!(s.plan, AggPlan::SumDecimal | AggPlan::Avg)
+                !vectorized_spec_eligible(s)
+                    || !matches!(
+                        (&s.plan, &s.operand),
+                        (AggPlan::CountStar, None)
+                            | (AggPlan::Count | AggPlan::SumInt, Some(RExpr::Column(_)))
+                    )
             })
         {
             return chain::materialized(plan, env, meter);
@@ -593,20 +609,14 @@ impl Engine {
         let CteBuffer::Integers(data) = env.ctes.buffers[ci] else {
             return Ok(None);
         };
-        if data.mixed.is_some()
-            || !simple(plan)
+        if data.mixed.is_some() {
+            return chain::materialized(plan, env, meter);
+        }
+        if !simple(plan)
             || !plan.group_exprs.is_empty()
             || plan.group_sets.len() != 1
             || !plan.grouping_specs.is_empty()
             || plan.pushed_filter(0).is_some()
-            || !plan.agg_specs.iter().all(|s| {
-                vectorized_spec_eligible(s)
-                    && matches!(
-                        (&s.plan, &s.operand),
-                        (AggPlan::CountStar, None)
-                            | (AggPlan::Count | AggPlan::SumInt, Some(RExpr::Column(_)))
-                    )
-            })
         {
             return Ok(None);
         }

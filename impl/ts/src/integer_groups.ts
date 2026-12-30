@@ -20,6 +20,8 @@ import type { GroupKey } from "./group_output.ts";
 import type { PNode, PackedLeaf } from "./pmap.ts";
 import type { BatchWork, GroupFold } from "./typed_chain.ts";
 import type { GroupIndex } from "./typed_group_keys.ts";
+import { intEntryValue } from "./host_type.ts";
+import { intValue, nullValue, type Value } from "./value.ts";
 import { maxOf, minOf } from "./types.ts";
 
 type Fold = Extract<GroupFold, { kind: "integer" }>;
@@ -153,6 +155,56 @@ export function bindIntegerProbe(groups: GroupIndex, keys: number[], create: () 
       recent[b] = id + 1;
     }
     return id;
+  };
+}
+
+// A direct ordered reduction shares its resident map with the ordinary
+// reader and spill handover. Bind the keys exactly like operand columns.
+// On a cache miss, probe that same map with the full, nominally typed
+// tuple. A hit verifies every component, including wide integers and NULL.
+export function bindTupleProbe(
+  keys: number[],
+  types: ColType[],
+  column: (c: number) => (j: number) => number | bigint | null,
+  keyAt: (id: number) => Value[],
+  lookup: (values: Value[]) => number,
+) {
+  const reads = keys.map(column);
+  const values: (bigint | number | null)[] = [];
+  const recent = new Uint32Array(4096);
+  return (j: number) => {
+    let hash = 0;
+    for (let i = 0; i < reads.length; i++) {
+      const x = reads[i]!(j);
+      values[i] = x;
+      hash = Math.imul(hash, 257) ^ Number(x);
+    }
+    const b = hash & (recent.length - 1);
+    const id = recent[b]! - 1;
+    if (id >= 0) {
+      const tuple = keyAt(id);
+      let i = 0;
+      for (; i < tuple.length; i++) {
+        const v = tuple[i]!;
+        const x = values[i];
+        if (v.kind === "null") {
+          if (x !== null) break;
+        } else if (v.kind !== "int" && v.kind !== "host") break;
+        else if (typeof x === "number" ? Number(v.int) !== x : v.int !== x) break;
+      }
+      if (i === tuple.length) return id;
+    }
+    const found = lookup(
+      values.map((x, i) => {
+        if (x === null) return nullValue();
+        const t = types[keys[i]!]!;
+        return t.kind === "scalar" && t.host
+          ? intEntryValue(t.host, BigInt(x))
+          : intValue(BigInt(x));
+      }),
+    );
+    recent[b] = found + 1;
+    return found;
   };
 }
 

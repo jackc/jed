@@ -9,8 +9,9 @@ import (
 // admission. Keep only the required numeric state at each ordinal instead
 // of allocating a general-purpose accumulator per group and output.
 type hostWindowGroups struct {
-	key     *batchColumn
-	lookup  func(Value) (int, bool, error) // ordinal, still resident, error
+	slots   []int                        // input slot of each grouping column
+	key     *batchColumn                 // optional single integer cache
+	lookup  func(int) (int, bool, error) // position → ordinal, still resident, error
 	resize  func(int64) bool
 	cache   [typedBatchRows + 1]hostGroupKey // last slot is NULL
 	ids     [typedBatchRows]int
@@ -144,31 +145,42 @@ func (g *hostWindowGroups) bucket(x int64) *hostGroupKey {
 	return &g.cache[(uint64(x)*0x9e3779b97f4a7c15)>>shift]
 }
 
+func (g *hostWindowGroups) groupAt(i int) (int, bool, error) {
+	if g.key == nil {
+		return g.lookup(i)
+	}
+	entry := &g.cache[typedBatchRows]
+	var x int64
+	if !g.key.missing(i) {
+		x = g.key.integer(i)
+		entry = g.bucket(x)
+	}
+	if entry.id > 0 && entry.word == x {
+		return entry.id - 1, true, nil
+	}
+	id, resident, err := g.lookup(i)
+	if err == nil {
+		*entry = hostGroupKey{word: x, id: id + 1}
+	}
+	return id, resident, err
+}
+
 // Checked operand evaluation has finished. Resolve selected keys once,
 // applying only transitions that can affect errors or spill in row order.
 // Fixed states can then use independent columns over the consumed prefix.
 func (g *hostWindowGroups) fold(b *typedBatch, rows, selected int, filter *typedScan, filterCost int64, run *hostFoldRun) (read, kept int, err error) {
 	read = rows
-	key := g.key
 	for i := range rows {
 		if selected != rows && b.selected[i/64]&(1<<(63-i%64)) == 0 {
 			continue
 		}
 		kept++
-		entry := &g.cache[typedBatchRows]
-		var x int64
-		if !key.missing(i) {
-			x = key.integer(i)
-			entry = g.bucket(x)
-		}
-		id, resident := entry.id-1, true
-		if id < 0 || entry.word != x {
-			id, resident, err = g.lookup(key.value(i))
-			if err != nil {
-				read = i + 1
-				break
-			}
-			*entry = hostGroupKey{word: x, id: id + 1}
+		var id int
+		var resident bool
+		id, resident, err = g.groupAt(i)
+		if err != nil {
+			read = i + 1
+			break
 		}
 		g.ids[i] = id
 		for _, op := range g.ordered {

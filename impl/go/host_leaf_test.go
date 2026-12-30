@@ -290,7 +290,7 @@ func TestHostPackedLaneGather(t *testing.T) {
 				}
 				g := w.group
 				admitted := 0
-				g.lookup = func(Value) (int, bool, error) {
+				g.lookup = func(int) (int, bool, error) {
 					id := admitted
 					admitted++
 					g.add(id)
@@ -677,7 +677,8 @@ func TestHostFoldGroupState(t *testing.T) {
 	}
 	index := newLaneGroupIndex()
 	groups := 0
-	g.lookup = func(v Value) (int, bool, error) {
+	g.lookup = func(i int) (int, bool, error) {
+		v := g.key.value(i)
 		k := []Value{v}
 		if id, ok := index.lookup(k); ok {
 			return id, true, nil

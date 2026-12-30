@@ -6,7 +6,7 @@ import { executionStopped, type Meter } from "./cost.ts";
 import { COSTS, MEMORY_DECIMAL_GROUP, MEMORY_ROW, MEMORY_VALUE } from "./costs.ts";
 import { EngineError } from "./errors.ts";
 import { COOPERATE, shouldCooperate, type Steps } from "./execution.ts";
-import type { EvalEnv, RExpr, SelectPlan } from "./executor.ts";
+import { collectTouched, type EvalEnv, type RExpr, type SelectPlan } from "./executor.ts";
 import type { HostTypeEntry } from "./host_type.ts";
 import {
   bindDecimal,
@@ -55,7 +55,7 @@ import {
   bindIntegerSeries,
   bindNumericSlots,
 } from "./integer_groups.ts";
-import { bindIntegerWindow, ProjectedIntegers } from "./integer_window.ts";
+import { bindColumnWindow, ProjectedColumns, type FloatView } from "./integer_window.ts";
 import { bindProjectedFold } from "./projected_fold.ts";
 import { fusedSpecEligible } from "./session.ts";
 import { ByteGroupSlot, GroupIndex } from "./typed_group_keys.ts";
@@ -312,6 +312,7 @@ function bindProject(
   priorWords: (Word | undefined)[],
   direct?: Field[],
   property?: PropertyTable,
+  required?: boolean[],
 ): Stage | null {
   // A downstream WHERE may already have moved into an earlier producer.
   const test = bindTest(
@@ -335,6 +336,11 @@ function bindProject(
   const width = direct?.length ?? plan.projections.length;
   for (let c = 0; c < width; c++) {
     const expr = direct ? direct[c]!.expr : plan.projections[c]!;
+    if (expr.kind === "column" && required && !required[c]) {
+      aliases.push(undefined);
+      cols.push(null);
+      continue;
+    }
     const exact = direct ? direct[c]!.exact : plan.columnTypes[c]?.kind === "decimal";
     if (exact) {
       if (!("store" in source)) {
@@ -763,6 +769,31 @@ export function bindTerminal(
   return { rows, stages, materialize };
 }
 
+// Follow the consumer's input ordinals back through aliases. Every filter
+// and every computed expression still runs, even for a discarded result.
+// Only dead bare forwards lose their physical reader. The scan cost mask,
+// logical projection width and charge at each stage stay unchanged.
+function projectionDemand(plan: SelectPlan, producers: SelectPlan[]) {
+  let source = plan.relMasks[0]!;
+  const stages: (boolean[] | undefined)[] = [];
+  for (let i = producers.length - 1; i >= 0; i--) {
+    const p = producers[i]!;
+    const touched = p.relMasks[0]!;
+    if (!source.includes(false)) {
+      source = touched;
+      continue;
+    }
+    stages[i] = source;
+    const earlier = new Array<boolean>(touched.length).fill(false);
+    if (p.filter) collectTouched(p.filter, 0, earlier);
+    for (const [c, e] of p.projections.entries()) {
+      if (source[c] || e.kind !== "column") collectTouched(e, 0, earlier);
+    }
+    source = earlier;
+  }
+  return { source, stages };
+}
+
 // Before commit every refusal discards the entire pure attempt. The caller
 // restores the meter and runs the normal ordered or spill-capable executor.
 export function* typedChainSteps(
@@ -782,11 +813,20 @@ export function* typedChainSteps(
   if (base && !direct) return null;
   const eager = base && !base.store.isFileBacked() && meter.queryMemoryActive();
   const mask = leaf.relMasks[0]!;
+  const demand = producers.length ? projectionDemand(plan, producers) : undefined;
+  if (demand && "store" in source) {
+    const types = source.store.columnTypes();
+    for (let i = 0; i < mask.length; i++) {
+      if (!mask[i] || demand.source[i]) continue;
+      const t = types[i]!;
+      if (t.kind !== "scalar" || t.host?.storedValid) return null;
+    }
+  }
   const variable = base?.store.anySpillableTouched(mask);
   const dynamic: BatchWork = { units: 0n, decimal: 0, textBytes: 0 };
   const { reads: textReads, text: sourceText } = textInputs(
     "store" in source ? source.store : null,
-    mask,
+    demand?.source ?? mask,
   );
   const reads: (TextSlot | ByteGroupSlot)[] = textReads;
   if (direct) {
@@ -814,6 +854,7 @@ export function* typedChainSteps(
   // Owned float lanes keep the fixed-width spool rules. Each reader has
   // its own slots and validity views over the immutable block.
   const ownedWords: (Word | undefined)[] = [];
+  const sealedFloats: (FloatView | undefined)[] = [];
   const floats: {
     c: number;
     word: Word;
@@ -825,7 +866,9 @@ export function* typedChainSteps(
     if (lane?.kind !== "float") continue;
     const word: Word = { kind: lane.width, value: null };
     ownedWords[c] = word;
-    floats.push({ c, word, lane, values: input![c]! });
+    const slot = { c, word, lane, values: input![c]!, width: lane.width };
+    floats.push(slot);
+    sealedFloats[c] = slot;
     input![c] = undefined;
   }
   let words = ownedWords;
@@ -864,17 +907,38 @@ export function* typedChainSteps(
     data ? [] : direct ? direct.fields.map((f) => f.expr) : leaf.projections,
   );
   let aggregate = direct;
-  // The consumer projects computed keys and operands after its own filter.
-  // These private slots leave the producer's schema and window unchanged.
-  // FILTER and callbacks need the producer's original slots. Their
-  // operands are evaluated only at accepted positions, in the consumer.
-  const projected =
-    !base && !plan.aggSpecs.every(fusedSpecEligible) ? new ProjectedIntegers() : undefined;
-  const project =
-    base ||
-    (!projected &&
-      (plan.groupExprs.length > 0 ||
-        plan.aggSpecs.some((s) => s.operand && s.operand.kind !== "column")));
+  const producer = producers.at(-1);
+  function bindWindow(fields?: Field[], projected?: ProjectedColumns) {
+    return bindColumnWindow(
+      data ? null : inputs.types,
+      (fields ? [...producers, plan] : producers).map((p, i) => ({
+        filter: i || data ? postJoinFilter(p) : p.filter,
+        expressions: p === plan ? fields!.map((f) => f.expr) : p.projections,
+        required: demand?.stages[i],
+      })),
+      fields ? null : postJoinFilter(plan),
+      data?.aliases,
+      projected,
+      sealedFloats,
+    );
+  }
+  // FILTER and callbacks require the original slots. For mixed numeric
+  // blocks the same window can also evaluate ordinary SQL operands
+  // directly. Keep the fused column reductions when there is no
+  // terminal expression to evaluate.
+  const required = !base && !plan.aggSpecs.every(fusedSpecEligible);
+  const expressions = plan.aggSpecs.some((s) => s.operand && s.operand.kind !== "column");
+  const candidate =
+    !base && !mixed && !reads.length && (required || (expressions && floats.length > 0))
+      ? new ProjectedColumns()
+      : undefined;
+  const operandWindow = candidate && bindWindow(undefined, candidate);
+  const ordered =
+    candidate &&
+    operandWindow &&
+    bindProjectedFold(plan, producer, candidate, env, meter, !data, work ? replace : undefined);
+  if (required && !ordered) return null;
+  const project = base || (!ordered && (plan.groupExprs.length > 0 || expressions));
   if (mixed && project) return null;
   for (const p of project ? [...producers, plan] : producers) {
     if (p === plan) {
@@ -892,6 +956,7 @@ export function* typedChainSteps(
       words,
       aggregate?.fields,
       property,
+      demand?.stages[stages.length],
     );
     if (!stage) return null;
     stages.push(stage);
@@ -917,12 +982,12 @@ export function* typedChainSteps(
   const groups = new GroupIndex(keys, values, decimal, text, words, aggregate?.fields);
   // Grouping compares carriers. Tag each output once so projection,
   // HAVING and ordered reads all materialize the declared value.
-  const producer = producers.at(-1);
   for (const [i, key] of groups.columns().entries()) {
     if (key.kind !== "integer") continue;
     const c = plan.groupKeys[i]!;
     const column = base?.store.columnTypes()[c];
     if (column?.kind === "scalar") key.host = column.host;
+    else if (!producer && data?.hosts?.[c]) key.host = data.hosts[c];
     else {
       const type = producer?.columnTypes[c] ?? plan.groupExprTypes[c - plan.rels[0]!.colCount];
       if (type?.kind === "host") key.host = type.t;
@@ -931,31 +996,18 @@ export function* typedChainSteps(
   // Both the checked row loop and this bounded window use the same stage
   // counters, groups and reductions. The reader may switch between them
   // at a leaf boundary or when a stage approaches its LIMIT.
-  const window =
-    !base &&
-    !reads.length &&
-    !mixed &&
-    !floats.length &&
-    stages.every((s) => !s.ops.length && s.cols.every(Boolean))
-      ? bindIntegerWindow(
-          data ? null : inputs.types,
-          stages.map((_, i) => {
-            const p = producers[i] ?? plan;
-            return {
-              filter: i || data ? postJoinFilter(p) : p.filter,
-              expressions: p === plan ? aggregate!.fields.map((f) => f.expr) : p.projections,
-            };
-          }),
-          aggregate ? null : postJoinFilter(plan),
-          data?.aliases,
-          projected,
+  const window = ordered
+    ? operandWindow
+    : !base &&
+        !reads.length &&
+        !mixed &&
+        !floats.length &&
+        stages.every(
+          (s, i) =>
+            !s.ops.length && s.cols.every((read, c) => read || demand?.stages[i]?.[c] === false),
         )
+      ? bindWindow(aggregate?.fields)
       : null;
-  const ordered =
-    projected &&
-    window &&
-    bindProjectedFold(plan, producer, projected, env, meter, !data, work ? replace : undefined);
-  if (projected && !ordered) return null;
   const totals = new Map<DecimalSlot | number, DecimalTotals>();
   const floatTotals = new Map<Word, FloatTotals>();
   const folds: GroupFold[] = [];
@@ -1166,10 +1218,15 @@ export function* typedChainSteps(
     const rows = maxGroups * (output + decimals * 16 * MEMORY_DECIMAL_GROUP);
     const groupKeys = maxGroups * (MEMORY_ROW + keys.length * MEMORY_VALUE);
     const inputBytes = data ? Math.max(original, n * width) : 0;
-    if (work && (state > work || (data && Math.max(groupKeys, inputBytes, rows) > work)))
+    // Pure SQL over sealed blocks has no callback to replay. Admit its
+    // actual groups and transitions like the other numeric reductions.
+    const preflight = !data || ordered.callbacks;
+    if (work && inputBytes > work) return false;
+    if (preflight && work && (state > work || (data && Math.max(groupKeys, rows) > work)))
       return false;
     const peak = data ? 2 * inputBytes + state + groupKeys + rows : state;
-    if (meter.query.active() && peak > meter.query.limit - meter.query.used) return false;
+    if (preflight && meter.query.active() && peak > meter.query.limit - meter.query.used)
+      return false;
     const unitCost =
       stages.reduce((c, s) => c + s.testCost + s.emitCost, unit + testCost) +
       (data ? 0n : COSTS.storageRowRead);
@@ -1498,6 +1555,10 @@ export function* typedChainSteps(
     const units = direct
       ? { pages: store.overlapNodeCount(bound), slabs: 0 }
       : yield* store.overlapScanUnitsSteps(bound, mask);
+    // Leave deferred validation and I/O at their normal evaluation point.
+    // Decline before dispatching any host work.
+    if (demand?.stages.length && (units.slabs || units.pages !== store.overlapNodeCount(bound)))
+      return null;
     meter.charge(
       COSTS.pageRead * BigInt(units.pages) +
         COSTS.valueDecompress * BigInt(units.slabs) +
@@ -1567,7 +1628,9 @@ export function* typedChainSteps(
             }
           }
         }
-        resident(data);
+        // If a pure attempt cannot admit the input through the fault,
+        // let the spill-capable reader decide which error comes first.
+        if (!resident(data) && !ordered.callbacks) return null;
         throw error;
       }
     }

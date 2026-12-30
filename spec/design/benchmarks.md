@@ -159,6 +159,36 @@ materialized producer independently. A timing improvement alone cannot
 establish that the [consumer](layout-classes.md#common-aggregate-consumer)
 works across sources.
 
+Cross the same six sources with the following pairs. Use both grouped
+and whole-table folds except for the two pairs with multiple keys.
+Reverse the projected columns below the second predicate in the chain
+and reader. This adds 168 cases to the 140 existing projections on
+each core.
+
+| Input variation | SQL operand | Callback operand | Sibling |
+|---|---|---|---|
+| Unused projected f32 | `v*3` | `lane_scale(v,3)` | COUNT(*) |
+| Presence of f32 | `v*3` | `lane_scale(v,3)` | COUNT(x) |
+| f32 and f64 | `x::f64/y` | `lane_ratio(x,y)` | COUNT(*) |
+| Same ratio filtered on k | `x::f64/y` | `lane_ratio(x,y)` | COUNT(*) |
+| Narrow host input | `-k` | `lane_ord(short_key)` | COUNT(*) |
+| Two independent layouts | product and ratio | both callbacks | COUNT(*) |
+| Group by k and nullable w | `v*3` | `lane_scale(v,3)` | COUNT(*) |
+| Same keys and three layouts | product, filtered ratio and negation | all three callbacks | COUNT(x) |
+
+Require the same path and cardinality checks as above, with 448 groups
+for the two-key fixture. Compare answers within each pair across all
+sources. Compare plans and charges across cores for each statement.
+SQL casts, negation and registered calls can have different costs.
+Keep the profile equality check between spellings for the product pairs.
+
+Separately check backwards demand through the three inline projection
+forms (derived, inline CTE and chain). Forward an unused variable-width
+host label beside k and v, and run the SQL product and callback product
+grouped and ungrouped. These 12 controls bring the total to 320 per
+core. A direct scan has no forwarding stage. A materialized producer
+must retain the label for other potential readers.
+
 ### Registered engine kernels and host callbacks
 
 `mise run bench:kernel_pairs` compares expressions using the same engine

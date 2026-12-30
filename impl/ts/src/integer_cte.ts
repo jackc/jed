@@ -3,6 +3,8 @@ import { COSTS, MEMORY_ROW, MEMORY_VALUE } from "./costs.ts";
 import type { Meter, QueryAccount } from "./cost.ts";
 import { COOPERATE, shouldCooperate, type Steps } from "./execution.ts";
 import type { Acc, RExpr, SelectPlan } from "./executor.ts";
+import { hostColType } from "./catalog.ts";
+import { type HostTypeEntry, intEntryValue } from "./host_type.ts";
 import type { KeyBound } from "./pmap.ts";
 import type { Row, TableStore } from "./storage.ts";
 import { inRange } from "./types.ts";
@@ -16,12 +18,13 @@ import {
   float64Value,
 } from "./value.ts";
 import { floatProjection } from "./pipeline_float.ts";
-import { bindIntegerWindow } from "./integer_window.ts";
+import { bindColumnWindow, type FloatView } from "./integer_window.ts";
 import {
   IntegerInputs,
   type IntegerReader,
   INTEGER_BATCH,
   NULL_INTEGER,
+  integerColumn,
   integerPredicate,
   integerProjection,
   integerReader,
@@ -40,6 +43,9 @@ export type MixedLane =
   | { kind: "decimal"; scale: number; values: (bigint | null)[] };
 export type IntegerBlocks = {
   mixed?: { lanes: (MixedLane | undefined)[]; payload: number };
+  // The block stores the primitive carrier. Ordinary consumers still
+  // need its nominal SQL type when a value crosses the row boundary.
+  hosts?: HostTypeEntry[];
   // First logical ordinal for each equivalent projected column.
   aliases?: number[];
   blocks: Float64Array[][];
@@ -52,7 +58,11 @@ export type CteBuffer = Row[] | IntegerBlocks;
 // A projection window keeps the same scratch arrays until the end of
 // the scan. Copy each distinct slot once, retaining every logical column
 // (and its charge) in the sealed result. A tail can span several leaves.
-export function integerBlockWriter(data: IntegerBlocks, columns: Float64Array[]) {
+export function integerBlockWriter(
+  data: IntegerBlocks,
+  columns: Float64Array[],
+  floats?: (FloatView | undefined)[],
+) {
   const inputs = [...new Set(columns)];
   const aliases = inputs.length === columns.length ? null : columns.map((c) => inputs.indexOf(c));
   if (aliases) {
@@ -61,12 +71,24 @@ export function integerBlockWriter(data: IntegerBlocks, columns: Float64Array[])
   }
   let block: Float64Array[] = [];
   let used = 0;
+  // A floating-point column needs a separate NULL map. Copy selected
+  // positions in the same order as the values, including across a seal.
+  type Mask = { input: Uint8Array; blocks: FloatLane["missing"]; current?: Uint8Array };
+  const masks = data.mixed?.lanes.flatMap<Mask>((lane, c) =>
+    lane?.kind === "float" ? [{ input: floats![c]!.missing!, blocks: lane.missing }] : [],
+  );
 
   function seal() {
     if (!used) return;
     if (used < INTEGER_BATCH)
       for (let c = 0; c < block.length; c++) block[c] = block[c]!.subarray(0, used);
     data.blocks.push(aliases ? aliases.map((c) => block[c]!) : block);
+    if (masks) {
+      for (const mask of masks) {
+        mask.blocks.push(mask.current);
+        mask.current = undefined;
+      }
+    }
     used = 0;
   }
   function append(rows: Uint8Array, count: number) {
@@ -84,6 +106,15 @@ export function integerBlockWriter(data: IntegerBlocks, columns: Float64Array[])
           dest = block[c]!;
         if (contiguous) dest.set(n === src.length ? src : src.subarray(first, first + n), used);
         else for (let j = 0; j < n; j++) dest[used + j] = src[rows[start + j]!]!;
+      }
+      if (masks) {
+        for (const mask of masks) {
+          for (let j = 0; j < n; j++) {
+            if (!mask.input[rows[start + j]!]) continue;
+            mask.current ??= new Uint8Array(INTEGER_BATCH);
+            mask.current[used + j] = 1;
+          }
+        }
       }
       used += n;
       start += n;
@@ -122,10 +153,10 @@ export function* integerRowsSteps(
   for (const [b, block] of data.blocks.entries()) {
     if (shouldCooperate(block[0]!.length)) yield COOPERATE;
     for (let i = 0; i < block[0]!.length; i++) {
-      if (data.mixed) {
+      if (data.mixed || data.hosts) {
         const j = rows.length;
         const row = block.map((col, c) => {
-          const lane = data.mixed!.lanes[c];
+          const lane = data.mixed?.lanes[c];
           if (lane?.kind === "float") {
             if (lane.missing[b]?.[i]) return nullValue();
             return lane.width === "f32" ? float32Value(col[i]!) : float64Value(col[i]!);
@@ -138,7 +169,9 @@ export function* integerRowsSteps(
             const v = lane.values[j]!;
             return v === null ? nullValue() : decimalValue(Decimal.fromCoefficient(v, lane.scale));
           }
-          return col[i] === NULL_INTEGER ? nullValue() : intValue(BigInt(col[i]!));
+          if (col[i] === NULL_INTEGER) return nullValue();
+          const host = data.hosts?.[c];
+          return host ? intEntryValue(host, BigInt(col[i]!)) : intValue(BigInt(col[i]!));
         });
         meter.admitRowMasked(row, mask);
         rows.push(row);
@@ -162,9 +195,13 @@ export function* integerBlocksSteps(
   sink: { plan: SelectPlan; filter: RExpr | null } | null,
   costs?: import("./typed_chain.ts").ChainCosts,
 ): Steps<IntegerBlocks | null> {
-  // Owned blocks presently export built-in values. Internal integer
-  // carriers may still feed projections that return built-in types.
-  if ((sink?.plan ?? plan).columnTypes.some((t) => t.kind === "host")) return null;
+  let hosts: HostTypeEntry[] | undefined;
+  for (const [c, t] of (sink?.plan ?? plan).columnTypes.entries()) {
+    if (t.kind !== "host") continue;
+    if (!integerColumn(hostColType(t.t)) || t.t.valueKind) return null;
+    hosts ??= [];
+    hosts[c] = t.t;
+  }
   const types = store.columnTypes();
   // With no inline sink the filter and column writers visit a range
   // separately. Bound their shared scratch as for the inline stage.
@@ -222,7 +259,7 @@ export function* integerBlocksSteps(
   let inputBytes = 0;
   const rowBytes = MEMORY_ROW + MEMORY_VALUE * writers.length;
   const unit = COSTS.storageRowRead + (source?.cost ?? 0n);
-  const data: IntegerBlocks = { blocks: [], length: 0, rowBytes };
+  const data: IntegerBlocks = { blocks: [], length: 0, rowBytes, hosts };
   if (lanes.length) data.mixed = { lanes, payload: 0 };
   const mark = meter.mark();
   const units = yield* store.overlapScanUnitsSteps(bound, plan.relMasks[0]!);
@@ -239,8 +276,8 @@ export function* integerBlocksSteps(
   const keep = source || slots || reverse ? new Uint32Array(width) : null;
   const projections = [{ filter: plan.filter, expressions: plan.projections }];
   if (sink) projections.push({ filter: sink.filter, expressions: sink.plan.projections });
-  const window = !reverse && !lanes.length ? bindIntegerWindow(types, projections, null) : null;
-  const writer = window && integerBlockWriter(data, window.values!);
+  const window = !reverse ? bindColumnWindow(types, projections, null) : null;
+  const writer = window && integerBlockWriter(data, window.values!, window.floats);
   const cursor = store.scanRowsStepsIter(bound, reverse);
   let declined = false;
   try {
@@ -260,7 +297,7 @@ export function* integerBlocksSteps(
         !outerSkip &&
         left >= end - first &&
         outerLeft >= end - first
-          ? window.run(node.packed, undefined, first, end, meter)
+          ? window.run(node.packed, undefined, first, end, meter, node)
           : -1;
       // Only the ordered loop needs the per-position column cache.
       if (selected < 0) inputs.reset(reverse ? end + 1 : first);

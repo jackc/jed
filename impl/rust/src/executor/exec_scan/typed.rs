@@ -17,7 +17,7 @@ use pipeline::IntegerSum;
 // The separate NULL entry leaves every signed word available as a key.
 const BUCKETS: usize = 256;
 
-struct Keys {
+struct CachedKey {
     col: usize,
     ty: ScalarType,
     words: Vec<i64>,
@@ -27,23 +27,98 @@ struct Keys {
     scratch: Row,
 }
 
+// The resident table already owns canonical tuple equality and the
+// original typed representatives. A single integer additionally benefits
+// from direct-mapped hits. Other fixed-width keys share ordinary lookup.
+enum Keys {
+    Integer(CachedKey),
+    Tuple { columns: Vec<usize>, scratch: Row },
+}
+
 impl Keys {
     fn bind(key_cols: &[usize], types: &[ColType]) -> Option<Option<Self>> {
         Some(match key_cols {
             [] => None,
-            [c] => Some(Self {
-                col: *c,
-                ty: pipeline::integer_slot(types.get(*c)?)?,
-                words: vec![0; expressions::ROWS],
-                decoded: false,
-                recent: vec![(0, usize::MAX); BUCKETS].into_boxed_slice(),
-                null: None,
-                scratch: Row::new(),
-            }),
+            [c] if let Some(ty) = pipeline::integer_slot(types.get(*c)?) => {
+                Some(Self::Integer(CachedKey {
+                    col: *c,
+                    ty,
+                    words: vec![0; expressions::ROWS],
+                    decoded: false,
+                    recent: vec![(0, usize::MAX); BUCKETS].into_boxed_slice(),
+                    null: None,
+                    scratch: Row::new(),
+                }))
+            }
+            cols if cols.len() <= expressions::SLOTS
+                && cols
+                    .iter()
+                    .all(|&c| types.get(c).and_then(pipeline::word_carrier).is_some()) =>
+            {
+                Some(Self::Tuple {
+                    columns: cols.to_vec(),
+                    scratch: Row::with_capacity(cols.len()),
+                })
+            }
             _ => return None,
         })
     }
 
+    fn decode(&mut self, node: &Node, span: std::ops::Range<usize>, table: &GroupTable) {
+        if let Self::Integer(key) = self {
+            key.decode(node, span, table);
+        }
+    }
+
+    #[inline]
+    fn group(
+        &mut self,
+        table: &mut GroupTable,
+        node: &Node,
+        i: usize,
+        offset: usize,
+        meter: &mut Meter,
+        rejected: &mut bool,
+    ) -> Result<usize> {
+        let read = |c| node.col_at(i, c);
+        match self {
+            Self::Integer(key) => {
+                let value = key.read(node, i, offset);
+                key.cached(table, value, meter, rejected, read)
+            }
+            Self::Tuple { columns, scratch } => {
+                scratch.clear();
+                for &c in columns.iter() {
+                    scratch.push(read(c)?);
+                }
+                table.group(scratch, meter, rejected)
+            }
+        }
+    }
+
+    #[inline]
+    fn projected(
+        &mut self,
+        table: &mut GroupTable,
+        cols: pipeline::BoundColumns<'_>,
+        i: usize,
+        meter: &mut Meter,
+        rejected: &mut bool,
+    ) -> Result<usize> {
+        match self {
+            Self::Integer(key) => key.cached(table, cols.get(key.col, i), meter, rejected, |c| {
+                Ok(cols.value(c, i))
+            }),
+            Self::Tuple { columns, scratch } => {
+                scratch.clear();
+                scratch.extend(columns.iter().map(|&c| cols.value(c, i)));
+                table.group(scratch, meter, rejected)
+            }
+        }
+    }
+}
+
+impl CachedKey {
     fn decode(&mut self, node: &Node, span: std::ops::Range<usize>, table: &GroupTable) {
         self.decoded = node.packed.as_ref().is_some_and(|packed| {
             let len = span.len();
@@ -58,23 +133,14 @@ impl Keys {
     }
 
     #[inline]
-    fn group(
-        &mut self,
-        table: &mut GroupTable,
-        node: &Node,
-        i: usize,
-        offset: usize,
-        meter: &mut Meter,
-        rejected: &mut bool,
-    ) -> Result<usize> {
-        let key = if self.decoded {
+    fn read(&self, node: &Node, i: usize, offset: usize) -> Option<i64> {
+        if self.decoded {
             let x = self.words[offset];
             (x != i64::MAX || self.ty.class_body_width() == 8 && !node.col_is_null(i, self.col))
                 .then_some(x)
         } else {
             node.integer_at(i, self.col, self.ty)
-        };
-        self.cached(table, key, meter, rejected, |c| node.col_at(i, c))
+        }
     }
 
     #[inline]

@@ -53,32 +53,78 @@ combined = {
   "filtered_lane" => "(sum(lane_scale(v,3)) FILTER (WHERE v>0))::i64,count(*)"
 }
 lane_setup = BenchPaths.lane_fixture
+# Each input layout has two equivalent operand lists. Keep the same
+# slots on both sides, including unrelated projected columns.
+spellings = {
+  "sql" => {product: "v*3", ratio: "x::f64/y", narrow: "-k"},
+  "lane" => {product: "lane_scale(v,3)", ratio: "lane_ratio(x,y)", narrow: "lane_ord(short_key)"}
+}
+layouts = {
+  "extra" => ["k,v,x", "(sum(%{product}))::i64,count(*)"],
+  "forward" => ["k,v,l", "(sum(%{product}))::i64,count(*)"],
+  "count_float" => ["k,v,x", "(sum(%{product}))::i64,count(x)"],
+  "float" => ["k,x,y", "(sum(%{ratio}))::i64,count(*)"],
+  "filtered_float" => ["k,x,y", "(sum(%{ratio}) FILTER (WHERE k>47))::i64,count(*)"],
+  "host_slot" => ["k,short_key", "(sum(%{narrow}))::i64,count(*)"],
+  "dual" => ["k,v,x,y", "(sum(%{product}))::i64,sum(%{ratio})::i64,count(*)"],
+  "two_keys" => ["k,v,w", "(sum(%{product}))::i64,count(*)", "k,w"],
+  "composed" => ["k,w,v,x,y,short_key", "sum(%{product})::i64," \
+    "(sum(%{ratio}) FILTER (WHERE k>47))::i64,sum(%{narrow})::i64,count(x)", "k,w"]
+}
+columns = {}
+group_keys = {}
+answers = {}
+equal_work = {}
 %w[group whole].each do |kind|
   combined.each do |form, aggregates|
     family = "#{kind}_#{form}"
     families[family] = aggregates
     fixtures[family] = lane_setup
+    answers[family] = family.sub(/_lane\z/, "_product")
+    equal_work[family] = true
+  end
+  layouts.each do |form, (slots, template, keys)|
+    next if keys && kind == "whole"
+    pair = "#{kind}_#{form}"
+    spellings.each do |side, expressions|
+      family = "#{pair}_#{side}"
+      families[family] = format(template, expressions)
+      fixtures[family] = lane_setup
+      columns[family] = slots
+      group_keys[family] = keys if keys
+      answers[family] = "#{pair}_sql"
+      equal_work[family] = %w[extra forward count_float two_keys].include?(form)
+    end
   end
 end
+outputs = {}
 cases = families.flat_map do |family, aggregates|
   grouped = family != "whole" && !family.start_with?("whole_")
-  key = grouped ? "k," : ""
-  tail = grouped ? " GROUP BY k" : ""
+  keys = group_keys.fetch(family, "k")
+  key = grouped ? "#{keys}," : ""
+  tail = grouped ? " GROUP BY #{keys}" : ""
   operand = family == "computed" ? "v+v" : "v"
   value = family == "computed" ? "v+v AS v" : "v"
+  slots = columns.fetch(family, "k,#{value}")
+  reversed = columns.key?(family) ? slots.split(",").reverse.join(",") : "#{operand} AS x,k AS g"
+  forwarded = columns.fetch(family, "g AS k,x AS v")
+  predicate_key = columns.key?(family) ? "k" : "g"
   cutoff = family == "sparse" ? 59 : 31
-  body = "SELECT k,#{value} FROM s WHERE k>#{cutoff}"
+  body = "SELECT #{slots} FROM s WHERE k>#{cutoff}"
   outer = "SELECT #{key}#{aggregates} FROM"
   direct = family == "computed" ? "SELECT k,sum(v+v)::i64,count(*) FROM" : outer
   variants = {
     "direct" => "#{direct} s WHERE k>#{cutoff}",
     "derived" => "#{outer} (#{body}) d",
     "inline" => "WITH d AS NOT MATERIALIZED (#{body}) #{outer} d",
-    "chain" => "#{outer} (SELECT g AS k,x AS v FROM (SELECT #{operand} AS x,k AS g FROM s WHERE k>=16 LIMIT 4096) p WHERE g>#{cutoff}) d",
+    "chain" => "#{outer} (SELECT #{forwarded} FROM (SELECT #{reversed} FROM s WHERE k>=16 LIMIT 4096) p WHERE #{predicate_key}>#{cutoff}) d",
     "materialized" => "WITH d AS MATERIALIZED (#{body}) #{outer} d",
-    "reader" => "WITH c AS MATERIALIZED (SELECT #{operand} AS x,k AS g FROM s WHERE k>=16) #{outer} (SELECT g AS k,x AS v FROM c WHERE g>#{cutoff}) d"
+    "reader" => "WITH c AS MATERIALIZED (SELECT #{reversed} FROM s WHERE k>=16) #{outer} (SELECT #{forwarded} FROM c WHERE #{predicate_key}>#{cutoff}) d"
   }
-  if family == "computed"
+  if family.include?("_forward_")
+    # Demand through a chain of bare aliases stops at an owned result.
+    variants = variants.slice("derived", "inline", "chain")
+  elsif family == "computed"
     # Move the addition across the boundary, keeping both the input
     # and the result fixed. Materialization must still happen once.
     variants["outer"] = "#{direct} (SELECT k,v FROM s WHERE k>31) d"
@@ -98,13 +144,15 @@ cases = families.flat_map do |family, aggregates|
     variants["pair"] = "WITH p AS MATERIALIZED (SELECT k,v FROM s WHERE k>=16),q AS MATERIALIZED (SELECT v FROM s WHERE k>31) " \
       "SELECT (SELECT sum(v)::i64 FROM p WHERE k>31),(SELECT count(v) FROM q),(SELECT count(*) FROM p WHERE k>31)"
   end
+  outputs[family] = group_keys.key?(family) ? 448 : (grouped ? 63 - cutoff : 1)
   variants.map do |variant, query|
     {"name" => "projection_#{family}_#{variant}", "kind" => "query", "dataset" => "scratch",
      "seed" => 30, "warmup" => 4, "iterations" => 100_000, "unordered_rows" => true,
-     "expect_rows_per_iter" => grouped ? 63 - cutoff : 1,
+     "expect_rows_per_iter" => outputs.fetch(family),
      "setup_sql" => fixtures.fetch(family, BenchPaths::KERNEL_SETUP), "sql" => query + tail}
   end
 end
+abort "incomplete projection matrix" unless cases.map { |c| c.fetch("name") }.uniq.size == 320
 
 resume = ENV["usage_resume"]
 abort "resume restores the time target" if resume && ENV["usage_time_ms"]
@@ -131,7 +179,7 @@ BenchRun.lock do
     name = row.fetch("bench")
     family, _, variant = name.delete_prefix("projection_").rpartition("_")
     core = row.fetch("lang")
-    reference = family.sub(/_lane\z/, "_product")
+    reference = answers.fetch(family, family)
     checksums[reference] ||= row.fetch("checksum")
     abort "#{name} answer mismatch on #{core}" unless row.fetch("checksum") == checksums.fetch(reference)
     _, cost, events = paths.fetch(core).fetch(name).first
@@ -142,10 +190,11 @@ BenchRun.lock do
     scanned, buffered, kept = family == "sparse" ? [4157, 3118, 258] : [4096, 3072, 2048]
     if family.start_with?("group_", "whole_")
       nodes = profiles.fetch(name)
-      abort "#{name} unequal SQL and callback profiles" unless nodes == profiles.fetch("projection_#{reference}_#{variant}")
+      if equal_work.fetch(family)
+        abort "#{name} unequal SQL and callback profiles" unless nodes == profiles.fetch("projection_#{reference}_#{variant}")
+      end
       totals = nodes.filter_map { |node| node[6].take(2) if node[4] == "Aggregate" }
-      outputs = kind == "group" ? 32 : 1
-      abort "#{name} aggregate cardinality #{totals.inspect}" unless totals == [[outputs, kept]]
+      abort "#{name} aggregate cardinality #{totals.inspect}" unless totals == [[outputs.fetch(family), kept]]
     end
     # Require exactly one complete result per materialized producer.
     expected_ctes = case variant
