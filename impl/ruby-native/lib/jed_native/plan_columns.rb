@@ -245,7 +245,7 @@ module JedNative
         @source.each do |batch, first, last|
           next if first == last
           if @columnar.bulk?
-            return :ceiling if @limited && owed >= @engine.cost_headroom
+            return :ceiling if @limited && overdrawn?(last - first)
             next if bulk(batch, first, last)
             return :trap
           end
@@ -287,6 +287,15 @@ module JedNative
 
       # Every 256 rows of the scan, whether what is owed reaches a ceiling.
       def exhausted? = @limited && (@visited % FoldOrder::CHECKPOINT_ROWS).zero? && owed >= @engine.cost_headroom
+
+      # Whether the rows before the last checkpoint within `count` more reach a ceiling, which then count
+      # as read. A batch folded whole passes several.
+      def overdrawn?(count)
+        reached = (@visited + count - 1) / FoldOrder::CHECKPOINT_ROWS * FoldOrder::CHECKPOINT_ROWS
+        return false if reached < @visited || @units + reached * (@read + @width) < @engine.cost_headroom
+        @visited = @state[ColumnProgram::KEPT] = reached
+        true
+      end
 
       # Pays for the filter and the folds of the last run. A projection that reaches a ceiling pays
       # nothing, so that its rows can go out one by one.

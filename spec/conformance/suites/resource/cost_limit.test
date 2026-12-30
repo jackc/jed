@@ -285,6 +285,16 @@ CREATE TABLE messages (id integer PRIMARY KEY, body text)
 statement ok
 INSERT INTO messages SELECT g, repeat('漢',2048) FROM generate_series(1,384) AS g
 
+# A count alone reads no column, and LIMIT 0 leaves no row to pay for. The scan
+# still stops at its checkpoints.
+# max_cost: 100
+statement error 54P01
+SELECT count(*) FROM messages LIMIT 0
+
+# max_cost: 100
+statement error 54P01
+SELECT count(*), max(id) FROM messages HAVING count(*) < 0
+
 # max_cost: 100
 statement error 54P01
 SELECT sum(octet_length(body)) FROM messages

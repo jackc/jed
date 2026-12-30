@@ -97,6 +97,9 @@ module JedNative
 
       def exhausted? = @limited && @engine.cost_headroom <= 0
 
+      # Every frame before this one is paid for.
+      def overdrawn?(_count) = @engine.cost_headroom <= 0
+
       def pay(output)
         @state[ColumnProgram::FOLDING] += (folded - @paid.to_i) * @width
         @paid = folded
