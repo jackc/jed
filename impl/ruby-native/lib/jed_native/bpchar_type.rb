@@ -184,25 +184,19 @@ module JedNative
   module BpcharFunctions
     KEEP_SLOTS = %w[bpchar anyelement anycompatible anynonarray anyarray anycompatiblearray].freeze
 
-    def call(name, args, context: nil, arg_types: nil)
-      if args.any? { |arg| arg.is_a?(Bpchar) }
-        case name
-        when 'length', 'char_length', 'character_length'
-          return args[0].is_a?(Bpchar) ? Bpchar.strip(args[0]).length : super
-        when 'octet_length'
-          return args[0].is_a?(Bpchar) ? args[0].bytesize : super
-        end
-        args = args.each_with_index.map do |arg, index|
-          next arg unless arg.is_a?(Bpchar)
+    # A call's arguments as its function reads them: a bpchar is its stripped text, or its padded
+    # one, unless the function keeps the type.
+    def bpchar_arguments(name, args)
+      counted = %w[length char_length character_length].include?(name)
+      args.each_with_index.map do |arg, index|
+        next arg unless arg.is_a?(Bpchar)
 
-          case bpchar_slot(name, args.length, index)
-          when :keep then arg
-          when :text then Bpchar.strip(arg)
-          else arg.to_s
-          end
+        case counted ? :text : bpchar_slot(name, args.length, index)
+        when :keep then arg
+        when :text then Bpchar.strip(arg)
+        else arg.to_s
         end
       end
-      super(name, args, context: context, arg_types: arg_types)
     end
 
     # A bpchar argument in a slot only text rows take is stripped (the implicit bpchar → text cast,

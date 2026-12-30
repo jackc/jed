@@ -11,6 +11,21 @@ module JedNative
     attr_reader :coefficient, :scale
     MAX_SCALE = 16_383
     MAX_DIGITS = 131_072
+    # A coefficient of this many bits always has fewer than MAX_DIGITS digits.
+    SAFE_BITS = 435_000
+    POWERS = Array.new(64) { |exponent| 10**exponent }.freeze
+    # The digits of the smallest number of each bit length; the next power of ten decides the rest.
+    DIGITS = Array.new(201) { |bits| bits.zero? ? 1 : (1 << bits - 1).to_s.length }.freeze
+
+    def self.power(exponent) = POWERS[exponent] || 10**exponent
+
+    # How many decimal digits an integer has.
+    def self.digits(number)
+      number = -number if number.negative?
+      count = DIGITS[number.bit_length]
+      return number.to_s.length unless count && count < 64
+      number >= POWERS[count] ? count + 1 : count
+    end
 
     def initialize(coefficient, scale = 0, check: true)
       @coefficient, @scale = coefficient, scale
@@ -18,7 +33,7 @@ module JedNative
         @coefficient *= 10**-scale
         @scale = 0
       end
-      if check && (@scale > MAX_SCALE || @coefficient.abs.to_s.length - @scale > MAX_DIGITS)
+      if check && (@scale > MAX_SCALE || @coefficient.bit_length > SAFE_BITS && Decimal.digits(@coefficient) - @scale > MAX_DIGITS)
         Types.out_of_range('decimal')
       end
       freeze
@@ -70,20 +85,25 @@ module JedNative
     def coerce(other) = [self.class.parse(other), self]
     def <=>(other)
       return nil unless other.is_a?(Decimal) || other.is_a?(Integer)
-      other = self.class.parse(other)
-      s = [@scale, other.scale].max
-      (@coefficient * 10**(s - @scale)) <=> (other.coefficient * 10**(s - other.scale))
+      other = Decimal.new(other) if other.is_a?(Integer)
+      gap = @scale - other.scale
+      return @coefficient <=> other.coefficient if gap.zero?
+      gap.positive? ? @coefficient <=> other.coefficient * Decimal.power(gap) : @coefficient * Decimal.power(-gap) <=> other.coefficient
     end
     def +(other)
-      other = self.class.parse(other)
-      s = [@scale, other.scale].max
-      self.class.new(@coefficient * 10**(s - @scale) + other.coefficient * 10**(s - other.scale), s)
+      other = Decimal.parse(other)
+      gap = @scale - other.scale
+      return Decimal.new(@coefficient + other.coefficient, @scale) if gap.zero?
+      return Decimal.new(@coefficient + other.coefficient * Decimal.power(gap), @scale) if gap.positive?
+      Decimal.new(@coefficient * Decimal.power(-gap) + other.coefficient, other.scale)
     end
     # A running SUM may pass the result range and come back (cost.md §3
     # "Aggregate folds"), so only #in_range tests it.
     def accumulate(other)
-      s = [@scale, other.scale].max
-      self.class.new(@coefficient * 10**(s - @scale) + other.coefficient * 10**(s - other.scale), s, check: false)
+      gap = @scale - other.scale
+      return Decimal.new(@coefficient + other.coefficient, @scale, check: false) if gap.zero?
+      return Decimal.new(@coefficient + other.coefficient * Decimal.power(gap), @scale, check: false) if gap.positive?
+      Decimal.new(@coefficient * Decimal.power(-gap) + other.coefficient, other.scale, check: false)
     end
     def in_range = self.class.new(@coefficient, @scale)
     # The product at its full scale and any size.
@@ -92,7 +112,7 @@ module JedNative
     def *(other)
       other = self.class.parse(other)
       value = multiply_exact(other)
-      value.round([value.scale, MAX_SCALE].min)
+      value.scale > MAX_SCALE ? value.round(MAX_SCALE) : value.in_range
     end
     def division_scale(other)
       a_weight, a_first = leading_group
@@ -102,7 +122,7 @@ module JedNative
     end
     def leading_group
       return [0, 0] if zero?
-      weight = (@coefficient.abs.to_s.length - 1 - @scale).div(4)
+      weight = (Decimal.digits(@coefficient) - 1 - @scale).div(4)
       shift = 4 * weight + @scale
       first = shift.negative? ? @coefficient.abs * 10**-shift : @coefficient.abs / 10**shift
       [weight, first]
@@ -703,6 +723,11 @@ module JedNative
                         lower_bounds: value.respond_to?(:lower_bounds) ? value.lower_bounds : nil)
 end
       return RangeValue.parse(value, element_type: RANGES[type]) if RANGES.key?(type)
+      cast_builtin(value, type, source_type)
+    end
+
+    # The conversion of a present value to a built-in scalar, whose name is canonical.
+    def cast_builtin(value, type, source_type)
       case base(type)
       when 'i16', 'i32', 'i64'
         if value.is_a?(Decimal) then number = value.round.coefficient

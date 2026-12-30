@@ -3,7 +3,9 @@
 require_relative 'unicode_data'
 
 module JedNative
-  CollationLabel = Struct.new(:name, :explicit, :conflict, :table, :default, :none, :location, keyword_init: true) do
+  # A label is +lone+ when no other collation is loaded: no value can meet a different one, so an
+  # expression does not put it on its values.
+  CollationLabel = Struct.new(:name, :explicit, :conflict, :table, :default, :none, :location, :lone, keyword_init: true) do
     # The same collation, brought by the expression at this position of the statement.
     def at(position) = self.class.new(**to_h, location: position).freeze
   end
@@ -72,7 +74,7 @@ module JedNative
 
   module CollationComparison
     def compare(left, right)
-      if left.is_a?(String) && right.is_a?(String)
+      if left.is_a?(CollatedText) && right.is_a?(String) || right.is_a?(CollatedText) && left.is_a?(String)
         label = CollationRules.combine([CollationRules.label(left), CollationRules.label(right)])
         if label
           raise CollationRules.indeterminate if label.conflict || label.none
@@ -85,12 +87,13 @@ module JedNative
   Types.singleton_class.prepend(CollationComparison)
 
   module UnicodeFunctions
-    def call(name, args, context: nil, arg_types: nil)
-      if %w[lower upper].include?(name) && (args.first.nil? || args.first.is_a?(String))
-        return nil if args.first.nil?
-        return context ? context.fold_case(args.first, name.to_sym) : args.first.tr(name == 'upper' ? 'a-z' : 'A-Z', name == 'upper' ? 'A-Z' : 'a-z')
-      end
-      super(name, args, context: context, arg_types: arg_types)
+    # The bounds of a range have the names of the case functions.
+    def call_fold_case(name, args, context, types)
+      text = args.first
+      return nil if text.nil?
+      return call_builtin(name, args, context, types) unless text.is_a?(String)
+      return context.fold_case(text, name == 'upper' ? :upper : :lower) if context
+      name == 'upper' ? text.tr('a-z', 'A-Z') : text.tr('A-Z', 'a-z')
     end
     def like(text, pattern, escape: '\\', insensitive: false, context: nil)
       if insensitive && context
@@ -128,7 +131,7 @@ module JedNative
       super.each_with_index.map { |column, index| column.merge(collation: table[:columns][index][:collation]) }
     end
     def collation_label(name, explicit: false, default: false)
-      CollationLabel.new(name: name, explicit: explicit, conflict: false, default: default, table: resolve_collation(name)).freeze
+      CollationLabel.new(name: name, explicit: explicit, conflict: false, default: default, table: resolve_collation(name), lone: labeled_collations? ? nil : true).freeze
     end
 
     def create_table(statement)
@@ -221,8 +224,8 @@ module JedNative
 
     def evaluate_like(expression, row, group = nil)
       charge_checked
-      left = evaluate(expression.args[0], row, group)
-      right = evaluate(expression.args[1], row, group)
+      left = text_operand(expression.args[0], expression.collation, row, group)
+      right = text_operand(expression.args[1], expression.collation, row, group)
       return nil if left.nil? || right.nil?
       operator = expression.value
       answer = Functions.like(left, right, insensitive: operator.end_with?('ilike'), context: self)
@@ -231,8 +234,8 @@ module JedNative
 
     def evaluate_text_equality(expression, row, group = nil)
       charge_checked
-      left = evaluate(expression.args[0], row, group)
-      right = evaluate(expression.args[1], row, group)
+      left = text_operand(expression.args[0], expression.collation, row, group)
+      right = text_operand(expression.args[1], expression.collation, row, group)
       return nil if left.nil? || right.nil?
       CollationRules.combine([CollationRules.label(left), CollationRules.label(right)]) unless expression.collation
       scalar_work(expression.value, left, right)
@@ -240,10 +243,19 @@ module JedNative
       expression.value == '=' ? answer : !answer
     end
 
+    # An operand of a text comparison. Under the only collation there is, a labeled operand is
+    # read as its bytes at once: a label, a string class, or methods that its value brings do not
+    # count. A parameter has no label and keeps them.
+    def text_operand(operand, label, row, group)
+      value = evaluate(operand, row, group)
+      return value if value.nil? || !label&.lone || !operand.collation
+      value.instance_of?(String) ? String.new(value) : CollationRules.wrap(value, operand.collation)
+    end
+
     def evaluate_text_ordering(expression, row, group = nil)
       charge_checked
-      left = evaluate(expression.args[0], row, group)
-      right = evaluate(expression.args[1], row, group)
+      left = text_operand(expression.args[0], expression.collation, row, group)
+      right = text_operand(expression.args[1], expression.collation, row, group)
       return nil if left.nil? || right.nil?
       label = expression.collation || CollationRules.combine([CollationRules.label(left), CollationRules.label(right)])
       raise CollationRules.indeterminate if label&.conflict || label&.none
@@ -253,7 +265,8 @@ module JedNative
       else
         scalar_work(expression.value, left, right)
       end
-      Types.binary(expression.value, left, right, type: expression.type)
+      return Types.binary(expression.value, left, right, type: expression.type) unless left.instance_of?(String) && right.instance_of?(String)
+      ordered?(expression.value, left <=> right)
     end
 
     def collation_points(value)

@@ -315,7 +315,7 @@ module JedNative
     # Each value after the first is preceded by its own row's delimiter.
     def build(state)
       output = nil
-      retained(state) { |value, delimiter| output ? output << delimiter.to_s << value.to_s : output = +value.to_s }
+      retained(state) { |value, delimiter| output ? output << delimiter.to_s << value.to_s : output = value.to_s.dup }
       @call.type == 'bytea' ? Bytea.new(output) : output
     end
   end

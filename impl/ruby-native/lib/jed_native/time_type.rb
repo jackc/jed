@@ -271,24 +271,19 @@ module JedNative
       super
     end
 
-    def call(name, args, context: nil, arg_types: nil)
-      if %w[extract date_part].include?(name) && args[1].is_a?(TimeValue)
-        return nil if args.any?(&:nil?)
+    def call_make_time(_name, args, _context, _types)
+      return nil if args.any?(&:nil?)
 
-        return time_part(args[0], args[1], float: name == 'date_part')
-      elsif name == 'make_time'
-        return nil if args.any?(&:nil?)
+      TimeValue.make(args[0], args[1], args[2])
+    end
 
-        return TimeValue.make(args[0], args[1], args[2])
-      elsif %w[localtime localtimestamp].include?(name)
-        raise Error.new('0A000', 'clock functions require an injected clock') unless context && context.respond_to?(:clock_value)
+    def call_local_clock(name, _args, context, _types)
+      raise Error.new('0A000', 'clock functions require an injected clock') unless context && context.respond_to?(:clock_value)
 
-        value = context.clock_value('now')
-        context.charge_checked
-        local = context.resolve_timezone.instant_to_local(value.micros)
-        return name == 'localtime' ? TimeValue.new(local % TimeValue::DAY) : TimestampValue.new(local)
-      end
-      super
+      value = context.clock_value('now')
+      context.charge_checked
+      local = context.resolve_timezone.instant_to_local(value.micros)
+      name == 'localtime' ? TimeValue.new(local % TimeValue::DAY) : TimestampValue.new(local)
     end
 
     # time.md §8: PostgreSQL's time_part_common.

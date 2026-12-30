@@ -61,6 +61,13 @@ label runs `evaluate_finished`, which adds both in that order. A module that add
 an expression kind adds one method and one entry of the table, and never wraps
 `evaluate`.
 
+YJIT and ZJIT test the branches of a `case` over strings one after another, so a
+large set of names is a table of methods instead (`BuiltinFunctions::BUILTINS`).
+
+A collation label travels on values only when another collation is loaded, because
+only then can a value meet a different one. The label of a node stays, for the
+checks and the host calls that read it.
+
 Pipeline admission requires complete supported expression trees, including trivial
 column/literal projections. It has no expression fallback inside its generated
 loop. Specialized point and scalar paths retain their existing execution; DISTINCT,

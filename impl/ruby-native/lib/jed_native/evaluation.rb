@@ -56,9 +56,10 @@ module JedNative
     TEXT_EQUALITY = %w[= <> !=].freeze
     TEXT_ORDERING = %w[< <= > >=].freeze
     TEXT_MATCHES = %w[like ilike not\ like not\ ilike].freeze
+    DATETIME_TYPES = %w[date timestamp timestamptz interval].freeze
     SIZED_TYPES = %w[decimal text bpchar bytea].freeze
     private_constant :KIND_FORMS, :FINISHED_FORMS, :Finish, :TRUTH_TESTS, :BINARY_FORMS, :CALL_FORMS, :INTEGER_CALL_FORMS,
-                     :TEXT_EQUALITY, :TEXT_ORDERING, :TEXT_MATCHES, :SIZED_TYPES
+                     :TEXT_EQUALITY, :TEXT_ORDERING, :TEXT_MATCHES, :DATETIME_TYPES, :SIZED_TYPES
 
     def evaluate(expression, row, group = nil)
       return evaluate_sliced(expression, row, group) if @native_evaluation_depth
@@ -196,6 +197,42 @@ module JedNative
       right = evaluate(expression.args[1], row, group)
       array_traversal_work(left, right) if left.is_a?(ArrayValue) && right.is_a?(ArrayValue)
       Types.binary(expression.value, left, right, type: expression.type)
+    end
+
+    def evaluate_text_concat(expression, row, group = nil)
+      charge_checked
+      left = evaluate(expression.args[0], row, group)
+      right = evaluate(expression.args[1], row, group)
+      left.nil? || right.nil? ? nil : left.to_s + right.to_s
+    end
+
+    def evaluate_datetime_binary(expression, row, group = nil)
+      charge_checked
+      left = evaluate(expression.args[0], row, group)
+      right = evaluate(expression.args[1], row, group)
+      left.nil? || right.nil? ? nil : Types.datetime_binary(expression.value, left, right)
+    end
+
+    # A comparison that is one operator however large its operands are.
+    def evaluate_comparison(expression, row, group = nil)
+      charge_checked
+      left = evaluate(expression.args[0], row, group)
+      right = evaluate(expression.args[1], row, group)
+      return nil if left.nil? || right.nil?
+      return Types.binary(expression.value, left, right, type: expression.type) if left.is_a?(CompositeValue)
+      ordered?(expression.value, Types.compare(left, right))
+    end
+
+    # What a comparison operator answers for the order of its operands, or nil for another operator.
+    def ordered?(operator, order)
+      case operator
+      when '=' then order == 0
+      when '<' then order < 0
+      when '>' then order > 0
+      when '<=' then order <= 0
+      when '>=' then order >= 0
+      when '<>', '!=' then order != 0
+      end
     end
 
     def evaluate_binary(expression, row, group = nil)
@@ -394,6 +431,7 @@ module JedNative
       return form if FINISHED_FORMS.key?(form)
       growth = growth?(expression)
       label = expression.collation if collatable_type?(expression.type)
+      label = nil if label&.lone
       return form unless growth || label
       expression.finish = Finish.new(form, growth, label).freeze
       :evaluate_finished
@@ -453,8 +491,12 @@ module JedNative
         return :evaluate_like if TEXT_MATCHES.include?(operator)
       end
       return :evaluate_sized_binary if ScalarWork::OPERATORS.include?(operator) && args.any? { |arg| SIZED_TYPES.include?(Types.base(arg.type)) }
+      return :evaluate_text_concat if operator == '||' && args.all? { |arg| arg.type == 'text' }
       return :evaluate_bytea_concat if operator == '||' && expression.type == 'bytea'
       return :evaluate_record_comparison if Resolution::COMPARISONS.include?(operator) && record_operands?(args)
+      return :evaluate_datetime_binary if (operator == '+' || operator == '-') && args.any? { |arg| DATETIME_TYPES.include?(arg.type) } &&
+                                          args.all? { |arg| DATETIME_TYPES.include?(arg.type) || builtin_integer?(arg.type) }
+      return :evaluate_comparison if TEXT_EQUALITY.include?(operator) || TEXT_ORDERING.include?(operator)
       BINARY_FORMS.fetch(operator, :evaluate_binary)
     end
 

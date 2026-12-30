@@ -29,26 +29,37 @@ module JedNative
       charge_checked
       left = evaluate(expression.args[0], row, group)
       right = evaluate(expression.args[1], row, group)
-      scalar_work(expression.value, left, right)
-      Types.binary(expression.value, left, right, type: expression.type)
+      operator = expression.value
+      scalar_work(operator, left, right)
+      return Types.binary(operator, left, right, type: expression.type) unless left.instance_of?(Decimal) && right.instance_of?(Decimal)
+      case operator
+      when '+' then left + right
+      when '-' then left - right
+      when '*' then left * right
+      when '/', '%', 'is distinct from', 'is not distinct from' then Types.binary(operator, left, right, type: expression.type)
+      else ordered?(operator, left <=> right)
+      end
     end
 
     # The size-scaled decimal_work of one operator over two decimals (cost.md §3).
     def self.decimal_units(operator, left, right)
-      first = left.zero? ? 0 : left.coefficient.abs.to_s.length
-      second = right.zero? ? 0 : right.coefficient.abs.to_s.length
-      scale = [left.scale, right.scale].max
-      aligned_first, aligned_second = first + scale - left.scale, second + scale - right.scale
-      groups = ->(digits) { [1, (digits + 3).div(4)].max }
+      first = left.zero? ? 0 : Decimal.digits(left.coefficient)
+      second = right.zero? ? 0 : Decimal.digits(right.coefficient)
       case operator
-      when '*' then groups.call(first) * groups.call(second)
+      when '*' then digit_groups(first) * digit_groups(second)
       when '/'
         shift = left.division_scale(right) + right.scale - left.scale
-        groups.call(first + [shift, 0].max) * groups.call(second + [-shift, 0].max)
-      when '%' then groups.call(aligned_first) * groups.call(aligned_second)
-      else [groups.call(aligned_first), groups.call(aligned_second)].max
+        shift.positive? ? digit_groups(first + shift) * digit_groups(second) : digit_groups(first) * digit_groups(second - shift)
+      else
+        # Both operands at the larger scale.
+        gap = left.scale - right.scale
+        gap.positive? ? second += gap : first -= gap
+        operator == '%' ? digit_groups(first) * digit_groups(second) : digit_groups(first > second ? first : second)
       end
     end
+
+    # The base-10000 groups that many digits fill, at least one.
+    def self.digit_groups(digits) = digits > 4 ? (digits + 3).div(4) : 1
 
     # What a comparison of two members charges beyond its own unit: only decimals scale it.
     def decimal_work(operator, left, right)
@@ -57,18 +68,20 @@ module JedNative
 
     def scalar_work(operator, left, right)
       return if left.nil? || right.nil? || left.is_a?(EnumValue) || left.is_a?(UUID)
-      if (left.is_a?(Decimal) || right.is_a?(Decimal)) && [left, right].all? { |value| value.is_a?(Decimal) || value.is_a?(Integer) }
+      if left.is_a?(Decimal) && (right.is_a?(Decimal) || right.is_a?(Integer)) || right.is_a?(Decimal) && left.is_a?(Integer)
         left, right = Decimal.parse(left), Decimal.parse(right)
         return if %w[/ %].include?(operator) && right.zero?
         units = ScalarWork.decimal_units(operator, left, right)
         charge_checked(units - 1) if units > 1
-      elsif operator.start_with?('is ')
+      elsif operator == 'is distinct from' || operator == 'is not distinct from'
         # IS [NOT] DISTINCT FROM charges no varlen_compare (cost.md).
       elsif left.is_a?(Bpchar) && right.is_a?(Bpchar)
         # As the texts it compares, whose padding is stripped (bpchar.md §11).
         scalar_work(operator, left.stripped, right.stripped)
-      elsif Resolution::COMPARISONS.include?(operator) && left.is_a?(String) && right.is_a?(String)
-        length = [left.is_a?(Bytea) ? left.bytesize : left.length, right.is_a?(Bytea) ? right.bytesize : right.length].min
+      elsif left.is_a?(String) && right.is_a?(String) && Resolution::COMPARISONS.include?(operator)
+        length = left.is_a?(Bytea) ? left.bytesize : left.length
+        other = right.is_a?(Bytea) ? right.bytesize : right.length
+        length = other if other < length
         charge_checked(length - 1) if length > 1
       end
     end
@@ -109,8 +122,8 @@ module JedNative
   Engine.prepend(MinMaxFoldWork)
 
   module FoldComparisonWork
-    def call(name, args, context: nil, arg_types: nil)
-      if context && %w[greatest least nullif].include?(name)
+    def call_comparison_fold(name, args, context, types)
+      if context
         if name == 'nullif'
           context.scalar_work('=', *args)
         else
@@ -127,7 +140,7 @@ module JedNative
           end
         end
       end
-      super(name, args, context: context, arg_types: arg_types)
+      call_builtin(name, args, context, types)
     end
   end
   Functions.singleton_class.prepend(FoldComparisonWork)

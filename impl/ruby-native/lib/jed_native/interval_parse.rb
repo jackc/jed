@@ -122,7 +122,7 @@ module JedNative
     end
 
     def validate(months, days, micros)
-      raise Error.new('22008', 'interval out of range') unless I32.cover?(months) && I32.cover?(days) && I64.cover?(micros)
+      raise Error.new('22008', 'interval out of range') if months < I32.begin || months > I32.end || days < I32.begin || days > I32.end || micros < I64.begin || micros > I64.end
     end
 
     def malformed = raise(Error.new('22007', 'invalid input syntax for type interval'))

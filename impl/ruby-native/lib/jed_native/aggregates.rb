@@ -2,7 +2,7 @@
 
 module JedNative
   module AggregateCatalog
-    EXTRA_AGGREGATES = %w[mode percentile_cont percentile_disc rank dense_rank percent_rank cume_dist json_object_agg jsonb_object_agg json_object_agg_strict jsonb_object_agg_strict json_object_agg_unique jsonb_object_agg_unique json_object_agg_unique_strict jsonb_object_agg_unique_strict].freeze
+    EXTRA_AGGREGATES = %w[mode percentile_cont percentile_disc rank dense_rank percent_rank cume_dist json_object_agg jsonb_object_agg json_object_agg_strict jsonb_object_agg_strict json_object_agg_unique jsonb_object_agg_unique json_object_agg_unique_strict jsonb_object_agg_unique_strict].to_h { |name| [name, true] }.freeze
     def aggregate?(name)
       EXTRA_AGGREGATES.include?(name.to_s) || super
     end

@@ -321,7 +321,7 @@ module JedNative
           line("#{output} = ::JedNative::CollationRules.wrap(#{output}, #{label})")
           @indent -= 1
           line('end')
-        else
+        elsif !expression.collation.lone
           line("#{output} = ::JedNative::CollationRules.wrap(#{output}, #{label})")
         end
       end
@@ -695,10 +695,10 @@ module JedNative
       # An unlabeled child must be an ordinary String: a CollatedText parameter
       # could carry a table, conflicting labels, or another dynamic derivation.
       guards = [[left, a], [right, b]].map do |argument, value|
-        klass = argument.type == 'text' && argument.instance_variable_get(:@native_collation) ?
-          '::JedNative::CollatedText' : '::String'
-        guard = "#{value}.instance_of?(#{klass})"
-        snapshots ? "(#{value}.instance_of?(::String) || #{guard})" : guard
+        plain = "#{value}.instance_of?(::String)"
+        next plain unless argument.type == 'text' && argument.collation && !argument.collation.lone
+        guard = "#{value}.instance_of?(::JedNative::CollatedText)"
+        snapshots ? "(#{plain} || #{guard})" : guard
       end
       line("elsif #{guards.join(' && ')}")
       @indent += 1

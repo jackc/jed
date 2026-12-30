@@ -147,34 +147,34 @@ module JedNative
       TimestampValue.new(TimeZoneData.finite(date.days * TimestampValue::DAY + (hour * 3600 + minute * 60) * 1_000_000 + micros))
     end
 
-    def call(name, args, context: nil, arg_types: nil)
-      if name == 'make_timestamp'
-        resolve_signature(name, arg_types || args.map { |arg| Types.infer(arg) })
-        return make_timestamp(args)
-      elsif name == 'age' && context
-        return nil if args.any?(&:nil?)
-        values = args
-        if args.length == 1
+    def call_make_timestamp(name, args, _context, types)
+      resolve_signature(name, types || args.map { |arg| Types.infer(arg) })
+      make_timestamp(args)
+    end
+
+    def call_age(name, args, context, types)
+      return call_builtin(name, args, context, types) unless context
+      return nil if args.any?(&:nil?)
+      values = args
+      if args.length == 1
+        context.charge_checked
+        today = context.resolve_timezone.instant_to_local(context.clock_value('now').micros).div(TimestampValue::DAY) * TimestampValue::DAY
+        if args.first.zoned
           context.charge_checked
-          today = context.resolve_timezone.instant_to_local(context.clock_value('now').micros).div(TimestampValue::DAY) * TimestampValue::DAY
-          if args.first.zoned
-            context.charge_checked
-            today = context.local_to_instant(today)
-          end
-          values = [TimestampValue.new(today, zoned: args.first.zoned), args.first]
+          today = context.local_to_instant(today)
         end
-        raise Error.new('22008', 'cannot subtract infinite timestamps') if values.any? { |value| value.micros.is_a?(Float) }
-        negative = values[0] < values[1]
-        values = values.reverse if negative
-        values = values.map do |value|
-          next value unless value.zoned
-          context.charge_checked
-          TimestampValue.new(context.resolve_timezone.instant_to_local(value.micros))
-        end
-        result = age(*values, ordered: true)
-        return negative ? -result : result
+        values = [TimestampValue.new(today, zoned: args.first.zoned), args.first]
       end
-      super(name, args, context: context, arg_types: arg_types)
+      raise Error.new('22008', 'cannot subtract infinite timestamps') if values.any? { |value| value.micros.is_a?(Float) }
+      negative = values[0] < values[1]
+      values = values.reverse if negative
+      values = values.map do |value|
+        next value unless value.zoned
+        context.charge_checked
+        TimestampValue.new(context.resolve_timezone.instant_to_local(value.micros))
+      end
+      result = age(*values, ordered: true)
+      return negative ? -result : result
     end
   end
   Functions.singleton_class.prepend(DateTimeFunctions)

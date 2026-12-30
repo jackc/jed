@@ -62,8 +62,11 @@ module JedNative
       raise Error.new('XX001', "invalid timezone bundle: #{error.message}")
     end
 
+    FIRST_MICROS = -(2**63) + 1
+    LAST_MICROS = 2**63 - 2
+
     def self.finite(micros)
-      raise Error.new('22008', 'timestamp out of range') unless micros.between?(-(2**63) + 1, 2**63 - 2)
+      raise Error.new('22008', 'timestamp out of range') if micros < FIRST_MICROS || micros > LAST_MICROS
       micros
     end
 

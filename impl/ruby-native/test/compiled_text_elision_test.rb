@@ -76,8 +76,8 @@ module NativeCompiledTextElisionTests
     end
   end
 
-  def resolve(sql, types: [], filter: false)
-    Helpers.resolve(sql, types: types, columns: COLUMNS, filter: filter)
+  def resolve(sql, types: [], filter: false, environment: nil)
+    Helpers.resolve(sql, types: types, columns: COLUMNS, filter: filter, environment: environment)
   end
 
   def build(mode, expressions, types)
@@ -361,16 +361,18 @@ module NativeCompiledTextElisionTests
     assert(build(:aggregate, [aggregate], registry)&.source&.include?('# C text snapshots'), 'aggregate FILTER did not admit text snapshots')
     ['SELECT a', 'SELECT a::text', "SELECT 'constant'"].each do |sql|
       expression, registry = resolve(sql)
-      kernel = JedNative::CompiledExpression.build(expression, types: registry)
-      value = kernel.call(Helpers.engine, ['alpha'], [])
+      value = JedNative::CompiledExpression.build(expression, types: registry).call(Helpers.engine, ['alpha'], [])
+      assert(value.instance_of?(String), 'text took a label with no other collation loaded')
+      expression, registry = resolve(sql, environment: Helpers.unicode_environment)
+      value = JedNative::CompiledExpression.build(expression, types: registry).call(Helpers.engine, ['alpha'], [])
       assert(value.instance_of?(JedNative::CollatedText) && value.collation_label.name == 'C', 'escaping scalar text lost its C wrapper')
     end
   end
 
   def escaping_values_and_consumers
-    comparison, = resolve('SELECT a < b')
-    text, = resolve('SELECT a')
-    cast, = resolve('SELECT a::text')
+    comparison, text, cast = ['SELECT a < b', 'SELECT a', 'SELECT a::text'].map do |sql|
+      resolve(sql, environment: Helpers.unicode_environment).first
+    end
     expressions = [comparison, text, cast]
     %i[projection arguments keys array stream].each do |mode|
       result = compare('SELECT a < b', mode: mode, expressions: expressions) do |events|

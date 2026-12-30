@@ -125,11 +125,11 @@ module JedNative
           widest = value.bytes if value.bytes > widest
           next value
         end
-        unless value.instance_of?(String)
-          # A label of a loaded collation is part of how the value compares.
-          return nil if CollationRules.label(value)&.table
-          value = String.new(value)
-        end
+        # A label of a loaded collation is part of how the value compares.
+        return nil if !value.instance_of?(String) && CollationRules.label(value)&.table
+        # The copies of a column lie side by side; the rows' own strings lie where their statement
+        # left them, and a scan of those waits for memory.
+        value = String.new(value)
         widest = value.bytesize if value.bytesize > widest
         value
       end

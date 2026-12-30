@@ -20,62 +20,76 @@ module JedNative
       super
     end
 
-    def call(name, args, context: nil, arg_types: nil)
-      return super(name, args, context: context, arg_types: arg_types) unless context
-      if name == 'timezone'
-        return nil if args.any?(&:nil?)
-        zone, value = args
-        context.charge_checked
-        return TimestampValue.new(value.micros, zoned: !value.zoned) if value.micros.is_a?(Float)
-        resolved = context.resolve_timezone(zone)
-        micros = value.zoned ? resolved.instant_to_local(value.micros) : resolved.local_to_instant(value.micros)
-        return TimestampValue.new(micros, zoned: !value.zoned)
-      elsif name == 'make_timestamptz'
-        return nil if args.any?(&:nil?)
-        wall = make_timestamp(args[0, 6])
-        context.charge_checked
-        name = args[6]
-        if name && (match = /\A([+-])(\d{1,4})(?::(\d{1,2})(?::(\d{1,2}))?)?\z/.match(name))
-          hours, minutes, seconds = match[2].to_i, match[3].to_i, match[4].to_i
-          hours, minutes = hours.divmod(100) if !match[3] && match[2].length > 2
-          raise Error.new('22023', 'invalid time zone offset') if hours > 15 || minutes > 59 || seconds > 59
-          zone = TimeZoneData::Fixed.new((hours * 3600 + minutes * 60 + seconds) * (match[1] == '+' ? 1 : -1))
-        else
-          zone = context.resolve_timezone(name)
-        end
-        return TimestampValue.new(zone.local_to_instant(wall.micros), zoned: true)
-      elsif name == 'current_date'
-        value = context.clock_value(name)
-        context.charge_checked
-        return DateValue.new(context.resolve_timezone.instant_to_local(value.micros).div(TimestampValue::DAY))
-      elsif name == 'date_trunc' && args[1].is_a?(TimestampValue) && args[1].zoned
-        return nil if args.any?(&:nil?)
-        unit, value, zone_name = args
-        return date_trunc(unit, value) if value.micros.is_a?(Float)
-        datetime_unit(unit, truncate: true)
-        zone = context.resolve_timezone(zone_name)
-        context.charge_checked
-        wall = TimestampValue.new(zone.instant_to_local(value.micros))
-        truncated = super(name, [unit, wall], context: context, arg_types: ['text', 'timestamp'])
-        return TimestampValue.new(zone.local_to_instant(truncated.micros), zoned: true)
-      elsif %w[extract date_part].include?(name) && args[1].is_a?(TimestampValue) && args[1].zoned
-        return nil if args.any?(&:nil?)
-        unit, value = args
-        unit = datetime_unit(unit)
-        return super(name, args, context: context, arg_types: arg_types) if unit.downcase == 'epoch' || value.micros.is_a?(Float)
-        context.charge_checked
-        offset = context.timezone_at(value.micros)[0]
-        if %w[timezone timezone_hour timezone_minute].include?(unit.downcase)
-          result = case unit.downcase
-          when 'timezone' then offset
-          when 'timezone_hour' then DateFormatting.trunc(offset, 3600)
-          else DateFormatting.trunc(DateFormatting.remainder(offset, 3600), 60)
-          end
-          return name == 'date_part' ? result.to_f : Decimal.parse(result)
-        end
-        return super(name, [unit, TimestampValue.new(TimeZoneData.finite(value.micros + offset * 1_000_000))], context: context, arg_types: ['text', 'timestamp'])
+    def call_timezone(name, args, context, types)
+      return call_builtin(name, args, context, types) unless context
+      return nil if args.any?(&:nil?)
+      zone, value = args
+      context.charge_checked
+      return TimestampValue.new(value.micros, zoned: !value.zoned) if value.micros.is_a?(Float)
+      resolved = context.resolve_timezone(zone)
+      micros = value.zoned ? resolved.instant_to_local(value.micros) : resolved.local_to_instant(value.micros)
+      return TimestampValue.new(micros, zoned: !value.zoned)
+    end
+
+    def call_make_timestamptz(name, args, context, types)
+      return call_builtin(name, args, context, types) unless context
+      return nil if args.any?(&:nil?)
+      wall = make_timestamp(args[0, 6])
+      context.charge_checked
+      name = args[6]
+      if name && (match = /\A([+-])(\d{1,4})(?::(\d{1,2})(?::(\d{1,2}))?)?\z/.match(name))
+        hours, minutes, seconds = match[2].to_i, match[3].to_i, match[4].to_i
+        hours, minutes = hours.divmod(100) if !match[3] && match[2].length > 2
+        raise Error.new('22023', 'invalid time zone offset') if hours > 15 || minutes > 59 || seconds > 59
+        zone = TimeZoneData::Fixed.new((hours * 3600 + minutes * 60 + seconds) * (match[1] == '+' ? 1 : -1))
+      else
+        zone = context.resolve_timezone(name)
       end
-      super(name, args, context: context, arg_types: arg_types)
+      return TimestampValue.new(zone.local_to_instant(wall.micros), zoned: true)
+    end
+
+    def call_current_date(name, args, context, types)
+      return call_builtin(name, args, context, types) unless context
+      value = context.clock_value(name)
+      context.charge_checked
+      return DateValue.new(context.resolve_timezone.instant_to_local(value.micros).div(TimestampValue::DAY))
+    end
+
+    # A zoned timestamp is truncated and taken apart in the session's zone.
+    def call_date_trunc(name, args, context, types)
+      return call_builtin(name, args, context, types) unless context && args[1].is_a?(TimestampValue) && args[1].zoned
+      return nil if args.any?(&:nil?)
+      unit, value, zone_name = args
+      return date_trunc(unit, value) if value.micros.is_a?(Float)
+      datetime_unit(unit, truncate: true)
+      zone = context.resolve_timezone(zone_name)
+      context.charge_checked
+      wall = TimestampValue.new(zone.instant_to_local(value.micros))
+      truncated = call_builtin(name, [unit, wall], context, ['text', 'timestamp'])
+      return TimestampValue.new(zone.local_to_instant(truncated.micros), zoned: true)
+    end
+
+    def call_date_part(name, args, context, types)
+      if args[1].is_a?(TimeValue)
+        return nil if args.any?(&:nil?)
+        return time_part(args[0], args[1], float: name == 'date_part')
+      end
+      return call_builtin(name, args, context, types) unless context && args[1].is_a?(TimestampValue) && args[1].zoned
+      return nil if args.any?(&:nil?)
+      unit, value = args
+      unit = datetime_unit(unit)
+      return call_builtin(name, args, context, types) if unit.downcase == 'epoch' || value.micros.is_a?(Float)
+      context.charge_checked
+      offset = context.timezone_at(value.micros)[0]
+      if %w[timezone timezone_hour timezone_minute].include?(unit.downcase)
+        result = case unit.downcase
+        when 'timezone' then offset
+        when 'timezone_hour' then DateFormatting.trunc(offset, 3600)
+        else DateFormatting.trunc(DateFormatting.remainder(offset, 3600), 60)
+        end
+        return name == 'date_part' ? result.to_f : Decimal.parse(result)
+      end
+      return call_builtin(name, [unit, TimestampValue.new(TimeZoneData.finite(value.micros + offset * 1_000_000))], context, ['text', 'timestamp'])
     end
   end
   Functions.singleton_class.prepend(ZonedFunctions)
