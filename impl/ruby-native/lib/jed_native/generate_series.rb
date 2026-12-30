@@ -11,13 +11,13 @@ module JedNative
     # A nil entry of types is a string literal or an untyped parameter, which
     # the typed arguments decide.
     def temporal_slots(types)
-      raise Error.new('42883', 'function generate_series does not exist') unless types.length.between?(2, 4)
+      raise Error.new('42883', 'function generate_series does not exist', hint: HostCallResolution::FUNCTION_NO_MATCH_HINT) unless types.length.between?(2, 4)
       return if types.length == 2 || types.length == 3 && (types & TEMPORAL).empty?
       bound = types.length == 3 && types.take(2).include?('timestamp') ? 'timestamp' : 'timestamptz'
       slots = [bound, bound, 'interval', 'text'].take(types.length)
       types.zip(slots) do |type, slot|
         next if [nil, 'unknown', 'null', slot].include?(type) || slot == 'text' && type == 'bpchar'
-        raise Error.new('42883', 'function generate_series does not exist')
+        raise Error.new('42883', 'function generate_series does not exist', hint: HostCallResolution::FUNCTION_NO_MATCH_HINT)
       end
       slots
     end
@@ -77,7 +77,7 @@ module JedNative
 
     def numeric_series_type(types)
       unless types.all? { |name| Types::INTEGER_BITS.key?(name) || %w[decimal unknown null].include?(name) }
-        raise Error.new('42883', 'function generate_series does not exist')
+        raise Error.new('42883', 'function generate_series does not exist', hint: HostCallResolution::FUNCTION_NO_MATCH_HINT)
       end
       Functions.series_type(types)
     end

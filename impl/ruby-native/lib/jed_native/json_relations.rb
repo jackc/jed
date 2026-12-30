@@ -134,7 +134,7 @@ module JedNative
       wanted = name.start_with?('jsonb_') ? 'jsonb' : 'json'
       return if arguments.length == (populate ? 2 : 1) &&
                 (document.type == wanted || %w[unknown null].include?(document.type) || Types.untyped_string?(document.extra))
-      raise Error.new('42883', "function #{name} does not exist")
+      raise Error.new('42883', "function #{name} does not exist", hint: HostCallResolution::FUNCTION_NO_MATCH_HINT)
     end
 
     def json_require_container(document, kind)
