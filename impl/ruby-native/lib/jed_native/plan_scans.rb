@@ -99,8 +99,7 @@ module JedNative
       elsif stored[:rows].is_a?(PagedRows)
         storage_scan_entries(stored, lower: range.lower, upper: range.upper, reverse: reverse).each { |_, row| yield row }
       else
-        entries = resident_range(stored[:native_primary_entries], range.lower, range.upper)
-        (reverse ? entries.reverse_each : entries.each).each { |entry| yield entry[1] }
+        stored[:native_primary_entries].each_row(range.lower, range.upper, reverse: reverse, &block)
       end
     end
 

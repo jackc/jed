@@ -169,7 +169,7 @@ module JedNative
 
     def each_stored
       return @base.each { |row| yield row.storage_key, row } if @base.is_a?(PagedRows)
-      @engine.resident_entries(@base_table).each { |key, row| yield key, row }
+      @engine.resident_entries(@base_table).each_between(nil, nil) { |key, row| yield key, row }
     end
   end
 

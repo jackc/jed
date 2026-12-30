@@ -70,9 +70,11 @@ module JedNative
     # *Commit* step 2). `committed_free` is the committed free list, against which the migration page
     # is chosen (format.md *Deferral* step 1); it defaults to the allocator's list. `committed` is the
     # committed generation's pages and how many there are; it defaults to `previous`'s. `chains` maps
-    # the committed resident records to their overflow chains.
+    # the committed resident records to their overflow chains. A plan with `bytes: false` gives every
+    # page its place and encodes none.
     def initialize(codec, snapshot, page_size, allocator, page_ids: {}.compare_by_identity, overflow_ids: {}.compare_by_identity,
-                   previous: nil, force_page: false, catalog: nil, committed_free: nil, committed: nil, chains: nil)
+                   previous: nil, force_page: false, catalog: nil, committed_free: nil, committed: nil, chains: nil, bytes: true)
+      @bytes = bytes
       @chains = chains && RecordChains.new(chains)
       @codec, @page_size, @allocator = codec, page_size, allocator
       @retained, @forced = {}.compare_by_identity, {}.compare_by_identity
@@ -132,6 +134,7 @@ module JedNative
         @live += shared
         @retired = replaced - @live_pages
       end
+      return unless bytes
       @pages = PageBuffer.new(page_size, @allocator.high_water, compact: true)
       @body.each { |page, descriptor| @codec.write_descriptor(@pages, @page_size, page, descriptor) }
       @remap = (codec.remap || {}).reject { |(parent, _), (page, _)| @retired.include?(parent) || @retired.include?(page) } unless @fold
@@ -144,6 +147,11 @@ module JedNative
         end
       end
     end
+
+    def page_count = @allocator.high_water
+
+    # The pages this commit wrote.
+    def written_pages = @body.keys
 
     # The page of each node this commit wrote, and of each interior it kept in place.
     def written_page(node) = @next_page_ids[node]
@@ -454,7 +462,11 @@ module JedNative
         kept = []
         retain = ->(reference) { kept.concat(reference.each_overflow_page.to_a) }
         @chains&.kept_pages&.clear
-        payload = @codec.emit_leaf_pax(node, @capacity, -> { @allocator.allocate }, overflow, retain: retain, chains: @chains)
+        if @bytes
+          payload = @codec.emit_leaf_pax(node, @capacity, -> { @allocator.allocate }, overflow, retain: retain, chains: @chains)
+        else
+          place_chains(node, overflow)
+        end
         kept.concat(@chains.kept_pages) if @chains
         unless kept.all? { |id| @live_pages.add?(id) }
           raise Error.new('XX001', 'overflow chain belongs to multiple records')
@@ -467,7 +479,7 @@ module JedNative
         kind = FileFormat::PAGE_LEAF
       else
         kind = FileFormat::PAGE_INTERIOR
-        payload = @codec.emit_interior(node[:keys], children)
+        payload = @codec.emit_interior(node[:keys], children) if @bytes
       end
       # Incremental commits allocate a dirty leaf after its fresh chains. The
       # separate from-scratch writer allocates the leaf first, as the golden
@@ -476,8 +488,33 @@ module JedNative
       @assignments << [node, page]
       @next_page_ids[node] = page
       @live_pages.add(page)
-      @codec.page_out(@body, @page_size, page, kind, node[:keys].length, payload)
+      put_body(page, kind, node[:keys].length, payload)
       page
+    end
+
+    def put_body(page, kind, count, payload)
+      return @body[page] = true unless @bytes
+      @codec.page_out(@body, @page_size, page, kind, count, payload)
+    end
+
+    # The overflow chains of a leaf whose bytes are not written, allocated as emit_leaf_pax does.
+    def place_chains(node, overflow)
+      slab = @codec.chain_capacity(@capacity)
+      node[:recs].each do |record|
+        forms = record[:forms]
+        next if forms.all?(:inline)
+        forms.each_with_index do |form, column|
+          next unless form == :external || form == :external_comp
+          value = record[:row][column]
+          length = if form == :external_comp then record[:comps][column].bytesize
+                   elsif value.is_a?(StoredValue) then value.stored_length
+                   else @codec.value_payload(record[:table][:columns][column][:type], value).bytesize
+                   end
+          @chains.place(record, column, value, -> { @allocator.allocate }) do |chain, allocate|
+            ((length + slab - 1) / slab).times { overflow[allocate.call] = true } unless chain
+          end
+        end
+      end
     end
 
     def write_gist(node, operations)
@@ -505,7 +542,7 @@ module JedNative
       @assignments << [node, page]
       @next_page_ids[node] = page
       @live_pages.add(page)
-      @codec.page_out(@body, @page_size, page, kind, count, payload)
+      put_body(page, kind, count, payload)
       page
     end
 

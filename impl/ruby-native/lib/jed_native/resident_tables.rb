@@ -1,18 +1,19 @@
 # frozen_string_literal: true
 
 module JedNative
-  # A table without pages keeps its rows as an Array in storage-key order, and each index's entries as
-  # sorted [key, row] pairs beside the native tree. A statement's edits reach them through its pending
-  # rows, so that none of them is derived again for the rows it left alone.
+  # A table without pages keeps its rows by storage key, and each index's rows by entry key, in entry
+  # lists beside the native trees. A statement's edits reach them through its pending rows, so that
+  # none of them is derived again for the rows it left alone.
   module ResidentTables
     # Finds a row by its integer primary key.
     class IntegerLookup
-      def initialize(rows, ordinal) = (@rows, @ordinal = rows, ordinal)
+      def initialize(entries, ordinal) = (@runs, @ordinal = entries.runs, ordinal)
 
       def [](key)
         return unless key.is_a?(Integer)
         ordinal = @ordinal
-        @rows.bsearch { |row| key <=> row[ordinal] }
+        run = @runs.bsearch { |candidate| candidate.rows.last[ordinal] >= key }
+        run&.rows&.bsearch { |row| key <=> row[ordinal] }
       end
     end
 
@@ -25,7 +26,7 @@ module JedNative
     # The storage key of one of a table's stored rows.
     def stored_row_key(table, row)
       return row.storage_key if row.is_a?(PagedRow)
-      table[:native_row_keys] ? table[:native_row_keys].fetch(row) : written_storage_key(table, row, 0)
+      table.dig(:native_primary_metadata, :columns)&.empty? ? table[:native_primary_entries].key_of(row) : written_storage_key(table, row, 0)
     end
 
     # The storage key a row takes: its primary key, or its rowid in a table without one.
@@ -38,8 +39,7 @@ module JedNative
     # The row stored under a key, or nil.
     def stored_point(table, key)
       return table[:rows].point(key) if table[:rows].is_a?(PagedRows)
-      entry = resident_entries(table).bsearch { |stored, _| key <=> stored }
-      entry && entry[1]
+      resident_entries(table).point(key)
     end
 
     # The rows stored with `values` in the primary key, or in the ordered index `name`.
@@ -53,7 +53,7 @@ module JedNative
     def stored_key_prefix_rows(table, name, prefix)
       upper = prefix_successor(prefix)
       return storage_scan_entries(table, name, lower: prefix, upper: upper).lazy.map(&:last) if table[:rows].is_a?(PagedRows)
-      resident_range(name ? table[:native_secondary_indexes].fetch(name) : resident_entries(table), prefix, upper).map(&:last)
+      (name ? table[:native_secondary_indexes].fetch(name) : resident_entries(table)).each_between(prefix, upper).map { |_, row| row }
     end
 
     # Whether a table's trees are those of its rows, so that keys can be looked up in them.
@@ -76,17 +76,10 @@ module JedNative
 
     def storage_row(table, row) = row.is_a?(Integer) ? table[:rows][row] : row
 
-    # A resident table's [storage key, row] pairs, ascending.
+    # A resident table's EntryList of rows by storage key.
     def resident_entries(table) = statistics_storage_rows(table, statistics_codec)
 
     def stored_rowid(key) = statistics_codec.decode_int(8, key)
-
-    # The part of sorted `entries` with keys in [lower, upper).
-    def resident_range(entries, lower, upper)
-      first = lower ? entries.bsearch_index { |key, _| key >= lower } || entries.length : 0
-      last = upper ? entries.bsearch_index { |key, _| key >= upper } || entries.length : entries.length
-      entries[first...last] || []
-    end
 
     private
 
@@ -114,11 +107,9 @@ module JedNative
         rowids = primary_ordinals(table).empty? ? entries.map { |key, _| statistics_codec.decode_int(8, key) } : entries.each_index.to_a
         return table.merge(rows: entries.map(&:last), rowids: rowids)
       end
-      entries = base[:native_primary_entries]
-      cuts = entry_cuts(entries, edits.map { |key, _| key }, edits.filter_map { |key, row| [key, row].freeze if row })
-      published = table.merge(rows: splice(base[:rows], cuts, &:last), native_primary_entries: splice(entries, cuts, &:itself),
+      entries = base[:native_primary_entries].edit(edits)
+      published = table.merge(resident_row_store(entries, base[:native_primary_metadata][:columns].empty?, base[:native_primary_ordinal]),
                               native_primary_tree: staged.primary)
-      publish_resident_keys(published, base, edits)
       published[:native_primary_metadata] = base[:native_primary_metadata].merge(
         tree_profile(staged.primary), scan_units: published_scan_units(base, edits, staged)
       ).freeze
@@ -129,21 +120,12 @@ module JedNative
       published
     end
 
-    def publish_resident_keys(table, base, edits)
-      codec, entries, rows = base[:native_primary_codec], table[:native_primary_entries], table[:rows]
-      if base[:native_row_keys]
-        keys = base[:native_row_keys].dup
-        edits.each do |key, row|
-          before = stored_point(base, key)
-          keys.delete(before) if before
-          keys[row] = key if row
-        end
-        table[:native_row_keys] = keys
-        table[:rowids] = PageSequence.new(rows.length, ->(index) { codec.decode_int(8, entries[index][0]) })
-      else
-        table[:rowids] = PageSequence.new(rows.length, ->(index) { index })
-      end
-      table[:native_primary_index] = IntegerLookup.new(rows, table[:native_primary_ordinal]) if table[:native_primary_ordinal]
+    # What a table finds its resident rows by. `integer` is the column of a one-integer primary key.
+    def resident_row_store(entries, keyed_by_rowid, integer)
+      codec = statistics_codec if keyed_by_rowid
+      rowids = keyed_by_rowid ? ->(index) { codec.decode_int(8, entries.key_at(index)) } : ->(index) { index }
+      { rows: ResidentRows.new(entries), native_primary_entries: entries, rowids: PageSequence.new(entries.length, rowids),
+        native_primary_index: integer && IntegerLookup.new(entries, integer) }
     end
 
     def published_scan_units(base, edits, staged)
@@ -197,9 +179,10 @@ module JedNative
       afters = edits.select { |_, row| row }
       unmetered_index_entries do
         metadata.each do |name, details|
-          removed = befores.filter_map { |key, row| secondary_index_entry(base, name, details, row, key) }.sort
-          added = afters.filter_map { |key, row| (entry = secondary_index_entry(base, name, details, row, key)) && [entry.freeze, row].freeze }.sort_by!(&:first)
-          indexes[name] = splice(indexes[name], entry_cuts(indexes[name], removed, added), &:itself).freeze
+          changes = {}
+          befores.each { |key, row| (entry = secondary_index_entry(base, name, details, row, key)) && changes[entry] = nil }
+          afters.each { |key, row| (entry = secondary_index_entry(base, name, details, row, key)) && changes[entry.freeze] = row }
+          indexes[name] = indexes[name].edit(changes.sort_by(&:first))
           next unless staged.indexes.key?(name)
           metadata[name] = details.merge(tree_profile(staged.indexes[name]), physical_tree: staged.indexes[name]).freeze
         end
@@ -211,33 +194,6 @@ module JedNative
       end
       table[:native_secondary_metadata], table[:native_secondary_indexes] = metadata.freeze, indexes.freeze if base[:native_secondary_metadata]
       table[:native_auxiliary_indexes] = auxiliary.freeze if base[:native_auxiliary_indexes]
-    end
-
-    # Where sorted `entries` change: [position, how many it loses, the entries it gains there],
-    # ascending. `removed` are keys, some possibly absent; both lists are ascending.
-    def entry_cuts(entries, removed, added)
-      cuts = Hash.new { |hash, position| hash[position] = [0, []] }
-      removed.each do |key|
-        position = entries.bsearch_index { |stored, _| stored >= key }
-        cuts[position][0] = 1 if position && entries[position][0] == key
-      end
-      added.each do |entry|
-        position = entries.bsearch_index { |stored, _| stored >= entry[0] } || entries.length
-        cuts[position][1] << entry
-      end
-      cuts.sort.map { |position, (count, gained)| [position, count, gained] }
-    end
-
-    # `array` with the cuts made; the block takes a gained entry's element for this array.
-    def splice(array, cuts, &element)
-      result = []
-      position = 0
-      cuts.each do |at, count, gained|
-        result.concat(array[position...at])
-        result.concat(gained.map(&element))
-        position = at + count
-      end
-      result.concat(array[position..])
     end
   end
   Engine.prepend(ResidentTables)

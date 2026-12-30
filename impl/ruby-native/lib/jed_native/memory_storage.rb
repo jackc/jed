@@ -4,9 +4,10 @@ require_relative 'commit_plan'
 require_relative 'free_list_plan'
 
 module JedNative
-  # The in-memory host stores the same packed pages. Its free list stays in RAM,
-  # so it emits no free-list or manifest pages and has no durability barrier.
-  # Each commit lists the pages it orphans, and later commits reuse them
+  # The in-memory host gives its trees the pages a file would, which its limits and its reported size
+  # count. Its nodes stay resident, so it keeps no page's bytes and writes them only when asked for
+  # them. Its free list stays in RAM, so it has no free-list or manifest pages and no durability
+  # barrier. Each commit lists the pages it orphans, and later commits reuse them
   # (incremental-reclaim.md §10).
   class MemoryStorage
     attr_reader :page_size, :page_count, :state, :root, :version, :live, :generations
@@ -16,11 +17,9 @@ module JedNative
     def initialize(codec, page_size: 8192, image: nil, state: nil, version: 0, meta: {}, free_pages: [])
       @codec, @page_size = codec, page_size
       image ||= codec.build_image([], [], [], page_size)
-      @pages = PendingPages.new(page_size)
       # The bytes of a file may end with preallocated pages, which its meta does not count. The root is
       # the image's until a commit moves it.
       @page_count, @root = codec.select_meta(image, page_size).values_at(:page_count, :root_page)
-      @page_count.times { |page| @pages[page] = image.byteslice(page * page_size, page_size) }
       # The free pages are the base, which a commit may reuse, and one generation for each commit whose
       # orphans a reader may still see. @listed holds the pages of both.
       @base, @generations, @listed = free_pages.sort, [], free_pages.to_set
@@ -39,7 +38,7 @@ module JedNative
     def prepare(state, merge:, limit: 0, name: 'main')
       merge_generations(merge)
       plan = CommitPlan.new(@codec, state, @page_size, PageAllocator.new(@page_count, @base), page_ids: @page_ids, overflow_ids: @overflow_ids,
-                            chains: @chains, catalog: @catalog, committed: [live_pages, @live])
+                            chains: @chains, catalog: @catalog, committed: [live_pages, @live], bytes: false)
       unless fits?(plan, limit) || plan.repairs?(@state[:tables])
         raise Error.new('54P06', "storage of database #{name.inspect} exceeded the limit of #{limit} bytes")
       end
@@ -53,8 +52,7 @@ module JedNative
     # Adopts a prepared commit whose root is now the committed one. `quiet`: no reader holds an older one.
     def adopt(plan, state, quiet: true)
       rebuild = leaks_due?
-      @pages.merge!(plan.pages.pages)
-      @page_count, @root, @live = plan.pages.page_count, plan.root, plan.live
+      @page_count, @root, @live = plan.page_count, plan.root, plan.live
       remaining = plan.allocator.remaining
       @base.first(@base.length - remaining.length).each { |page| @listed.delete(page) }
       @base = remaining
@@ -79,7 +77,56 @@ module JedNative
     # The dead pages that no list names. Only an image read from the bytes of a file has any.
     def leaked = @page_count - @codec.first_body - @listed.length - @live - @image_pages.length
 
+    # The bytes of the committed pages, by page.
+    def pages
+      buffer = PageBuffer.new(@page_size, @page_count, compact: true)
+      @codec.set_types(@state.fetch(:types, []))
+      write_node(buffer, @catalog[:tree])
+      @state[:tables].each do |table|
+        write_node(buffer, table[:physical_tree])
+        table.fetch(:indexes, []).each do |index|
+          next write_node(buffer, index[:physical_tree]) unless index[:kind] == 'gist'
+          write_gist_node(buffer, index[:physical_gist], @codec.gist_opclasses_for(table, index))
+        end
+      end
+      buffer.pages
+    end
+
     private
+
+    # The chains of the committed records, written again on the pages they have.
+    WrittenChains = Struct.new(:committed) do
+      def place(record, column, value, _alloc)
+        pages = committed.dig(record, column) || value.each_overflow_page.to_a
+        yield nil, pages.dup.method(:shift)
+      end
+    end
+
+    def page_of(node) = @page_ids[node] || node[:page]
+
+    def write_node(buffer, node)
+      return unless node
+      node[:children].each { |child| write_node(buffer, child) }
+      body = {}
+      kind, payload = if node[:children].empty?
+        [FileFormat::PAGE_LEAF, @codec.emit_leaf_pax(node, @codec.payload_capacity(@page_size), nil, body, chains: WrittenChains.new(@chains))]
+      else
+        [FileFormat::PAGE_INTERIOR, @codec.emit_interior(node[:keys], node[:children].map { |child| page_of(child) })]
+      end
+      @codec.page_out(body, @page_size, page_of(node), kind, node[:keys].length, payload)
+      body.each { |page, descriptor| @codec.write_descriptor(buffer, @page_size, page, descriptor) }
+    end
+
+    def write_gist_node(buffer, node, operations)
+      return unless node
+      children = node[:leaf] ? [] : node[:children].map(&:last)
+      children.each { |child| write_gist_node(buffer, child, operations) }
+      body = {}
+      payload = @codec.gist_payload(operations, node, children.map { |child| @codec.pointer(page_of(child)) })
+      @codec.page_out(body, @page_size, page_of(node), node[:leaf] ? FileFormat::PAGE_GIST_LEAF : FileFormat::PAGE_GIST_INTERIOR,
+                      (node[:leaf] ? node[:entries] : children).length, payload)
+      body.each { |page, descriptor| @codec.write_descriptor(buffer, @page_size, page, descriptor) }
+    end
 
     def merge_generations(version)
       merged = @generations.take_while { |generation, _| generation <= version }
@@ -97,7 +144,7 @@ module JedNative
     end
 
     def fits?(plan, limit)
-      limit <= 0 || plan.pages.page_count <= @page_count || plan.pages.page_count * @page_size <= limit
+      limit <= 0 || plan.page_count <= @page_count || plan.page_count * @page_size <= limit
     end
   end
 end

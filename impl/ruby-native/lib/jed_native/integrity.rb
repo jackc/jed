@@ -1229,7 +1229,7 @@ module JedNative
         meta = codec.select_meta(image, page_size)
         return { image: image, page_size: page_size, meta: meta.merge(protected: []), durable: false, memory_free: [] }
       end
-      pages = domain.instance_variable_get(:@pages)
+      pages = domain.pages
       meta = { root_page: domain.root, page_count: domain.page_count, free_head: 0, live: nil, protected: [] }
       { image: IntegrityPagesImage.new(pages, domain.page_size, domain.page_count), page_size: domain.page_size,
         meta: meta, durable: false, memory_free: domain.free_pages }

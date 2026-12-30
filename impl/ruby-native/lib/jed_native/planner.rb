@@ -146,7 +146,8 @@ module JedNative
     def statistics_storage_rows(table, codec)
       primary = primary_ordinals(table)
       return table[:native_primary_entries] if table[:native_page_signature]&.first == table[:rows].object_id
-      table[:rows].each_with_index.map { |row, index| [resident_storage_key(table, codec, row, index, primary), row] }.sort_by(&:first)
+      entries = table[:rows].each_with_index.map { |row, index| [resident_storage_key(table, codec, row, index, primary), row] }.sort_by(&:first)
+      EntryList.build(entries.map(&:first), entries.map(&:last))
     end
 
     def primary_ordinals(table)

@@ -111,6 +111,7 @@ module JedNative
 
     def storage_scan_entries(table, index_name = nil, lower: nil, upper: nil, reverse: false)
       entries = index_name ? table[:native_secondary_indexes].fetch(index_name) : table[:native_primary_entries]
+      return entries.each_between(lower, upper, reverse: reverse) if entries.is_a?(EntryList)
       metadata = index_name ? table[:native_secondary_metadata].fetch(index_name) : table[:native_primary_metadata]
       Enumerator.new do |output|
         walk = lambda do |node|
@@ -120,15 +121,10 @@ module JedNative
             first = lower ? keys.bsearch_index { |key| key >= lower } || keys.length : 0
             last = upper ? keys.bsearch_index { |key| key >= upper } || keys.length : keys.length
             slots = reverse ? (last - 1).downto(first) : (first...last).each
-            if metadata[:paged_rows]
-              rows = metadata[:paged_rows]
-              slots.each do |slot|
-                row = index_name ? metadata[:row_lookup].call(keys[slot]) : rows.row_at(node, slot)
-                output << [keys[slot], row]
-              end
-            else
-              offset = entries.bsearch_index { |key, _| key >= keys.first } if first < last
-              slots.each { |slot| output << entries[offset + slot] }
+            rows = metadata[:paged_rows]
+            slots.each do |slot|
+              row = index_name ? metadata[:row_lookup].call(keys[slot]) : rows.row_at(node, slot)
+              output << [keys[slot], row]
             end
           else
             first = lower ? node[:keys].bsearch_index { |key| key > lower } || node[:keys].length : 0

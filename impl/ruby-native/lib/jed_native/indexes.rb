@@ -102,7 +102,8 @@ module JedNative
           @tables[name] = stored.merge(native_page_signature: signature)
           next
         end
-        stored = stored.merge(rows: distinct_row_objects(stored[:rows]))
+        given = stored[:rows]
+        stored = stored.merge(rows: distinct_row_objects(given))
         codec, capacity = statistics_codec, storage_capacity(stored)
         shape = stored.slice(:name, :columns, :constraints)
         ordinals = primary_ordinals(stored)
@@ -117,7 +118,7 @@ module JedNative
         end
         order = records.each_index.to_a
         order.sort_by! { |index| records[index][:key] } unless records.each_cons(2).all? { |left, right| left[:key] < right[:key] }
-        entries = order.map { |index| [records[index][:key], stored[:rows][index]].freeze }
+        entries = EntryList.build(order.map { |index| records[index][:key] }, order.map { |index| stored[:rows][index] })
         scan_units = {}.compare_by_identity
         records.each_with_index { |record, index| (units = record_scan_units(record, capacity)) && scan_units[stored[:rows][index]] = units }
         tree = if records.empty?
@@ -135,12 +136,10 @@ module JedNative
         collations = ordinals.map { |ordinal| stored[:columns][ordinal][:collation] == 'C' ? nil : stored[:columns][ordinal][:collation] }
         metadata = tree_profile(tree).merge(scan_units: scan_units.freeze, columns: ordinals.freeze, types: types.freeze, collations: collations.freeze).freeze
         integer = ordinals.first if ordinals.length == 1 && Types::INTEGER_BITS.key?(types.first)
-        rows = entries.map(&:last)
-        rows = stored[:rows] if imported
-        stored = stored.merge(rows: rows, native_primary_metadata: metadata, native_primary_entries: entries, native_primary_codec: codec, native_primary_tree: tree,
-                              native_primary_ordinal: integer, native_primary_index: integer && ResidentTables::IntegerLookup.new(rows, integer))
-        stored[:native_row_keys] = ordinals.empty? ? entries.each_with_object({}.compare_by_identity) { |(key, row), keys| keys[row] = key } : nil
-        stored[:rowids] = PageSequence.new(rows.length, ordinals.empty? ? ->(index) { codec.decode_int(8, entries[index][0]) } : ->(index) { index })
+        store = resident_row_store(entries, ordinals.empty?, integer)
+        stored = stored.merge(store, native_primary_metadata: metadata, native_primary_codec: codec, native_primary_tree: tree, native_primary_ordinal: integer)
+        stored[:storage_tree_rows] = stored[:rows] if imported
+        stored[:storage_rows] = stored[:rows] if stored[:storage_rows].equal?(given)
         stored[:native_page_signature] = resident_signatures(stored, page_size)[:native_page_signature]
         @tables[name] = stored
       end
@@ -627,7 +626,7 @@ module JedNative
           end
           entries << [(prefix + storage_key).freeze, row].freeze
         end
-        indexes[index[:name]] = entries.sort_by(&:first).freeze
+        indexes[index[:name]] = EntryList.build(*(entries.empty? ? [[], []] : entries.sort_by!(&:first).transpose))
         imported = index[:storage_tree_profile] if !fresh && table[:storage_tree_rows].equal?(table[:rows])
         profile = if !fresh && (tree = staged_index_tree(table, index[:name]))
           tree_profile(tree).merge(physical_tree: tree)

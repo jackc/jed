@@ -113,6 +113,7 @@ require_relative 'jed_native/view_mutations'
 require_relative 'jed_native/storage_limits'
 require_relative 'jed_native/deep_queries'
 require_relative 'jed_native/paged_access'
+require_relative 'jed_native/entry_list'
 require_relative 'jed_native/resident_tables'
 require_relative 'jed_native/paged_deltas'
 require_relative 'jed_native/gin_queries'
@@ -258,7 +259,7 @@ module JedNative
       if (storage = @engine.instance_variable_get(:@storage))
         storage.instance_variable_get(:@image).decoded_leaf_cache.size
       elsif (domain = @engine.instance_variable_get(:@memory_domains)['main'])
-        pages = domain.instance_variable_get(:@pages)
+        pages = domain.pages
         domain.live_pages.count { |page| pages[page]&.getbyte(0) == FileFormat::PAGE_LEAF }
       else
         0
