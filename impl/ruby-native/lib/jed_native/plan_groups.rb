@@ -292,21 +292,36 @@ module JedNative
       contexts = rows.map { |row| [row, nil] }
       shared = {}
       # Equal definitions partition and sort once, before any call is computed.
-      facts.windows.each { |window| shared[window.definition] ||= window_partitions(contexts, window.partition, window.order, window.spec[:order_by]) }
+      facts.windows.each_with_index do |window, index|
+        shared[window.definition] ||= typed_window_order(rows.rows, plan.windows[index], window) ||
+                                      window_partitions(contexts, window.partition, window.order, window.spec[:order_by])
+      end
       results = plan.windows.each_with_index.map do |window, index|
         resolved = facts.windows[index]
-        shared[resolved.definition].each { |partition| evaluate_window_partition(window, resolved.call, resolved.spec, resolved.frame, partition) }
-        contexts.map { |row, _| @window_values.delete([window.object_id, row.object_id, nil]) }.tap do |values|
+        order = shared[resolved.definition]
+        typed = typed_window_values(rows.rows, order, resolved) if order.is_a?(TypedWindows::WindowOrder)
+        (typed || entry_window_values(window, resolved, order, contexts)).tap do |values|
           values.each { |value| query_memory_add(rows.owner, LogicalMemory.value_bytes(value, resolved.call.type)) } if @query_memory
         end
       end
       position = -1
+      if results.length == 1
+        # A row of a file loads its values when asked, which a splat does not.
+        return rows.arrange(rows.map { |row| row.instance_of?(Array) ? [*row, results[0][position += 1]] : row + [results[0][position += 1]] })
+      end
       rows.arrange(rows.map { |row| position += 1; row + results.map { |values| values[position] } })
     ensure
       if enclosing
         query_memory_release(@query_memory_window_partition_owner) if @query_memory && @query_memory_window_partition_owner
         @window_values, @query_memory_window_partition_owner = enclosing
       end
+    end
+
+    # The values of a call computed from the entries of its partitions.
+    def entry_window_values(window, resolved, order, contexts)
+      partitions = order.is_a?(TypedWindows::WindowOrder) ? order.partitions(contexts) : order
+      partitions.each { |partition| evaluate_window_partition(window, resolved.call, resolved.spec, resolved.frame, partition) }
+      contexts.map { |row, _| @window_values.delete([window.object_id, row.object_id, nil]) }
     end
 
     ResolvedPlanWindow = Struct.new(:definition, :call, :spec, :partition, :order, :frame)

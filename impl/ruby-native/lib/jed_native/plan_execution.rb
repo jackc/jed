@@ -573,7 +573,9 @@ module JedNative
 
     # The projection of the rows OFFSET and LIMIT leave.
     def emit_rows(plan, rows, output)
-      host_batch_rows(row_window(plan, rows), plan.projections).each { |row| output.project(row) }
+      rows = row_window(plan, rows)
+      return output.project_columns(rows) if typed_operators? && plan.projections.all? { |expression| expression.kind == :column }
+      host_batch_rows(rows, plan.projections).each { |row| output.project(row) }
     end
 
     # The rows OFFSET and LIMIT leave.
@@ -604,6 +606,9 @@ module JedNative
       if @query_memory then rows.append_values(plan.order_expressions)
       elsif !plan.order_expressions.empty? then rows.extend_rows { |row| code.keys.call(self, row, @params) }
       end
+      if (sorted = sorted_by_columns(rows.rows, plan.order, plan.order.map(&:slot), facts, keep))
+        return keep && keep < rows.length ? rows.replace(sorted) : rows.arrange(sorted)
+      end
       entries = rows.map { |row| [row, sort_keys(plan, facts, row)] }
       decorations = query_memory_owner if @query_memory
       entries.each do |_, keys|
@@ -614,6 +619,19 @@ module JedNative
       query_memory_release(decorations) if decorations
       return rows.arrange(sorted) unless keep && keep < sorted.length
       rows.replace(sorted.first(keep))
+    end
+
+    # The rows, or the first `keep` of them, in the order of their values at `slots`. nil when a key has
+    # no Integer to sort by, or when paying for the keys would reach a ceiling.
+    def sorted_by_columns(rows, order, slots, facts, keep = nil)
+      return if !typed_operators? || rows.empty? || facts.labels.any? { |label| label&.table }
+      columns = slots.map { |slot| rows.map { |row| row[slot] } }
+      codes = columns.map { |values| KeyOrder.codes(values) or return }
+      units = columns.sum { |values| KeyOrder.key_units(values) }
+      return if units.positive? && cost_limited? && units >= cost_headroom
+      debit(units)
+      keys = order.each_with_index.map { |slot, index| KeyOrder::Key.new(codes[index], slot.descending, slot.nulls_first) }
+      KeyOrder.gather(rows, KeyOrder.permutation(keys, keep))
     end
 
     def sort_keys(plan, facts, row)
@@ -704,6 +722,7 @@ module JedNative
       return sort_projected_spool(plan, rows, positions) if rows.is_a?(SpooledRows)
       charge_order_work(rows.length, OrderUnits::FULL_SORT)
       facts = block_facts(plan)
+      sorted = sorted_by_columns(rows, plan.order, positions, facts) and return sorted
       entries = rows.map do |row|
         keys = row.values_at(*positions)
         charge_sort_keys(keys, facts.labels)
@@ -775,6 +794,15 @@ module JedNative
     def project(row)
       @engine.charge_checked
       emit(@projection.call(@engine, row, @params))
+    end
+
+    # The same for rows whose projections only name columns, so that none can fail or owe anything.
+    def project_columns(rows)
+      # Text takes its collation with it.
+      slots = @plan.projections.map(&:value) if @plan.projections.none?(&:collation)
+      rows.each_slice(CursorOutput::BATCH) do |slice|
+        pass_all(slice.map { |row| slots && row.instance_of?(Array) ? row.values_at(*slots) : @projection.call(@engine, row, @params) })
+      end
     end
 
     # Pays for one row of the result that needs no projection.

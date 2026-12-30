@@ -159,6 +159,7 @@ module JedNative
       contexts.each_with_index do |(row, group), ordinal|
         key = partition_exprs.map { |expression| evaluate(expression, row, group) }
         order = order_exprs.map { |expression| evaluate(expression, row, group) }
+        same = grouping_key(key)
         if @query_memory
           [partition_exprs, order_exprs].zip([key, order]).each do |exprs, values|
             exprs.each_with_index do |expr, i|
@@ -167,10 +168,10 @@ module JedNative
               query_memory_add(@query_memory_window_partition_owner, LogicalMemory.value_bytes(values[i], expr.type))
             end
           end
-          query_memory_add(@query_memory_window_partition_owner, MemorySchedule::ENTRY + query_memory_key_bytes(key)) unless partitions.key?(key)
+          query_memory_add(@query_memory_window_partition_owner, MemorySchedule::ENTRY + query_memory_key_bytes(key)) unless partitions.key?(same)
           query_memory_add(@query_memory_window_partition_owner, query_memory_collation_bytes(order, order_labels))
         end
-        (partitions[key] ||= []) << { row: row, group: group, order: order, ordinal: ordinal }
+        (partitions[same] ||= []) << { row: row, group: group, order: order, ordinal: ordinal }
         entries << [key, order] if charge_keys
       end
       if charge_keys

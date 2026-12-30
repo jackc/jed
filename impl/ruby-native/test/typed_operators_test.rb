@@ -1,0 +1,179 @@
+# frozen_string_literal: true
+
+require 'tmpdir'
+require_relative '../lib/jed_native'
+
+# Sorts, DISTINCT, windows, derived tables and set operations over typed columns and Integer keys. The
+# corpus pins their rows and cost. This test pins that random queries answer as the row operators do,
+# wherever a limit falls.
+module NativeTypedOperatorsTests
+  module_function
+
+  ROWS = { :@native_compilation_disabled => true }.freeze
+  TYPED = { :@native_compilation_immediate => true }.freeze
+
+  TABLE = <<~SQL
+    CREATE TABLE t (id i32 PRIMARY KEY, a i32, b i64, n numeric(12,2), free numeric, f f64, c text, day date, at timestamp,
+      flag boolean, name varchar(8), pad char(4))
+  SQL
+  VALUES = {
+    a: -> (r) { r.rand(12) - 4 }, b: -> (r) { [r.rand(5), -r.rand(10**13), 9 * 10**17, -(2**63)].sample(random: r) },
+    n: -> (r) { ["#{r.rand(2000) - 900}.25", '0', '12345678.90', '1.50'].sample(random: r) },
+    free: -> (r) { ['1.5', '1.50', '0', '-0.001', '123456789012345678901234', r.rand(9).to_s].sample(random: r) },
+    f: -> (r) { ['0', "'-0'", "'nan'", "'inf'", "'-inf'", '1.5', r.rand.to_s].sample(random: r) },
+    c: -> (r) { "'#{%w[a bb Ab été é].sample(random: r)}#{r.rand(4)}'" },
+    day: -> (r) { ["'2024-0#{1 + r.rand(9)}-11'", "'infinity'", "'-infinity'"].sample(random: r) },
+    at: -> (r) { ["'2024-01-01 0#{r.rand(9)}:00:00'", "'infinity'"].sample(random: r) },
+    flag: -> (r) { r.rand(2).zero?.to_s }, name: -> (r) { "'n#{r.rand(5)}'" }, pad: -> (r) { "'p#{r.rand(3)}'" }
+  }.freeze
+  COLUMNS = ['id', *VALUES.keys.map(&:to_s)].freeze
+  NUMBERS = %w[id a b n free f].freeze
+
+  def assert(value, message) = (raise(message) unless value)
+
+  def fill(database, count, nulls)
+    random = Random.new(count)
+    session = database.session
+    session.execute(TABLE)
+    (1..count).each_slice(100) do |ids|
+      rows = ids.map { |id| "(#{[id * 2, *VALUES.values.map { |value| nulls && random.rand(6).zero? ? 'NULL' : value.call(random) }].join(', ')})" }
+      session.execute("INSERT INTO t VALUES #{rows.join(', ')}")
+    end
+    session.close
+  end
+
+  def stores(count, nulls)
+    JedNative.memory do |database|
+      fill(database, count, nulls)
+      yield database, :memory
+    end
+    Dir.mktmpdir('jed-typed-operators-') do |directory|
+      path = File.join(directory, 'operators.jed')
+      JedNative.create(path) { |database| fill(database, count, nulls) }
+      JedNative.open(path) { |database| yield database, :file }
+    end
+  end
+
+  def spell(value)
+    case value
+    when Float then [value.nan? ? Float::NAN : value].pack('G')
+    when Array then value.map { |part| spell(part) }
+    when JedNative::Decimal then value.to_s
+    when String then [String.new(value), value.class]
+    else value
+    end
+  end
+
+  # Writes random queries.
+  class Writer
+    def initialize(random) = @random = random
+    def pick(*choices) = choices[@random.rand(choices.length)]
+    def some(list, most = 3) = list.sample(1 + @random.rand(most), random: @random)
+    def direction = "#{pick('', '', ' DESC')}#{pick('', '', ' NULLS FIRST', ' NULLS LAST')}"
+    def order(list) = list.map { |item| "#{item}#{direction}" }.join(', ')
+    def limit = pick('', '', " LIMIT #{@random.rand(20)}", " LIMIT #{@random.rand(20)} OFFSET #{@random.rand(9)}")
+
+    def condition(prefix = '')
+      case @random.rand(8)
+      when 0, 1 then "#{prefix}a #{pick('<', '>', '=')} #{@random.rand(8) - 3}"
+      when 2 then "#{prefix}c > 'b'"
+      when 3 then "#{prefix}id BETWEEN #{@random.rand(100)} AND #{100 + @random.rand(400)}"
+      when 4 then "#{prefix}n > 0 AND #{prefix}flag"
+      when 5 then "100 / (#{prefix}a + #{pick(1, 40)}) > 2"
+      when 6 then "lower(#{prefix}c) <> 'a1'"
+      else "#{prefix}b IS NOT NULL OR #{prefix}flag"
+      end
+    end
+
+    def where = pick('', " WHERE #{condition}")
+
+    def window
+      partition = pick('', "PARTITION BY #{some(COLUMNS, 2).join(', ')} ")
+      keys = pick('', "ORDER BY #{order(some(COLUMNS, 2))}", "ORDER BY #{order(['id'])}")
+      frame = pick('', '', '', ' ROWS UNBOUNDED PRECEDING', ' ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING',
+                   " ROWS BETWEEN #{@random.rand(3)} PRECEDING AND CURRENT ROW", ' ROWS BETWEEN 1 PRECEDING AND 2 FOLLOWING',
+                   ' ROWS BETWEEN 2 FOLLOWING AND 3 FOLLOWING', ' ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE CURRENT ROW')
+      call = case @random.rand(9)
+             when 0 then "#{pick('row_number', 'rank', 'dense_rank', 'percent_rank', 'cume_dist')}()"
+             when 1 then "ntile(#{pick(1, 3, 7, 1000)})"
+             when 2 then "#{pick('lag', 'lead')}(#{pick(*COLUMNS)}#{pick('', ', 2', ', 0', ', -1')})"
+             when 3 then "lag(a, 1, 77)"
+             when 4 then "#{pick('first_value', 'last_value')}(#{pick(*COLUMNS)})"
+             when 5 then "count(#{pick('*', *COLUMNS)})"
+             when 6 then "#{pick('min', 'max')}(#{pick(*(COLUMNS - ['flag']))})"
+             else "#{pick('sum', 'avg')}(#{pick(*NUMBERS)})"
+             end
+      "#{call} OVER (#{partition}#{keys}#{frame})"
+    end
+
+    def query
+      case @random.rand(12)
+      when 0, 1, 2
+        "SELECT #{some(COLUMNS + ['a + 1', 'length(c)'], 4).join(', ')} FROM t#{where} ORDER BY #{order(some(COLUMNS + ['a % 3'], 3))}#{limit}"
+      when 3, 4, 5 then "SELECT id, #{Array.new(pick(1, 1, 2)) { window }.join(', ')} FROM t#{where}#{pick('', ' ORDER BY id')}"
+      when 6, 7
+        columns = some(COLUMNS - ['id'], 3)
+        "SELECT DISTINCT #{columns.join(', ')} FROM t#{where}#{pick('', " ORDER BY #{order(columns)}")}#{limit}"
+      when 8 then "SELECT x.k, x.s FROM (SELECT a AS k, id + a AS s FROM t#{where}) x WHERE x.s > #{@random.rand(200)}#{pick('', ' ORDER BY x.k, x.s')}"
+      when 9
+        "WITH x AS (SELECT a % 5 AS k, b AS v, n, c FROM t#{where}) SELECT k, count(*), min(v), sum(n), max(c) FROM x#{pick('', ' WHERE k > 0')} GROUP BY k"
+      when 10 then "WITH x AS (SELECT a, n FROM t#{where}) SELECT count(*), sum(n), min(a) FROM x WHERE a < (SELECT max(a) FROM x)"
+      else
+        columns = some(COLUMNS - ['id'], 2).join(', ')
+        "SELECT #{columns} FROM t#{where} #{pick('UNION', 'UNION ALL', 'INTERSECT', 'EXCEPT', 'EXCEPT ALL')} SELECT #{columns} FROM t#{where}"
+      end
+    end
+  end
+
+  def outcome(database, sql, api, options)
+    session = database.session
+    options.each { |name, value| name.start_with?('@') ? session.engine.instance_variable_set(name, value) : session.public_send("#{name}=", value) }
+    rows = []
+    result = begin
+      cursor = api == :query ? session.query(sql) : session.execute(sql)
+      cursor.each { |row| rows << row.to_a }
+      [:ok, cursor.cost]
+    rescue JedNative::Error => error
+      [error.sqlstate]
+    end
+    # How many rows a cursor hands out before a limit stops it depends on the operator.
+    rows = [] unless result[0] == :ok
+    # An operator may owe a whole run of rows when its error comes.
+    [*result, (session.lifetime_cost if result[0] == :ok), spell(rows)]
+  ensure
+    session&.close
+  end
+
+  def same_answers(database, sql, api, options)
+    expected, actual = [ROWS, TYPED].map { |mode| outcome(database, sql, api, mode.merge(options)) }
+    assert(actual == expected, "#{sql} with #{options} through #{api}: #{actual.inspect[0, 400]} is not #{expected.inspect[0, 400]}")
+    actual
+  end
+
+  def random_queries_answer_as_the_row_operators_do(seed, queries)
+    random = Random.new(seed)
+    writer = Writer.new(random)
+    [[260, true], [120, false], [1, true]].each do |count, nulls|
+      stores(count, nulls) do |database, _|
+        (count == 1 ? 40 : queries).times do
+          sql = writer.query
+          api = writer.pick(:query, :execute)
+          outcome = same_answers(database, sql, api, {})
+          next unless outcome[0] == :ok
+          cost = outcome[1]
+          [cost, cost + 1, 1 + random.rand(cost + 1), 1 + random.rand(cost + 1)].each { |ceiling| same_answers(database, sql, api, max_cost: ceiling) }
+          [500, 3000, 1000 + random.rand(60_000), 10_000_000].each { |bytes| same_answers(database, sql, api, max_query_memory_bytes: bytes) }
+          [256, 5000].each { |bytes| same_answers(database, sql, api, work_mem: bytes) }
+          same_answers(database, sql, api, work_mem: 256, max_query_memory_bytes: 60_000)
+        end
+      end
+    end
+  end
+
+  def run
+    random_queries_answer_as_the_row_operators_do(Integer(ENV.fetch('SEED', '1')), Integer(ENV.fetch('QUERIES', '60')))
+    puts 'ruby-native typed operators: random queries, ceilings, query memory and spilling passed'
+  end
+end
+
+NativeTypedOperatorsTests.run
