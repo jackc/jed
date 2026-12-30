@@ -391,7 +391,6 @@ module JedNative
       "bool_or" => "aggregate",
       "corr" => "aggregate",
       "count" => "aggregate",
-      "count_star" => "aggregate",
       "covar_pop" => "aggregate",
       "covar_samp" => "aggregate",
       "cume_dist" => "window",

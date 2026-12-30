@@ -25,7 +25,8 @@ lines.concat(["    }.freeze", "", "    SET_RETURNING = #{sets.sort.inspect}.free
               "    HAND_RESOLVED = #{catalog.fetch('hand_resolved_functions').inspect}.freeze", "", "    # The kind of every built-in name that is not a scalar function's.",
               "    ROUTINE_KINDS = {"])
 kinds = catalog.fetch('window').to_h { |row| [row.fetch('name'), 'window'] }
-catalog.fetch('aggregate').each { |row| kinds[row.fetch('name')] = 'aggregate' }
+# count_star is the row of COUNT(*), not a name.
+catalog.fetch('aggregate').each { |row| kinds[row.fetch('name')] = 'aggregate' unless row.fetch('name') == 'count_star' }
 %w[json_object_agg jsonb_object_agg].each { |name| kinds[name] = 'aggregate' }
 %w[mode percentile_cont percentile_disc].each { |name| kinds[name] = 'ordered-set aggregate' }
 sets.each { |name| kinds[name] = 'set-returning' }
