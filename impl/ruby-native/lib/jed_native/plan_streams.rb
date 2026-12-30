@@ -184,15 +184,26 @@ module JedNative
     def scanned_rows(plan, test)
       profile = @plan_run.profile
       profile&.at(:scan)
-      read, rows = 0, []
+      read, rows, failure = 0, [], nil
       each_base_row(plan, 0, filtered: !test.nil?, eager: true) do |row|
+        next if failure
         read += 1
         profile&.at(:filter) if test
         rows << row if test.nil? || test.call(self, row, @params) == true
         profile&.at(:scan) if test
+      rescue Error => error
+        failure = scan_failure(error)
       end
+      raise failure if failure
       stream_counts(plan, read, rows.length, 0) if profile
       rows
+    end
+
+    # A filter fails once every row of its scan has been read (cost.md §6.2), so the scan goes on to
+    # pay for the rest. A ceiling ends it at once.
+    def scan_failure(error)
+      raise error if FoldLane::ENDING_STATES.include?(error.sqlstate)
+      error
     end
 
     def covered_gin_rows?(plan)

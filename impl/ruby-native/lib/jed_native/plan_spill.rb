@@ -95,24 +95,38 @@ module JedNative
       groups = scratch(HandoverGroups, plan.aggregates)
       groups.open_whole if plan.group_keys.empty?
       width = plan.input_width
-      read = kept = 0
+      read = kept = folded = 0
+      failure = nil
       profile&.at(:scan)
       with_fold_owner(nil) do
         each_base_row(plan, 0, filtered: !filter.nil?, eager: true) do |row|
+          next if failure
           read += 1
           if filter
             profile&.at(:filter)
-            accepted = evaluate(filter, row) == true
+            accepted = begin
+              evaluate(filter, row) == true
+            rescue Error => error
+              failure = scan_failure(error)
+              next
+            end
             profile&.at(:scan)
             next unless accepted
           end
           kept += 1
           profile&.at(:aggregate)
+          paid = @cost
           key = plan.group_keys.map { |slot| slot < width ? row[slot] : evaluate(plan.group_expressions[slot - width], row) }
           charge_hash_keys(key)
           groups.fold(key, row)
+          folded += @cost - paid
           profile&.at(:scan)
         end
+      end
+      if failure
+        # Nothing is folded until every row has passed the filter.
+        debit(-folded)
+        raise failure
       end
       stream_counts(plan, read, kept, 0) if profile
       profile&.at(:aggregate)

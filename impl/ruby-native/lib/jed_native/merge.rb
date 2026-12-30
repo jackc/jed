@@ -356,7 +356,7 @@ module JedNative
     def merge_resolve_insert(t, clause, scope)
       columns = t[:columns]
       if clause[:default_values]
-        return { provided: Array.new(columns.length), defaults: merge_insert_defaults(t, Array.new(columns.length)), generation: generation_plan(t) }
+        return { provided: Array.new(columns.length), written: [], defaults: merge_insert_defaults(t, Array.new(columns.length)), generation: generation_plan(t) }
       end
       values = clause[:values]
       targets = clause[:columns] ? mutation_target_indices(t, clause[:columns], SourcePosition.part(clause[:columns], :names)) : (0...columns.length).to_a
@@ -373,11 +373,12 @@ module JedNative
         if column[:identity] == :always && clause[:overriding] != 'system'
           raise identity_write_error(column, 'Use OVERRIDING SYSTEM VALUE to override.')
         end
-        provided[ordinal] = fold_constants(compile(node, scope))
+        # Not a clause constant folding covers (planner.md §3.7).
+        provided[ordinal] = compile(node, scope)
         require_written(provided[ordinal], column, node, scope)
         provided[ordinal] = assignment_conversion(provided[ordinal], column)
       end
-      { provided: provided, defaults: merge_insert_defaults(t, provided), generation: generation_plan(t) }
+      { provided: provided, written: targets, defaults: merge_insert_defaults(t, provided), generation: generation_plan(t) }
     end
 
     def merge_insert_defaults(t, provided)
@@ -390,9 +391,11 @@ module JedNative
       assignment_columns = t[:columns].map { |column| column.merge(nullable: true) }
       candidate = Array.new(t[:columns].length)
       context = MutationFrame.new([source_row])
+      # Every value is evaluated, as written, before one is coerced to its column.
+      values = Array.new(candidate.length)
+      plan[:written].each { |ordinal| values[ordinal] = evaluate(plan[:provided][ordinal], context) if plan[:provided][ordinal] }
       plan[:provided].each_with_index do |expression, ordinal|
-        next unless expression
-        candidate[ordinal] = assign_stored(t, evaluate(expression, context), assignment_columns[ordinal], expression)
+        candidate[ordinal] = assign_stored(t, values[ordinal], assignment_columns[ordinal], expression) if expression
       end
       plan[:defaults].each_with_index do |expression, ordinal|
         next if plan[:provided][ordinal]
@@ -632,7 +635,7 @@ module JedNative
         end
       end
       projections = expand_stars(items, scope)
-      expressions = projections.map { |projection| merge_expression_check(projection[:expr]) || compile(projection[:expr], scope) }
+      expressions = projections.map { |projection| merge_expression_check(projection[:expr]) || fold_constants(compile(projection[:expr], scope)) }
       columns = projections.zip(expressions).map { |p, e| { name: p[:alias] || expression_name(p[:expr]), type: e.type } }
       [scope, expressions, columns]
     end

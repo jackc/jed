@@ -349,9 +349,10 @@ module JedNative
         # A string literal is read when the statement resolves; its type modifier applies at the store.
         if site_bare_literal?(expression) && !(column[:type] == 'date' && date_clock_offset(expression.value))
           deferring_domain_checks { cast_value(expression.value, column[:type], source_type: 'text') }
-        elsif expression.kind == :literal && expression.value.is_a?(Numeric) && expression.type != column[:type] &&
+        elsif expression.kind == :literal && expression.extra&.dig(:untyped) && expression.value.is_a?(Numeric) && expression.type != column[:type] &&
               Resolution::NUMERIC_CAST_TYPES.include?(column[:type])
-          # So is a number, whose range is the column type's.
+          # So is a number written bare, whose range is the column type's. One with a type of its own is
+          # converted at the store.
           deferring_domain_checks { cast_value(expression.value, column[:type]) }
         end
         return
