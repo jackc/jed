@@ -17,4 +17,8 @@ vectors.each do |vector|
     raise "#{vector['sql']}: expected #{vector['bytes']} logical bytes, got #{bytes}" unless bytes == vector['bytes']
   end
 end
+# A mask hides the payload of a column that is never read, not of a slot appended past it.
+engine = JedNative::Engine.new
+whole, masked = [nil, [true, false]].map { |mask| engine.query_memory_row_bytes(%w[ab cde fghi], nil, mask) }
+raise "a masked row holds #{masked} of #{whole} bytes" unless masked == whole - 3
 puts "ruby-native logical memory: #{vectors.length} shared vectors passed"

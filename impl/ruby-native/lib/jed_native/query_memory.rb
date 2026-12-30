@@ -309,17 +309,18 @@ module JedNative
       query_memory_add(owner, query_memory_row_bytes(row, columns, mask))
     end
 
+    # `mask` marks the columns whose payload counts. Appended slots lie past it and count.
     def query_memory_row_bytes(row, columns = nil, mask = nil)
       bytes = MemorySchedule::ROW + row.length * MemorySchedule::VALUE
       if row.is_a?(LoadedOnDemand)
         row.length.times do |index|
-          next if mask && !mask[index]
+          next if mask && index < mask.length && !mask[index]
           bytes += row.large_bytes(index) || LogicalMemory.payload(row[index], columns && columns[index]&.dig(:type))
         end
         return bytes
       end
       row.each_with_index do |value, index|
-        bytes += LogicalMemory.payload(value, columns && columns[index]&.dig(:type)) if !mask || mask[index]
+        bytes += LogicalMemory.payload(value, columns && columns[index]&.dig(:type)) if !mask || index >= mask.length || mask[index]
       end
       bytes
     end
