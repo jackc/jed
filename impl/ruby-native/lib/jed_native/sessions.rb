@@ -493,7 +493,7 @@ module JedNative
         node.each_value do |value|
           case value
           when Hash then pending << value
-          when Array then value.each { |child| pending << child if child.is_a?(Hash) }
+          when Array then pending.concat(value.flatten.grep(Hash))
           end
         end
       end

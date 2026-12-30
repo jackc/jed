@@ -30,11 +30,27 @@ module JedNative
 
     def read_result(statement)
       previous = @native_root_read
-      @native_root_read = statement.is_a?(Hash) && CURSOR_KINDS.include?(statement[:kind]) &&
-                          !Session.statement_writes?(statement)
+      @native_root_read = read_statement?(statement)
       yield
     ensure
       @native_root_read = previous
+    end
+
+    # Whether a query changes nothing. The body of a view it reads may still
+    # advance a sequence (views.md §4.1).
+    def read_statement?(statement)
+      return false if !statement.is_a?(Hash) || !CURSOR_KINDS.include?(statement[:kind]) || Session.statement_writes?(statement)
+      return true if @views.empty?
+      pending, seen = [statement], {}
+      while (query = pending.pop)
+        view_references(query).each do |source|
+          next if seen[source[:name]] || (view = @views[source[:name]]).nil?
+          seen[source[:name]] = true
+          return false if Session.statement_writes?(view[:query])
+          pending << view[:query]
+        end
+      end
+      true
     end
 
     def cursor_metadata(statement)
@@ -115,7 +131,7 @@ module JedNative
       query_memory_release(owner) if @query_memory && owner
     end
     def query_memory_collect_result?
-      return false if cursor_output?
+      return false if cursor_output? && @native_root_read
       super
     end
   end

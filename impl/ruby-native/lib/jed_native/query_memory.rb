@@ -248,7 +248,7 @@ module JedNative
       cursor, @native_cursor = @native_cursor, nil
       result = read_result(statement) { yield }
       if @query_memory
-        released = if CursorExecution::CURSOR_KINDS.include?(statement[:kind]) && !Session.statement_writes?(statement) then @query_memory.held - before
+        released = if read_statement?(statement) then @query_memory.held - before
                    else result.rows.sum { |row| LogicalMemory.row_bytes(row) }
                    end
         @query_memory.release(released)
@@ -271,7 +271,7 @@ module JedNative
     def source_relation(source)
       relation = super
       return relation unless @query_memory
-      mask = query_memory_mask(relation.columns)
+      mask = @relation_mask || query_memory_mask(relation.columns)
       binding = source[:kind] == :table && !source[:database] && @ctes[source[:name]]
       if binding && (!binding.respond_to?(:query) || !binding.query)
         # A materialized CTE owns its body and every reference owns a copy.
@@ -287,7 +287,7 @@ module JedNative
       owner
     end
 
-    # A folded subquery's rows stay reserved until the statement ends (memory.md §5.3).
+    # The rows of a folded subquery or of a write's source stay reserved until the statement ends (memory.md §5.3).
     def retain_for_statement(relation)
       owner = relation.instance_variable_get(:@native_memory_owner)
       if owner && @query_memory_retained
@@ -372,7 +372,7 @@ module JedNative
 
     def query_memory_collect_result?
       # A read that writes, through nextval, runs to its end before its first row leaves it.
-      @query_memory_contexts.length > 1 || @query_memory_materialize || !@native_cursor && !@native_root_read || @query_memory_contexts.last&.dig(:statement, :with)
+      @query_memory_contexts.length > 1 || @query_memory_materialize || !@native_root_read || @query_memory_contexts.last&.dig(:statement, :with)
     end
 
     def query_memory_mask(columns)

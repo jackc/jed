@@ -486,7 +486,7 @@ module JedNative
       @native_scan_columns = (@native_scan_columns || {}).merge(t[:name] => prepared[:touched])
       @native_scan_statement = statement
       start = @cost
-      source_rows = collected_source(prepared[:query]).rows.to_a
+      source_rows = retain_for_statement(collected_source(prepared[:query])).rows.to_a
       loop_cost = @cost - start
       run_key_bound_sources(on)
       target, unmatched = settled_target(plan.target), plan.unmatched && settled_target(plan.unmatched)

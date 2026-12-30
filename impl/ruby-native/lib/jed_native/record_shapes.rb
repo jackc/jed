@@ -190,6 +190,7 @@ module JedNative
       raise Error.new('42883', 'unnest requires one argument') unless args.length == 1
       argument = compile(args.first, [])
       columns = record_unnest_columns(source, argument.type, argument.instance_variable_get(:@record_fields))
+      mask, @relation_mask = @relation_mask, nil
       values = evaluate(argument, [])
       values = values&.respond_to?(:elements) ? values.elements : values
       rows = []
@@ -202,7 +203,7 @@ module JedNative
                 columns.each_with_index.map { |column, i| assign(value && value[i], column) }
               else [value]
               end
-        query_memory_add_row(owner, row) if @query_memory
+        query_memory_add_row(owner, row, nil, mask) if @query_memory
         rows << row
       end
       relation = Relation.new(columns: columns, rows: rows)

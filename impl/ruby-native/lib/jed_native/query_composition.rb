@@ -46,9 +46,7 @@ module JedNative
             owner.bytes = 0
           end
         end
-        growth = [[left, lrows], [right, rrows]].sum do |relation, converted|
-          converted.each_with_index.sum { |row, index| query_memory_row_bytes(row) - query_memory_row_bytes(relation.rows[index]) }
-        end
+        growth = [lrows, rrows].sum { |rows| rows.sum { |row| query_memory_row_bytes(row, columns) } } - memory_owner.bytes
         growth.negative? ? query_memory_release(memory_owner, -growth) : query_memory_add(memory_owner, growth)
       end
       unless operation == 'union' && stmt[:all]
