@@ -183,7 +183,6 @@ module JedNative
         raise Error.new('42701', 'duplicate exclusion column') if method == 'gist' && names.uniq.length != names.length
         constraint[:elements].each do |element|
           node = element[:expr]
-          raise Error.new('0A000', 'exclusion expressions are not supported') unless node[:kind] == :column
           raise Error.new('42703', "column \"#{node[:name]}\" does not exist", placed: true) unless table[:columns].any? { |column| column[:name] == node[:name] }
           require_opclasses(table, method, [element])
           type = compile(node, table_columns(table)).type
@@ -206,8 +205,7 @@ module JedNative
           end
         end
         if constraint[:where]
-          validate_index_expression(constraint[:where], table_columns(table))
-          compile_boolean_value(constraint[:where], table_columns(table))
+          validate_index_predicate(constraint[:where], table_columns(table))
         end
       end
       super
@@ -222,8 +220,7 @@ module JedNative
           index_key_gate(element[:expr], compile(element[:expr], scope).type)
         end
         if statement[:where]
-          validate_index_expression(statement[:where], scope)
-          compile_boolean_value(statement[:where], scope)
+          validate_index_predicate(statement[:where], scope)
         end
       end
       unless statement[:name]

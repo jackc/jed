@@ -140,9 +140,12 @@ module JedNative
       end
     end
 
-    def validate_index_expression(node, columns)
+    # A partial index or exclusion is boolean before it is immutable.
+    def validate_index_predicate(node, columns) = validate_index_expression(node, columns) { compile_boolean_value(node, columns) }
+
+    def validate_index_expression(node, columns, &resolve)
       schema_expression_structure(node, :index)
-      expression, session_literal = tracking_session_reads { compile(node, columns) }
+      expression, session_literal = tracking_session_reads(&(resolve || -> { compile(node, columns) }))
       reject_index_dependency if session_literal
       validate_index_dependencies(expression)
     end
@@ -168,9 +171,10 @@ module JedNative
         name, types = expression.value, expression.args.map(&:type)
         entries = FunctionCatalog::VOLATILITY[name]
         if entries
-          signature = Functions.resolve_signature(name, types)
-          index = FunctionCatalog::SIGNATURES[name].index(signature)
-          volatility = entries[index][1]
+          volatilities = entries.map { |entry| entry[1] }
+          volatility = if volatilities.uniq.one? then volatilities.first
+                       else volatilities[FunctionCatalog::SIGNATURES[name].index(Functions.resolve_signature(name, types))]
+                       end
           epoch = name == 'date_part' && expression.args[0].kind == :literal && expression.args[0].value.to_s.downcase == 'epoch'
           # An explicit zone makes the instant independent of the session.
           zoned = name == 'make_timestamptz' && types.length == 7

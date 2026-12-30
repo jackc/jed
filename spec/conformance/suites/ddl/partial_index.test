@@ -9,7 +9,7 @@
 # (oracle-checked); the jed-specific pieces (the predicate column in jed_indexes, the
 # partial-GIN 0A000 and the collation-upgrade 0A000) live in the
 # per-core tests. Format: ../../../design/conformance.md.
-# requires: ddl.create_table, ddl.primary_key, ddl.secondary_index, ddl.unique, ddl.index_partial, dml.insert, dml.insert_multi_row, dml.update, dml.delete, query.select, query.where_eq, query.order_by, query.point_lookup, query.index_partial, query.aggregates, query.subquery_scalar, query.join_inner, query.set_returning, dml.insert_select, types.i32, types.text, resource.cost_metering
+# requires: ddl.create_table, ddl.primary_key, ddl.secondary_index, ddl.unique, ddl.index_partial, dml.insert, dml.insert_multi_row, dml.update, dml.delete, query.select, query.where_eq, query.order_by, query.point_lookup, query.index_partial, query.aggregates, query.subquery_scalar, query.join_inner, query.set_returning, dml.insert_select, types.i32, types.text, resource.cost_metering, func.variadic
 
 # --- a partial index accelerates a query that implies its predicate ------------------------------
 
@@ -200,6 +200,10 @@ CREATE INDEX ON w (amt) WHERE nope = 1
 # a non-boolean predicate → 42804
 statement error 42804
 CREATE INDEX ON w (amt) WHERE amt
+
+# ... which is reported before a function that is not immutable
+statement error 42804
+CREATE INDEX ON w (amt) WHERE concat(status, 'a')
 
 # an aggregate in the predicate → 42803
 statement error 42803

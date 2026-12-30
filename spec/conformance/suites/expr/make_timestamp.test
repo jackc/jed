@@ -13,7 +13,7 @@
 # A timestamptz OUTPUT renders in UTC (jed renders a timestamptz in UTC regardless of session — the
 # rendering follow-on); a session-zone case is normalized via AT TIME ZONE 'UTC' for the oracle.
 # PostgreSQL-oracle-verified (postgres:18).
-# requires: query.select, query.select_no_from, types.i32, types.i64, types.f64, types.timestamp, types.timestamptz, func.make_timestamp, expr.at_time_zone, session.timezone, resource.cost_metering
+# requires: query.select, query.select_no_from, types.i32, types.i64, types.f64, types.timestamp, types.timestamptz, func.make_timestamp, expr.at_time_zone, session.timezone, resource.cost_metering, ddl.create_table, ddl.primary_key, ddl.drop_table, dml.insert, types.decimal, types.f32
 
 # The IANA tz data is host-loaded (the production model — timezones.md §11). UTC + fixed offsets are
 # built in; a named zone must be loaded first.
@@ -181,3 +181,25 @@ SELECT make_timestamp(2013, 7, 15, 8, 15, 23.5, timezone => 'UTC')
 # --- errors: a positional argument after a named one is 42601 ----------------------------
 statement error 42601
 SELECT make_timestamp(year => 2013, 7, 15, 8, 15, 23.5)
+
+# --- the seconds of a column of another numeric type convert to double precision ----------
+statement ok
+CREATE TABLE parts (id int PRIMARY KEY, n numeric, r real)
+
+statement ok
+INSERT INTO parts VALUES (3, 1.5, 2.25)
+
+query TTT
+SELECT make_timestamp(2020, 1, 1, 1, 1, id), make_timestamp(2020, 1, 1, 1, 1, n), make_timestamp(2020, 1, 1, 1, 1, r) FROM parts
+----
+2020-01-01 01:01:03
+2020-01-01 01:01:01.5
+2020-01-01 01:01:02.25
+
+query T
+SELECT make_timestamp(year => 2020, month => 1, mday => 1, hour => 1, min => 1, sec => id + 1) FROM parts
+----
+2020-01-01 01:01:04
+
+statement ok
+DROP TABLE parts

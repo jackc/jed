@@ -190,6 +190,10 @@ module JedNative
         args = node[:args].each_with_index.map do |arg, index|
           if index == 5 && DateTimeArguments.second_literal?(arg)
             { kind: :literal, value: arg[:value]&.to_f, type: 'f64' }
+          elsif index == 5 && node[:name] == 'make_timestamp'
+            seconds = compile(arg, columns)
+            seconds = float_argument(seconds, 'f64') unless Functions.family(seconds.type) == 'float'
+            { kind: :resolved_expression, expression: seconds }
           else arg
           end
         end
@@ -204,7 +208,12 @@ module JedNative
     def function(node, scope, wanted)
       if %w[make_timestamp make_timestamptz].include?(node[:name])
         args = node[:args].each_with_index.map do |arg, index|
-          index == 5 && DateTimeArguments.second_literal?(arg) ? { kind: :literal, value: arg[:value]&.to_f, type: 'f64' } : arg
+          next arg unless index == 5
+          next { kind: :literal, value: arg[:value]&.to_f, type: 'f64' } if DateTimeArguments.second_literal?(arg)
+          next arg unless node[:name] == 'make_timestamp'
+          # An integer or a decimal converts to the seconds' type.
+          type = expression(arg, scope, 'f64')
+          Types::INTEGER_BITS.key?(type) || type == 'decimal' ? { kind: :literal, value: nil, type: 'f64' } : arg
         end
         return super(node.merge(args: args), scope, wanted)
       end

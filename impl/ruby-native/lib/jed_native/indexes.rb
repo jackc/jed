@@ -68,6 +68,7 @@ module JedNative
       raise Error.new('54011', 'an index may contain at most 32 keys') if elements.length > 32
       # A partial GiST index serves reads its WHERE implies (gist.md §5.1).
       raise Error.new('0A000', "partial #{method} indexes are not supported") if statement[:where] && method == 'gin'
+      validate_index_predicate(statement[:where], table_columns(stored)) if statement[:where]
       if stored[:database]
         raise Error.new('0A000', "#{method} indexes on attached databases are not supported")
       end
@@ -557,7 +558,7 @@ module JedNative
         # Index keys fold as query expressions do, so the two still match (planner.md §3.7).
         fold_constants(compile(element[:expr], scope))
       end
-      predicate = index[:where] && (validate_index_expression(index[:where], scope); compile_source_order_filter(index[:where], scope))
+      predicate = index[:where] && (validate_index_predicate(index[:where], scope); compile_source_order_filter(index[:where], scope))
       { definition: index, kind: index[:method] || 'btree', elements: elements,
         types: expressions.map(&:type), expressions: expressions, predicate: predicate,
         columns: elements.map { |element| table[:columns].index { |column| column[:name] == element[:expr][:name] } if element[:expr][:kind] == :column },

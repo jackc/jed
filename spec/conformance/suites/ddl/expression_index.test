@@ -8,7 +8,7 @@
 # AGREE with PostgreSQL (oracle-checked); the jed-specific pieces (canonical text in
 # jed_indexes, the conservative timestamptz-expression 42P17, C-collation keys) live in the
 # per-core tests. Format: ../../../design/conformance.md.
-# requires: ddl.create_table, ddl.primary_key, ddl.secondary_index, ddl.unique, ddl.index_expr, dml.insert, dml.insert_multi_row, dml.update, dml.delete, query.select, query.where_eq, query.order_by, query.point_lookup, query.index_expr, query.explain, query.aggregates, query.window_ranking, query.subquery_scalar, types.i32, types.text, types.timestamptz, types.json, types.jsonb, types.array, func.jsonb_access, resource.cost_metering
+# requires: ddl.create_table, ddl.primary_key, ddl.secondary_index, ddl.unique, ddl.index_expr, dml.insert, dml.insert_multi_row, dml.update, dml.delete, query.select, query.where_eq, query.order_by, query.point_lookup, query.index_expr, query.explain, query.aggregates, query.window_ranking, query.subquery_scalar, types.i32, types.text, types.timestamptz, types.json, types.jsonb, types.array, func.jsonb_access, resource.cost_metering, types.decimal, types.timestamp, func.arg_coercion, func.make_timestamp
 
 # --- a plain expression index accelerates a WHERE on the same expression -------------------------
 
@@ -230,3 +230,26 @@ CREATE INDEX ON ej ((b -> 'a'))
 
 statement error 0A000
 CREATE INDEX ON ej ((ARRAY[b]))
+
+# --- a call whose arguments convert to its parameters' types --------------------------------------
+statement ok
+CREATE TABLE cv (id i32 PRIMARY KEY, n decimal)
+
+statement ok
+INSERT INTO cv VALUES (1, 7.5), (2, 9)
+
+statement ok
+CREATE INDEX ON cv ((div(n, 2)))
+
+statement ok
+CREATE INDEX ON cv ((make_timestamp(2020, 1, 1, 1, 1, id)))
+
+query I
+SELECT id FROM cv WHERE div(n, 2) = 4
+----
+2
+
+query I
+SELECT id FROM cv WHERE make_timestamp(2020, 1, 1, 1, 1, id) = '2020-01-01 01:01:01'
+----
+1
