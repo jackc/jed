@@ -118,6 +118,7 @@ module NativeHostBatchTests
       @columns = [{ type: 'i64' }]
     end
     def units(*) = [1]
+    def long_value(*) = nil
     def value(*)
       @reads += 1
       raise JedNative::Error.new('58030', 'unfetched value fault')
