@@ -204,8 +204,8 @@ module JedNative
         if @query_memory
           # Collated keys are decorated with their sort keys while sorting
           # (memory.md §6.8).
-          decoration_owner = query_memory_owner
-          keyed.each { |_, values| query_memory_add(decoration_owner, query_memory_collation_bytes(values, decoration_owner)) }
+          decoration_owner, labels = query_memory_owner, expression_labels(keys)
+          keyed.each { |_, values| query_memory_add(decoration_owner, query_memory_collation_bytes(values, labels)) }
         end
         keyed.sort! do |left, right|
           comparison = 0

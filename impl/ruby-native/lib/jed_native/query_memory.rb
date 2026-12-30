@@ -326,21 +326,24 @@ module JedNative
     def collated_key_bytes(table, value)
       return table.sort_key(value.is_a?(Bpchar) ? value.stripped : value) unless value.is_a?(ArrayValue)
       stored = { elements: value, dims: value.empty? ? [] : value.dimensions, lbounds: value.lower_bounds }
-      statistics_codec.encode_array_key(value.element_type, stored, table)
+      statistics_codec.encode_array_key(value.element_type, stored, table.name)
     end
 
-    def query_memory_collation_bytes(values, owner = nil)
-      keys = values.filter_map do |value|
-        label = CollationRules.label(value)
-        Bytea.new(collated_key_bytes(label.table, value)) if !value.nil? && label&.table
+    # The sort keys that decorate one row's collated values (memory.md §6.8).
+    def query_memory_collation_bytes(values, labels)
+      values.each_with_index.sum do |value, index|
+        table = collation_table(value, labels[index])
+        table ? MemorySchedule::VALUE + collated_key_bytes(table, value).bytesize : 0
       end
-      if owner && !keys.empty?
-        decorations = owner.instance_variable_get(:@native_collation_decorations) || []
-        decorations.concat(keys)
-        owner.instance_variable_set(:@native_collation_decorations, decorations)
-      end
-      keys.sum { |key| LogicalMemory.value_bytes(key, 'bytea') }
     end
+
+    # An empty array carries no label of its own: its slot names the collation.
+    def collation_table(value, label)
+      return unless value.is_a?(String) && !value.is_a?(Bytea) || value.is_a?(Bpchar) || value.is_a?(ArrayValue)
+      (label || CollationRules.label(value))&.table
+    end
+
+    def expression_labels(expressions) = expressions.map { |expression| expression.instance_variable_get(:@native_collation) }
 
     def query_memory_release(owner, bytes = nil)
       owner = owner.instance_variable_get(:@native_memory_owner) if owner.is_a?(Relation)
@@ -348,7 +351,6 @@ module JedNative
       amount = bytes ? [bytes, owner.bytes].min : owner.bytes
       @query_memory.release(amount)
       owner.bytes -= amount
-      owner.remove_instance_variable(:@native_collation_decorations) if owner.bytes.zero? && owner.instance_variable_defined?(:@native_collation_decorations)
     end
 
     def query_memory_attach(relation, owner, mask = nil)

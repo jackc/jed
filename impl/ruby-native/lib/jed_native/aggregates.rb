@@ -456,6 +456,7 @@ module JedNative
       extra = expression.extra
       orderings = extra[:aggregate_order] || []
       ordered = !orderings.empty?
+      labels = expression_labels(orderings.map(&:first))
       distinct = extra[:distinct]
       filter = extra[:filter_expr]
       name = expression.value
@@ -487,9 +488,9 @@ module JedNative
         if owner
           if ordered
             # A collated key is retained as its sort-key bytea (memory.md §6.3).
-            measured = keys.map do |key|
-              label = CollationRules.label(key)
-              !key.nil? && label&.table ? Bytea.new(collated_key_bytes(label.table, key)) : key
+            measured = keys.each_with_index.map do |key, index|
+              table = collation_table(key, labels[index])
+              table ? Bytea.new(collated_key_bytes(table, key)) : key
             end
             query_memory_add_row(owner, measured + [argument])
           end
@@ -544,8 +545,8 @@ module JedNative
       name = expression.value
       if @query_memory && !HYPOTHETICAL.include?(name)
         # A collated key is decorated while its values sort (memory.md §6.8).
-        decorations = query_memory_owner
-        rows.each { |row| query_memory_add(decorations, query_memory_collation_bytes(row)) }
+        decorations, labels = query_memory_owner, expression_labels(orders.map(&:first))
+        rows.each { |row| query_memory_add(decorations, query_memory_collation_bytes(row, labels)) }
         query_memory_release(decorations)
       end
       rows.sort! { |left, right| compare_ordered_inputs(left, right, orders) }

@@ -395,7 +395,7 @@ module JedNative
     # Entries are [row, keys, arrival].
     class StreamedSort
       def initialize(engine, facts, keep, ordering)
-        @engine, @orders, @mask, @keep = engine, facts.orders, facts.mask, keep
+        @engine, @orders, @labels, @mask, @keep = engine, facts.orders, facts.labels, facts.mask, keep
         @entries = []
         @arrival = 0
         @owner = engine.query_memory_owner if engine.accounts_memory?
@@ -434,7 +434,7 @@ module JedNative
           heap.each { |entry| reserve(entry[0]) }
           @entries = heap
         elsif @owner
-          @entries.each { |entry| @engine.query_memory_add(decorations, @engine.query_memory_collation_bytes(entry[1], decorations)) }
+          @entries.each { |entry| @engine.query_memory_add(decorations, @engine.query_memory_collation_bytes(entry[1], @labels)) }
         end
         rows
       end
@@ -453,7 +453,7 @@ module JedNative
         full = heap.length >= keep
         return if full && !(keep.positive? && @compare.call(entry, heap.first).negative?)
         if decorations
-          entry[3] = @engine.query_memory_collation_bytes(entry[1], decorations)
+          entry[3] = @engine.query_memory_collation_bytes(entry[1], @labels)
           @engine.query_memory_add(decorations, entry[3])
           @engine.query_memory_release(decorations, heap.first[3]) if full
         end

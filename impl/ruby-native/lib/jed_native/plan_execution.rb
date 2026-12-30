@@ -549,7 +549,7 @@ module JedNative
       decorations = query_memory_owner if @query_memory
       entries.each do |_, keys|
         charge_sort_keys(keys)
-        query_memory_add(decorations, query_memory_collation_bytes(keys, decorations)) if decorations && labeled_collations?
+        query_memory_add(decorations, query_memory_collation_bytes(keys, facts.labels)) if decorations && labeled_collations?
       end
       sorted = stable_sort(entries, facts.orders).map(&:first)
       query_memory_release(decorations) if decorations

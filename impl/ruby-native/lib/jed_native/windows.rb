@@ -163,6 +163,7 @@ module JedNative
     def window_partitions(contexts, partition_exprs, order_exprs, orders, charge_keys: true)
       partitions = {}
       entries = [] if charge_keys
+      order_labels = expression_labels(order_exprs) if @query_memory
       contexts.each_with_index do |(row, group), ordinal|
         key = partition_exprs.map { |expression| evaluate(expression, row, group) }
         order = order_exprs.map { |expression| evaluate(expression, row, group) }
@@ -175,7 +176,7 @@ module JedNative
             end
           end
           query_memory_add(@query_memory_window_partition_owner, MemorySchedule::ENTRY + query_memory_key_bytes(key)) unless partitions.key?(key)
-          query_memory_add(@query_memory_window_partition_owner, query_memory_collation_bytes(order, @query_memory_window_partition_owner))
+          query_memory_add(@query_memory_window_partition_owner, query_memory_collation_bytes(order, order_labels))
         end
         (partitions[key] ||= []) << { row: row, group: group, order: order, ordinal: ordinal }
         entries << [key, order] if charge_keys
