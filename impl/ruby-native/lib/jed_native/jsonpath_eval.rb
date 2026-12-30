@@ -55,13 +55,8 @@ module JedNative
         with_base(base) { output.call(@vars[node[:name]]) }
       when :literal then output.call(node[:value])
       when :path
-        previous = @unary_continuation
-        @unary_continuation = true if node[:base][:kind] == :unary
-        begin
-          evaluate(node[:base], current, last, suppressed) { |item| walk(node[:steps], item, current, last, suppressed, &output) }
-        ensure
-          @unary_continuation = previous
-        end
+        existence = @existence && node[:base][:kind] != :unary
+        testing(existence) { evaluate(node[:base], current, last, suppressed) { |item| walk(node[:steps], item, current, last, suppressed, &output) } }
       when :arithmetic
         left = unwrap(collect(node[:left], current, last, suppressed))
         right = unwrap(collect(node[:right], current, last, suppressed))
@@ -78,7 +73,7 @@ module JedNative
         values.each do |value|
           charge_checked
           unless numeric?(value)
-            next if @existence && !@strict && !@unary_continuation
+            next if @existence && !@strict
             json_error('2203B', 'unary arithmetic operand is not a number')
           end
           charge_checked
@@ -98,8 +93,19 @@ module JedNative
 
     def collect(node, current, last, suppressed)
       result = []
-      evaluate(node, current, last, suppressed) { |item| result << item }
+      testing(false) { evaluate(node, current, last, suppressed) { |item| result << item } }
       result
+    end
+
+    # Runs an evaluation that only asks whether there is an item, or one that
+    # reads every item: a lax sign skips what is not a number in the first alone
+    # (jsonpath.md §3.2).
+    def testing(existence)
+      previous = @existence
+      @existence = existence
+      yield
+    ensure
+      @existence = previous
     end
 
     def walk(steps, item, current, last, suppressed, &output)
@@ -238,9 +244,11 @@ module JedNative
       when :exists
         found = false
         catch(:jsonpath_exists) do
-          evaluate(node[:expr], current, last, suppressed) do |_item|
-            found = true
-            throw :jsonpath_exists unless @strict
+          testing(true) do
+            evaluate(node[:expr], current, last, suppressed) do |_item|
+              found = true
+              throw :jsonpath_exists unless @strict
+            end
           end
         end
         found
