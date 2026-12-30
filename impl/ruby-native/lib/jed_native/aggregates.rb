@@ -357,6 +357,11 @@ module JedNative
       else
         raise Error.new('42883', 'ordered-set aggregate requires one ordering key') unless orders.length == 1
         raise Error.new('42883', 'incorrect ordered-set direct argument count') unless args.length == (name == 'mode' ? 0 : 1)
+        # The fraction is a number or an array of them; an untyped NULL is one too (aggregates.md §17).
+        fraction = args.first&.type.to_s.delete_suffix('[]')
+        unless args.empty? || NUMERIC.include?(fraction) || %w[unknown null].include?(args.first.type)
+          raise Error.new('42883', "#{name} requires a numeric fraction")
+        end
         input = orders.first.first.type
         raise Error.new('42883', 'type has no ordering operator') if %w[json jsonpath].include?(input)
         if name == 'percentile_cont'

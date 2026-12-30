@@ -60,7 +60,8 @@ module JedNative
     def element_record_fields(node, operands, scope)
       shapes = operands.map { |operand| record_fields(operand, scope) }
       return common_record_fields(shapes) if unify_record_fields?(shapes)
-      raise Error.new('42883', "#{node[:name] || node[:op]} does not take records of different shapes", position: SourcePosition.of(node), placed: true)
+      hint = node[:kind] == :binary ? ErrorPositions::OPERATOR_HINT : ErrorPositions::FUNCTION_HINT
+      raise Error.new('42883', "#{node[:name] || node[:op]} does not take records of different shapes", hint: hint, position: SourcePosition.of(node), placed: true)
     end
 
     def unify_record_fields?(shapes)

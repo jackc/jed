@@ -759,7 +759,7 @@ module JedNative
     def function(node, scope, wanted)
       name, args = node[:name].downcase, node[:args] || []
       if node[:within_group] && %w[mode percentile_disc percentile_cont].include?(name)
-        args.each { |arg| expression(arg, scope) }
+        args.each { |arg| expression(arg, scope, arg[:kind] == :param ? 'f64' : nil) }
         type = expression(node[:within_group].first[:expr], scope)
         type = 'f64' if name == 'percentile_cont' && type != 'interval'
         type += '[]' if args.first && expression(args.first, scope).end_with?('[]')
@@ -768,7 +768,7 @@ module JedNative
       if %w[coalesce greatest least].include?(name)
         return unify(args, scope, wanted, untyped: 'text')
       end
-      return expression(ScalarEdges.modulo(node), scope, wanted) if name == 'mod' && args.length == 2 && !node[:arg_names]
+      return ScalarEdges.modulo(node) { |operation| expression(operation, scope, wanted) } if name == 'mod' && args.length == 2 && !node[:arg_names]
       window_parameters(name, args, scope) if node[:over] && Functions::WINDOWS.include?(name)
       types = args.map { |arg| expression(arg, scope) }
       args.each_with_index { |arg, index| types[index] = UNKNOWN if typed_later?(arg) }
@@ -900,7 +900,7 @@ module JedNative
     def window_expressions(window, scope)
       (window[:partition_by] || []).each { |expr| expression(expr, scope) }
       (window[:order_by] || []).each { |order| expression(order[:expr], scope) }
-      @engine.check_frame_offsets(window[:frame], window[:order_by] || []) if window[:frame] && !window[:base]
+      @engine.check_frame_offsets(window[:frame], window[:base] ? nil : window[:order_by] || []) if window[:frame]
     end
   end
 

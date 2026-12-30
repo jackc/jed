@@ -3,16 +3,21 @@
 module JedNative
   module ScalarEdges
     # `mod(a, b)` is the `%` operator.
+    # mod(a, b) is resolved as a % b. An error of the call itself is still a function's.
     def self.modulo(call)
       left, right = call[:args]
-      SourcePosition.keep(call, { kind: :binary, op: '%', left: left, right: right })
+      yield SourcePosition.keep(call, { kind: :binary, op: '%', left: left, right: right })
+    rescue Error => error
+      own = error.sqlstate == '42883' && error.position && error.position == SourcePosition.of(call)
+      error.hint = ErrorPositions::FUNCTION_HINT if own
+      raise
     end
 
     def compile(node, columns)
       if node[:kind] == :call && node[:name] != node[:name].downcase && FunctionCatalog::SIGNATURES.key?(node[:name].downcase)
         raise Error.new('42883', "function #{node[:name]} does not exist")
       elsif node[:kind] == :call && node[:name] == 'mod' && node[:args].length == 2 && !node[:arg_names]
-        return compile(ScalarEdges.modulo(node), columns)
+        return ScalarEdges.modulo(node) { |operation| compile(operation, columns) }
       elsif node[:kind] == :literal && Types::INTEGER_BITS.key?(node[:type])
         Types.check_integer(node[:value], node[:type]) unless node[:value].nil?
       elsif node[:kind] == :call && node[:name] == 'nullif'

@@ -274,7 +274,7 @@ module JedNative
       require_assignable(expression, column)
     rescue Error => error
       bare = node[:kind] == :literal && SourcePosition.of(node) == start
-      store_error(error, t) if bare && !column[:type].end_with?('[]')
+      store_error(error, t) if bare && stored_literal?(node, column[:type]) && !enum_type(column[:type])
       raise place_value_error(error, node)
     end
 

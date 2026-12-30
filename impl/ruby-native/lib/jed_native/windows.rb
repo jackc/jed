@@ -250,13 +250,14 @@ module JedNative
 
     public
 
-    # What the text of a frame's offsets decides: each is a numeric literal (window.md §6).
+    # What the text of a frame's offsets decides: each is a numeric literal (window.md §6). `orders`
+    # is nil where another window gives the order.
     def check_frame_offsets(frame, orders)
-      raise Error.new('42P20', 'GROUPS mode requires an ORDER BY clause') if frame[:mode] == :groups && orders.empty?
+      raise Error.new('42P20', 'GROUPS mode requires an ORDER BY clause') if frame[:mode] == :groups && orders&.empty?
       offsets = [frame[:start], frame[:end]].select { |bound| bound[:kind] == :offset }
       return if offsets.empty?
       range = frame[:mode] == :range
-      raise Error.new('42P20', 'RANGE with offset PRECEDING/FOLLOWING requires exactly one ORDER BY column') if range && orders.length != 1
+      raise Error.new('42P20', 'RANGE with offset PRECEDING/FOLLOWING requires exactly one ORDER BY column') if range && orders && orders.length != 1
       offsets.each do |bound|
         value = bound[:value]
         next if value[:kind] == :literal && (Types::INTEGER_BITS.key?(value[:type]) || range && value[:type] == 'decimal')

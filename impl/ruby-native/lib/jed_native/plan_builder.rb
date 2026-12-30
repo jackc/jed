@@ -794,12 +794,15 @@ module JedNative
       matched = {}
       skipped = false
       prefix = 0
-      mismatch = -> { raise Error.new('42P10', 'SELECT DISTINCT ON expressions must match initial ORDER BY expressions') }
+      mismatch = lambda do |index|
+        position = @engine.expression_location(frame[:statement][:distinct_on][index], frame[:scope])
+        raise Error.new('42P10', 'SELECT DISTINCT ON expressions must match initial ORDER BY expressions', position: position)
+      end
       items.each do |target, _|
         hits = identities.each_index.select { |index| identities[index] == identity.call(target) }
         hits.each { |index| matched[index] = true }
         if hits.empty? then skipped = true
-        elsif skipped then mismatch.call
+        elsif skipped then mismatch.call(hits.first)
         else prefix += 1
         end
       end
@@ -807,7 +810,7 @@ module JedNative
       keys.each_with_index do |target, index|
         next if matched[index] || identities.first(index).include?(identities[index])
 
-        mismatch.call if skipped
+        mismatch.call(index) if skipped
         effective << [target, {}]
         prefix += 1
       end
