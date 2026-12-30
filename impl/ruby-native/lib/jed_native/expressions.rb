@@ -57,7 +57,7 @@ module JedNative
           end
         end
         slice = specs.any? { |s| s[:slice] }
-        Expression.new(kind: :subscript, type: slice ? value.type : value.type[0...-2], args: operands, extra: specs)
+        Expression.new(kind: :subscript, type: slice ? value.type : value.type[0...-2], args: operands, extra: { specs: specs })
       when :quantified
         Expression.new(kind: :quantified, type: 'boolean', args: [compile(node[:left], columns), compile(node[:right], columns)], extra: node)
       when :is_json
@@ -198,17 +198,18 @@ module JedNative
         value = evaluate(expr.args[0], row, group)
         return nil unless value
         # Every subscript is evaluated, left to right, before any decides.
-        bounds = expr.extra.map do |spec|
+        specs = expr.extra[:specs]
+        bounds = specs.map do |spec|
           if spec[:slice]
             [spec[:low] && evaluate(expr.args[spec[:low]], row, group), spec[:high] && evaluate(expr.args[spec[:high]], row, group)]
           else
             evaluate(expr.args[spec[:index]], row, group)
           end
         end
-        if value.respond_to?(:dimensions) && !expr.extra.any? { |spec| spec[:slice] }
-          return nil unless value.dimensions.length == expr.extra.length
+        if value.respond_to?(:dimensions) && !specs.any? { |spec| spec[:slice] }
+          return nil unless value.dimensions.length == specs.length
           offset = 0
-          expr.extra.each_index do |axis|
+          specs.each_index do |axis|
             index = bounds[axis]
             base = value.lower_bounds[axis]
             return nil unless index && index >= base && index < base + value.dimensions[axis]
@@ -216,7 +217,7 @@ module JedNative
           end
           return value[offset]
         end
-        expr.extra.each_with_index do |spec, position|
+        specs.each_with_index do |spec, position|
           base = value.respond_to?(:lower_bound) ? value.lower_bound : 1
           if spec[:slice]
             low = spec[:low] ? bounds[position][0] : base

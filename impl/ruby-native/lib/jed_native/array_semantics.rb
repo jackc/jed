@@ -178,11 +178,11 @@ module JedNative
         return nil unless values
         nulls = values.count(nil)
         return expression.value == 'num_nulls' ? nulls : values.length - nulls
-      elsif expression.kind == :subscript && expression.extra.any? { |spec| spec[:slice] }
+      elsif expression.kind == :subscript && expression.extra[:specs].any? { |spec| spec[:slice] }
         charge_checked
         value = evaluate(expression.args.first, row, group)
         return nil unless value
-        ranges = expression.extra.each_with_index.map do |spec, index|
+        ranges = expression.extra[:specs].each_with_index.map do |spec, index|
           base = value.lower_bounds[index] || 1
           last = base + (value.dimensions[index] || 0) - 1
           low = spec[:slice] ? (spec[:low] ? evaluate(expression.args[spec[:low]], row, group) : base) : 1

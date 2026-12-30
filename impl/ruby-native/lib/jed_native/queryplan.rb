@@ -589,7 +589,7 @@ module JedNative
         "#{plan_expression(args[0])} #{expression.extra[:op]} #{expression.extra[:quantifier]}(#{plan_expression(args[1])})"
       when :field then "#{plan_expression(args[0])}.field#{expression.value}"
       when :subscript
-        bounds = expression.extra.map do |spec|
+        bounds = expression.extra[:specs].map do |spec|
           next "[#{plan_expression(args[spec[:index]])}]" unless spec[:slice]
           "[#{plan_expression(args[spec[:low]]) if spec[:low]}:#{plan_expression(args[spec[:high]]) if spec[:high]}]"
         end
