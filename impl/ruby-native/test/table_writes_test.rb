@@ -178,6 +178,35 @@ module RubyTableWritesTest
     database&.close
   end
 
+  # REINDEX builds index trees over the table tree there is (indexes.md §10.1), and its scan pays for
+  # the stored values that the keys read (§10.4).
+  def self.reindex(directory)
+    path = File.join(directory, 'reindex')
+    database = JedNative.create(path, page_size: 256, locking: :exclusive)
+    database.execute('CREATE TABLE t (id i32 PRIMARY KEY, a i64, b text)')
+    database.execute("INSERT INTO t SELECT g, g, (SELECT string_agg(md5((g*100+x)::text), '') FROM generate_series(1,8) x) FROM generate_series(1,60) g")
+    leaves = -> { File.binread(path).b.scan(/[0-9a-f]{100,}/n).length }
+    chains = leaves.call
+    database.execute('REINDEX TABLE t')
+    database.execute('UPDATE t SET a = 0 WHERE id = 3')
+    database.execute('REINDEX TABLE t')
+    costs = { 't_a' => '(a)', 't_b' => '(length(b))' }.map do |name, keys|
+      cost = database.execute("CREATE INDEX #{name} ON t #{keys}").cost
+      again = database.execute("REINDEX INDEX #{name}").cost
+      raise "REINDEX #{name} costs #{again}, its build #{cost}" unless cost == again
+      cost
+    end
+    raise "building an index over chains costs #{costs.inspect}" unless costs[1] >= costs[0] + 60
+    database.execute('ANALYZE t')
+    database.execute('ALTER TABLE t DROP COLUMN IF EXISTS missing')
+    raise 'an ALTER that drops nothing cleared the statistics' if rows(database, "SELECT count(*) FROM jed_statistics WHERE table_name = 't'") == [[0]]
+    raise 'REINDEX wrote the chains of the table again' unless leaves.call == chains
+    report = database.integrity_check
+    raise report.findings.inspect unless report.ok?
+  ensure
+    database&.close
+  end
+
   def self.run
     one_row_keys
     Dir.mktmpdir('jed-ruby-table-writes') do |directory|
@@ -185,9 +214,10 @@ module RubyTableWritesTest
       emptied_indexes(directory)
       catalog_only_alters(directory)
       unchanged_values(directory)
+      reindex(directory)
     end
     puts 'ruby-native table writes: one-row edits read only their paths and compute only their keys, emptied indexes stay empty after reopen, ' \
-         'catalog-only ALTERs keep every tree, and mutations commit whatever values they leave'
+         'catalog-only ALTERs and REINDEX keep every table tree, and mutations commit whatever values they leave'
   end
 end
 

@@ -86,12 +86,14 @@ module JedNative
     end
 
     def alter_table(statement)
+      columns = @tables[statement[:name]]&.fetch(:columns).to_a.map { |column| column[:name] }
       result = super
       name = statement[:action] == :rename ? statement[:new_name] : statement[:name]
       stored = @tables[name]
       if stored && stored[:storage_statistics]
         cleared = (statement[:actions] || []).any? do |action|
-          %i[drop_column set_type].include?(action[:kind]) ||
+          columns << action[:column][:name] if action[:kind] == :add_column
+          action[:kind] == :set_type || action[:kind] == :drop_column && columns.include?(action[:column]) ||
             action[:kind] == :set_expression && stored[:columns].any? { |column| column[:name] == action[:column] && !column[:virtual] }
         end
         facts = cleared ? [] : stored[:storage_statistics]
@@ -182,7 +184,7 @@ module JedNative
       columns.each { |column| facts[column] = collect_statistics(stored, column, rows, codec) unless stored[:columns][column][:virtual] }
       @tables[name] = stored.merge(storage_statistics: facts.values.sort_by { |fact| fact[:column] }, storage_rows: stored[:rows])
       catalog_changed(stored) unless columns.all? { |column| stored[:columns][column][:virtual] }
-      Result.new
+      Result.new(rows_affected: 0)
     end
 
     def collect_statistics(stored, ordinal, rows, codec)
@@ -313,9 +315,10 @@ module JedNative
       targets.each do |stored, definitions|
         next if definitions.empty?
         definitions.each { |index| secondary_metadata(stored, index) }
-        definitions.each do |_index|
-          debit(primary_page_count(stored))
-          charge_each(stored[:rows].length)
+        definitions.each { |index| charge_index_build(stored, index) }
+        if stored[:rows].is_a?(PagedRows)
+          replacements << [stored[:name], rebuild_paged_indexes(stored, definitions)]
+          next
         end
         codec = statistics_codec
         ordered, auxiliary = definitions.partition { |index| !index[:method] || index[:method] == 'btree' }

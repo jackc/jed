@@ -79,8 +79,7 @@ module JedNative
         return Result.new if statement[:if_not_exists]
         raise Error.new('42P07', 'index exists')
       end
-      debit(full_scan_pages(stored))
-      charge_each(stored[:rows].length)
+      charge_index_build(stored, statement)
       @tables[stored[:name]] = stored.merge(indexes: stored[:indexes] + [statement])
       catalog_changed(stored)
       Result.new

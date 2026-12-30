@@ -34,15 +34,18 @@ module JedNative
       end
       table[:indexes].each do |index|
         verify_host_dependencies(index[:host_deps], "index #{index[:name]}")
-        next unless index[:unique]
-        elements = index[:elements] || index[:columns].map { |name| { expr: { kind: :column, name: name } } }
-        expressions = elements.map { |element| compile_bound(element[:expr], columns, index[:host_deps]) }
-        predicate = compile_bound_predicate(index, columns)
-        unmetered_index_entries do
-          check_unique_key(table, rows, index) do |row|
-            next if predicate && evaluate(predicate, row) != true
-            expressions.map { |expression| evaluate(expression, row) }
-          end
+        check_unique_index(table, rows, index, columns) if index[:unique]
+      end
+    end
+
+    def check_unique_index(table, rows, index, columns = table_columns(table))
+      elements = index[:elements] || index[:columns].map { |name| { expr: { kind: :column, name: name } } }
+      expressions = elements.map { |element| compile_bound(element[:expr], columns, index[:host_deps]) }
+      predicate = compile_bound_predicate(index, columns)
+      unmetered_index_entries do
+        check_unique_key(table, rows, index) do |row|
+          next if predicate && evaluate(predicate, row) != true
+          expressions.map { |expression| evaluate(expression, row) }
         end
       end
     end

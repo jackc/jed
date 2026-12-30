@@ -169,20 +169,26 @@ module JedNative
     end
 
     def dispatch(statement)
-      if statement[:kind] == :reindex
-        reindex_targets(statement).each { |table, _| materialize_paged_table(table) }
-      end
       if statement[:kind] == :alter_table && (table = @tables[statement[:name]]) && alter_rewrite(table, statement[:actions] || [])
-        materialize_paged_table(table) { |row| CarriedRow.new(row, []) }
+        materialize_paged_table(table)
       end
       super
     end
 
-    # The block makes the resident copy of each row, by default one that holds its values.
-    def materialize_paged_table(table, &copy)
+    # The table with new trees for `definitions`, over the rows it has (indexes.md §10.1).
+    def rebuild_paged_indexes(table, definitions)
+      names = definitions.map { |index| index[:name] }
+      definitions.each { |index| check_unique_index(table, table[:rows], index) if index[:unique] }
+      indexes = with_backing_indexes(table)[:indexes].map do |index|
+        names.include?(index[:name]) ? index.except(:storage_tree_profile, :storage_gist_profile, :storage_index) : index
+      end
+      build_missing_paged_indexes(table.merge(indexes: indexes, index_rebuild_generation: (table[:index_rebuild_generation] || 0) + 1))
+    end
+
+    def materialize_paged_table(table)
       return unless table[:rows].is_a?(PagedRows)
       raise Error.new('XX001', 'persisted row count does not match tree') if table[:rows].actual_count != table[:rows].length
-      rows = table[:rows].map(&copy || :to_a)
+      rows = table[:rows].map { |row| CarriedRow.new(row, []) }
       changed = table.merge(rows: rows, rowids: table[:rowids].to_a, storage_tree_rows: rows)
       changed[:storage_rows] = rows if table[:storage_rows].equal?(table[:rows])
       @tables[table[:name]] = changed

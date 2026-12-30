@@ -44,6 +44,14 @@ module JedNative
       debit(primary_scan_units(stored, ordinals, columns).sum)
     end
 
+    # The scan that builds an index reads the columns of its keys and predicate (indexes.md §10.4).
+    def charge_index_build(stored, index)
+      debit(full_scan_pages(stored))
+      charge_each(stored[:rows].length)
+      names = index[:columns].to_a | catalog_column_names(index.slice(:elements, :where))
+      charge_scan_payload(stored, nil, stored[:columns].each_index.select { |ordinal| names.include?(stored[:columns][ordinal][:name]) })
+    end
+
     def scan_rows(stored, ordinals, lookup: false, reverse: @native_reverse_scan)
       iterator = Enumerator.new do |output|
         sequence = reverse ? ordinals.reverse_each : ordinals.each

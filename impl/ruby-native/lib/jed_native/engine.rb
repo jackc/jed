@@ -330,8 +330,7 @@ module JedNative
         raise Error.new('42P07', 'index exists')
       end
       raise Error.new('0A000', 'only btree indexes are implemented') if stmt[:method] && stmt[:method] != 'btree'
-      debit(full_scan_pages(t))
-      charge_each(t[:rows].length)
+      charge_index_build(t, stmt)
       scope = table_columns(t)
       (stmt[:elements] || []).each { |element| validate_index_expression(element[:expr], scope) }
       if stmt[:where]
