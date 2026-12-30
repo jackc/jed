@@ -23,7 +23,7 @@ module JedNative
       unless type.version.is_a?(Integer) && type.version.between?(0, 0xFFFF_FFFF)
         raise Error.new('22023', "host type #{name}: version must fit u32")
       end
-      raise Error.new('22023', "host type #{name}: missing input or output") unless type.input && type.output
+      raise Error.new('22023', "host type #{name}: missing input or output") unless (type.input || type.session_input) && type.output
       category = type.category
       unless category.is_a?(String) && category.bytesize == 1 && category.ord.between?(0x20, 0x7E)
         raise Error.new('22023', "host type #{name}: invalid category #{category.inspect}")

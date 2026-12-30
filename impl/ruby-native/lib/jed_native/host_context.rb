@@ -128,4 +128,46 @@ module JedNative
       guarded { raise Error.new(code, message, **fields) }
     end
   end
+
+  # What a type's session-reading input sees (host-types.md §5.1): the time zone, the casing table and
+  # the transaction clock. It records whether the text made the input read any of them. Only the input of
+  # a value that a row gives is metered.
+  class HostInputContext < HostCallContext
+    def initialize(engine, name, metered:)
+      super(engine, "#{name} input", :stable)
+      @metered = metered
+    end
+
+    def read? = !!@read
+
+    def charge(units = 1)
+      super if @metered || !units.is_a?(Integer) || units.negative?
+    end
+
+    def timezone_offset(instant)
+      note_read
+      super
+    end
+
+    def collation
+      note_read
+      'C'
+    end
+
+    def transaction_time
+      note_read
+      super
+    end
+
+    def session_value(_key)
+      refuse('38004', "host type #{@name} reads session bindings, which an input may not read")
+    end
+
+    private
+
+    def note_read
+      @read = true
+      @engine.note_session_read
+    end
+  end
 end

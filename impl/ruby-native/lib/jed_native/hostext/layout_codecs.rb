@@ -12,13 +12,13 @@ module JedNative
         n
       end
 
-      def stamp_input(text)
-        engine = HostRegistry.engine
-        return engine.clock_value('now').micros.div(1_000_000) if text == 'now'
+      def stamp_input(context, text)
+        return context.transaction_time.div(1_000_000) if text == 'now'
         seconds = read_seconds(text.sub(/ (?:local|coll)\z/, ''))
+        context.collation if text.end_with?(' coll')
         return seconds unless text.end_with?(' local')
         instant = seconds
-        2.times { instant = seconds - engine.timezone_at(instant * 1_000_000).first }
+        2.times { instant = seconds - context.timezone_offset(instant * 1_000_000) }
         instant
       end
 
@@ -56,8 +56,7 @@ module JedNative
           typmod: { in: ->(m) { one_modifier(m, 1, 86_400, 'unit for type ticks must be between 1 and 86400') },
                     out: method(:paren_typmod_out), apply: method(:step64_apply), input: method(:read_seconds) }))
         env.register_type(HostType.new('zstamp', COMPONENT_ID, layout: 'int64',
-          input: method(:stamp_input), output: ->(n) { "@#{n}" },
-          session_read: ->(text) { text == 'now' || text.end_with?(' local', ' coll') }))
+          session_input: method(:stamp_input), output: ->(n) { "@#{n}" }))
       end
     end
   end

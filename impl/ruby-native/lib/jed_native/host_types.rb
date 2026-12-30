@@ -17,12 +17,12 @@ module JedNative
                    TypeDirectory::CLASS_INT64 => [-(1 << 63), (1 << 63) - 1] }.freeze
     INT_NAMES = { TypeDirectory::CLASS_INT16 => 'i16', TypeDirectory::CLASS_INT32 => 'i32', TypeDirectory::CLASS_INT64 => 'i64' }.freeze
 
-    attr_reader :name, :component_id, :version, :cls, :width, :input, :output, :category, :preferred,
+    attr_reader :name, :component_id, :version, :cls, :width, :input, :session_input, :output, :category, :preferred,
                 :key, :typmod_in, :typmod_out, :typmod_apply, :class_rule, :gist
 
     # Layouts are the named classes above or bytes(n).
     # typmod: { in:, out:, apply:, class_of: } (class_of optional, returning a layout string).
-    def initialize(name, component_id, input:, output:, version: 0, layout: 'varbytes', category: 'U',
+    def initialize(name, component_id, output:, input: nil, session_input: nil, version: 0, layout: 'varbytes', category: 'U',
                    preferred: false, key: nil, comparable: true, typmod: nil, gist: nil, stored_range: nil,
                    codec: nil, session_read: nil)
       @name = String(name).dup.freeze
@@ -30,7 +30,9 @@ module JedNative
       @version = version
       @cls, @width = HostType.parse_layout(layout)
       @input, @output = input, output
-      @codec, @session_read = codec, session_read
+      raise Error.new('22023', 'a session-reading input takes the place of the input') if session_input && (input || typmod&.dig(:input) || @cls == TypeDirectory::CLASS_BOOL)
+      @session_input = session_input
+      @codec, @session_read = codec, session_input ? method(:reads_session?) : session_read
       @category, @preferred = category, !!preferred
       @key = key
       @comparable = comparable
@@ -144,7 +146,10 @@ module JedNative
     def parse(text, typmod = nil)
       text = text.to_s
       lane = begin
-        typmod && @typmod_input ? @typmod_input.call(text, typmod) : @input.call(text)
+        if @session_input then session_lane(text)
+        elsif typmod && @typmod_input then @typmod_input.call(text, typmod)
+        else @input.call(text)
+        end
       rescue Error
         raise
       rescue StandardError
@@ -153,6 +158,27 @@ module JedNative
       lane = lane.b if lane.is_a?(String)
       check_lane(lane)
       value(lane)
+    end
+
+    def session_lane(text)
+      engine = HostRegistry.engine
+      context = HostInputContext.new(engine, @name, metered: engine.reading_row_input?)
+      lane = @session_input.call(context, text)
+      # A read's error stands although the input dropped it.
+      raise context.failure if context.failure
+      lane
+    end
+    private :session_lane
+
+    # Whether reading a text consults the session.
+    def reads_session?(text)
+      context = HostInputContext.new(HostRegistry.engine, @name, metered: false)
+      begin
+        @session_input.call(context, text.to_s)
+      rescue StandardError
+        nil
+      end
+      context.read?
     end
 
     def stored_value(lane)

@@ -456,12 +456,8 @@ module JedNative
     end
 
     def host_constant(argument, target)
-      host = host_type(target)
       value = argument.value
       raise Error.new('42804', "cannot read an untyped literal as type #{target}") if value.is_a?(String) && target == 'record'
-      if value.is_a?(String) && host&.session_read&.call(value)
-        return Expression.new(kind: :literal, type: target, value: host.parse(value), extra: { kind: :literal, session_input: true })
-      end
       Expression.new(kind: :literal, type: target, value: cast_value(value, target, source_type: argument.type), extra: { kind: :literal })
     end
 

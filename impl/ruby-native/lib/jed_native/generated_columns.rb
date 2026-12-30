@@ -210,8 +210,13 @@ module JedNative
       node = column[:generated]
       generation_structure(node)
       generation_column_refs(node, table, available)
-      expression = compile(node, table_columns(table))
+      expression, session_literal = tracking_session_reads do
+        compile(node, table_columns(table)).tap do |compiled|
+          cast_value(compiled.value, column[:type], source_type: 'text') if site_bare_literal?(compiled) && timezone_type?(column[:type])
+        end
+      end
       begin
+        reject_index_dependency if session_literal
         validate_index_dependencies(expression)
       rescue Error => error
         raise error unless error.sqlstate == '42P17'

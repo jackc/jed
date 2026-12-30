@@ -87,33 +87,36 @@ module JedNative
       (@types[type] || []).any? { |field| timezone_type?(field[:type]) }
     end
 
-    def create_table(statement)
-      result = super
-      stored = @tables[statement[:name]]
-      if stored
-        columns = stored[:columns].map do |column|
-          next column unless column[:default] && literal_default?(column[:default]) && timezone_type?(column[:type]) && !expression_default?(column)
-          expression = compile(column[:default], [])
-          next column unless expression.kind == :literal
-          value = assign(expression.value, column.merge(nullable: true), expression)
-          column.merge(default: { kind: :literal, type: column[:type], value: value })
-        end
-        @tables[statement[:name]] = stored.merge(columns: columns)
-      end
-      result
+    # A cast evaluated for a row. Text without an offset is read in the session zone and charges
+    # that lookup; a literal read while resolving or assigning charges nothing (timezones.md §9.3). The
+    # session-reading input of a host type charges as its context does (host-types.md §5.1).
+    def runtime_cast(value, type, source)
+      return cast_value(value, type, source_type: source) unless type == 'timestamptz' && source == 'text' || session_input_type?(type)
+      with_zone_metered { cast_value(value, type, source_type: source) }
     end
 
-    # A cast evaluated for a row. Text without an offset is read in the session zone and charges
-    # that lookup; a literal read while resolving or assigning charges nothing (timezones.md §9.3).
-    def runtime_cast(value, type, source)
-      return cast_value(value, type, source_type: source) unless type == 'timestamptz' && source == 'text'
+    def session_input_type?(type) = !!host_type(type.delete_suffix('[]'))&.session_input
 
-      begin
-        @zone_metered = true
-        cast_value(value, type, source_type: source)
-      ensure
-        @zone_metered = false
-      end
+    # What the block returns, and whether a literal in it was read in the session's zone.
+    def tracking_session_reads
+      saved, @session_reads = @session_reads, 0
+      result = yield
+      [result, @session_reads.positive?]
+    ensure
+      @session_reads = saved
+    end
+
+    def note_session_read
+      @session_reads += 1 if @session_reads
+    end
+
+    def reading_row_input? = !!@zone_metered
+
+    def with_zone_metered
+      saved, @zone_metered = @zone_metered, true
+      yield
+    ensure
+      @zone_metered = saved
     end
 
     def timezone = @timezone || 'UTC'
@@ -205,6 +208,7 @@ module JedNative
         text = DatetimeText.new(value, 'timestamptz')
         parsed = TimestampValue.parse(text, zoned: true)
         return parsed if text.offset
+        note_session_read
         charge_checked if @zone_metered
         return TimestampValue.new(local_to_instant(parsed.micros), zoned: true)
       elsif type == 'timestamptz' && value.is_a?(DateValue)

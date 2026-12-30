@@ -516,8 +516,7 @@ module JedNative
       return super unless node.is_a?(Hash)
       if node[:kind] == :cast && node[:adopted_literal]
         type = Types.normalize(node[:type])
-        return Expression.new(kind: :literal, type: type, value: cast_value(node[:expr][:value], type, source_type: 'text'),
-                              extra: { kind: :literal })
+        return host_constant(Expression.new(kind: :literal, type: 'text', value: node[:expr][:value]), type)
       end
       if node[:kind] == :quantified && (rebuilt = adopt_quantified_literals(node, columns))
         return super(rebuilt, columns)
@@ -1189,7 +1188,6 @@ module JedNative
       if [left, right].any? { |operand| host_call_argument(operand).string? }
         host, literal = left_host ? [left_host, right] : [right_host, left]
         if host.session_read&.call(literal.value.to_s)
-          literal.extra = literal.extra.merge(session_input: true)
           literal.value = host.parse(literal.value)
           literal.type = host.name
           return [left, right]
@@ -1291,8 +1289,7 @@ module JedNative
       if literal && literal_adopting?(target)
         inputs.each_index do |index|
           next unless untyped_string_node?(inputs[index])
-          compiled[index] = Expression.new(kind: :literal, type: target, value: cast_value(inputs[index][:value], target, source_type: 'text'),
-                                           extra: { kind: :literal })
+          compiled[index] = host_constant(Expression.new(kind: :literal, type: 'text', value: inputs[index][:value]), target)
         end
       end
       if host_involved?(target) || types.any? { |type| host_involved?(type) }
@@ -1372,7 +1369,6 @@ module JedNative
     end
 
     def validate_index_dependencies(expression)
-      reject_index_dependency if expression.kind == :literal && expression.extra&.dig(:session_input)
       if expression.kind == :cast && expression.type == 'text' && expression.args.first.kind == :row
         reject_index_dependency if json_zoned_argument?(expression.args.first)
       end

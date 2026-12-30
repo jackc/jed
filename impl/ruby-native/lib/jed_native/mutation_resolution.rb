@@ -44,7 +44,9 @@ module JedNative
         adapted[index] = if mod && host&.typmod_input
                            read_host_text(node[:value], host, mod, false)
                          else
-                           cast_value(node[:value], target, source_type: 'text')
+                           value = cast_value(node[:value], target, source_type: 'text')
+                           # A session-reading input reads the text again for each row that stores it.
+                           session_input_type?(target) ? node[:value] : value
                          end
         metadata[index] = metadata[index].merge(type: target)
       rescue Error => error

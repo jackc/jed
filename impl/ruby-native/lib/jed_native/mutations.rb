@@ -119,9 +119,9 @@ module JedNative
           if source
             # A bare literal of the select list was read as its column's type before the source ran.
             value = stmt[:adapted_literals]&.fetch(position) { values[position] } || values[position]
-            next assign_stored(t, value, column, expression)
+            next reading_stored_text(value, column) { assign_stored(t, value, column, expression) }
           end
-          assign_slot(t, values[position], column, expression, inputs[row_index][position])
+          reading_stored_text(values[position], column) { assign_slot(t, values[position], column, expression, inputs[row_index][position]) }
         end
         compute_generated(t, candidate, generation)
         validate_candidate(t, candidate, checks)
@@ -297,6 +297,13 @@ module JedNative
       node[:kind] == :literal && !type.end_with?('[]') && !composite_type?(type) && !Types::RANGES.key?(type)
     end
 
+    # The text that an INSERT stores in a host type's column is read for its row. An array's text is a
+    # constant.
+    def reading_stored_text(value, column, &block)
+      constant = value.is_a?(String) && column[:type].end_with?('[]')
+      session_input_type?(column[:type]) && !constant ? with_zone_metered(&block) : yield
+    end
+
     def assign_slot(t, value, column, expression, node)
       assign_stored(t, value, column, expression)
     rescue Error => error
@@ -351,12 +358,23 @@ module JedNative
       if composite_type?(type.delete_suffix('[]')) && expression.kind == :array && expression.args.any? { |arg| arg.type == 'record' }
         raise Error.new('42804', "column #{column[:name]} is of type #{type} but expression is of type record[]")
       end
+      # ARRAY[...] of bare strings and NULLs alone is text[], as in PostgreSQL.
+      if type.end_with?('[]') && !BARE_ARRAY_TYPES.include?(type) && bare_array_node?(node)
+        raise Error.new('42804', "column #{column[:name]} is of type #{type} but expression is of type text[]")
+      end
       # A literal its column cannot hold is an error when the statement resolves (types.md §4).
       if numeric_literal_node?(node) && expression.kind == :literal && %w[i16 i32 i64 f32 f64].include?(type)
         cast_value(expression.value, type, source_type: expression.type)
       end
     rescue Error => error
       raise place_value_error(error, node, scope)
+    end
+
+    BARE_ARRAY_TYPES = %w[text[] varchar[] bpchar[]].freeze
+
+    def bare_array_node?(node)
+      return false unless node[:kind] == :array && !node[:args].empty?
+      node[:args].all? { |item| item[:kind] == :array ? bare_array_node?(item) : item[:kind] == :literal && (item[:value].nil? || untyped_string_node?(item)) }
     end
 
     def numeric_literal_node?(node)
