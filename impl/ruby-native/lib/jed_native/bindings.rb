@@ -554,7 +554,9 @@ module JedNative
         @engine.require_cast_type(node)
         type = @engine.domain_param_type(Types.normalize(node[:type]))
         constrain(node[:expr], type, node[:type_mod])
-        expression(node[:expr], scope, type)
+        # Inputs that choose their own common type convert to the cast's type afterwards.
+        chosen = common_type_site?(node[:expr]) && expression(node[:expr], scope)
+        expression(node[:expr], scope, type) unless chosen && known?(chosen)
         type
       when :binary then binary(node, scope, wanted)
       when :unary
@@ -762,6 +764,10 @@ module JedNative
       nodes = nodes.reject { |node| node[:kind] == :param } if untyped == 'text' && container?(type)
       nodes.each { |node| expression(node, scope, type) } if @count.positive? && known?(type)
       type
+    end
+
+    def common_type_site?(node)
+      node[:kind] == :case || node[:kind] == :call && %w[coalesce greatest least].include?(node[:name].to_s.downcase)
     end
 
     def container?(type)
