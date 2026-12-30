@@ -588,6 +588,9 @@ The first `GROUP BY` slice grouped only by a bare/qualified **column** (the same
   An **aggregate operand stays per-row** — `sum(a+b)` under `GROUP BY a+b` is the per-row `a+b`
   folded, *not* the single group value (the operand resolves with grouping-expression matching
   **off**, since it is evaluated before the fold). A non-grouped column is still `42803`.
+  Two constants match when they are the same constant, not merely equal values: a decimal's scale
+  counts, so `d + 1.0` and `d + 1.00` are two expressions (PG). The clauses of
+  [grammar.md](grammar.md) §10–§11.1 and the aggregate `DISTINCT … ORDER BY` match by the same test.
 
 **Parentheses.** A grouping term is parsed as one ordinary expression, as PostgreSQL's `a_expr`:
 `GROUP BY (a + b) % 4` and `GROUP BY (a) + 1` are single expression keys, and `(SELECT 1)` is a

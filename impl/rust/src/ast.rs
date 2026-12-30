@@ -2805,8 +2805,9 @@ pub enum FrameBound {
     UnboundedFollowing,
 }
 
-/// A literal value as written in SQL.
-#[derive(Clone, PartialEq, Eq, Debug)]
+/// A literal value as written in SQL. Two literals are equal when they are the same constant
+/// (see the `PartialEq` below), which is stricter than having equal values.
+#[derive(Clone, Debug)]
 pub enum Literal {
     Null,
     /// An integer literal. Stored as i64 (the parser folds a leading unary minus into
@@ -2829,3 +2830,28 @@ pub enum Literal {
     /// (spec/design/grammar.md §14, decimal.md §6).
     Decimal(Decimal),
 }
+
+/// Whether two literals are the same constant. A decimal's scale is part of it, although `1.0` and
+/// `1.00` are equal values: `d + 1.0` and `d + 1.00` render differently, so they are two keys to
+/// GROUP BY and DISTINCT (spec/design/aggregates.md §15).
+impl PartialEq for Literal {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Literal::Null, Literal::Null) => true,
+            (Literal::Int(a), Literal::Int(b)) => a == b,
+            (Literal::Bool(a), Literal::Bool(b)) => a == b,
+            (Literal::Text(a), Literal::Text(b)) => a == b,
+            (Literal::Decimal(a), Literal::Decimal(b)) => a.scale() == b.scale() && a == b,
+            (
+                Literal::Null
+                | Literal::Int(_)
+                | Literal::Bool(_)
+                | Literal::Text(_)
+                | Literal::Decimal(_),
+                _,
+            ) => false,
+        }
+    }
+}
+
+impl Eq for Literal {}

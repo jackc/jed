@@ -1,7 +1,7 @@
 # What makes two expressions one key (spec/design/aggregates.md §15). A key's constants, quantifiers, subscripts,
 # modifiers and predicates' options are part of it, and parentheses are not. A grouped output
 # column that differs from every key in one of them is an ungrouped column (42803).
-# requires: ddl.create_table, ddl.primary_key, dml.insert, query.select, query.aggregates, query.group_by, query.group_by_expr, query.order_by, query.distinct_on, expr.in_list, expr.is_json, func.array_quantified, cast.explicit, types.i32, types.text, types.decimal, types.array, types.jsonb
+# requires: ddl.create_table, ddl.primary_key, dml.insert, query.select, query.distinct, query.aggregates, query.aggregate_distinct, query.aggregate_order_by, query.group_by, query.group_by_expr, query.having, query.order_by, query.distinct_on, func.string_agg, expr.coalesce, expr.in_list, expr.is_json, func.array_quantified, cast.explicit, types.i32, types.text, types.decimal, types.array, types.jsonb
 
 statement ok
 CREATE TABLE gk (id int PRIMARY KEY, n int, d numeric, tx text, a int[], j jsonb)
@@ -144,6 +144,53 @@ SELECT DISTINCT ON ((d + 1.0)) d FROM gk ORDER BY d + 1.0
 
 statement error 42P10
 SELECT DISTINCT ON (d + 1.0) d FROM gk ORDER BY d + 1.00
+
+# --- the other clauses that match expressions compare constants the same way ----------------------
+
+query D nosort
+SELECT DISTINCT d + 1.0 FROM gk ORDER BY d + 1.0
+----
+2.5
+3.5
+
+statement error 42P10
+SELECT DISTINCT d + 1.0 FROM gk ORDER BY d + 1.00
+
+query T nosort
+SELECT string_agg(DISTINCT (d + 1.0)::text, ',' ORDER BY (d + 1.0)::text) FROM gk
+----
+2.5,3.5
+
+statement error 42P10
+SELECT string_agg(DISTINCT (d + 1.0)::text, ',' ORDER BY (d + 1.00)::text) FROM gk
+
+query DD nosort
+SELECT d + 1.0 AS x, d + 1.0 AS x FROM gk WHERE id < 3 ORDER BY x
+----
+2.5
+2.5
+3.5
+3.5
+
+statement error 42702
+SELECT d + 1.0 AS x, d + 1.00 AS x FROM gk ORDER BY x
+
+query DI nosort
+SELECT d + 1.0, count(*) FROM gk GROUP BY d + 1.0 HAVING d + 1.0 > 2 ORDER BY d + 1.0
+----
+2.5
+2
+3.5
+1
+
+statement error 42803
+SELECT count(*) FROM gk GROUP BY d + 1.0 HAVING d + 1.00 > 2
+
+statement error 42803
+SELECT count(*) FROM gk GROUP BY d + 1.0 ORDER BY d + 1.00
+
+statement error 42803
+SELECT count(*) FROM gk GROUP BY coalesce(d, 0.0) HAVING coalesce(d, 0.00) > 1
 
 statement ok
 DROP TABLE gk
