@@ -26,6 +26,12 @@ module JedNative
 
       def layout(dense) = (super unless @refused)
 
+      # Conditions without a program are tested on the rows that pass the others.
+      def ready?(engine)
+        @calls = false
+        super
+      end
+
       # An AND of a filter owes its unit before either side is tested, and stops at the first condition
       # that is not TRUE.
       def self.steps(filter, steps = [])
@@ -73,7 +79,7 @@ module JedNative
       return if @native_compilation_disabled
       plans = plan.instance_variable_get(:@native_scan_plans) || plan.instance_variable_set(:@native_scan_plans, {})
       scan = plans[residual ? -1 : index] ||= ScanPlan.new(self, plan.relations[index].stored[:columns], filter, existence: (ColumnLookups.existence(plan) if residual))
-      scan if scan.ready?(@native_compilation_immediate)
+      scan if scan.ready?(self)
     end
 
     def tested_rows(plan, index, scan)

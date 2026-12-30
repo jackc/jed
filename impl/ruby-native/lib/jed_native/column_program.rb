@@ -9,6 +9,9 @@ module JedNative
   # value is, so each branch counts the rows that reach it, and only work that depends on a value's size
   # is added up row by row. The method returns nil at a row whose value would raise a SQL error; the
   # caller then discards the run, and the ordinary lanes find the error and what it accrued.
+  #
+  # An expression with no form here, in a block whose expressions leave nothing behind when a run is
+  # discarded, is one call of the evaluator over the columns it reads.
   class ColumnProgram < CompiledExpression
     class Kernel < CompiledExpression::Kernel; end
 
@@ -18,8 +21,9 @@ module JedNative
 
     # An emitted value: the local or constant that holds it, its form, a decimal's scale and most
     # digits, and whether it can be NULL. `raw` names the column slot of a value that may still be in
-    # storage.
-    Value = Struct.new(:code, :form, :scale, :digits, :nullable, :raw, keyword_init: true)
+    # storage. The :engine form is a value as the evaluator gives it, which can only leave the program.
+    # `line` is where the result of a branch is assigned.
+    Value = Struct.new(:code, :form, :scale, :digits, :nullable, :raw, :line, keyword_init: true)
 
     # How an aggregate folds: `op` is :count_star, :count, :sum, :average, :minimum or :maximum;
     # `slots` are where its running values are in the state.
@@ -33,6 +37,9 @@ module JedNative
     # over the groups.
     FILTERING, FOLDING, KEPT, SLOTS = 0, 1, 2, 3
 
+    # What a sum of decimals starts from.
+    NOTHING = Decimal.new(0)
+
     # Decimal sums in one group never have more digits than their input and this many.
     SUM_DIGITS = 20
     MAX_DIGITS = 256
@@ -40,6 +47,16 @@ module JedNative
     INTEGER_DIGITS = { 'i16' => 5, 'i32' => 10, 'i64' => 19 }.freeze
     TEMPORAL = %w[date time timestamp timestamptz].freeze
     LIKE_CALLS = { exact: '==', prefix: 'start_with?', suffix: 'end_with?', contains: 'include?' }.freeze
+    MAX_PLACES = 100
+    TEXT_CASES = { 'lower' => :lower, 'upper' => :upper }.freeze
+    # Built-in functions that take no context: they charge nothing but their node.
+    TEXT_BUILTINS = {
+      'substr' => 'builtin_substr', 'left' => 'builtin_left', 'right' => 'builtin_right', 'strpos' => 'builtin_strpos',
+      'reverse' => 'builtin_reverse', 'btrim' => 'builtin_trim', 'ltrim' => 'builtin_trim', 'rtrim' => 'builtin_trim',
+      'split_part' => 'builtin_split_part'
+    }.freeze
+    INTEGER_TEXT_FUNCTIONS = %w[strpos].freeze
+    TEXT_FUNCTIONS = [*TEXT_CASES.keys, *TEXT_BUILTINS.keys, *ScalarKernels::TEXT].freeze
     CHARACTER_COUNTS = %w[length char_length character_length].freeze
 
     # Base-10000 digit groups of a coefficient's magnitude (cost.md §3 "decimal_work").
@@ -56,11 +73,16 @@ module JedNative
     # column and of an input. Answers the program and its layout, or nil.
     # A `priced` projection also tells what was owed when each row left, and the slot it came from.
     # `sort` is for a scan that feeds a sort, whose output is an Array for the slots of the rows and one for
-    # each key. `existence` holds the plan's hashed EXISTS nodes with their joins.
-    def self.prepare(columns, types:, dense:, filter: nil, outputs: nil, keys: nil, folds: nil, priced: false, sort: nil, existence: nil)
+    # each key. `existence` holds the plan's hashed EXISTS nodes with their joins. With `calls` a part that
+    # has no form is left to the evaluator.
+    def self.prepare(columns, types:, dense:, filter: nil, outputs: nil, keys: nil, folds: nil, priced: false, sort: nil, existence: nil, calls: false)
       new(types, columns, dense, existence).prepare(filter, outputs, keys, folds, priced, sort)
     rescue Unsupported
-      nil
+      begin
+        new(types, columns, dense, existence, calls: true).prepare(filter, outputs, keys, folds, priced, sort) if calls
+      rescue Unsupported
+        nil
+      end
     end
 
     # The keys of a sort, whose bytes each row pays for. They go out when the sort `holds` its rows. With
@@ -71,12 +93,12 @@ module JedNative
     Sort = Struct.new(:keys, :holds, :cutoff, :descending, :equal, keyword_init: true)
 
     # `ordinals` are the columns a program reads, in the order it takes them, and `inputs` the expressions
-    # it takes the values of.
-    Layout = Struct.new(:program, :ordinals, :inputs, :key_scales, keyword_init: true)
+    # it takes the values of. One that `calls` the evaluator takes the engine after those.
+    Layout = Struct.new(:program, :ordinals, :inputs, :key_scales, :calls, keyword_init: true)
 
-    def initialize(types, columns, dense, existence = nil)
+    def initialize(types, columns, dense, existence = nil, calls: false)
       super(types)
-      @columns, @dense, @existence = columns, dense, existence
+      @columns, @dense, @existence, @calls = columns, dense, existence, calls
       @lookups = []
       @ordinals, @inputs, @constants = [], [], []
       @segments = []
@@ -96,6 +118,7 @@ module JedNative
       line('final = last - 1')
       load_folds(keys, folds) if folds
       load_sort(sort) if sort&.holds
+      @grouped = !keys.nil?
       line('while row < final')
       @indent += 1
       line('row += 1')
@@ -130,7 +153,8 @@ module JedNative
       line('end')
       settle_segments(prologue)
       load_operands(prologue)
-      Layout.new(program: Program.new(@lines.join, @node_count, @pool), ordinals: @ordinals.freeze, inputs: @inputs.freeze, key_scales: @key_scales)
+      insert(prologue + 1, "engine, cells = inputs[#{@inputs.length}], ::Array.new(#{@columns.length})") if @called
+      Layout.new(program: Program.new(@lines.join, @node_count, @pool), ordinals: @ordinals.freeze, inputs: @inputs.freeze, key_scales: @key_scales, calls: @called)
     end
 
     private
@@ -245,6 +269,18 @@ module JedNative
     # Forms -----------------------------------------------------------------------
 
     def value(expression, depth = 1)
+      # The evaluator, too, takes a column from its typed form.
+      return form(expression, depth) if !@calls || expression.is_a?(Expression) && expression.kind == :column
+      emitted = emission
+      begin
+        form(expression, depth)
+      rescue Unsupported
+        withdraw(emitted)
+        evaluated(expression)
+      end
+    end
+
+    def form(expression, depth)
       visit(expression, depth)
       case expression.kind
       when :column then column(expression)
@@ -263,9 +299,90 @@ module JedNative
       end
     end
 
+    # What a part that turns out to have no form has to undo. Its own segments and scopes go; those
+    # around it get back what they had.
+    def emission
+      [@lines.length, @pool.length, @constants.length, @inputs.length, @ordinals.length, @segments.length, @scopes.length, @lookups.length,
+       @scopes.last.dup, @segment, @segment[:weight], @source_bytes, @pool_bytes, @node_count, @indent]
+    end
+
+    def withdraw(emitted)
+      lines, pool, constants, inputs, ordinals, segments, scopes, lookups, scope, @segment, @segment[:weight], @source_bytes, @pool_bytes, @node_count, @indent = emitted
+      [[@lines, lines], [@pool, pool], [@constants, constants], [@inputs, inputs], [@ordinals, ordinals], [@segments, segments], [@scopes, scopes], [@lookups, lookups]]
+        .each { |list, length| list.slice!(length..) }
+      @scopes[-1] = scope
+    end
+
+    EVALUATED_FORMS = { 'boolean' => :boolean, 'text' => :text, 'f64' => :float }.merge(INTEGER_DIGITS.transform_values { :integer }).freeze
+
+    # An expression that the evaluator computes from the columns it reads. It charges the meter, which
+    # `evaluate_apart` takes back for the program to owe.
+    def evaluated(expression)
+      raise Unsupported if !expression.is_a?(Expression) || @node_count >= MAX_NODES
+      raise Unsupported if ColumnProgram.nodes(expression).any? { |node| UNCALLED_KINDS.include?(node.kind) }
+      @node_count += 1
+      ColumnProgram.columns_read(expression).each { |ordinal| fill_cell(ordinal) }
+      code = apart("evaluate_apart(#{pooled(expression)}, cells)")
+      form = @types.key?(expression.type.to_s) ? :engine : EVALUATED_FORMS.fetch(expression.type, :engine)
+      Value.new(code: code, form: form, scale: 0, digits: INTEGER_DIGITS[expression.type], nullable: true)
+    end
+
+    # Calls a method of the engine that tells its charges apart.
+    def apart(call)
+      code = local(engine_call(call))
+      line("#{@work} += engine.apart")
+      code
+    end
+
+    def engine_call(call)
+      @called = true
+      "engine.#{call}"
+    end
+
+    # Puts the engine's value of a column where the evaluator looks for it.
+    def fill_cell(ordinal)
+      key = [:cell, ordinal]
+      return if @scopes.any? { |scope| scope[key] }
+      type = @columns[ordinal]&.fetch(:type)
+      read = loaded(Expression.new(kind: :column, type: type, value: ordinal))
+      made = engine_value(read, type)
+      line("cells[#{ordinal}] = #{read.nullable && made != read.code ? "#{read.code}.nil? ? nil : #{made}" : made}")
+      @scopes.last[key] = true
+    end
+
+    # The engine's value of a typed one that is not NULL.
+    def engine_value(read, type)
+      return "::JedNative::Decimal.new(#{read.code}, #{read.scale}, check: false)" if read.form == :decimal
+      return "::JedNative::Types.from_storage_value(#{constant(type)}, #{read.code})" if TEMPORAL.include?(type) && read.form == :integer
+      read.code
+    end
+
+    # What the evaluator may not be called for: a query, and the host's code.
+    UNCALLED_KINDS = %i[initplan query_value query_membership host_call host_cast host_conversion aggregate_lane].freeze
+
+    def self.columns_read(expression) = nodes(expression).filter_map { |node| node.value if node.kind == :column }.uniq
+
+    def self.nodes(expression)
+      pending, nodes = [expression], []
+      until pending.empty?
+        node = pending.pop
+        next pending.concat(node) if node.is_a?(Array)
+        next unless node.is_a?(Expression)
+        nodes << node
+        pending.concat(node.args) if node.args
+      end
+      nodes
+    end
+
     # A value that is in memory whatever its size.
-    def loaded(expression, depth = 1)
+    def loaded(expression, depth = 1, leaving: false)
       read = value(expression, depth)
+      if read.form == :engine && !leaving
+        raise Unsupported unless TEMPORAL.include?(expression.type) && !@types.key?(expression.type)
+        # Only a compiled part needs the typed form.
+        code = local("::JedNative::ColumnForms.raw(#{constant(expression.type)}, #{read.code})")
+        return Value.new(code: code, form: :integer, scale: 0, nullable: read.nullable)
+      end
       return read unless read.raw
       key = [:loaded, read.raw]
       known = @scopes.reverse_each.find { |scope| scope[key] }
@@ -427,12 +544,19 @@ module JedNative
       source, target = expression.args.first.type, expression.type
       operand = loaded(expression.args.first, depth + 1)
       return operand if source == target && target != 'decimal' && form_of(target) != :integer
+      return datetime_cast(operand, source, target) if %w[date timestamp].include?(target)
+      if target == 'f64' && INTEGER_DIGITS.key?(source)
+        return Value.new(code: strict(operand) { |result| assign(result, "#{operand.code}.to_f") }, form: :float, scale: 0, nullable: operand.nullable)
+      end
       if INTEGER_DIGITS.key?(source) && INTEGER_DIGITS.key?(target)
         return operand.dup if INTEGER_DIGITS[source] <= INTEGER_DIGITS[target]
         name = strict(operand) do |result|
           assign(result, operand.code).tap { |code| in_range(code, target) }
         end
         return Value.new(code: name, form: :integer, scale: 0, digits: INTEGER_DIGITS[target], nullable: operand.nullable)
+      end
+      if target == 'text' && INTEGER_DIGITS.key?(source)
+        return Value.new(code: strict(operand) { |result| assign(result, "#{operand.code}.to_s") }, form: :text, scale: 0, nullable: operand.nullable)
       end
       raise Unsupported unless target == 'decimal' && (source == 'decimal' || INTEGER_DIGITS.key?(source))
       decimal(operand)
@@ -463,7 +587,7 @@ module JedNative
           when :integer
             raise Unsupported unless INTEGER_DIGITS.key?(expression.type)
             assign(result, "-#{operand.code}").tap { |code| in_range(code, expression.type) }
-          when :decimal then assign(result, "-#{operand.code}")
+          when :decimal, :float then assign(result, "-#{operand.code}")
           else raise Unsupported
           end
         end
@@ -477,6 +601,8 @@ module JedNative
       return logical(expression, depth) if %w[and or].include?(operator)
       owe
       return like(expression, depth) if ['like', 'not like'].include?(operator)
+      return concatenate(expression, depth) if operator == '||' && expression.type == 'text'
+      return datetime_arithmetic(expression, depth) if expression.args.any? { |argument| %w[date timestamp].include?(argument.type) } && !COMPARISONS.key?(operator)
       left, right = expression.args.map { |argument| loaded(argument, depth + 1) }
       if COMPARISONS.key?(operator)
         same_types!(*expression.args.map(&:type), left, right)
@@ -484,12 +610,25 @@ module JedNative
         return Value.new(code: name, form: :boolean, nullable: nullable?(left, right))
       end
       return decimal_arithmetic(operator, decimal(left), decimal(right)) if expression.type == 'decimal'
+      return float_arithmetic(operator, left, right) if expression.type == 'f64'
       raise Unsupported unless expression.extra.is_a?(Hash) && expression.extra[:integer_kernel]
       type = expression.type
       integer!(left, type)
       integer!(right, type)
       name = strict(left, right) { |result| integer_arithmetic(result, operator, left.code, right.code, type) }
       Value.new(code: name, form: :integer, scale: 0, digits: INTEGER_DIGITS[type], nullable: nullable?(left, right))
+    end
+
+    # A result that is not finite, or that may have lost its last digit, is left to the row lanes.
+    def float_arithmetic(operator, left, right)
+      raise Unsupported unless %w[+ - *].include?(operator) && left.form == :float && right.form == :float
+      name = strict(left, right) do |result|
+        assign(result, "#{left.code} #{operator} #{right.code}").tap do |code|
+          line("return unless #{code}.finite?")
+          line("return if #{code} == 0.0 && #{left.code} != 0.0 && #{right.code} != 0.0") if operator == '*'
+        end
+      end
+      Value.new(code: name, form: :float, scale: 0, nullable: nullable?(left, right))
     end
 
     # Integers compare with integers, decimals with either, and every other value with its own type.
@@ -670,21 +809,40 @@ module JedNative
 
     def choose(name, expression, results, type, depth)
       return results << nil if expression.nil? || expression.kind == :literal && expression.value.nil?
-      result = loaded(expression, depth + 1)
-      result = decimal(result) if type == 'decimal'
-      raise Unsupported unless result.form == form_of(type) && result.scale.to_i == (results.compact.first || result).scale.to_i
-      raise Unsupported if TEMPORAL.include?(type) && expression.type != type
+      result = loaded(expression, depth + 1, leaving: true)
+      raise Unsupported if (result.form == :engine || TEMPORAL.include?(type)) && expression.type != type
+      result = decimal(result) if type == 'decimal' && result.form == :integer
+      raise Unsupported unless result.form == :engine || result.form == form_of(type)
+      whole_decimal(result.code) if result.form == :engine && type == 'decimal'
       line("#{name} = #{result.code}")
-      results << result
+      results << result.dup.tap { |copy| copy.line = @lines.length - 1 }
     end
+
+    # The evaluator may give an Integer for a decimal.
+    def whole_decimal(code) = line("#{code} = ::JedNative::Decimal.new(#{code}) if #{code}.instance_of?(::Integer)")
 
     # What a value that comes from one of several branches is known to be.
     def merged(name, results, type)
       present = results.compact
       raise Unsupported if present.empty?
+      return mixed(name, results, type) if present.any? { |result| result.form == :engine || result.scale.to_i != present.first.scale.to_i }
       raise Unsupported if INTEGER_DIGITS.key?(type) && present.any? { |result| result.digits.nil? || result.digits > INTEGER_DIGITS[type] }
       Value.new(code: name, form: present.first.form, scale: present.first.scale, digits: present.filter_map(&:digits).max,
                 nullable: results.include?(nil) || nullable?(*present))
+    end
+
+    # Branches that agree on no typed form, as decimals of several scales, assign the engine's values.
+    def mixed(name, results, type)
+      present = results.compact
+      present.each do |result|
+        made = engine_value(result, type)
+        next if made == result.code
+        made = "#{result.code}.nil? ? nil : #{made}" if result.nullable
+        @lines[result.line] = "#{@lines[result.line][/\A */]}#{name} = #{made}\n"
+        @source_bytes += made.bytesize
+      end
+      raise Unsupported if @source_bytes > MAX_SOURCE_BYTES
+      Value.new(code: name, form: :engine, scale: 0, nullable: results.include?(nil) || nullable?(*present))
     end
 
     def call(expression, depth)
@@ -694,7 +852,12 @@ module JedNative
       owe
       return coalesce(expression, depth) if name == 'coalesce'
       return character_count(arguments.first, depth) if CHARACTER_COUNTS.include?(name) && arguments.length == 1
+      return date_part(expression, depth) if name == 'extract'
+      return date_trunc(expression, depth) if name == 'date_trunc'
+      return text_call(name, arguments, depth) if TEXT_FUNCTIONS.include?(name) && arguments.first.type == 'text'
       type = expression.type
+      return round(arguments, depth) if name == 'round' && type == 'decimal' && arguments.first.type == 'decimal'
+      return null_if(arguments, depth) if name == 'nullif' && arguments.length == 2 && !INTEGER_DIGITS.key?(type)
       raise Unsupported unless INTEGER_FUNCTIONS.include?(name) && arguments.all? { |argument| INTEGER_DIGITS.key?(argument.type) } && INTEGER_DIGITS.key?(type)
       values = arguments.map { |argument| value(argument, depth + 1) }
       integer_call(name, values, arguments.first.type)
@@ -723,6 +886,71 @@ module JedNative
         end
         Value.new(code: code, form: :integer, scale: 0, digits: values.map(&:digits).max, nullable: nullable)
       end
+    end
+
+    # NULL where the values are equal, which costs their comparison.
+    def null_if(arguments, depth)
+      first, second = arguments.map { |argument| loaded(argument, depth + 1) }
+      same_types!(*arguments.map(&:type), first, second)
+      raise Unsupported unless %i[decimal text].include?(first.form)
+      name = local(first.code)
+      equal = strict(first, second) { |result| compare(result, '=', first, second) }
+      line("#{name} = nil if #{equal}")
+      first.dup.tap { |copy| copy.code, copy.nullable = name, true }
+    end
+
+    # Rounding to a fixed number of places gives every value the same scale.
+    def round(arguments, depth)
+      places = arguments.length == 1 ? 0 : arguments[1].kind == :literal && arguments[1].value
+      raise Unsupported unless places.is_a?(Integer) && places.between?(0, MAX_PLACES)
+      operand = loaded(arguments.first, depth + 1)
+      drop = operand.scale - places
+      digits = [operand.digits - drop + 1, 1].max
+      raise Unsupported if digits > MAX_DIGITS
+      name = strict(operand) do |result|
+        next assign(result, "#{operand.code} * #{constant(10**-drop)}") if drop.negative?
+        next assign(result, operand.code) if drop.zero?
+        unit = constant(10**drop)
+        half = constant(10**drop / 2)
+        assign(result, "#{operand.code} < 0 ? -((#{half} - #{operand.code}) / #{unit}) : (#{operand.code} + #{half}) / #{unit}")
+      end
+      Value.new(code: name, form: :decimal, scale: places, digits: digits, nullable: operand.nullable)
+    end
+
+    # Functions of text that are NULL for a NULL.
+    def text_call(name, arguments, depth)
+      raise Unsupported unless @calls
+      operands = arguments.map do |argument|
+        raise Unsupported unless argument.type == 'text' || INTEGER_DIGITS.key?(argument.type)
+        loaded(argument, depth + 1)
+      end
+      code = strict(*operands) do |result|
+        values = operands.map(&:code)
+        if TEXT_CASES.key?(name)
+          raise Unsupported unless values.length == 1
+          assign(result, engine_call("fold_case(#{values[0]}, #{TEXT_CASES[name].inspect})"))
+        elsif ScalarKernels::TEXT.include?(name)
+          made = apart("kernel_apart(#{constant(name)}, [#{values.join(', ')}])")
+          result ? assign(result, made) : made
+        else
+          assign(result, "::JedNative::Functions.#{TEXT_BUILTINS.fetch(name)}(#{constant(name)}, [#{values.join(', ')}], nil, nil)")
+        end
+      end
+      integer = INTEGER_TEXT_FUNCTIONS.include?(name)
+      Value.new(code: code, form: integer ? :integer : :text, scale: 0, digits: (INTEGER_DIGITS['i32'] if integer), nullable: nullable?(*operands))
+    end
+
+    def concatenate(expression, depth)
+      raise Unsupported if ColumnProgram.columns_read(expression).empty?
+      left, right = expression.args.map do |argument|
+        raise Unsupported unless argument.type == 'text'
+        loaded(argument, depth + 1)
+      end
+      code = strict(left, right) do |result|
+        # The node pays for the text it builds.
+        assign(result, "#{left.code} + #{right.code}").tap { |made| line("#{@work} += #{made}.bytesize") }
+      end
+      Value.new(code: code, form: :text, scale: 0, nullable: nullable?(left, right))
     end
 
     def character_count(argument, depth)
@@ -763,17 +991,11 @@ module JedNative
         label = expression.kind == :collate ? expression.value : expression.collation
         label = nil if expression.kind != :collate && label&.lone
         expression = expression.args.first while expression.kind == :collate
-        read = loaded(expression)
-        type = expression.type
-        if read.form == :decimal
-          made = "::JedNative::Decimal.new(#{read.code}, #{read.scale}, check: false)"
-        elsif TEMPORAL.include?(type)
-          made = "::JedNative::Types.from_storage_value(#{constant(type)}, #{read.code})"
-        elsif read.form == :text && label
-          # Text takes its collation with it.
-          made = "::JedNative::CollatedText.new(#{read.code}, #{constant(label)})"
-        else next read.code
-        end
+        read = loaded(expression, leaving: true)
+        made = engine_value(read, expression.type)
+        # Text takes its collation with it.
+        made = "::JedNative::CollatedText.new(#{read.code}, #{constant(label)})" if read.form == :text && label
+        next made if made == read.code
         read.nullable ? "(#{read.code}.nil? ? nil : #{made})" : made
       end
       line("output << [#{values.join(', ')}]")
@@ -903,7 +1125,7 @@ module JedNative
     def emit_fold(fold, at)
       first, second = fold.slots.map { |slot| "slot#{slot}#{at}" }
       return line("#{first} += 1") if fold.op == :count_star
-      read = fold.op == :count ? value(fold.argument) : loaded(fold.argument)
+      read = fold.op == :count ? value(fold.argument) : loaded(fold.argument, leaving: true)
       raise Unsupported if read.form == :text && fold.argument.kind != :column
       check_fold(fold, read)
       guarded(read) do
@@ -913,6 +1135,11 @@ module JedNative
           total = local(first)
           if fold.form == :decimal
             emit_decimal_sum(fold, first, total, read)
+          elsif fold.form == :varying
+            whole_decimal(read.code)
+            line("#{total} = ::JedNative::ColumnProgram::NOTHING if #{total}.nil?")
+            line("#{@work} += ::JedNative::ScalarWork.decimal_units('+', #{total}, #{read.code}) - 1")
+            line("#{first} = #{total}.accumulate(#{read.code})")
           else
             line("#{first} = #{total}.nil? ? #{fold.form == :float ? '0.0 + ' : ''}#{read.code} : #{total} + #{read.code}")
           end
@@ -925,6 +1152,12 @@ module JedNative
     # Records what the fold of an argument needs to finish, which both variants of a program agree on.
     def check_fold(fold, read)
       return if fold.op == :count
+      if read.form == :engine
+        # Decimals of several scales, whose group's running value has no known size.
+        raise Unsupported unless %i[sum average].include?(fold.op) && fold.argument.type == 'decimal' && !@types.key?('decimal') && !@grouped
+        fold.form = :varying
+        return
+      end
       if %i[sum average].include?(fold.op)
         case fold.type
         when 'decimal' then read = decimal(read)

@@ -53,15 +53,33 @@ module JedNative
       # that no program runs.
       def layout(dense)
         @layouts.fetch(dense) do
-          @layouts[dense] = ColumnProgram.prepare(@definitions, types: @types, dense: dense, filter: @filter, outputs: @outputs, keys: @keys, folds: @folds, priced: @priced, sort: @sort, existence: @existence)
+          @layouts[dense] = agreed(dense) do
+            ColumnProgram.prepare(@definitions, types: @types, dense: dense, filter: @filter, outputs: @outputs, keys: @keys, folds: @folds, priced: @priced, sort: @sort, existence: @existence, calls: @calls)
+          end
         end
       end
 
-      # Compiles a program for the second run of the plan, or for the first with `immediate`.
-      def ready?(immediate)
-        @uses += 1 if @uses < 2
-        (@uses > 1 || immediate) && !layout(false).nil?
+      # Both programs of a fold work on one state. Without NULLs a COALESCE can lose the branch that made
+      # its scale vary, and such a block keeps to the program for NULLs.
+      def agreed(dense)
+        return yield unless dense && @folds
+        forms = @folds.map { |fold| [fold.form, fold.scale] }
+        layout = yield
+        return layout if layout && layout.key_scales == key_scales && @folds.map { |fold| [fold.form, fold.scale] } == forms
+        @folds.zip(forms) { |fold, (form, scale)| fold.form, fold.scale = form, scale }
+        layout(false)
       end
+
+      # Compiles a program for the second run of the plan, or for the first with `immediate`.
+      def ready?(engine)
+        @uses += 1 if @uses < 2
+        return false unless @uses > 1 || engine.compiles_at_once?
+        @calls = engine.callable_block?(self) if @calls.nil?
+        !layout(false).nil?
+      end
+
+      # The expressions a program would compute.
+      def expressions = [@filter, @outputs, @keys, @sort&.keys, @folds&.map(&:argument)].flatten.grep(Expression)
 
       def kernel(dense)
         @kernels[dense] ||= layout(dense).program.materialize
@@ -242,8 +260,17 @@ module JedNative
             count = last - first if count > last - first
             return :full if fits && !fits.call(columns, count)
             kept = folded
-            return :trap unless kernel.call(values, first, first + count, @inputs, @state, @groups, output)
+            allocated = @engine.scalar_bytes
+            begin
+              return :trap unless (finished = kernel.call(values, first, first + count, @inputs, @state, @groups, output))
+            rescue Error
+              # The row lanes run these rows again and report it.
+              return :trap
+            ensure
+              @engine.scalar_bytes = allocated unless finished
+            end
             unless pay(output)
+              @engine.scalar_bytes = allocated
               @state[ColumnProgram::KEPT] = kept
               return :ceiling
             end
@@ -366,9 +393,35 @@ module JedNative
         plan.instance_variable_set(:@native_column_plan, columnar)
       end
       # Collated text takes its collation with it, which a typed column does not hold.
-      return (columnar unless (labeled_collations? || @native_text_compilation_disabled) && columnar.text?) if columnar.bulk? || columnar.ready?(@native_compilation_immediate)
+      return (columnar unless (labeled_collations? || @native_text_compilation_disabled) && columnar.text?) if columnar.bulk? || columnar.ready?(self)
       plan.instance_variable_set(:@native_column_plan, false) if columnar.unsupported?
       nil
+    end
+
+    def compiles_at_once? = @native_compilation_immediate
+
+    # Whether a program may leave parts of a block to the evaluator: a pass that is discarded leaves nothing
+    # behind.
+    def callable_block?(columnar) = !labeled_collations? && columnar.expressions.all? { |expression| discard_safe?(expression) }
+
+    # What the last expression evaluated apart would have charged.
+    attr_reader :apart
+
+    # Evaluates an expression for a compiled program, which owes its charges with those of its own.
+    def evaluate_apart(expression, cells)
+      spent, lifetime = @cost, @session_cost.total
+      evaluate(expression, cells)
+    ensure
+      @apart = @cost - spent
+      @cost, @session_cost.total = spent, lifetime
+    end
+
+    def kernel_apart(name, args)
+      spent, lifetime = @cost, @session_cost.total
+      Functions.run_kernel(name, args, self, nil)
+    ensure
+      @apart = @cost - spent
+      @cost, @session_cost.total = spent, lifetime
     end
 
     # Opens the pass of a relation of a block, or nil. `width` is what each kept row owes.
@@ -388,12 +441,14 @@ module JedNative
 
     # The values that stay the same for every row, or nil when one needs a collation or fails.
     def column_inputs(columnar)
-      columnar.layout(false).inputs.map do |expression|
+      layout = columnar.layout(false)
+      inputs = layout.inputs.map do |expression|
         next column_lookup(expression) || return if ColumnLookups.node?(expression)
         value = evaluate(expression, [])
         return if CollationRules.label(value)&.table
         ColumnForms.raw(expression.type, value)
       end
+      layout.calls ? inputs << self : inputs
     rescue Error
       nil
     end
@@ -497,6 +552,7 @@ module JedNative
         case fold.form
         when :integer then value
         when :float then float_sum_result([value, count, false, false, false], fold.call)
+        when :varying then sum_result(fold.call, value, count)
         else sum_result(fold.call, Decimal.new(value, fold.scale, check: false), count)
         end
       end

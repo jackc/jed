@@ -143,6 +143,9 @@ module JedNative
     end
     PLANNED_KINDS = %i[select values set_operation setop with insert update delete merge].freeze
 
+    # What the statement has allocated for scalar values. A run of rows that is made again takes back its own.
+    attr_accessor :scalar_bytes
+
     def consume_scalar_bytes(amount)
       @scalar_bytes += amount
       if @max_scalar_bytes.positive? && @scalar_bytes > @max_scalar_bytes

@@ -141,6 +141,14 @@ module NativeCompiledColumnsTests
     'SELECT id, long FROM t WHERE s < 30 LIMIT 70',
     'SELECT id, c FROM t WHERE a > 0 ORDER BY id LIMIT 9 OFFSET 90',
     'SELECT a + 1 FROM t WHERE id > 100 AND id < 480 LIMIT 1000',
+    # Text, dates and decimals of several scales, and parts that only the evaluator computes.
+    "SELECT id, upper(c) || '-' || lpad(a::text, 6, '0'), replace(long, 'a', '\\\\0'), substr(c, 2, s) FROM t WHERE a > 0",
+    "SELECT max(day + a), min(at + s * interval '1 day'), count(*) FROM t WHERE extract(month FROM day) < 6 AND date_trunc('hour', at) > '2024-01-01'",
+    "SELECT id, extract(year FROM at), at::date - day, day - 3, zoned + interval '1 day' FROM t WHERE at + interval '90 minutes' > day",
+    'SELECT sum(CASE WHEN a % 3 = 0 THEN d * 2 WHEN flag THEN round(e, 1) ELSE coalesce(nullif(d, 0), 7) END), sum(greatest(d, 5)) FROM t',
+    "SELECT md5(c), d / 3, f * 0.5 FROM t WHERE sqrt(a::f64 + 300) > 9 AND initcap(name) <> 'Name1'",
+    "SELECT nullif(c, 'aa'), sum(length(repeat(c, s))) FROM t GROUP BY 1",
+    'SELECT id, repeat(long, a) FROM t WHERE a > 0 LIMIT 3',
     # Rows for the stages above a scan.
     "SELECT id, long FROM t WHERE a > 0 AND lower(c) > 'aa' AND s < 45 ORDER BY b, id",
     'SELECT id, sum(a) OVER (PARTITION BY s ORDER BY id) FROM t ORDER BY id',
@@ -190,6 +198,7 @@ module NativeCompiledColumnsTests
               ceilings = [cost, cost + 1, 1 + random.rand(cost + 1), 1 + random.rand(cost + 1)]
               ceilings.each { |ceiling| same_answers(database, sql, api, max_cost: ceiling) }
               next if count.zero?
+              same_answers(database, sql, api, max_scalar_bytes: 5000)
               [3000, 30_000, 10_000_000].each { |bytes| same_answers(database, sql, api, max_query_memory_bytes: bytes) }
               same_answers(database, sql, api, max_query_memory_bytes: 10_000, max_cost: ceilings.last)
               [256, 5000].each do |bytes|

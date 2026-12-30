@@ -70,7 +70,7 @@ module JedNative
       return if columnar == false
       columnar ||= plan.instance_variable_set(:@native_distinct_plan, DistinctPlan.new(self, plan, projected_order(plan)))
       if columnar.unordered? || !bare_text?(plan.projections) then nil
-      elsif columnar.ready?(@native_compilation_immediate)
+      elsif columnar.ready?(self)
         # Collated text takes its collation with it, which a typed column does not hold.
         return columnar unless (labeled_collations? || @native_text_compilation_disabled) && columnar.text?
         return

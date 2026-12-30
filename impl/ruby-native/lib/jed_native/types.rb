@@ -261,8 +261,11 @@ module JedNative
       return new(-Float::INFINITY) if source.downcase == '-infinity'
       DatetimeText.new(source, 'date').date
     end
-    def parts
-      z = @days + 719_468
+    def parts = DateValue.civil(@days)
+
+    # The year, month and day of a number of days since 1970.
+    def self.civil(days)
+      z = days + 719_468
       era = z.div(146_097)
       doe = z - era * 146_097
       yoe = (doe - doe.div(1460) + doe.div(36_524) - doe.div(146_096)).div(365)

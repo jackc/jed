@@ -123,7 +123,7 @@ module JedNative
       @environment ||= Environment.new
       properties = @environment.unicode_properties
       return properties.fold(text, direction, simple: simple) if properties
-      direction == :upper ? text.tr('a-z', 'A-Z') : text.tr('A-Z', 'a-z')
+      direction == :upper ? text.upcase(:ascii) : text.downcase(:ascii)
     end
 
     def collatable_type?(type) = %w[text text[] bpchar bpchar[]].include?(type)

@@ -10,6 +10,14 @@ module JedNative
       types ||= args.map { |value| Types.infer(value) }
       resolve_signature(name, types)
       return nil if !Functions::NULL_TOLERANT.include?(name) && args.any?(&:nil?)
+      run_kernel(name, args, context, types)
+    end
+
+    # The kernels of text that are NULL for a NULL.
+    TEXT = %w[repeat lpad rpad replace].freeze
+
+    # Runs a kernel whose arguments are resolved, none of them NULL where the function is strict.
+    def run_kernel(name, args, context, types)
       a, b, c, d = args
       case name
       when 'jsonb_pretty'
@@ -47,8 +55,9 @@ module JedNative
           end
         end
         reserve(context, a.bytesize + count * (c.bytesize - b.bytesize))
-        # Block replacement treats backslashes literally, like SQL replace.
-        b.empty? ? a : a.gsub(b) { c }
+        return a if count.zero?
+        # A replacement String gives a backslash a meaning, which SQL does not.
+        c.include?('\\') ? a.gsub(b) { c } : a.gsub(b, c)
       when 'array_replace'
         return nil if a.nil?
         input_size = LogicalMemory.payload(a)

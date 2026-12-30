@@ -257,10 +257,20 @@ filter and output or folds in one `while` loop over integer locals. Neither Ruby
 loop, so one call per run is also what lets a method warm up. Each plan has two programs: one for dense
 columns without a NULL test, one for the rest. A node costs the same whatever its value, so each branch
 counts the rows that reach it and the counts are multiplied at the end of the run. Only work that depends
-on the size of a value is added up row by row. A program supports integer and decimal arithmetic, integer
-and decimal casts, comparisons of one type, IN lists, BETWEEN, three-valued logic, CASE, COALESCE, LIKE
-with a simple pattern, and text length. One unsupported part declines the block. Text leaves a program with
-the collation label that the evaluator would give it.
+on the size of a value is added up row by row. A program supports integer, decimal and f64 arithmetic, integer
+and decimal casts, comparisons of one type, IN lists, BETWEEN, three-valued logic, CASE, COALESCE, NULLIF, ROUND
+to a fixed scale, LIKE with a simple pattern, the common text functions, and dates and timestamps with whole days
+or intervals without months (`column_datetimes.rb`). Text leaves a program with the collation label that the
+evaluator would give it. Branches whose decimals differ in scale assign the engine's `Decimal`, which a
+whole-table sum takes too.
+
+**Parts left to the evaluator.** An expression without a form of its own becomes one evaluator call inside the
+loop, over the engine's values of the columns it reads. `evaluate_apart` measures what the call charges and
+takes it back, so the program owes it with the rest. This needs a block whose expressions are all on the
+safe-to-discard list of cost.md §6.1 and that runs no query and no host code. A run that raises an error, or
+that a ceiling cuts short, also gives back the scalar bytes it allocated. The result of such a call can leave
+the program or be counted; a program works on it further only if it is an integer, a Boolean, text, an f64, a
+date or a timestamp. Any other unsupported part declines the block.
 
 A fold of bare columns without a filter or groups needs no program. Each batch keeps the count, sum,
 least and greatest value of a column, and the fold adds those up. The size work of a decimal sum is

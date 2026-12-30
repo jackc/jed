@@ -46,9 +46,21 @@ module JedNative
       [@columnar.kernel(dense), @columnar.layout(dense).ordinals.map { |ordinal| batch.column(ordinal).values }]
     end
 
+    # A run that is read again takes back what its values allocated.
     def prepared?(kernel, values, first, count)
+      allocated = @engine.scalar_bytes
+      done = prepare(kernel, values, first, count, allocated)
+    ensure
+      @engine.scalar_bytes = allocated unless done
+    end
+
+    def prepare(kernel, values, first, count, allocated)
       state, prices, rows = [0, 0, 0], [], []
-      return false unless kernel.call(values, first, first + count, @inputs, state, prices, rows)
+      begin
+        return false unless kernel.call(values, first, first + count, @inputs, state, prices, rows)
+      rescue Error
+        return false
+      end
       total, visited = state[ColumnProgram::FILTERING] + count, count
       kept = rows.length
       if @window && @passed + kept >= @window
@@ -56,6 +68,8 @@ module JedNative
         visited = prices[2 * kept - 1] - first + 1
         total = prices[2 * kept - 2] + visited
       end
+      # Values past the LIMIT are not to count.
+      return false if visited < count && @engine.scalar_bytes != allocated
       dropped = (@skip - @passed).clamp(0, kept)
       total += kept - dropped
       return false if @limited && total >= @engine.cost_headroom
