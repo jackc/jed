@@ -69,8 +69,9 @@ module JedNative
     end
 
     def change_cast(stmt)
+      before = cast_definitions
       stmt[:kind] == :drop_cast ? drop_cast(stmt) : create_cast(stmt)
-      catalog_changed
+      catalog_changed unless cast_definitions == before
       Result.new
     end
 

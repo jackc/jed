@@ -132,7 +132,7 @@ module RubyTableWritesTest
     { "SELECT setval('s', 5)" => 1, 'ANALYZE t' => 1, 'ALTER TABLE t ADD COLUMN IF NOT EXISTS v i32' => 1, 'ALTER TABLE t ALTER v DROP NOT NULL' => 1,
       'BEGIN; CREATE TABLE x (id i32); DROP TABLE x; COMMIT' => 1, 'BEGIN; CREATE TABLE x (id i32); ROLLBACK' => 0,
       'BEGIN; SAVEPOINT a; CREATE TABLE x (id i32); ROLLBACK TO a; COMMIT' => 0, 'DELETE FROM t WHERE id = 9' => 0, 'DROP TABLE IF EXISTS x' => 0,
-      'DROP VIEW IF EXISTS x' => 0, 'CREATE TABLE IF NOT EXISTS t (id i32)' => 0, 'CREATE TEMP TABLE x (id i32)' => 0, 'DROP TABLE x' => 0 }.each do |sql, commits|
+      'DROP VIEW IF EXISTS x' => 0, 'DROP CAST IF EXISTS (jsonb AS i64)' => 0, 'CREATE TABLE IF NOT EXISTS t (id i32)' => 0, 'CREATE TEMP TABLE x (id i32)' => 0, 'DROP TABLE x' => 0 }.each do |sql, commits|
       before = database.data_version('main')
       sql.split('; ').each { |part| session.execute(part) }
       made = database.data_version('main') - before
