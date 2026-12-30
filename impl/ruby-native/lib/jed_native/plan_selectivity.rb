@@ -127,9 +127,9 @@ module JedNative
         elsif literal_operand?(shape.lhs) && !constant_expression?(shape.rhs)
           [shape.rhs, shape.lhs]
         end
-        next false unless operand && repeatable_literal?(literal)
+        next false unless operand && (value = repeatable_value(literal))
 
-        prior = seen[[literal.kind, literal.type, literal.value]]
+        prior = seen[value]
         next true if prior.any? { |other| same_operand?(operand, other) }
 
         prior << operand
@@ -137,10 +137,14 @@ module JedNative
       end
     end
 
-    def repeatable_literal?(literal)
-      return false unless literal.kind == :literal
+    # What tells a repeatable literal from another, nil for any other one. An
+    # integer compared with a decimal is still an integer here.
+    def repeatable_value(literal)
+      return nil unless literal.kind == :literal
 
-      literal.value.nil? || integer_type?(literal.type) || %w[boolean text].include?(literal.type)
+      written = literal.extra if literal.extra.is_a?(Hash) && literal.extra[:native_integer_bound]
+      type, value = written ? written.values_at(:type, :value) : [literal.type, literal.value]
+      [type, value] if value.nil? || integer_type?(type) || %w[boolean text].include?(type)
     end
 
     # Statistics-aware ----------------------------------------------------
