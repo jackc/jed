@@ -147,7 +147,11 @@ module JedNative
         @length += part.length
       end
 
-      # nil for a side without rows, which no position names.
+      def append(parts)
+        @parts.concat(parts)
+        parts.each { |part| @length += part.length }
+      end
+
       def column(ordinal)
         @columns[ordinal] ||= begin
           parts = @parts.map { |part| part.column(ordinal) }
@@ -176,9 +180,6 @@ module JedNative
       def values(ordinal)
         @values[ordinal] ||= Array.new(@length) { |index| @batches[index].row(@slots[index])[ordinal] }
       end
-
-      # The rows at `slots` alone.
-      def select(slots) = FoundRows.new(@batches.values_at(*slots), @slots.values_at(*slots))
 
       private
 

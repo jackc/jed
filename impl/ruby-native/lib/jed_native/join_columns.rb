@@ -199,18 +199,42 @@ module JedNative
     # The joined rows of a block for a stage that needs them as rows, or nil. They hold only the values
     # the block reads.
     def column_joined_rows(plan)
-      join_attempt(plan, :rows) do |_, frames|
+      join_attempt(plan, :rows) do |join, frames|
         touched = flagged_columns(plan.touched.flatten(1))
         width = plan.input_width
-        rows = @spilling ? input_buffer(plan) : []
+        fits = JoinedRowSize.new(join.definitions, touched, work_mem) if @spilling && !plan.distinct && !plan.aggregate
+        rows = @spilling && !fits ? input_buffer(plan) : []
         frames.call do |frame|
+          if fits && !fits.take(frame)
+            fits = nil
+            rows = rows.each_with_object(input_buffer(plan)) { |row, spool| spool << row }
+          end
           absent = Array.new(frame.length)
           columns = Array.new(width, absent)
           touched.each { |slot| columns[slot] = frame.values(slot) }
           joined = columns.transpose
-          @spilling ? joined.each { |row| rows << row } : rows.concat(joined)
+          rows.is_a?(Array) ? rows.concat(joined) : joined.each { |row| rows << row }
         end
-        @spilling ? rows : RowBuffer.adopt(self, rows, nil, mask: block_facts(plan).mask)
+        rows.is_a?(SpooledRows) ? rows : RowBuffer.adopt(self, rows, nil, mask: block_facts(plan).mask)
+      end
+    end
+
+    # The most that joined rows take up as scratch measures them. Rows within `limit` would not leave memory,
+    # so a sort or a window can have them without measuring each.
+    class JoinedRowSize
+      DECIMAL = MemorySchedule::DECIMAL_GROUP * (ColumnProgram::MAX_DIGITS / ColumnProgram::GROUP_DIGITS + 1)
+
+      def initialize(definitions, touched, limit)
+        @left = limit
+        forms = touched.to_h { |slot| [slot, ColumnForms.of(definitions[slot])] }
+        @texts = touched.select { |slot| forms[slot] == :text }
+        @row = MemorySchedule::ROW + definitions.length * MemorySchedule::VALUE + DECIMAL * forms.count { |_, form| form == :decimal }
+        @left = -1 if forms.value?(nil)
+      end
+
+      def take(frame)
+        @left -= frame.length * (@row + @texts.sum { |slot| frame.column(slot).widest }) unless @left.negative?
+        !@left.negative?
       end
     end
 
@@ -318,18 +342,21 @@ module JedNative
     def each_input(plan, join, inputs, index, purse, &block)
       return each_computed_input(plan, index, inputs[index], &block) if inputs.key?(index)
       stored = plan.relations[index].stored
-      source = column_input(plan, index) or JoinFrames.decline
       ranges = primary_ranges(stored, plan.physical.accesses[index] || PlanAccess::FULL)
-      ordinals = touched_ordinals(plan, index)
+      each_scanned_part(stored, ranges, touched_ordinals(plan, index), join.scans[index], purse, index - plan.relations.length, &block)
+    end
+
+    # The same for the ranges of a table, whose conditions `scan` has. `stage` numbers the scan for the purse.
+    def each_scanned_part(stored, ranges, ordinals, scan, purse, stage)
+      source = ColumnSource.open(stored, ranges) or JoinFrames.decline
       purse.pay(ranges.sum { |range| primary_range_units(stored, range, ordinals) })
-      purse.close(index - plan.relations.length, false)
-      scan = join.scans[index]
+      purse.close(stage, false)
       test = ScanTest.new(self, scan, purse) if scan
       source.each do |batch, first, last|
         while first < last
           count = [last - first, JoinSteps::FRAME_ROWS].min
           purse.pay(count)
-          purse.close(index - plan.relations.length, !scan.nil?)
+          purse.close(stage, !scan.nil?)
           slots = test&.call(batch, first, count)
           yield batch, first, count, slots unless slots&.empty?
           first += count
@@ -353,13 +380,17 @@ module JedNative
     # The rows of a relation that a step looks up again and again. In a file database they take up at most
     # work_mem, as the row lanes measure them.
     def input_side(plan, join, inputs, index, purse)
+      relation = plan.relations[index]
+      gathered_side(touched_ordinals(plan, index), join.definitions[relation.range]) { |&take| each_input(plan, join, inputs, index, purse, &take) }
+    end
+
+    # The rows that a scan of the columns `ordinals` yields.
+    def gathered_side(ordinals, definitions, &scan)
       side = JoinFrames::Side.new
-      ordinals = touched_ordinals(plan, index)
       row = MemorySchedule::ROW + ordinals.length * MemorySchedule::VALUE
-      definitions = join.definitions
-      texts = ordinals.select { |ordinal| ColumnForms.of(definitions[plan.relations[index].offset + ordinal]) == :text }
+      texts = ordinals.select { |ordinal| ColumnForms.of(definitions[ordinal]) == :text }
       held = 0
-      each_input(plan, join, inputs, index, purse) do |batch, first, count, slots|
+      scan.call do |batch, first, count, slots|
         rows = slots ? slots.length : count
         side.add(batch, first, count, slots)
         next unless spill_available?
@@ -410,7 +441,7 @@ module JedNative
         purse.close(step, false) if found.is_a?(JoinSteps::HashStep) && found.built?
         found.tests = clauses.filter_map do |clause|
           condition = join.tests[clause] or next
-          units = found.is_a?(JoinSteps::LoopStep) || found.is_a?(JoinSteps::ProbeStep) ? nil : proved_units(plan.join_on(clause), join.definitions, step_pairs(plan, index, shape))
+          units = found.proves? ? proved_units(plan.join_on(clause), join.definitions, step_pairs(plan, index, shape)) : nil
           units ? JoinSteps::ProvedTest.new(units, purse) : JoinSteps::FrameTest.new(self, condition, purse)
         end
         found
@@ -434,6 +465,13 @@ module JedNative
         return JoinSteps::PointStep.new(self, shape.kind, relation.range, purse, stored, slot, touched_ordinals(plan, index), filter)
       end
       slots = probe_siblings(access)
+      if access.kind == :primary && (stored[:rows].is_a?(ResidentRows) || stored[:rows].is_a?(PagedRows))
+        ordinals = touched_ordinals(plan, index)
+        return JoinSteps::RangeStep.new(shape.kind, relation.range, purse, stored, slots, filter) do |left|
+          ranges = primary_ranges(stored, access, left)
+          [ranges.sum { |range| primary_range_units(stored, range, ordinals) }, ranges]
+        end
+      end
       touched = plan.touched[index]
       JoinSteps::ProbeStep.new(self, shape.kind, relation.range, purse, stored[:columns], slots, filter) do |left, &block|
         spent = @cost

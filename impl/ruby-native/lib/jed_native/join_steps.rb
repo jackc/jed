@@ -89,6 +89,9 @@ module JedNative
         @tests = []
       end
 
+      # Whether what it looks rows up by proves the equalities of its ON clauses.
+      def proves? = false
+
       # The rows of the relation that nothing matched, once every frame has been joined.
       def unmatched(definitions)
         return unless @keeps_right
@@ -114,6 +117,14 @@ module JedNative
           joined = JoinFrames::JoinedFrame.new(frame, picks, side, positions, @range, extended: true)
         end
         yield joined unless positions.empty?
+      end
+
+      # The same for a side found for these rows alone, one of its rows for each pick. Its own conditions
+      # come first.
+      def settle_found(frame, picks, side, from, to, &block)
+        positions = @filter&.call(side)
+        picks = picks.values_at(*positions) if positions
+        settle(frame, picks, side, positions || (0...picks.length).to_a, from, to, &block)
       end
 
       # Whether every row has a match.
@@ -183,6 +194,9 @@ module JedNative
         settle(frame, picks, @side, found, 0, count, &block)
       end
 
+      attr_reader :table
+
+      def proves? = true
       def built? = @side.length.positive?
 
       private
@@ -327,13 +341,10 @@ module JedNative
           @purse.pay(asked * @fetch + slots.length + large_units(batches, slots))
           @purse.close(@stage, picks.last == last)
         end
-        side = JoinFrames::FoundRows.new(batches, slots)
-        if @filter && (passed = @filter.call(side))
-          side = side.select(passed)
-          picks = picks.values_at(*passed)
-        end
-        settle(frame, picks, side, (0...picks.length).to_a, 0, count, &block)
+        settle_found(frame, picks, JoinFrames::FoundRows.new(batches, slots), 0, count, &block)
       end
+
+      def proves? = true
 
       private
 
@@ -419,6 +430,57 @@ module JedNative
       end
     end
 
+    # Finds ranges of a base table's primary key. Rows on the left with equal values share a range.
+    class RangeStep < Step
+      # The ranges that are kept for the next row with their values.
+      RANGES = 1024
+      Found = Struct.new(:units, :parts, :length)
+
+      # `slots` are what the ranges depend on. `find` answers the units and the ranges for one left row.
+      def initialize(kind, range, purse, stored, slots, filter, &find)
+        super(kind, range, purse)
+        @stored, @slots, @filter, @find = stored, slots, filter, find
+        @left = Array.new(@slots.max.to_i + 1)
+        @found = {}
+      end
+
+      def join(frame, &block)
+        count = frame.length
+        @probes += count
+        keys = @slots.map { |slot| frame.values(slot) }
+        keys = keys.length == 1 ? keys[0] : keys.empty? ? Array.new(count) : keys.transpose
+        side, picks = JoinFrames::Side.new, []
+        units = from = row = 0
+        while row < count
+          found = @found[keys[row]] || find(keys[row])
+          units += found.units
+          @purse.close(@stage, found.length.positive?) if found.units.positive?
+          if found.length.positive?
+            side.append(found.parts)
+            picks.concat(Array.new(found.length, row))
+          end
+          row += 1
+          next if picks.length < FRAME_ROWS && row < count
+          @purse.pay(units)
+          settle_found(frame, picks, side, from, row, &block)
+          side, picks = JoinFrames::Side.new, []
+          units, from = 0, row
+        end
+      end
+
+      private
+
+      def find(key)
+        @slots.length == 1 ? @left[@slots[0]] = key : @slots.each_with_index { |slot, index| @left[slot] = key[index] }
+        units, ranges = @find.call(@left)
+        parts = []
+        ColumnSource.new(@stored, ranges).each { |batch, first, last| parts << JoinFrames::ScanFrame.new(batch, first, last - first, nil, 0) if last > first }
+        length = parts.sum(&:length)
+        @found.clear if @found.length >= RANGES
+        @found[key] = Found.new(units + length, parts, length)
+      end
+    end
+
     # Reads the rows of a relation for each row on its left as the row lanes do, by any access.
     class ProbeStep < Step
       # `read` yields the rows for one left row, each already paid for, and answers whether it paid anything.
@@ -451,15 +513,9 @@ module JedNative
       private
 
       def hand_on(frame, rows, picks, from, to, &block)
-        batch = RowBatch.new(@definitions, rows)
         side = JoinFrames::Side.new
-        side.add(batch, 0, rows.length, nil)
-        if @filter && (passed = @filter.call(side))
-          side = JoinFrames::Side.new
-          side.add(batch, 0, rows.length, passed)
-          picks = picks.values_at(*passed)
-        end
-        settle(frame, picks, side, (0...picks.length).to_a, from, to, &block)
+        side.add(RowBatch.new(@definitions, rows), 0, rows.length, nil)
+        settle_found(frame, picks, side, from, to, &block)
       end
     end
   end
