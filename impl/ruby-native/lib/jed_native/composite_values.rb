@@ -56,10 +56,10 @@ module JedNative
       elsif expression.kind == :composite_construct
         charge_checked
         values = expression.args.map { |argument| evaluate(argument, row, group) }
-        return CompositeValue.new(values, type_name: expression.type, field_names: @types[expression.type].map { |field| field[:name] })
+        return CompositeValue.of(expression.type, @types[expression.type], values)
       elsif expression.kind == :row
         charge_checked unless @native_literal_container
-        return CompositeValue.new(expression.args.map { |argument| evaluate(argument, row, group) })
+        return CompositeValue.new(expression.args.map { |argument| evaluate(argument, row, group) }, field_types: expression.args.map(&:type))
       elsif expression.kind == :unary && %w[is\ null is\ not\ null].include?(expression.value) && (@types[expression.args[0].type] || expression.args[0].type == 'record')
         charge_checked
         value = evaluate(expression.args[0], row, group)
@@ -74,7 +74,7 @@ module JedNative
       if value && (fields = @types[column[:type]]) && source&.kind == :row
         raise Error.new('42846', 'record field count differs') unless fields.length == value.length
         fields = fields.each_with_index.map { |field, index| assign(value[index], field, source.args[index]) }
-        return CompositeValue.new(fields, type_name: column[:type], field_names: @types[column[:type]].map { |field| field[:name] })
+        return CompositeValue.of(column[:type], @types[column[:type]], fields)
       end
       super
     end
@@ -95,7 +95,7 @@ module JedNative
             assign(cast_value(values[index], field[:type]), field)
           end
         end
-        return CompositeValue.new(values, type_name: type, field_names: fields.map { |field| field[:name] })
+        return CompositeValue.of(type, fields, values)
       end
       super(value, type, source_type: source_type)
     end

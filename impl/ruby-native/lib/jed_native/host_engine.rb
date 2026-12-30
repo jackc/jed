@@ -75,8 +75,7 @@ module JedNative
           HostStandIn.for_type(host, mod[:host], array: name.end_with?('[]'))
         end
         unless typed.each_with_index.all? { |t, i| t.equal?(fields[i][:type]) }
-          return CompositeValue.new(typed.each_with_index.map { |t, i| from_storage_value(t, value[i], composites) },
-                                    type_name: type, field_names: fields.map { |field| field[:name] })
+          return CompositeValue.of(type, fields, typed.each_with_index.map { |t, i| from_storage_value(t, value[i], composites) })
         end
       end
       if !registry.types.empty? && type.is_a?(String) && (registered = registry.type(type.sub(/\(.*\)\z/, '')))

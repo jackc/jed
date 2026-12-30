@@ -212,7 +212,7 @@ module JedNative
         unless value.is_a?(Array) && value.length == fields.length
           raise Error.new('42804', 'composite parameter has wrong field count')
         end
-        return CompositeValue.new(fields.each_with_index.map { |field, i| coerce(value[i], field[:type]) }, type_name: type, field_names: fields.map { |field| field[:name] })
+        return CompositeValue.of(type, fields, fields.each_with_index.map { |field, i| coerce(value[i], field[:type]) })
       end
       if @engine.enum_type(type)
         # An enum parameter takes a text argument, parsed by enum_in (enum.md §2).

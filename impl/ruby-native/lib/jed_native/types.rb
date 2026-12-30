@@ -425,15 +425,26 @@ module JedNative
   end
 
   class CompositeValue < Array
-    attr_accessor :type_name, :field_names
+    attr_accessor :type_name, :field_names, :field_types
+
+    # A value of the named type whose catalog fields are given.
+    def self.of(type, fields, values)
+      new(values, type_name: type, field_names: fields.map { |field| field[:name] }, field_types: fields.map { |field| field[:type] })
+    end
+
     # The row constructors this value takes: its own and each nested one's.
     def constructors = 1 + sum { |field| field.is_a?(CompositeValue) ? field.constructors : 0 }
 
-    def initialize(values = [], type_name: 'record', field_names: nil)
+    def initialize(values = [], type_name: 'record', field_names: nil, field_types: nil)
       super(values)
-      @type_name, @field_names = type_name, field_names
+      @type_name, @field_names, @field_types = type_name, field_names, field_types
     end
-    def to_s = '(' + map { |v| v.nil? ? '' : Types.record_quote(v == true ? 't' : v == false ? 'f' : Types.format(v)) }.join(',') + ')'
+
+    def to_s
+      '(' + each_with_index.map do |v, i|
+        v.nil? ? '' : Types.record_quote(v == true ? 't' : v == false ? 'f' : v.is_a?(Float) ? Types.format(v, @field_types&.[](i)) : Types.format(v))
+      end.join(',') + ')'
+    end
   end
 
   class RangeValue
@@ -1179,7 +1190,7 @@ module JedNative
       end
       if (fields = composites[type])
         return fields.value(value) || raise(Error.new('XX001', "a stored value names no label of enum #{type}")) if fields.is_a?(EnumType)
-        return CompositeValue.new(fields.each_with_index.map { |field, index| from_storage_value(field[:type], value[index], composites) }, type_name: type, field_names: fields.map { |field| field[:name] })
+        return CompositeValue.of(type, fields, fields.each_with_index.map { |field, index| from_storage_value(field[:type], value[index], composites) })
       end
       case base(type)
       when 'decimal' then Decimal.parse(value)

@@ -740,7 +740,7 @@ module JedNative
         fields = @types[type]
         raise Error.new('42846', "cannot cast to #{type}") unless value.is_a?(Array) && value.length == fields.length
         values = fields.zip(value).map { |field, item| assign(item, field) }
-        CompositeValue.new(values, type_name: type, field_names: fields.map { |f| f[:name] })
+        CompositeValue.of(type, fields, values)
       elsif type.end_with?('[]') && @types.key?(type[0...-2])
         ArrayValue.new(value.map { |v| cast_value(v, type[0...-2]) }, element_type: type[0...-2])
       else

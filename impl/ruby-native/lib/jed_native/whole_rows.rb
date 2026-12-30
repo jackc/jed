@@ -110,7 +110,8 @@ module JedNative
           return nil if evaluate(expression.args[sentinel], row, group).nil?
         end
         charge_checked
-        return CompositeValue.new(expression.args.map { |arg| evaluate(arg, row, group) }, field_names: expression.extra[:names])
+        return CompositeValue.new(expression.args.map { |arg| evaluate(arg, row, group) }, field_names: expression.extra[:names],
+                                  field_types: expression.args.map(&:type))
       end
       super
     end

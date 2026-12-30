@@ -178,8 +178,8 @@ module JedNative
         end
         return prefix + render.call(0)
       elsif value.is_a?(CompositeValue)
-        fields = @types[value.type_name]
-        return '(' + value.each_with_index.map { |element, index| element.nil? ? '' : Types.record_quote(element == true ? 't' : element == false ? 'f' : render_value(element, fields&.[](index)&.dig(:type), meter: meter)) }.join(',') + ')'
+        types = @types[value.type_name]&.map { |field| field[:type] } || value.field_types
+        return '(' + value.each_with_index.map { |element, index| element.nil? ? '' : Types.record_quote(element == true ? 't' : element == false ? 'f' : render_value(element, types&.[](index), meter: meter)) }.join(',') + ')'
       elsif value.is_a?(RangeValue)
         return 'empty' if value.empty
         bounds = [value.lower, value.upper].map { |bound| bound.nil? ? '' : Types.container_quote(render_value(bound, value.element_type, meter: meter), /[,()\[\]"\\\s]/) }

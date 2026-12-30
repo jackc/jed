@@ -19,7 +19,7 @@ module JedNative
                        dimensions: value.dimensions.dup, lower_bounds: value.lower_bounds.dup)
       when CompositeValue
         CompositeValue.new(value.map { |element| copy(element, validate: validate) }, type_name: value.type_name.dup,
-                           field_names: value.field_names&.map(&:dup))
+                           field_names: value.field_names&.map(&:dup), field_types: value.field_types&.map(&:dup))
       when Array then value.map { |element| copy(element, validate: validate) }
       when Hash then value.to_h { |key, element| [copy(key, validate: validate), copy(element, validate: validate)] }
       when JsonValue then JsonValue.new(copy(value.value, validate: value.binary && validate), binary: value.binary, source: value.source&.dup)

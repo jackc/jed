@@ -44,9 +44,6 @@ module JedNative
 
     def evaluate(expression, row, group = nil)
       case expression.kind
-      when :row
-        values = super
-        CompositeValue.new(values, type_name: 'record', field_names: values.each_index.map { |index| "f#{index + 1}" })
       when :initplan
         value = initplan_value(expression)
         # A folded composite is a ROW of its fields' constants, nested ones too.
