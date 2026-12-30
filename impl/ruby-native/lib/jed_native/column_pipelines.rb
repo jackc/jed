@@ -52,12 +52,12 @@ module JedNative
       end
     end
 
-    # What a fold over rows in memory compiles to. `scales` are those of the decimal columns it was made for.
+    # What a fold over rows in memory compiles to. `modifiers` are those of the decimal columns it was made for.
     class BufferPlan < PlanColumns::ColumnPlan
-      attr_reader :definitions, :scales
+      attr_reader :definitions, :modifiers
 
-      def initialize(engine, plan, definitions, scales)
-        @scales = scales
+      def initialize(engine, plan, definitions, modifiers)
+        @modifiers = modifiers
         prepare(engine, definitions, plan.residual_filter)
         describe_folds(engine, plan)
       end
@@ -94,13 +94,13 @@ module JedNative
 
     def fold_buffer(plan, relation, input)
       return if input.length < ColumnScans::MIN_ROWS
-      scales = buffer_scales(plan, relation, input.rows) or return
+      modifiers = buffer_modifiers(plan, relation, input.rows) or return
       columnar = plan.instance_variable_get(:@native_buffer_plan)
-      unless columnar && columnar.scales == scales
+      unless columnar && columnar.modifiers == modifiers
         definitions = relation.columns.each_with_index.map do |column, ordinal|
-          { name: column[:name], type: column[:type], type_mod: scales[ordinal] && { precision: ColumnProgram::MAX_DIGITS, scale: scales[ordinal] } }
+          { name: column[:name], type: column[:type], type_mod: modifiers[ordinal] }
         end
-        columnar = plan.instance_variable_set(:@native_buffer_plan, BufferPlan.new(self, plan, definitions, scales))
+        columnar = plan.instance_variable_set(:@native_buffer_plan, BufferPlan.new(self, plan, definitions, modifiers))
       end
       unless columnar.bulk? || columnar.ready?(self)
         plan.instance_variable_set(:@native_buffer_plan, false) if columnar.unsupported?
@@ -116,21 +116,24 @@ module JedNative
       fold_columns(plan, columnar, run, groups, attempt) { discard_column_run(attempt) }
     end
 
-    # The scale of each decimal column the block reads, or nil where one has several, or a value that no
-    # program holds.
-    def buffer_scales(plan, relation, rows)
-      limit = 10**ColumnProgram::MAX_DIGITS
+    # The digits a decimal column is taken to have: the first of these that holds its values.
+    PRECISIONS = [9, 18, 27, 38].freeze
+
+    # The modifier of each decimal column the block reads, or nil where one has several scales, or a value
+    # that no program holds.
+    def buffer_modifiers(plan, relation, rows)
       relation.columns.each_with_index.map do |column, ordinal|
         next unless column[:type] == 'decimal' && plan.touched.first[ordinal]
-        scale = nil
+        scale, widest = nil, 0
         rows.each do |row|
           value = row[ordinal]
           next if value.nil?
-          scale ||= value.scale
-          return unless value.scale == scale && value.coefficient < limit && value.coefficient > -limit
+          return unless value.scale == (scale ||= value.scale)
+          size = value.coefficient.abs
+          widest = size if size > widest
         end
-        return if scale && scale > ColumnProgram::MAX_DIGITS
-        scale || 0
+        precision = PRECISIONS.find { |digits| digits >= scale.to_i && widest < 10**digits } or return
+        { precision: precision, scale: scale || 0 }
       end
     end
 

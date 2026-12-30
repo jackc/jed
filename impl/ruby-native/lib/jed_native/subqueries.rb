@@ -200,15 +200,16 @@ module JedNative
 
     def initplan_value(expression)
       query = expression.value
-      entries = @initplan_values && (@initplan_values[query] ||= {})
       scope = subquery_cte_scope(query)
-      return entries[scope] if entries&.key?(scope)
+      known = @initplan_values&.[](query)
+      return known[scope] if known&.key?(scope)
       data = expression.extra
       before = @cost
       relation = hoisted_query(query, data[:native_subplan])
       @native_initplan_spent = (@native_initplan_spent || 0) + (@cost - before)
       value = query_expression_value(data[:query_kind], relation, expression.type, data[:row_value], data[:negated])
-      entries[scope] = value if entries
+      # As in `hoisted`, this may be another table than the one read above.
+      (@initplan_values[query] ||= {})[scope] = value if @initplan_values
       guard
       value
     end
@@ -292,9 +293,16 @@ module JedNative
 
     def hoisted_query(query, _body = nil)
       return nested_execution { select(query) } unless @subquery_hoists
-      entries = (@subquery_hoists[query] ||= {})
-      scope = subquery_cte_scope(query)
-      entries[scope] ||= retain_for_statement(nested_execution { select(query) })
+      hoisted(query, subquery_cte_scope(query)) { nested_execution { select(query) } }
+    end
+
+    # The result kept for a subquery, or the block's. An attempt that is discarded within the block puts
+    # another table of results in the place of this one (fold_order.rb), so it is looked up again after.
+    def hoisted(query, scope)
+      known = @subquery_hoists[query]&.[](scope)
+      return known if known
+      result = retain_for_statement(yield)
+      (@subquery_hoists[query] ||= {})[scope] = result
     end
 
     # The visible CTE bindings a subquery reads: its value changes only with them.

@@ -301,6 +301,7 @@ module JedNative
       when :case then conditional(expression, depth)
       when :query_membership then membership(expression, depth)
       when :query_value then existence(expression)
+      when :initplan then scalar(expression)
       else raise Unsupported
       end
     end
@@ -480,11 +481,43 @@ module JedNative
       @indent += 1
       line("table#{index} = #{name}.table")
       line("return if table#{index}.nil?")
-      line("length#{index} = #{name}.length")
-      line("absent#{index} = #{name}.absent?")
+      if block_given? then yield(name, index)
+      else
+        line("length#{index} = #{name}.length")
+        line("absent#{index} = #{name}.absent?")
+      end
       @indent -= 1
       line('end')
       index
+    end
+
+    # The value of a scalar subquery, whose rows charged for it.
+    def scalar(expression)
+      form = form_of(expression.type)
+      raise Unsupported unless scalar?(expression) && %i[integer boolean float].include?(form)
+      index = lookup(expression) { |name, number| line("length#{number} = #{name}.value") }
+      Value.new(code: "length#{index}", form: form, scale: 0, digits: INTEGER_DIGITS[expression.type], nullable: true)
+    end
+
+    def scalar?(expression) = expression.kind == :initplan && !expression.extra[:row_value]
+
+    FLIPPED = { '=' => '=', '<>' => '<>', '!=' => '!=', '<' => '>', '<=' => '>=', '>' => '<', '>=' => '<=' }.freeze
+
+    # A number beside a decimal of a scalar subquery, whose scale is known only once it has run.
+    def scalar_comparison(operator, operand, expression)
+      raise Unsupported unless scalar?(expression) && (operand.form == :decimal || operand.form == :integer && operand.digits)
+      index = lookup(expression) do |name, number|
+        line("length#{number}, limit#{number}, groups#{number}, factor#{number} = #{name}.bounds(#{operand.scale})")
+      end
+      name = local('nil')
+      line("unless #{"#{operand.code}.nil? || " if operand.nullable}length#{index}.nil?")
+      @indent += 1
+      size = magnitude(operand.code)
+      line("#{@work} += #{size} <= limit#{index} ? groups#{index} : ::JedNative::ColumnProgram.groups(#{size} * factor#{index}) - 1")
+      line("#{name} = #{operand.code} + #{operand.code} #{COMPARISONS.fetch(operator)} length#{index}")
+      @indent -= 1
+      line('end')
+      Value.new(code: name, form: :boolean, nullable: true)
     end
 
     # IN over the rows of a subquery. The value is compared with each row up to the first equal one.
@@ -612,6 +645,9 @@ module JedNative
       return like(expression, depth) if ['like', 'not like'].include?(operator)
       return concatenate(expression, depth) if operator == '||' && expression.type == 'text'
       return datetime_arithmetic(expression, depth) if expression.args.any? { |argument| %w[date timestamp].include?(argument.type) } && !COMPARISONS.key?(operator)
+      if FLIPPED.key?(operator) && (side = expression.args.index { |argument| argument.kind == :initplan && argument.type == 'decimal' })
+        return scalar_comparison(side == 1 ? operator : FLIPPED[operator], loaded(expression.args[1 - side], depth + 1), expression.args[side])
+      end
       left, right = expression.args.map { |argument| loaded(argument, depth + 1) }
       if COMPARISONS.key?(operator)
         same_types!(*expression.args.map(&:type), left, right)

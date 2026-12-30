@@ -329,8 +329,11 @@ module JedNative
   class ExternalSorter < SpillOwner
     include Enumerable
     attr_reader :length
-    def initialize(engine, measure: nil, &compare)
+    # `order` answers the numbers of some rows in the order of the sort, or nil where only comparing them
+    # finds it.
+    def initialize(engine, measure: nil, order: nil, &compare)
       super(engine)
+      @order = order
       @compare = lambda do |left, right|
         ordering = compare.call(left[0], right[0])
         ordering.zero? ? left[1] <=> right[1] : ordering
@@ -350,7 +353,7 @@ module JedNative
     def flush
       return if @rows.empty?
       run = ScratchFile.new(sealed: scratch_seal)
-      @rows.sort!(&@compare)
+      sort_resident
       @rows.each { |row| run.append(row) }
       @rows = []
       release
@@ -375,13 +378,17 @@ module JedNative
 
     def each
       return enum_for(:each) unless block_given?
+      sort_resident
       if @runs.compact.empty?
-        @rows.sort!(&@compare)
         @rows.each { |row| yield row[0] }
       else
-        @rows.sort!(&@compare)
         merge([*@runs.reverse.compact, ResidentRun.new(@rows)]) { |row| yield row[0] }
       end
+    end
+
+    def sort_resident
+      order = @order.call(@rows.map(&:first)) if @order && !@rows.empty?
+      order ? @rows = KeyOrder.gather(@rows, order) : @rows.sort!(&@compare)
     end
 
     # The run still in memory, whose rows hold their reservation already.

@@ -4,7 +4,7 @@ module JedNative
   # Subqueries that a column program tests by looking a value up: `IN` over the rows of an uncorrelated
   # subquery, and an EXISTS that the plan answers from a hash of the inner keys (existence_probes.rb).
   # Each hands the program a Hash of typed values when the first row needs it, and the program adds up
-  # what the row lanes would charge.
+  # what the row lanes would charge. An uncorrelated scalar subquery hands over its one value.
   module ColumnLookups
     # The first position of each value among the rows of a subquery, counted from one.
     Members = Struct.new(:positions, :length, :absent) do
@@ -17,7 +17,7 @@ module JedNative
 
     module_function
 
-    def node?(expression) = %i[query_membership query_value].include?(expression.kind)
+    def node?(expression) = %i[query_membership query_value initplan].include?(expression.kind)
 
     # Whether equal values of an IN and its rows are equal Ruby objects.
     def membership?(expression)
@@ -56,6 +56,32 @@ module JedNative
       def absent? = @members.absent?
       def probed(_count) = nil
     end
+
+    # The value of a scalar subquery.
+    class Scalar
+      def initialize(engine, expression)
+        @engine, @expression = engine, expression
+      end
+
+      # nil when the subquery fails.
+      def table = @ran ||= @engine.scalar_known(@expression)
+
+      def value = ColumnForms.raw(@expression.type, @ran.first)
+
+      # What a decimal of scale `scale` is compared by: the Integer that twice its coefficient compares
+      # with as the values do, the largest magnitude of a coefficient that has no more digit groups than
+      # this value at their common scale, those groups less one, and the factor to that scale.
+      def bounds(scale)
+        value = @ran.first or return
+        common = [scale, value.scale].max
+        factor, coefficient = 10**(common - scale), value.coefficient * 10**(common - value.scale)
+        groups = ColumnProgram.groups(coefficient.abs)
+        whole, rest = coefficient.divmod(factor)
+        [whole * 2 + (rest.zero? ? 0 : 1), (10**(ColumnProgram::GROUP_DIGITS * groups) - 1) / factor, groups - 1, factor]
+      end
+
+      def probed(_count) = nil
+    end
   end
 
   module ColumnLookupTables
@@ -65,8 +91,24 @@ module JedNative
     def column_lookup(expression)
       return if @query_memory
       return @plan_run.existence[expression] if expression.kind == :query_value
+      # A run that is given up takes back what its subqueries did, which has to be all in the meter.
+      return if stateful_query?(expression.value)
+      if expression.kind == :initplan
+        known = @initplan_values&.[](expression.value)&.key?(subquery_cte_scope(expression.value))
+        return cost_limited? && !known ? nil : ColumnLookups::Scalar.new(self, expression)
+      end
       return if cost_limited? && !@subquery_hoists&.key?(expression.value)
       ColumnLookups::Membership.new(self, expression)
+    end
+
+    # The value of an uncorrelated scalar subquery in an Array, or nil when it fails.
+    def scalar_known(expression)
+      attempt = meter_mark
+      [initplan_value(expression)]
+    rescue Error => error
+      raise if FoldLane::ENDING_STATES.include?(error.sqlstate)
+      meter_rewind(attempt)
+      nil
     end
 
     # The positions of the values of an uncorrelated subquery, or nil when it fails or has too many rows.

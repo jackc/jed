@@ -382,9 +382,7 @@ module JedNative
     # again only when a common table it reads has.
     def hoisted_query(query, body = nil)
       return super(query) unless body && @plan_run
-      entries = (@subquery_hoists[query] ||= {})
-      scope = plan_scope(body)
-      entries[scope] ||= retain_for_statement(nested_execution { metered_body { unprofiled { execute_plan(body) } } })
+      hoisted(query, plan_scope(body)) { nested_execution { metered_body { unprofiled { execute_plan(body) } } } }
     end
 
     # The materialized common tables a plan reads from around it.
@@ -547,7 +545,7 @@ module JedNative
       pipeline = open_pipeline(plan)
       return pipeline_groups(plan, pipeline) if pipeline
       (unnested_groups(plan) if folds_elements?(plan)) || (index_groups(plan) if folds_index?(plan)) ||
-        joined_groups(plan) || grouped_join(plan) || buffered_groups(plan) ||
+        staged_groups(plan) || joined_groups(plan) || grouped_join(plan) || buffered_groups(plan) ||
         grouped_rows(plan, filtered_rows(plan))
     end
 

@@ -122,12 +122,30 @@ module JedNative
     end
 
     def plan_folds_columns?(plan)
-      return false unless plan.aggregate && plan.relations.length == 1 && plan.relations.first.base? && plan.windows.empty?
-      return false if plan.distinct || plan.distinct_on || plan.aggregates.empty? || plan.group_sets.length != 1 || !plan.groupings.empty?
+      plan.windows.empty? && !plan.distinct && !plan.distinct_on && folds_one_scan?(plan)
+    end
+
+    def folds_one_scan?(plan)
+      return false unless plan.aggregate && plan.relations.length == 1 && plan.relations.first.base?
+      return false if plan.aggregates.empty? || plan.group_sets.length != 1 || !plan.groupings.empty?
       return false unless plan.group_sets.first == plan.group_keys && plan.aggregates.all? { |call| lane_aggregate?(call) }
       return false unless %i[full primary].include?((plan.physical.accesses.first || PlanAccess::FULL).kind)
       types = plan.relations.first.columns.map { |column| column[:type] } + plan.group_expressions.map(&:type)
       plan.group_keys.all? { |slot| lane_key_type?(types[slot]) } && plan.group_expressions.all? { |key| discard_safe?(key) }
+    end
+
+    # The groups of such a scan for a later stage, a window or DISTINCT. The row operators read the whole
+    # input first, which only a memory limit can tell, and they report what stops them where it is.
+    def staged_groups(plan)
+      return if @query_memory || plan.contradiction? || !folds_one_scan?(plan) || fold_attempt?(plan) && !discardable_fold?(plan)
+      columnar = column_plan(plan) or return
+      attempt = meter_mark
+      run, groups = column_run(plan, columnar, width: plan.aggregates.length)
+      rows = fold_columns(plan, columnar, run, groups, attempt) { discard_column_run(attempt) }
+      return rows unless rows && cost_limited? && cost_headroom <= 0
+      # At the ceiling it depends on the order of the work whether the block can go on.
+      discard(rows) if rows.is_a?(SpooledRows)
+      discard_column_run(attempt)
     end
 
     # A run that evaluates an expression, or runs under a ceiling, may be

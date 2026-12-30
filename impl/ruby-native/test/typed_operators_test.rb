@@ -91,7 +91,18 @@ module NativeTypedOperatorsTests
            "(SELECT id, a + 1 AS a, b, n * 2 AS n, free, f, c, day, at, NOT flag AS flag, name, pad FROM (SELECT * FROM t#{where}) y) AS t")
     end
 
-    def where = pick('', " WHERE #{condition}", " WHERE #{condition}", " WHERE #{pick('a', 'b')} IN (SELECT a FROM t WHERE id < #{@random.rand(60)})")
+    def where = pick('', " WHERE #{condition}", " WHERE #{condition}", " WHERE #{pick('a', 'b')} IN (SELECT a FROM t WHERE id < #{@random.rand(60)})",
+                     " WHERE #{single_value}")
+
+    # A comparison with a scalar subquery, whose value may be NULL or an error.
+    def single_value
+      column = pick(*%w[a b n free f day at])
+      value = "(SELECT #{pick('min', 'max', *(%w[avg sum] unless %w[day at].include?(column)))}(#{column}) FROM t WHERE id < #{pick(0, 30, 400)})"
+      value = "(SELECT #{column} FROM t WHERE id < #{pick(2, 2, 2, 3)})" if @random.rand(4).zero?
+      return "a < 5 AND NOT EXISTS (SELECT 1 FROM t WHERE id < 0)" if @random.rand(8).zero?
+      operator = pick(*%w[= <> < <= > >=])
+      pick("#{column} #{operator} #{value}", "#{value} #{operator} #{column}", "a > 20 AND #{column} #{operator} #{value}")
+    end
 
     def window
       partition = pick('', "PARTITION BY #{some(COLUMNS, 2).join(', ')} ")
@@ -115,7 +126,7 @@ module NativeTypedOperatorsTests
     end
 
     def query
-      case @random.rand(15)
+      case @random.rand(17)
       when 0, 1, 2
         "SELECT #{some(COLUMNS + ['a + 1', 'length(c)'], 4).join(', ')} FROM #{table}#{where} ORDER BY #{order(some(COLUMNS + ['a % 3'], 3))}#{limit}"
       when 3, 4, 5 then "SELECT id, #{Array.new(pick(1, 1, 2)) { window }.join(', ')} FROM #{table}#{where}#{pick('', ' ORDER BY id')}"
@@ -128,6 +139,12 @@ module NativeTypedOperatorsTests
       when 8 then "SELECT x.k, x.s FROM (SELECT a AS k, id + a AS s FROM #{table}#{where}) x WHERE x.s > #{@random.rand(200)}#{pick('', ' ORDER BY x.k, x.s')}"
       when 9
         "WITH x AS (SELECT a % 5 AS k, b AS v, n, c FROM #{table}#{where}) SELECT k, count(*), min(v), sum(n), max(c) FROM x#{pick('', ' WHERE k > 0')} GROUP BY k"
+      when 15, 16
+        key = pick('a', 'c', 'a % 5', 'day')
+        having = pick('', ' HAVING count(*) > 1')
+        pick("SELECT #{key} AS k, #{pick('sum(sum(b))', 'sum(count(*))', 'rank()')} OVER (ORDER BY #{key}) FROM #{table}#{where} GROUP BY #{key}#{having}",
+             "SELECT DISTINCT count(*), min(a) FROM #{table}#{where} GROUP BY #{key}#{having}",
+             "SELECT #{key} AS k, sum(b) AS s, count(*) AS n, max(free) AS m FROM #{table}#{where} GROUP BY #{key}#{having} ORDER BY #{pick('s DESC, k', 'm, k', 'n, k DESC', 'k')}#{limit}")
       when 14
         text = pick("upper(c)", "c || 'x'", 'lower(name)', "coalesce(c, name)")
         pick("SELECT #{text} AS k, count(*), max(b), min(#{pick('c', text)}) FROM #{table}#{where} GROUP BY 1",

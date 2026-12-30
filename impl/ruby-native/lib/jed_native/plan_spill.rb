@@ -168,13 +168,27 @@ module JedNative
       # The rows are copied with their sort expressions even when there are none.
       rows.extend_rows { |row| plan.order_expressions.empty? ? [] : code.keys.call(self, row, @params) }
       facts, count = block_facts(plan), plan.order.length
-      sorter = scratch(ExternalSorter) { |left, right| compare_order_keys(left.last(count), right.last(count), facts.orders) }
+      width = nil
+      order = typed_order(plan) { |sorted, key| sorted.map { |row| row[(width ||= row.length - count) + key] } }
+      sorter = scratch(ExternalSorter, order: order) { |left, right| compare_order_keys(left.last(count), right.last(count), facts.orders) }
       rows.each do |row|
         keys = sort_keys(plan, facts, row)
         charge_sort_keys(keys, facts.labels)
         sorter.push(row + sort_key_images(keys, facts.labels))
       end
       sorted_spool(rows, sorter)
+    end
+
+    # Sorts rows by the Integers of their keys (key_order.rb), each a column the block picks from the rows.
+    def typed_order(plan)
+      return unless typed_operators?
+      lambda do |rows|
+        keys = plan.order.each_with_index.map do |slot, index|
+          codes = KeyOrder.codes(yield(rows, index)) or break
+          KeyOrder::Key.new(codes, slot.descending, slot.nulls_first)
+        end
+        KeyOrder.permutation(keys) if keys
+      end
     end
 
     def sorted_spool(input, sorter)
@@ -188,7 +202,8 @@ module JedNative
     def sort_projected_spool(plan, rows, positions)
       charge_order_work(rows.length, OrderUnits::FULL_SORT)
       facts = block_facts(plan)
-      sorter = scratch(ExternalSorter) { |left, right| compare_order_keys(left.values_at(*positions), right.values_at(*positions), facts.orders) }
+      order = typed_order(plan) { |sorted, key| sorted.map { |row| row[positions[key]] } }
+      sorter = scratch(ExternalSorter, order: order) { |left, right| compare_order_keys(left.values_at(*positions), right.values_at(*positions), facts.orders) }
       rows.each do |row|
         charge_sort_keys(row.values_at(*positions), facts.labels)
         sorter.push(row)
