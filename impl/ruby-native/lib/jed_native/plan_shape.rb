@@ -46,8 +46,9 @@ module JedNative
         new(:const, type, value: node.value)
       when :column then new(:column, node.type, value: node.value)
       when :param
-        # `$1::type` stays a conversion: no key bound or statistic reads it.
-        return new(:param, node.type, value: node.value) unless node.extra.is_a?(Hash) && node.extra[:explicit_cast]
+        # `$1::type` stays a conversion that no key bound or statistic reads,
+        # unless a cast of a value to its own type is the value.
+        return new(:param, node.type, value: node.value) unless node.extra.is_a?(Hash) && node.extra[:explicit_cast] && !node.extra[:bare_identity]
 
         new(:cast, node.type)
       when :outer

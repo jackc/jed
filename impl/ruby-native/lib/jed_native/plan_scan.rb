@@ -24,7 +24,7 @@ module JedNative
 
       result = Selectivity::ALL
       access.equalities.each do |equality|
-        refined = source_selectivity(table, equality.column, '=', equality.sources.first.expression) if equality.column && !structural
+        refined = source_selectivity(table, equality.column, '=', equality.sources.first.expression, key: true) if equality.column && !structural
         result &= refined || Selectivity.of(:equality)
       end
       if (range = access.range)
@@ -87,7 +87,7 @@ module JedNative
 
       if member.point
         equality = member.clip.find { |term| term.op == '=' }
-        refined = source_selectivity(table, member.column, '=', equality.source) unless structural
+        refined = source_selectivity(table, member.column, '=', equality.source, key: true) unless structural
         return refined || Selectivity.of(:equality)
       end
       refined = terms_statistics(table, member.column, member.clip) unless structural

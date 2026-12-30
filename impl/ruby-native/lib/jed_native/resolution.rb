@@ -71,7 +71,8 @@ module JedNative
            (PARAMETER_CAST_TYPES.include?(expression.type) || @types.key?(expression.type) || enum_type(expression.type)) && !expression.extra&.dig(:type_mod) &&
            arg.value.is_a?(Integer) && @params && arg.value < @params.length
           cast_value(@params[arg.value], expression.type)
-          return Expression.new(kind: :param, type: expression.type, value: arg.value, extra: { context_type: true, explicit_cast: true })
+          extra = { context_type: true, explicit_cast: true, bare_identity: %w[json jsonb].include?(expression.type) || bare_identity_type?(expression.type) }
+          return Expression.new(kind: :param, type: expression.type, value: arg.value, extra: extra)
         end
         if arg.kind == :literal && arg.value.is_a?(String) && (arg.extra&.dig(:untyped) || arg.type == 'unknown' || node[:expr].is_a?(Hash) && node[:expr][:kind] == :literal) && (expression.type != 'jsonpath' || node[:expr][:kind] == :literal)
           value = cast_value(arg.value, expression.type, source_type: arg.type)

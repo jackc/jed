@@ -621,8 +621,10 @@ module JedNative
     def bare_identity_cast?(operand)
       return %w[time timestamptz].include?(operand.type) if operand.kind == :literal
       return false if operand.kind == :param
-      BARE_IDENTITY_TYPES.include?(operand.type) || @types.key?(operand.type) || !!@enums&.key?(operand.type)
+      bare_identity_type?(operand.type)
     end
+
+    def bare_identity_type?(type) = BARE_IDENTITY_TYPES.include?(type) || @types.key?(type) || !!@enums&.key?(type)
 
     def expression_name(node)
       case node[:kind]

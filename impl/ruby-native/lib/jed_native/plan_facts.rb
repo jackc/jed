@@ -267,13 +267,15 @@ module JedNative
       end
     end
 
-    # Two bounds on one value that no value satisfies together.
-    def bounds_contradict?(left_operator, left, right_operator, right)
+    # Two bounds on one value that no value satisfies together. A key's bpchar
+    # source is the trimmed text the key encodes (encoding.md §2.18).
+    def bounds_contradict?(left_operator, left, right_operator, right, key_sources: false)
       return false unless literal_operand?(left) && literal_operand?(right)
 
       left = constant(left)
       right = constant(right)
       return false if left.nil? || right.nil?
+      left, right = [left, right].map { |side| key_source_text(side) } if key_sources
       return false if (left.type == 'text' || right.type == 'text') && (left_operator != '=' || right_operator != '=')
 
       if left_operator == '='
@@ -291,6 +293,10 @@ module JedNative
       lower_operator, lower, upper_operator, upper = right_operator, right, left_operator, left unless left_lower
       order = compare_constants(lower, upper)
       !order.nil? && (order.positive? || order.zero? && (lower_operator == '>' || upper_operator == '<'))
+    end
+
+    def key_source_text(constant)
+      constant.type == 'bpchar' && constant.value ? literal('text', constant.value.to_s.sub(/ +\z/, '')) : constant
     end
 
     def conjuncts_contradict?(parts)

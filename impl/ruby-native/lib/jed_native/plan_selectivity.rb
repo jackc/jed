@@ -214,7 +214,7 @@ module JedNative
 
         value = @engine.send(:normalize_scan_bound, declared, value)
         return nil if value == :unmatchable
-      elsif declared != type || declared.end_with?('[]')
+      elsif declared != type || declared.end_with?('[]') || %w[json jsonb].include?(declared) || @engine.send(:composite_type?, declared)
         return nil
       end
       ColumnStatistics::Probe.new(table.key_body(column, table.storage_value(column, value)), value, 0)
@@ -227,10 +227,11 @@ module JedNative
       known && value_probe(known.value, shape(known).type, table, column)
     end
 
-    # A key bound's source: a bpchar constant compares as its trimmed text.
-    def key_source_probe(source, table, column)
-      literal_probe(source, table, column)
-    end
+    # A key bound's source: a bpchar constant is the trimmed text the key
+    # encodes, which orders no bpchar statistics.
+    def key_source_probe(source, table, column) = key_text?(source) ? nil : literal_probe(source, table, column)
+
+    def key_text?(source) = constant(source)&.type == 'bpchar'
 
     # A parameter over a column without common values reads the same row count
     # for every value, so the plan stays independent of the binding.
@@ -516,7 +517,7 @@ module JedNative
 
     # Key bounds ----------------------------------------------------------
 
-    def source_selectivity(table, column, operator, source)
+    def source_selectivity(table, column, operator, source, key: false)
       statistics = table.statistics(column)
       return nil unless statistics
       return Selectivity::ZERO if null_constant?(source)
@@ -525,6 +526,8 @@ module JedNative
       if kind == :param && (rows = value_blind_rows(statistics, operator, table, column))
         return Selectivity.measured(rows, statistics.rows)
       end
+      return nil if key && key_text?(source)
+
       probe = literal_probe(source, table, column)
       return Selectivity.measured(statistics.comparison_rows(operator, probe), statistics.rows) if probe
       return nil unless %i[param column sibling outer].include?(kind) && operator == '=' && statistics.ndv
@@ -564,13 +567,13 @@ module JedNative
       return Selectivity::ALL if terms.empty?
 
       equality = terms.find { |term| term.op == '=' }
-      return source_selectivity(table, column, '=', equality.source) if equality
+      return source_selectivity(table, column, '=', equality.source, key: true) if equality
 
       lower = tightest_bound(table, column, terms, true)
       upper = tightest_bound(table, column, terms, false)
       unless lower && upper
         only = lower || upper
-        return source_selectivity(table, column, only.op, only.source)
+        return source_selectivity(table, column, only.op, only.source, key: true)
       end
       statistics = table.statistics(column)
       lower_probe = key_source_probe(lower.source, table, column)
@@ -587,7 +590,7 @@ module JedNative
       terms.each_with_index do |term, index|
         return Selectivity::ZERO if null_constant?(term.source)
         return Selectivity::ZERO if term.op == '=' && impossible_integer?(term.source, type)
-        return Selectivity::ZERO if terms.first(index).any? { |prior| bounds_contradict?(prior.op, prior.source, term.op, term.source) }
+        return Selectivity::ZERO if terms.first(index).any? { |prior| bounds_contradict?(prior.op, prior.source, term.op, term.source, key_sources: true) }
 
         case term.op
         when '=' then equal = true
@@ -608,7 +611,7 @@ module JedNative
     def impossible_equalities?(sources, type)
       sources.each_with_index.any? do |source, index|
         null_constant?(source) || impossible_integer?(source, type) ||
-          sources.first(index).any? { |prior| bounds_contradict?('=', prior, '=', source) }
+          sources.first(index).any? { |prior| bounds_contradict?('=', prior, '=', source, key_sources: true) }
       end
     end
 
