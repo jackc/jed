@@ -665,12 +665,6 @@ module JedNative
         expression(right, scope, 'jsonpath') if right[:kind] == :param
         return 'boolean'
       end
-      numeric = %w[i16 i32 i64 decimal f32 f64]
-      if left[:kind] == :literal && left[:untyped] && !%i[literal param].include?(right[:kind]) && numeric.include?(lt) && numeric.include?(rt) && !(lt == 'decimal' && Types::INTEGER_BITS.key?(rt))
-        lt = rt
-      elsif right[:kind] == :literal && right[:untyped] && !%i[literal param].include?(left[:kind]) && numeric.include?(lt) && numeric.include?(rt) && !(rt == 'decimal' && Types::INTEGER_BITS.key?(lt))
-        rt = lt
-      end
       if op == '||'
         anchor = [lt, rt].find { |type| type.end_with?('[]') }
         anchor ||= %w[jsonb bytea].find do |wanted_type|
