@@ -28,7 +28,7 @@ module JedNative
       if (plan = @plan_run&.pending)
         @plan_run.pending = nil
         adopt_source_literals(plan, statement) if @plan_run.write
-        return with_read_tables { execute_plan(plan) }
+        return with_read_tables { execute_plan(plan, root: root_output?) }
       end
       return super if @query_planner
       captured, @captured_read = @captured_read, nil

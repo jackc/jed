@@ -96,7 +96,8 @@ module JedNative
       result = super
       if %i[savepoint rollback_to release].include?(statement[:kind])
         # A savepoint's older versions remain live even when its current key is replaced.
-        @query_memory_versions = {}
+        versions, @query_memory_versions = @query_memory_versions, {}
+        versions.each { |key, bytes| stage_earlier(key, bytes) }
       elsif %i[commit rollback].include?(statement[:kind])
         @query_memory_pending, @query_memory_versions = 0, {}
         @query_memory.pending = 0 if @query_memory
@@ -244,14 +245,17 @@ module JedNative
     # A read has given back everything it held by then.
     def drained_result(statement)
       before = @query_memory&.held
+      cursor, @native_cursor = @native_cursor, nil
       result = read_result(statement) { yield }
       if @query_memory
-        released = if CURSOR_KINDS.include?(statement[:kind]) && !Session.statement_writes?(statement) then @query_memory.held - before
+        released = if CursorExecution::CURSOR_KINDS.include?(statement[:kind]) && !Session.statement_writes?(statement) then @query_memory.held - before
                    else result.rows.sum { |row| LogicalMemory.row_bytes(row) }
                    end
         @query_memory.release(released)
       end
       result
+    ensure
+      @native_cursor = cursor
     end
 
     def explain_query(statement)
@@ -367,7 +371,8 @@ module JedNative
     end
 
     def query_memory_collect_result?
-      @query_memory_contexts.length > 1 || @query_memory_materialize || @query_memory_contexts.last&.dig(:statement, :with)
+      # A read that writes, through nextval, runs to its end before its first row leaves it.
+      @query_memory_contexts.length > 1 || @query_memory_materialize || !@native_cursor && !@native_root_read || @query_memory_contexts.last&.dig(:statement, :with)
     end
 
     def query_memory_mask(columns)

@@ -77,19 +77,15 @@ module JedNative
       output = input_buffer(plan)
       table = join_table(shape, relation, input)
       shape.tests = join_tests(shape, left_rows, input)
-      emit_left = %i[left full].include?(shape.kind)
       emit_right = %i[right full].include?(shape.kind) && input
       matched = @spilling ? scratch(PlanSpill::SpilledPositions) : Set.new if emit_right
       # The table holds a spooled build side's rows by itself.
       input.close if table && @spilling && !emit_right
       left_rows.each do |left|
-        found = false
         each_match(plan, step, index, shape, left, input, table) do |joined, position|
           output << joined
-          found = true
-          matched&.add(position)
+          matched&.add(position) if position
         end
-        output << join_rows(width, left, 0, []) if emit_left && !found
       end
       input.rows.each_with_index { |right, position| output << place_row(Array.new(width), relation.offset, right) unless matched.include?(position) } if matched
       profile&.output(:join, output.length, step)
@@ -115,6 +111,8 @@ module JedNative
 
     # Yields each joined row that relation `index` gives `left`, and the
     # position of its own row among the candidates.
+    # Joins one left row, whose fetched rows stay reserved until its last
+    # output row is. An outer join yields an unmatched one without a position.
     def each_match(plan, step, index, shape, left, input, table)
       relation = plan.relations[index]
       unless input
@@ -126,6 +124,7 @@ module JedNative
       candidates = fetched ? fetched.rows : table ? table.probe(left) : input.rows
       ordinary = table.nil? && plan.physical.probes[index].nil?
       width = joined_width(plan, relation)
+      found = false
       candidates.each_with_index do |right, position|
         if ordinary
           guard
@@ -134,8 +133,11 @@ module JedNative
           guard
         end
         joined = join_rows(width, left, relation.offset, right)
-        yield joined, position if shape.tests.all? { |test| test.call(self, joined, @params) == true }
+        next unless shape.tests.all? { |test| test.call(self, joined, @params) == true }
+        found = true
+        yield joined, position
       end
+      yield join_rows(width, left, 0, []), nil if !found && %i[left full].include?(shape.kind)
     ensure
       fetched && discard(fetched)
       candidates.close if candidates.is_a?(RowSpool)

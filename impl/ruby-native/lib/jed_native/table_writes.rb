@@ -170,9 +170,15 @@ module JedNative
 
     def stage_record(key, bytes)
       @query_memory_pending += bytes
-      return unless @query_memory
+      return stage_earlier(key, bytes) unless @query_memory
       @query_memory_pending -= @query_memory_versions[key] || 0
       @query_memory_versions[key] = bytes
+    end
+
+    # Bytes whose keys are not remembered: only replacing their whole tree returns them.
+    def stage_earlier(key, bytes)
+      tree = [*key[0...-1], :earlier]
+      @query_memory_versions[tree] = (@query_memory_versions[tree] || 0) + bytes
     end
 
     def unstage_record(key) = @query_memory_pending -= @query_memory_versions.delete(key) || 0

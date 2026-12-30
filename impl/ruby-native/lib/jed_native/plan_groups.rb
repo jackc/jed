@@ -158,19 +158,20 @@ module JedNative
     def folded_columns(plan)
       whole = plan.group_keys.empty?
       if whole && @query_memory
-        # The one group is open before the scan reads a row.
+        # The one group is open before the scan reads a row, or a subquery of the filter runs.
         group = query_memory_owner
         query_memory_add(group, MemorySchedule::ENTRY)
-        query_memory_release(group)
       end
       filter = plan.residual_filter
       free = [filter, *plan.group_expressions, *fold_inputs(plan.aggregates)].compact.all? { |expression| trap_free?(expression) }
-      return limited_columnar_groups(plan, whole) if cost_limited? && !free
-      if @spilling
-        return scanned_groups(plan) if free || @query_memory
-        return grouped_rows(plan, filtered_rows(plan))
+      if cost_limited? && !free || @spilling && (free || @query_memory)
+        query_memory_release(group)
+        return cost_limited? && !free ? limited_columnar_groups(plan, whole) : scanned_groups(plan)
       end
-      grouped_rows(plan, RowBuffer.adopt(self, scanned_rows(plan, filter && row_test(filter)), nil), columnar: true)
+      return grouped_rows(plan, filtered_rows(plan)) if @spilling
+      rows = scanned_rows(plan, filter && row_test(filter))
+      query_memory_release(group)
+      grouped_rows(plan, RowBuffer.adopt(self, rows, nil), columnar: true)
     end
 
     def limited_columnar_groups(plan, whole)

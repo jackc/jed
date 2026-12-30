@@ -554,7 +554,6 @@ module JedNative
         next unless clause && clause[:action] == :insert
         actions << [:insert, nil, merge_build_insert(t, clause[:insert], source_row, checks), source_row]
       end
-      hash_join_release(table) if keys
       if profile
         profile.record(plan, :join, loop_cost)
         profile.record(plan.target, :scan, probe_cost)
@@ -582,7 +581,10 @@ module JedNative
           profile.record(plan.unmatched, :filter, scan_cost + filter_cost) if plan.unmatched.filter
         end
       end
-      merge_apply(statement, prepared, actions, view_context)
+      # The table stays reserved through the writes (memory.md §6.6).
+      result = merge_apply(statement, prepared, actions, view_context)
+      hash_join_release(table) if keys
+      result
     ensure
       @native_scan_columns, @native_scan_statement = previous_columns, previous_statement
     end
