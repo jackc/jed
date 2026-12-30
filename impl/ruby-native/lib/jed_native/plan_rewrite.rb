@@ -38,15 +38,7 @@ module JedNative
 
     def pushdown_safe?(expression) = @engine.send(:pushdown_safe?, expression)
 
-    # A conversion or call may map values that differ to equal ones.
-    def lossy?(expression)
-      @engine.send(:expression_nodes, expression).any? do |node|
-        case node.kind
-        when :cast then FunctionCatalog::EQUALITY_LOSSY_CASTS.include?([node.args.first.type, node.type])
-        when :host_call, :host_cast then !node.value.preserves_equality
-        end
-      end
-    end
+    def lossy?(expression) = @engine.send(:equality_lossy?, expression)
 
     # Grouping keys -------------------------------------------------------
 

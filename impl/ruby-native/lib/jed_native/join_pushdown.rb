@@ -1,49 +1,102 @@
 # frozen_string_literal: true
 
 module JedNative
-  # Preserve authored predicates for access planning, while evaluating their
-  # non-trapping, relation-local conjuncts as rows enter the join.
+  # The safe-conjunct gate (planner.md §3.5): what may run on rows the written
+  # query would not have tested it on, because it cannot raise an error there.
   module JoinPushdown
+    COMPARISONS = %w[= != <> < <= > >=].freeze
+    ORDERINGS = %w[< <= > >=].freeze
+    LIKES = ['like', 'ilike', 'not like', 'not ilike'].freeze
+    # Wrappers that add a label or a numeric reading, and do no work.
+    TRANSPARENT = %i[collate numeric_context].freeze
+
     private
 
     def pushdown_safe?(expression)
       args = expression.args || []
       case expression.kind
-      when :column, :literal, :param then true
-      when :cast
-        FunctionCatalog::SAFE_CASTS.include?([args.first.type, expression.type]) && pushdown_safe?(args.first)
-      when :host_cast, :host_call
-        expression.value.traps == false && expression.value.volatility != :volatile && args.all? { |arg| pushdown_safe?(arg) }
-      when :call
-        if %w[substr substring].include?(expression.value)
-          length = plan_constant(args.last) if args.size == 3
-          return (length.nil? || length.is_a?(Integer) && length >= 0) && args.all? { |arg| pushdown_safe?(arg) }
-        end
-        signatures = FunctionCatalog::SAFE_FUNCTIONS[expression.value] || []
-        signatures.any? { |families| families.length == args.length && families.zip(args).all? { |family, arg| family == arg.type || family == Functions.family(arg.type) || family == 'anyrange' && Types::RANGES.key?(arg.type) } } && args.all? { |arg| pushdown_safe?(arg) }
       when :unary
-        %w[not is\ null is\ not\ null].include?(expression.value) && args.all? { |arg| pushdown_safe?(arg) }
+        case expression.value
+        when 'not' then pushdown_safe?(args.first)
+        when 'is null', 'is not null' then non_trapping?(args.first)
+        else false
+        end
       when :binary
-        if %w[like ilike not\ like not\ ilike].include?(expression.value)
-          pattern = plan_constant(args.last)
-          return false unless pattern.nil? || pattern.is_a?(String)
-          return false if pattern && (pattern[/\\+\z/] || '').length.odd?
-        elsif %w[/ %].include?(expression.value)
-          return false unless pushdown_integer_divisor?(expression)
-        elsif !%w[and or = != <> < <= > >= is\ distinct\ from is\ not\ distinct\ from].include?(expression.value)
-          return false
+        case expression.value
+        when 'and', 'or' then args.all? { |arg| pushdown_safe?(arg) }
+        when 'is distinct from', 'is not distinct from' then args.all? { |arg| non_trapping?(arg) }
+        when *COMPARISONS then !collated_ordering?(expression) && args.all? { |arg| non_trapping?(arg) }
+        when *LIKES then non_trapping?(args.first) && like_pattern_proven?(args.last)
+        else non_trapping?(expression)
         end
-        if %w[< <= > >=].include?(expression.value)
-          label = expression.instance_variable_get(:@native_collation)
-          return false if label && label.name != 'C'
-        end
-        args.all? { |arg| pushdown_safe?(arg) }
-      when :regex_function
-        expression.value == 'regexp_like' && args.all? { |arg| pushdown_safe?(arg) } && pushdown_regex_pattern?(expression)
       when :regex_operator
-        pushdown_safe?(args.first) && pushdown_regex_pattern?(expression)
-      else false
+        non_trapping?(args.first) && pushdown_regex_pattern?(expression)
+      else non_trapping?(expression)
       end
+    end
+
+    # A value expression that raises no error for any row.
+    def non_trapping?(expression)
+      args = expression.args || []
+      case expression.kind
+      when :column, :literal, :param then return true
+      when *TRANSPARENT then nil
+      when :cast then return false unless non_trapping_cast?(expression)
+      when :host_cast, :host_call
+        return false unless expression.value.traps == false && expression.value.volatility != :volatile
+      when :call then return false unless non_trapping_call?(expression)
+      when :binary
+        return false unless %w[/ %].include?(expression.value) && pushdown_integer_divisor?(expression)
+      when :regex_function
+        return false unless expression.value == 'regexp_like' && pushdown_regex_pattern?(expression)
+      else return false
+      end
+      args.all? { |arg| non_trapping?(arg) }
+    end
+
+    # Rounding to a numeric(p,s) can overflow. Neither reading the padding of a
+    # char(n) nor the output of a host type can fail.
+    def non_trapping_cast?(expression)
+      return false if expression.type == 'decimal' && expression.extra.is_a?(Hash) && expression.extra[:type_mod]
+      source, target = expression.args.first.type, expression.type
+      return true if %w[text bpchar].include?(target) && host_scalar_type?(source) || source == 'bpchar' && target == 'bpchar'
+      FunctionCatalog::SAFE_CASTS.include?([source, target])
+    end
+
+    # The bounds of a range share their names with the case functions, but no
+    # range function is classified.
+    def non_trapping_call?(expression)
+      args = expression.args
+      if %w[substr substring].include?(expression.value)
+        length = plan_constant(args.last) if args.size == 3
+        return length.nil? || length.is_a?(Integer) && length >= 0
+      end
+      FunctionCatalog::SAFE_FUNCTIONS.include?(expression.value) && args.none? { |arg| Types::RANGES.key?(arg.type) }
+    end
+
+    # Whether equal rows can answer differently (planner.md §3.2), as when the
+    # padding of a char(n) or the scale of a decimal is read.
+    def equality_lossy?(expression)
+      expression_nodes(expression).any? do |node|
+        case node.kind
+        when :cast
+          pair = [node.args.first.type, node.type]
+          pair == %w[bpchar bpchar] || FunctionCatalog::EQUALITY_LOSSY_CASTS.include?(pair)
+        when :call then FunctionCatalog::EQUALITY_LOSSY_FUNCTIONS.include?(node.value)
+        when :host_call, :host_cast then !node.value.preserves_equality
+        end
+      end
+    end
+
+    def collated_ordering?(expression)
+      label = expression.instance_variable_get(:@native_collation)
+      ORDERINGS.include?(expression.value) && label && label.name != 'C'
+    end
+
+    # A pattern that ends in an unpaired escape raises 22025.
+    def like_pattern_proven?(operand)
+      pattern = plan_constant(operand)
+      pattern.nil? || pattern.is_a?(String) && (pattern[/\\+\z/] || '').length.even?
     end
 
     PUSHDOWN_INTEGER_TYPES = %w[i16 i32 i64].freeze

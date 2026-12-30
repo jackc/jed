@@ -66,6 +66,18 @@ module JedNative
       @native_pushdown_depth = depth
     end
 
+    def non_trapping?(expression)
+      depth = @native_pushdown_depth || 0
+      if depth >= STACK_SLICE
+        @native_pushdown_depth = 0
+        return HostRegistry.on_new_stack { non_trapping?(expression) }
+      end
+      @native_pushdown_depth = depth + 1
+      super
+    ensure
+      @native_pushdown_depth = depth
+    end
+
     def reduce_intervals(expression, key, encoder)
       depth = @native_interval_reduce_depth || 0
       if depth >= STACK_SLICE

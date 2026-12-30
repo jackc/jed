@@ -477,39 +477,9 @@ module JedNative
       "jsonb_path_query_first_tz" => [[["target", "path", "vars", "silent"], ["jsonb", "jsonpath", "jsonb", "boolean"], ["'{}'", "false"]]],
     }.freeze
 
-    SAFE_FUNCTIONS = {
-      "pi" => [[]],
-      "sign" => [["decimal"], ["float"]],
-      "scale" => [["decimal"]],
-      "min_scale" => [["decimal"]],
-      "trim_scale" => [["decimal"]],
-      "uuid_extract_version" => [["uuid"]],
-      "uuid_extract_timestamp" => [["uuid"]],
-      "lower" => [["anyrange"], ["text"]],
-      "upper" => [["anyrange"], ["text"]],
-      "length" => [["text"], ["bytea"], ["bpchar"]],
-      "char_length" => [["text"], ["bpchar"]],
-      "character_length" => [["text"], ["bpchar"]],
-      "octet_length" => [["text"], ["bytea"], ["bpchar"]],
-      "bit_length" => [["text"], ["bytea"]],
-      "left" => [["text", "integer"]],
-      "right" => [["text", "integer"]],
-      "btrim" => [["text"], ["text", "text"], ["bytea", "bytea"]],
-      "ltrim" => [["text"], ["text", "text"], ["bytea", "bytea"]],
-      "rtrim" => [["text"], ["text", "text"], ["bytea", "bytea"]],
-      "reverse" => [["text"]],
-      "strpos" => [["text", "text"]],
-      "position" => [["text", "text"], ["bytea", "bytea"]],
-      "starts_with" => [["text", "text"]],
-      "ascii" => [["text"]],
-      "initcap" => [["text"]],
-      "to_hex" => [["integer"]],
-      "md5" => [["text"], ["bytea"]],
-      "sha224" => [["bytea"]],
-      "sha256" => [["bytea"]],
-      "sha384" => [["bytea"]],
-      "sha512" => [["bytea"]],
-    }.freeze
+    # Functions that raise no error, and those of them whose equal arguments can give unequal results.
+    SAFE_FUNCTIONS = ["pi", "sign", "scale", "min_scale", "trim_scale", "uuid_extract_version", "uuid_extract_timestamp", "lower", "upper", "length", "char_length", "character_length", "octet_length", "bit_length", "left", "right", "btrim", "ltrim", "rtrim", "reverse", "strpos", "position", "starts_with", "ascii", "initcap", "to_hex", "md5", "sha224", "sha256", "sha384", "sha512"].freeze
+    EQUALITY_LOSSY_FUNCTIONS = ["scale", "octet_length"].freeze
     KERNEL_CLASSES = {"i16" => "int16", "i32" => "int32", "i64" => "int64", "boolean" => "bool", "decimal" => "decimal", "interval" => "interval", "f32" => "float32", "f64" => "float64"}.freeze
     KERNELS = {
       "int16_add" => {"args" => [{"classes" => ["int16"]}, {"classes" => ["int16"]}], "result" => {"classes" => ["int16"]}, "volatility" => "immutable", "strict" => true, "traps" => true, "cost" => "operator_eval", "builtin" => "add"},

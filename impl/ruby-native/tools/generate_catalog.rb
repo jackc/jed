@@ -37,11 +37,11 @@ functions.each do |name, entries|
   values = named.map { |entry| [entry.fetch('arg_names'), entry.fetch('arg_families'), entry.fetch('arg_defaults', [])] }
   lines << "      #{name.inspect} => #{values.inspect},"
 end
-lines.concat(["    }.freeze", "", "    SAFE_FUNCTIONS = {"])
-functions.each do |name, entries|
-  families = entries.select { |entry| entry['traps'] == false }.map { |entry| entry.fetch('arg_families') }
-  lines << "      #{name.inspect} => #{families.inspect}," unless families.empty?
-end
+# functions.md §15: both facts belong to the name, whichever overload is called.
+safe_functions = functions.select { |_, entries| entries.all? { |entry| entry['traps'] == false } }
+lossy_functions = safe_functions.reject { |_, entries| entries.all? { |entry| entry['preserves_equality'] } }
+lines.concat(["    }.freeze", "", "    # Functions that raise no error, and those of them whose equal arguments can give unequal results.",
+              "    SAFE_FUNCTIONS = #{safe_functions.keys.inspect}.freeze", "    EQUALITY_LOSSY_FUNCTIONS = #{lossy_functions.keys.inspect}.freeze"])
 casts = TomlRB.load_file(File.join(root, 'spec/types/casts.toml')).fetch('cast')
 safe_casts = casts.select { |entry| entry['traps'] == false }.map { |entry| entry.values_at('from', 'to') }
 lossy_casts = casts.select { |entry| entry['preserves_equality'] == false }.map { |entry| entry.values_at('from', 'to') }
@@ -54,7 +54,7 @@ operators = catalog.fetch('operator').select { |entry| entry['symbol'] && entry[
 operators.transform_values! { |rows| rows.map { |entry| entry.fetch('arg_families') } }
 coercions = ArgCoercions.rows(File.join(root, 'spec'))
 coercions = coercions.to_h { |entry| [entry.values_at('from', 'to'), entry.fetch('cost')] }
-lines.concat(["    }.freeze", "    KERNEL_CLASSES = #{kernel_slots.inspect}.freeze", "    KERNELS = {"])
+lines.concat(["    KERNEL_CLASSES = #{kernel_slots.inspect}.freeze", "    KERNELS = {"])
 kernels.each do |kernel|
   facts = kernel.slice('args', 'result', 'volatility', 'strict', 'traps', 'cost')
   facts['preserves_equality'] = true if kernel['preserves_equality']
