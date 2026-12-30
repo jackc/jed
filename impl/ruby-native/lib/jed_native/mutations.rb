@@ -160,16 +160,13 @@ module JedNative
     end
 
     # The rows of a write's target that its WHERE accepts.
-    def each_matching_row(stored, target)
+    def each_matching_row(stored, chosen)
+      target = settled_target(chosen)
       filter = target.filter
       profile = @plan_run.profile
-      profile&.enter(target)
-      if filter
-        mark_filter_conjunction(filter)
-        profile&.at(:filter)
-        target = settled_target(target)
-        profile&.at(:scan)
-      end
+      profile&.enter(chosen)
+      mark_filter_conjunction(filter) if filter
+      profile&.at(:scan)
       read = matched = 0
       each_target_row(stored, target) do |row|
         read += 1

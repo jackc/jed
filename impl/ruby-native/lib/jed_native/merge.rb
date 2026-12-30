@@ -423,8 +423,8 @@ module JedNative
       width, source_width = target_scope.length, source_scope.length
       both = target_scope + source_scope
       merge_expression_check(statement[:on])
-      on = compile_filter(statement[:on], both)
-      probe = correlated(source_scope, nil) { compile_filter(statement[:on], target_scope) }
+      on = @query_planner.compile_filter(statement[:on], both)
+      probe = correlated(source_scope, nil) { @query_planner.compile_filter(statement[:on], target_scope) }
       clauses = statement[:clauses].map do |clause|
         scope = case clause[:match]
                 when :matched then both
@@ -445,7 +445,7 @@ module JedNative
       end
       return_scope, return_exprs, return_columns = merge_returning(statement, t, label, source_label, source_scope)
       view_filter = view_context && view_context[:filter]
-      filter = view_filter && compile_filter(view_filter, target_scope)
+      filter = view_filter && @query_planner.compile_filter(view_filter, target_scope)
       { t: t, label: label, condition: statement[:on], view_filter: view_filter, source_scope: source_scope, query: query, width: width,
         source_width: source_width, on: on, probe: probe, clauses: clauses, filter: filter,
         touched: merge_touched(width, on, clauses, return_exprs, source_width, statement[:origin]), origin: statement[:origin],
@@ -483,9 +483,9 @@ module JedNative
       @native_scan_statement = statement
       start = @cost
       source_rows = collected_source(prepared[:query]).rows.to_a
-      target = settled_target(plan.target)
-      unmatched = plan.unmatched && settled_target(plan.unmatched)
       loop_cost = @cost - start
+      run_key_bound_sources(on)
+      target, unmatched = settled_target(plan.target), plan.unmatched && settled_target(plan.unmatched)
       probe_cost = 0
       actions, affected, matched = [], {}, {}
       by_source, joined = prepared.values_at(:by_source, :origin)
