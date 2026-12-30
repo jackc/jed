@@ -2,7 +2,7 @@
 # its contexts, each value is coerced before any row is touched, and every occurrence reads that
 # binding with its local expression type. Each `# params:` record binds host values (conformance.md §1.2).
 # Format + the `requires` directive: ../../../design/conformance.md.
-# requires: harness.params, ddl.create_table, ddl.primary_key, ddl.composite_primary_key, ddl.not_null, dml.insert, dml.insert_multi_row, dml.update, dml.delete, query.select, query.select_no_from, query.where_eq, query.order_by, query.interval_set, query.join_inner, query.qualified_column, expr.in_list, expr.arithmetic, cast.operator, cast.explicit, types.i16, types.i32, types.i64, types.text, types.varchar_length, types.f64, types.decimal, types.uuid, types.timestamp, types.date, null.three_valued, resource.cost_metering
+# requires: harness.params, ddl.create_table, ddl.primary_key, ddl.composite_primary_key, ddl.not_null, dml.insert, dml.insert_multi_row, dml.update, dml.delete, query.select, query.select_no_from, query.where_eq, query.order_by, query.interval_set, query.join_inner, query.qualified_column, expr.in_list, expr.arithmetic, cast.operator, cast.explicit, types.i16, types.i32, types.i64, types.text, types.varchar_length, types.f64, types.decimal, types.uuid, types.timestamp, types.date, null.three_valued, query.aggregates, query.subquery_in, resource.cost_metering
 
 statement ok
 CREATE TABLE t (id i32 PRIMARY KEY, v i32)
@@ -432,3 +432,38 @@ ab
 # params: 99999
 statement error 22003
 SELECT $1::numeric(5,2)
+
+# A COALESCE that finds no NULL does not need its later operands, and the other parameters of the
+# statement still read their own values.
+statement ok
+CREATE TABLE filled (id i32 PRIMARY KEY, n i32, s text)
+
+statement ok
+INSERT INTO filled VALUES (1, 1, 's1'), (2, 2, 's2'), (3, 1, 's1'), (4, 2, 's2')
+
+# params: 1, 2
+query I nosort
+SELECT id FROM filled WHERE coalesce(n, $1) = $2 ORDER BY id
+----
+2
+4
+
+# params: 's1', 's2'
+query I nosort
+SELECT id FROM filled WHERE coalesce(s, $1) = $2 ORDER BY id
+----
+2
+4
+
+# params: 100, 1
+query I nosort
+SELECT sum(coalesce(n, $1) + $2) FROM filled
+----
+10
+
+# params: 9, 5, 3
+query I nosort
+SELECT id FROM filled WHERE coalesce(n, $1) = $2 OR id IN (SELECT id FROM filled WHERE id < $3) ORDER BY id
+----
+1
+2

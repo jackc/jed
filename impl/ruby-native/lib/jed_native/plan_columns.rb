@@ -59,15 +59,18 @@ module JedNative
         end
       end
 
-      # Both programs of a fold work on one state. Without NULLs a COALESCE can lose the branch that made
-      # its scale vary, and such a block keeps to the program for NULLs.
+      # Both programs of a block are given the same inputs, and those of a fold work on one state. Without
+      # NULLs a COALESCE can lose a branch that read an input or made its scale vary, and such a block
+      # keeps to the program for NULLs.
       def agreed(dense)
-        return yield unless dense && @folds
-        forms = @folds.map { |fold| [fold.form, fold.scale] }
+        return yield unless dense
+        general = layout(false)
+        forms = @folds&.map { |fold| [fold.form, fold.scale] }
         layout = yield
-        return layout if layout && layout.key_scales == key_scales && @folds.map { |fold| [fold.form, fold.scale] } == forms
-        @folds.zip(forms) { |fold, (form, scale)| fold.form, fold.scale = form, scale }
-        layout(false)
+        return layout if layout && (general.calls || !layout.calls) && ColumnPlan.same?(layout.inputs, general.inputs) &&
+                         (!@folds || layout.key_scales == general.key_scales && @folds.map { |fold| [fold.form, fold.scale] } == forms)
+        @folds&.zip(forms) { |fold, (form, scale)| fold.form, fold.scale = form, scale }
+        general
       end
 
       # Compiles a program for the second run of the plan, or for the first with `immediate`.
