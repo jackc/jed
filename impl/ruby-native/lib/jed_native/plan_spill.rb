@@ -37,11 +37,10 @@ module JedNative
       @spilling ? scratch(SpooledRows, mask: mask) : RowBuffer.new(self, mask: mask)
     end
 
-    # The rows of a spool in memory, for a stage that needs all of them.
+    # A copy of a spool's rows in memory, for a stage that needs all of them.
     def resident_rows(plan, spooled)
       rows = RowBuffer.new(self, mask: (block_facts(plan).mask unless plan.aggregate))
       spooled.each { |row| rows << row }
-      discard(spooled)
       rows
     end
 
@@ -90,8 +89,9 @@ module JedNative
     def scanned_groups(plan)
       profile = @plan_run.profile
       filter = plan.residual_filter
-      groups = scratch(HandoverGroups, plan.aggregates)
-      groups.open_whole if plan.group_keys.empty?
+      whole = plan.group_keys.empty?
+      groups = scratch(whole ? WholeGroup : HandoverGroups, plan.aggregates)
+      groups.open_whole if whole
       width = plan.input_width
       read = kept = folded = 0
       failure = nil
@@ -128,7 +128,7 @@ module JedNative
       end
       stream_counts(plan, read, kept, 0) if profile
       profile&.at(:aggregate)
-      finish_spilled_groups(plan, plan.group_keys, groups, stage_rows)
+      finish_spilled_groups(plan, plan.group_keys, groups, whole ? RowBuffer.new(self) : stage_rows)
     end
 
     # Sorting -------------------------------------------------------------

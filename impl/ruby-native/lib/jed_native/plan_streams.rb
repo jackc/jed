@@ -15,7 +15,8 @@ module JedNative
     def collects_output?(plan)
       return false if plan.contradiction? || !accounts_memory?
       return !plan.physical.index_order.nil? || !%i[full primary].include?((plan.physical.accesses.first || PlanAccess::FULL).kind) if streaming_block?(plan)
-      plan.physical.join_primary_order
+      # A join that may spill holds its result in a spool instead.
+      plan.physical.join_primary_order && !spills_block?(plan)
     end
 
     # Rows arrive in the order the block returns them, so OFFSET, LIMIT,

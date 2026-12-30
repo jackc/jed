@@ -21,9 +21,9 @@ module JedNative
       key = @engine.grouping_key(key)
       found, state = @states.get(key)
       state = found ? state.dup : opening(@keys.length)
+      @keys.push(key) unless found
       @state = state
       yield state, !found
-      @keys.push(key) unless found
       @states.put(key, state)
     end
 
@@ -39,7 +39,10 @@ module JedNative
     def accumulate(index, row) = @aggregates[index].take.call(row)
 
     # The group a whole-table fold has even without a row.
-    def open_whole = update([]) { nil }
+    def open_whole
+      @states.put([], opening(0))
+      @keys.push([])
+    end
 
     # Appends the row the block makes of each group, in creation order.
     def finish(output)
@@ -116,6 +119,24 @@ module JedNative
         @states.put(key, state)
         @keys.push(key)
       end
+    end
+  end
+
+  # The one group of a columnar fold of a whole table. Its running values have a
+  # fixed size, so nothing spills (memory.md §5.4).
+  class WholeGroup < SpilledGroups
+    def open_whole
+      @owner = @engine.query_memory_owner if @engine.accounts_memory?
+      @engine.query_memory_add(@owner, MemorySchedule::ENTRY) if @owner
+      @state = opening(0)
+    end
+
+    def update(_key) = yield(@state, false)
+
+    def finish(output)
+      row = yield [], @state
+      @engine.query_memory_release(@owner) if @owner
+      output << row
     end
   end
 

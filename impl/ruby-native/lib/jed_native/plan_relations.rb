@@ -16,10 +16,43 @@ module JedNative
         relation_rows(plan, index)
       end
       return inputs.first if plan.relations.length == 1
+      return chained_rows(plan, order, inputs[order.first]) if @spilling && indexed_chain?(plan, order)
       rows = placed_rows(plan, order.first, inputs[order.first])
       order.drop(1).each_with_index { |index, step| rows = join_step(plan, step, index, rows, inputs[index]) }
       inputs.each { |input| input&.close }
       rows
+    end
+
+    # Whether every step after the first looks its rows up, and nothing can tell
+    # the order the steps run in (memory.md §6.6 "indexed join chains").
+    def indexed_chain?(plan, order)
+      order.length.between?(3, 64) && order.drop(1).all? { |index| plan.physical.probes[index] } &&
+        QueryPlanner.new(self, @params).safe_inner_chain?(plan)
+    end
+
+    # Joins depth first, so that only complete rows are kept.
+    def chained_rows(plan, order, driver)
+      profile = @plan_run.profile
+      output = input_buffer(plan)
+      steps = order.drop(1)
+      shapes = steps.each_with_index.map do |index, step|
+        join_shape(plan, step, index).tap { |shape| shape.tests = join_tests(shape, driver, nil) }
+      end
+      counts = Array.new(steps.length, 0)
+      walk = lambda do |step, left|
+        profile&.at(:join, step)
+        each_match(plan, step, steps[step], shapes[step], left, nil, nil) do |joined, _|
+          counts[step] += 1
+          next output << joined if step + 1 == steps.length
+          walk.call(step + 1, joined)
+          profile&.at(:join, step)
+        end
+      end
+      first = plan.relations[order.first]
+      driver.each { |row| walk.call(0, place_row(Array.new(joined_width(plan, first)), first.offset, row)) }
+      counts.each_with_index { |count, step| profile.output(:join, count, step) } if profile
+      driver.close
+      output
     end
 
     # Read once for each row joined before it: through an index, or because it
@@ -40,6 +73,7 @@ module JedNative
       end
       rows = input_buffer(plan)
       input.each { |row| rows << place_row(Array.new(width), relation.offset, row) }
+      input.close if @spilling
       rows
     end
 
@@ -91,7 +125,10 @@ module JedNative
       profile&.output(:join, output.length, step)
       left_rows.close
       table&.close
-      matched&.close if @spilling
+      if @spilling
+        matched&.close
+        input&.close
+      end
       output
     end
 
@@ -248,6 +285,7 @@ module JedNative
     # An inner join in its driver's key order makes the result a row at a time,
     # and stops with it (cost.md §3).
     def stream_join(plan, output)
+      output.buffer(scratch(SpooledRows)) if @spilling
       order = plan.physical.relation_order || plan.relations.each_index.to_a
       driver, last = order.first, order.last
       probe = QueryPlanner.new(self, @params).pulls_driver?(plan)
@@ -281,6 +319,7 @@ module JedNative
       end
       table&.close
       [left_rows, *inputs].each { |rows| rows.close if rows.respond_to?(:close) }
+      output.deliver
       true
     end
 
@@ -347,7 +386,8 @@ module JedNative
     end
 
     def base_rows(plan, index, left, filter)
-      rows = stage_rows(plan.touched[index])
+      gathered = @spilling && !scan_spools?(plan, index)
+      rows = gathered ? RowBuffer.new(self, mask: plan.touched[index]) : stage_rows(plan.touched[index])
       test = left ? PlanKernels::RowValue.new(filter) : row_test(filter) if filter
       probe = plan.physical.probes[index]
       reverse = plan.relations.length == 1 && plan.physical.reverse? && plan.windows.empty?
@@ -357,7 +397,16 @@ module JedNative
         rows << row if test.nil? || test.call(self, row, @params) == true
       end
       @plan_run.profile&.scan(index, read, rows.length)
-      rows
+      gathered ? stage_rows(plan.touched[index]).take(rows) : rows
+    end
+
+    # Whether a scan's rows go to scratch as they are read. An index gathers its
+    # rows first, except one range of a plain index in a join (memory.md §6.6).
+    def scan_spools?(plan, index)
+      probe = plan.physical.probes[index]
+      access = probe || plan.physical.accesses[index] || PlanAccess::FULL
+      return plan.relations.length > 1 && access.endpoint.nil? if access.kind == :secondary
+      probe.nil? && %i[full primary].include?(access.kind)
     end
 
     def computed_rows(plan, index, left)
@@ -369,10 +418,8 @@ module JedNative
         shared = @plan_run.common[relation.cte]
         return body_rows(relation, relation.body || relation.cte.plan, nil, mask) unless shared
         rows = RowBuffer.new(self, mask: mask)
-        shared.rows.each do |row|
-          charge(CostSchedule::CTE_SCAN_ROW)
-          rows << row
-        end
+        shared.rows.length.times { charge(CostSchedule::CTE_SCAN_ROW) }
+        shared.rows.each { |row| rows << row }
         @spilling ? stage_rows(mask).take(rows) : rows
       else function_rows(plan, index, left, mask)
       end

@@ -123,7 +123,11 @@ module JedNative
     # A run that evaluates an expression, or runs under a ceiling, may be
     # discarded, so everything it evaluates must be safe to run again.
     def fold_attempt?(plan)
-      cost_limited? || !plan.group_expressions.empty? || plan.aggregates.any? { |call| !%i[column star].include?(call.args.first.kind) }
+      cost_limited? || !plan.group_expressions.empty? || plan.aggregates.any? do |call|
+        operand = call.args.first
+        operand = operand.args.first while operand.kind == :collate
+        !%i[column star].include?(operand.kind)
+      end
     end
 
     def discardable_fold?(plan)
@@ -198,7 +202,10 @@ module JedNative
       rows = resident_rows(plan, input) if input.is_a?(SpooledRows)
       append_windows(plan, rows)
       rows.arrange(rows.rows.reverse) if plan.physical.primary_order == :reverse
-      input.equal?(rows) ? rows : scratch(SpooledRows).take(rows)
+      return rows if input.equal?(rows)
+      output = scratch(SpooledRows).take(rows)
+      discard(input)
+      output
     end
 
     # Computes the window calls over every row and appends their results.

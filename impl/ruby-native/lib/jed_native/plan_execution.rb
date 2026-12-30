@@ -497,7 +497,12 @@ module JedNative
 
     def filtered_rows(plan)
       rows = joined_rows(plan)
-      filter = plan.residual_filter or return rows
+      filter = plan.residual_filter
+      unless filter
+        # The filter stage copies a spool even when it has nothing to test (memory.md §6.6).
+        rows.keep { true } if @query_memory && rows.is_a?(SpooledRows)
+        return rows
+      end
       profile = @plan_run.profile
       profile&.at(:filter)
       keep_rows(rows, filter) unless plan.contradiction?
@@ -695,7 +700,18 @@ module JedNative
       @columns = plan.columns
       @rows = root ? engine.cursor_output(@columns) : []
       collected = !root || engine.accounts_memory? && engine.query_memory_collect_result?
-      @owner = engine.query_memory_owner if engine.accounts_memory? && (collected || plan.distinct && !engine.streaming_block?(plan))
+      @owner = engine.query_memory_owner if engine.accounts_memory? && (collected || plan.distinct && !engine.streaming_block?(plan) && !engine.send(:spills_block?, plan))
+    end
+
+    # A lane that may spill keeps the rows it holds back in `spool`.
+    def buffer(spool)
+      @spool = spool
+    end
+
+    # Hands over the rows a spool buffered, each paid for already.
+    def deliver
+      spool, @spool = @spool, nil
+      spool&.each { |values| emit(values) }
     end
 
     # Pays for one row of the result, then projects it.
@@ -711,6 +727,7 @@ module JedNative
     end
 
     def emit(values)
+      return @spool << values if @spool
       @engine.query_memory_add_row(@owner, values, @columns) if @owner
       @rows << values
     end
