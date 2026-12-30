@@ -47,7 +47,7 @@ module JedNative
       joined
     end
 
-    JoinShape = Struct.new(:kind, :predicates, :hash_keys)
+    JoinShape = Struct.new(:kind, :predicates, :hash_keys, :tests)
 
     # What step `step` of the join order evaluates.
     def join_shape(plan, step, index)
@@ -68,6 +68,7 @@ module JedNative
       shape = join_shape(plan, step, index)
       output = input_buffer(plan)
       table = join_table(shape, relation, input)
+      shape.tests = join_tests(shape, left_rows, input)
       emit_left = %i[left full].include?(shape.kind)
       emit_right = %i[right full].include?(shape.kind) && input
       matched = @spilling ? scratch(PlanSpill::SpilledPositions) : Set.new if emit_right
@@ -88,6 +89,14 @@ module JedNative
       table&.close
       matched&.close if @spilling
       output
+    end
+
+    # An indexed step tests a few rows for each left row, and any other may test
+    # each pair of rows.
+    def join_tests(shape, left_rows, input)
+      pairs = left_rows.length * (input ? input.length : 1) if left_rows.respond_to?(:length)
+      return shape.predicates.map { |predicate| PlanKernels::RowValue.new(predicate) } if pairs && pairs < CompiledPlans::MIN_JOIN_PREDICATE_CANDIDATES && !@native_compilation_immediate
+      shape.predicates.map { |predicate| row_test(predicate, rows: pairs) }
     end
 
     # The hash table of a step whose right side is read once.
@@ -116,7 +125,7 @@ module JedNative
           guard
         end
         joined = join_rows(plan, left, relation.offset, right)
-        yield joined, position if shape.predicates.all? { |predicate| evaluate(predicate, joined) == true }
+        yield joined, position if shape.tests.all? { |test| test.call(self, joined, @params) == true }
       end
     ensure
       fetched && discard(fetched)
@@ -246,6 +255,7 @@ module JedNative
         left_rows = placed_rows(plan, driver, inputs[driver])
         order[1...-1].each_with_index { |index, position| left_rows = join_step(plan, position, index, left_rows, inputs[index]) }
       end
+      shape.tests = join_tests(shape, left_rows, inputs[last])
       none = plan.limit&.zero?
       profile&.at(:join, step)
       table = join_table(shape, plan.relations[last], inputs[last]) unless none && order.length == 2
@@ -266,7 +276,7 @@ module JedNative
     # Answers how many left rows it read, joined and kept. `pulled` is the
     # relation the left rows are being read from, if that is still going on.
     def stream_matches(plan, step, index, shape, left_rows, input, table, output, pulled)
-      filter = plan.residual_filter
+      filter = output.code.filter
       profile = @plan_run.profile
       skip, taken = plan.offset || 0, 0
       probes = joined_rows = passed = 0
@@ -277,7 +287,7 @@ module JedNative
           joined_rows += 1
           if filter
             profile&.at(:filter)
-            kept = evaluate(filter, joined) == true
+            kept = filter.call(self, joined, @params) == true
             profile&.at(:join, step)
             next unless kept
           end
@@ -320,19 +330,20 @@ module JedNative
       return base_rows(plan, index, left, filter) if relation.base?
       rows = computed_rows(plan, index, left)
       read = rows.length
-      rows.keep { |row| evaluate(filter, row) == true } if filter
+      keep_rows(rows, filter) if filter
       @plan_run.profile&.scan(index, read, rows.length)
       rows
     end
 
     def base_rows(plan, index, left, filter)
       rows = stage_rows(plan.touched[index])
+      test = left ? PlanKernels::RowValue.new(filter) : row_test(filter) if filter
       probe = plan.physical.probes[index]
       reverse = plan.relations.length == 1 && plan.physical.reverse? && plan.windows.empty?
       read = 0
       each_base_row(plan, index, left: probe && left, filtered: !filter.nil?, eager: true, reverse: reverse) do |row|
         read += 1
-        rows << row if filter.nil? || evaluate(filter, row) == true
+        rows << row if test.nil? || test.call(self, row, @params) == true
       end
       @plan_run.profile&.scan(index, read, rows.length)
       rows

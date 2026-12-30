@@ -15,7 +15,7 @@ module JedNative
     MIN_JOIN_PREDICATE_CANDIDATES = 16
     MIN_SIMPLE_JOIN_PREDICATE_INPUTS = 128
 
-    def native_compiled_kernels(plan, predicate, projections, keys = nil, pipeline: nil, offset: false, limit: false, orders: nil)
+    def native_compiled_kernels(plan, predicate, projections, keys = nil, pipeline: nil, offset: false, limit: false, slots: nil, orders: nil)
       return if @native_compilation_disabled
       text = !@native_text_compilation_disabled
       slot = text ? :@native_compiled_state : :@native_compiled_state_without_text
@@ -52,7 +52,7 @@ module JedNative
       end
       if orders && !@native_ordering_disabled && !state.attempted[:ordering]
         state.attempted[:ordering] = true
-        native_admit_kernel(state, :ordering, CompiledOrdering.build(keys, orders, types: @types))
+        native_admit_kernel(state, :ordering, CompiledOrdering.build(slots, orders, types: @types))
       end
       state.kernels
     end
@@ -131,7 +131,7 @@ module JedNative
         kernel = program.materialize if @native_compilation_immediate
         @native_compiled_arguments[key] = kernel
       end
-      expression.instance_variable_set(slot, kernel)
+      expression.instance_variable_set(slot, kernel) if kernel
       kernel
     end
 
@@ -160,7 +160,7 @@ module JedNative
         kernel = program.materialize if @native_compilation_immediate
         @native_compiled_aggregates[key] = kernel
       end
-      expression.instance_variable_set(slot, kernel)
+      expression.instance_variable_set(slot, kernel) if kernel
       kernel
     end
 
@@ -177,7 +177,7 @@ module JedNative
       return predicate.instance_variable_get(slot) if predicate.instance_variable_defined?(slot)
       program = CompiledRelation.prepare_filter(predicate, types: @types, memory: memory, text: text)
       kernel = native_relation_program_kernel(program)
-      predicate.instance_variable_set(slot, kernel)
+      predicate.instance_variable_set(slot, kernel) if kernel || program.nil?
       kernel
     end
 
@@ -188,7 +188,7 @@ module JedNative
       return expressions.instance_variable_get(slot) if expressions.instance_variable_defined?(slot)
       program = CompiledRelation.prepare_keys(expressions, types: @types, text: text)
       kernel = native_relation_program_kernel(program)
-      expressions.instance_variable_set(slot, kernel)
+      expressions.instance_variable_set(slot, kernel) if kernel || program.nil?
       kernel
     end
 

@@ -8,7 +8,7 @@ module JedNative
     def grouped_rows(plan, input, columnar: false)
       @plan_run.profile&.at(:aggregate)
       return spooled_groups(plan, input) if input.is_a?(SpooledRows)
-      input.extend_rows { |row| plan.group_expressions.map { |expression| evaluate(expression, row) } } unless plan.group_expressions.empty?
+      append_group_keys(plan, input) unless plan.group_expressions.empty?
       output = RowBuffer.new(self)
       folded = []
       plan.group_sets.each do |set|
@@ -19,6 +19,12 @@ module JedNative
       release_folded(folded, output)
       input.close
       output
+    end
+
+    def append_group_keys(plan, input)
+      kernel = native_compiled_relation_keys(plan.group_expressions) unless @query_memory
+      keys = kernel.call(self, input.rows, @params).each if kernel
+      input.extend_rows { |row| keys ? keys.next : plan.group_expressions.map { |expression| evaluate(expression, row) } }
     end
 
     def group_key_reader(set)
@@ -124,7 +130,8 @@ module JedNative
       limited = limited_columnar_groups(plan, whole) if cost_limited?
       return limited if limited
       return scanned_groups(plan) if @spilling
-      grouped_rows(plan, RowBuffer.adopt(self, scanned_rows(plan, plan.residual_filter), nil), columnar: true)
+      filter = plan.residual_filter
+      grouped_rows(plan, RowBuffer.adopt(self, scanned_rows(plan, filter && row_test(filter)), nil), columnar: true)
     end
 
     def limited_columnar_groups(plan, whole)

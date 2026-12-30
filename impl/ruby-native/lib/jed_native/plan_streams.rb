@@ -23,6 +23,11 @@ module JedNative
         stream_counts(plan, 0, 0, 0) if profile
         return true
       end
+      if output.code.pipeline
+        output.code.pipeline.call(self, PlanKernels::UnpaidRows.new(self, plan), @params, output.rows, plan.offset || 0, plan.limit)
+        return true
+      end
+      test = output.code.filter unless covered
       source = Enumerator.new { |rows| each_stream_row(plan, filtered: !filter.nil?, covered: covered) { |row| rows << row } }
       seen = StreamedDistinct.new(self, plan) if plan.distinct
       run = PlanExecution::DistinctRun.new(self, plan) if plan.distinct_on
@@ -34,7 +39,7 @@ module JedNative
         read += 1
         if filter
           profile&.at(:filter)
-          accepted = evaluate(filter, row) == true
+          accepted = test.call(self, row, @params) == true
           profile&.at(:scan)
           next unless accepted
         end
@@ -79,6 +84,7 @@ module JedNative
     def stream_set(plan, output)
       profile = @plan_run.profile
       filter = plan.residual_filter
+      test = output.code.filter
       source = plan.relations.first.source
       profile&.at(:scan)
       signature, columns, arguments = bind_set(source, set_candidates(source[:expr]))
@@ -88,7 +94,7 @@ module JedNative
         read += 1
         if filter
           profile&.at(:filter)
-          accepted = evaluate(filter, row) == true
+          accepted = test.call(self, row, @params) == true
           profile&.at(:scan)
           next unless accepted
         end
@@ -154,8 +160,15 @@ module JedNative
     end
 
     def project_columns(plan, output)
-      filter = plan.residual_filter
-      rows = scanned_rows(plan, filter)
+      if output.code.pipeline
+        rows = []
+        PlanKernels::UnpaidRows.new(self, plan).each { |row| rows << row }
+        charge_each(rows.length)
+        output.code.pipeline.call(self, rows, @params, output.rows)
+        charge_checked(output.rows.length) unless output.rows.empty?
+        return true
+      end
+      rows = scanned_rows(plan, output.code.filter)
       @plan_run.profile&.at_root
       if @query_memory
         gathered = query_memory_owner
@@ -168,15 +181,15 @@ module JedNative
     end
 
     # The rows of a block's one base relation that pass its WHERE, unreserved.
-    def scanned_rows(plan, filter)
+    def scanned_rows(plan, test)
       profile = @plan_run.profile
       profile&.at(:scan)
       read, rows = 0, []
-      each_base_row(plan, 0, filtered: !filter.nil?, eager: true) do |row|
+      each_base_row(plan, 0, filtered: !test.nil?, eager: true) do |row|
         read += 1
-        profile&.at(:filter) if filter
-        rows << row if filter.nil? || evaluate(filter, row) == true
-        profile&.at(:scan) if filter
+        profile&.at(:filter) if test
+        rows << row if test.nil? || test.call(self, row, @params) == true
+        profile&.at(:scan) if test
       end
       stream_counts(plan, read, rows.length, 0) if profile
       rows
@@ -227,6 +240,7 @@ module JedNative
       profile&.at(:scan)
       stored = plan.relations.first.stored
       filter = plan.residual_filter
+      test = output.code.filter
       ranges = primary_ranges(stored, plan.physical.accesses.first || PlanAccess::FULL)
       ranges.each { |range| charge_primary_range(stored, range, touched_ordinals(plan, 0)) }
       read, rows = 0, input_buffer(plan)
@@ -239,7 +253,7 @@ module JedNative
               read += 1
               if filter
                 profile&.at(:filter)
-                accepted = evaluate(filter, row) == true
+                accepted = test.call(self, row, @params) == true
                 profile&.at(:scan)
                 next unless accepted
               end
@@ -271,6 +285,7 @@ module JedNative
       read = kept = 0
       stored = plan.relations.first.stored
       filter = plan.residual_filter
+      test = output.code.filter
       facts = block_facts(plan)
       keep = plan.physical.top_k
       labels = plan.order.any?(&:collation)
@@ -278,7 +293,7 @@ module JedNative
       counted = !labels && filter.nil? && !keep.nil? && keep.positive?
       columns = touched_ordinals(plan, 0)
       units = order_units(keep) * CostSchedule::ORDER_WORK
-      sorter = labels || heap_fits?(plan) ? StreamedSort.new(self, facts, labels ? nil : keep) : scratch(SpooledSort, plan)
+      sorter = labels || heap_fits?(plan) ? StreamedSort.new(self, facts, labels ? nil : keep, output.code.ordering) : scratch(SpooledSort, plan, output.code.ordering)
       primary_ranges(stored, plan.physical.accesses.first || PlanAccess::FULL).each do |range|
         charge_primary_range(stored, range, counted ? [] : columns)
         each_primary_row(stored, range, false) do |row|
@@ -287,7 +302,7 @@ module JedNative
           read += 1
           if filter
             profile&.at(:filter)
-            accepted = evaluate(filter, row) == true
+            accepted = test.call(self, row, @params) == true
             profile&.at(:scan)
             next unless accepted
           end
@@ -335,16 +350,17 @@ module JedNative
 
     # A sort whose rows may move to scratch.
     class SpooledSort
-      def initialize(engine, plan)
+      def initialize(engine, plan, ordering)
         orders = engine.block_facts(plan).orders
         @mask = plan.touched.first
-        @sorter = ExternalSorter.new(engine, measure: ->((row, _)) { LogicalMemory.row_bytes(row) }) do |left, right|
-          engine.compare_order_keys(left[1], right[1], orders)
-        end
+        @arrival = 0
+        ordering ||= ->(left, right) { engine.compare_order_keys(left[1], right[1], orders) }
+        @sorter = ExternalSorter.new(engine, measure: ->((row, _)) { LogicalMemory.row_bytes(row) }, &ordering)
       end
 
       def push(row, keys)
-        @sorter.push([Array.new(row.length) { |index| row[index] if @mask[index] }, keys])
+        @sorter.push([Array.new(row.length) { |index| row[index] if @mask[index] }, keys, @arrival])
+        @arrival += 1
       end
 
       def rows = @sorter.lazy.map(&:first)
@@ -353,12 +369,12 @@ module JedNative
 
     # Entries are [row, keys, arrival].
     class StreamedSort
-      def initialize(engine, facts, keep)
+      def initialize(engine, facts, keep, ordering)
         @engine, @orders, @mask, @keep = engine, facts.orders, facts.mask, keep
         @entries = []
         @arrival = 0
         @owner = engine.query_memory_owner if engine.accounts_memory?
-        @compare = lambda do |left, right|
+        @compare = ordering || lambda do |left, right|
           comparison = engine.compare_order_keys(left[1], right[1], @orders)
           comparison.zero? ? left[2] <=> right[2] : comparison
         end

@@ -4,7 +4,7 @@ module JedNative
   # A CTE keeps its declaration scope. Query bodies can be evaluated at their
   # reference sites; writable bodies always produce one materialized buffer.
   module CTEs
-    CTEBinding = Struct.new(:columns, :rows, :query, :ctes, :outer, :side_effect, :native_body_pushable, keyword_init: true)
+    CTEBinding = Struct.new(:columns, :rows, :query, :ctes, :outer, :side_effect, :native_body_pushable, :table, keyword_init: true)
 
     def cte_body_pushable?(name)
       binding = @ctes[name]

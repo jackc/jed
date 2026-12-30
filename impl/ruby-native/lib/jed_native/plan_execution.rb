@@ -17,7 +17,7 @@ module JedNative
 
     # A statement's plans, good while everything they were resolved against is
     # unchanged. Each serves the parameters its planner would read alike.
-    CachedPlans = Struct.new(:types, :context, :tables, :views, :plans)
+    CachedPlans = Struct.new(:types, :context, :tables, :views, :names, :outer, :plans)
     CustomPlan = Struct.new(:planner, :plan)
     PLAN_CACHE_ENTRIES = 64
     CUSTOM_PLANS = 8
@@ -30,14 +30,11 @@ module JedNative
         adopt_source_literals(plan, statement) if @plan_run.write
         return with_read_tables { execute_plan(plan) }
       end
-      return super unless @captured_read || plan_driven?(statement)
+      return super if @query_planner
       captured, @captured_read = @captured_read, nil
-      plan = captured ? captured.plan : execution_plan(statement)
-      unless executable_plan?(plan)
-        raise Error.new('0A000', 'a plan request for this statement is not supported') if statement[:plan_request]
-        return super
+      with_read_tables do
+        run_plan(captured ? captured.plan : execution_plan(statement), root: root_output?, profile: captured&.profile)
       end
-      with_read_tables { run_plan(plan, root: root_output?, profile: captured&.profile) }
     end
 
     # An INSERT reads the bare string literals of its source as values of the
@@ -126,21 +123,10 @@ module JedNative
     def run_plan(plan, root: false, profile: nil)
       enclosing = @plan_run
       @plan_run = new_plan_run(profile)
+      @plan_run.common, @plan_run.frames = enclosing.common, enclosing.frames if enclosing
       execute_plan(plan, root: root)
     ensure
       @plan_run = enclosing
-    end
-
-    def plan_driven?(statement)
-      return false if @query_planner || @native_plans_disabled || !@outer.empty? || !@ctes.empty?
-      return false if @cte_read_tables && (@cte_mutation || statement[:with].to_a.empty?)
-      !(statement[:kind] == :select && cacheable_select?(statement) && !indexed_source?(statement))
-    end
-
-    def indexed_source?(statement)
-      source = statement[:from]&.first
-      stored = source && @tables[source[:name]]
-      !stored.nil? && %i[native_secondary_metadata native_auxiliary_indexes].any? { |indexes| !(stored[indexes] || {}).empty? }
     end
 
     def execution_plan(statement)
@@ -149,9 +135,10 @@ module JedNative
       cached = @native_execution_plans[statement]
       context = read_plan_context
       unless cached && cached.types == types && cached.context == context &&
-             same_objects?(cached.tables, @tables) && same_objects?(cached.views, @views)
+             same_objects?(cached.tables, @tables) && same_objects?(cached.views, @views) && same_objects?(cached.names, @ctes) &&
+             same_scopes?(cached.outer)
         @native_execution_plans.shift if @native_execution_plans.length >= PLAN_CACHE_ENTRIES
-        cached = @native_execution_plans[statement] = CachedPlans.new(types, context, @tables.dup, @views.dup, [])
+        cached = @native_execution_plans[statement] = CachedPlans.new(types, context, @tables.dup, @views.dup, @ctes.dup, @outer.map(&:first), [])
       end
       known = cached.plans.find { |custom| custom.planner.same_reads?(@params) }
       return known.plan if known
@@ -166,6 +153,10 @@ module JedNative
 
     def same_objects?(left, right)
       left.length == right.length && left.all? { |name, object| object.equal?(right[name]) }
+    end
+
+    def same_scopes?(scopes)
+      scopes.length == @outer.length && scopes.each_with_index.all? { |scope, level| scope.equal?(@outer[level].first) }
     end
 
     # Runs one plan, under the profile only the first time.
@@ -291,10 +282,11 @@ module JedNative
     # A write's own expressions still find common tables by name.
     def bind_common_table(table, rows)
       @ctes[table.name] = if rows
-                            CTEs::CTEBinding.new(columns: table.columns, rows: rows, side_effect: table.modifying && !table.query[:returning])
+                            CTEs::CTEBinding.new(columns: table.columns, rows: rows, table: table,
+                                                 side_effect: table.modifying && !table.query[:returning])
                           else
                             CTEs::CTEBinding.new(columns: table.columns, query: table.query, ctes: @ctes.dup, outer: @outer.dup,
-                                                 native_body_pushable: table.references == 1)
+                                                 native_body_pushable: table.references == 1, table: table)
                           end
     end
 
@@ -379,7 +371,7 @@ module JedNative
       check_row_counts(plan)
       block_facts(plan)
       run_block_sources(plan)
-      output = SelectOutput.new(self, plan, root)
+      output = SelectOutput.new(self, plan, root, block_code(plan))
       with_scratch(plan) { with_existence_probes(plan) { execute_lane(plan, output) || execute_stages(plan, output) } }
       output.relation
     end
@@ -473,7 +465,7 @@ module JedNative
         rows = windowed_rows(plan, rows)
       end
       return emit_distinct(plan, rows, output) if plan.distinct
-      rows = sort_rows(plan, rows) if plan.sorted?
+      rows = sort_rows(plan, rows, output.code) if plan.sorted?
       keep_first_of_runs(plan, rows) if plan.distinct_on
       profile&.at_root
       emit_rows(plan, rows.rows, output)
@@ -494,9 +486,17 @@ module JedNative
       filter = plan.residual_filter or return rows
       profile = @plan_run.profile
       profile&.at(:filter)
-      rows.keep { |row| evaluate(filter, row) == true } unless plan.contradiction?
+      keep_rows(rows, filter) unless plan.contradiction?
       profile&.output(:filter, rows.length)
       rows
+    end
+
+    # Narrows a stage's rows to those a predicate accepts.
+    def keep_rows(rows, filter)
+      kernel = native_compiled_relation_filter(filter, memory: !@query_memory.nil?) if rows.is_a?(RowBuffer)
+      return rows.arrange(kernel.call(self, rows.rows, @params, rows.owner, nil, rows.mask)) if kernel
+      test = row_test(filter, rows: rows.length)
+      rows.keep { |row| test.call(self, row, @params) == true }
     end
 
     # The projection of the rows OFFSET and LIMIT leave.
@@ -522,13 +522,13 @@ module JedNative
 
     # Appends the sort expressions to each row and orders them. Under a plain
     # LIMIT only the first rows are kept (cost.md §3).
-    def sort_rows(plan, rows)
+    def sort_rows(plan, rows, code)
       @plan_run.profile&.at(:sort)
-      return sort_spooled(plan, rows) if rows.is_a?(SpooledRows)
+      return sort_spooled(plan, rows, code) if rows.is_a?(SpooledRows)
       facts = block_facts(plan)
       keep = plan.physical.top_k
       charge_order_work(rows.length, row_number_sort?(plan) ? 0 : order_units(keep))
-      rows.extend_rows { |row| plan.order_expressions.map { |expression| evaluate(expression, row) } } unless plan.order_expressions.empty?
+      rows.extend_rows { |row| code.keys.call(self, row, @params) } unless plan.order_expressions.empty?
       entries = rows.map { |row| [row, sort_keys(plan, facts, row)] }
       decorations = query_memory_owner if @query_memory
       entries.each do |_, keys|
@@ -580,7 +580,7 @@ module JedNative
     # kept (grammar.md §11).
     def emit_distinct(plan, rows, output)
       projected_order = projected_order(plan)
-      rows = sort_rows(plan, rows) if plan.sorted? && !projected_order
+      rows = sort_rows(plan, rows, output.code) if plan.sorted? && !projected_order
       profile = @plan_run.profile
       profile&.at(:distinct)
       kept = distinct_plan_rows(plan, rows.rows, output)
@@ -669,8 +669,11 @@ module JedNative
   # Where a block's rows go: to the host for a statement's own query, else into
   # a collected relation, reserved as it grows.
   class SelectOutput
-    def initialize(engine, plan, root)
-      @engine, @plan = engine, plan
+    attr_reader :code, :rows
+
+    def initialize(engine, plan, root, code)
+      @engine, @plan, @code = engine, plan, code
+      @projection, @params = code.projection, engine.params
       @columns = plan.columns
       @rows = root ? engine.cursor_output(@columns) : []
       collected = !root || engine.accounts_memory? && engine.query_memory_collect_result?
@@ -680,7 +683,7 @@ module JedNative
     # Pays for one row of the result, then projects it.
     def project(row)
       @engine.charge_checked
-      emit(@plan.projections.map { |expression| @engine.evaluate(expression, row) })
+      emit(@projection.call(@engine, row, @params))
     end
 
     # Pays for one row of the result that needs no projection.

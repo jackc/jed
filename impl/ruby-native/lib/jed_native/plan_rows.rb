@@ -7,7 +7,7 @@ module JedNative
   class RowBuffer
     include Enumerable
 
-    attr_reader :rows, :owner
+    attr_reader :rows, :owner, :mask
 
     # `mask` marks the columns whose payload counts; slots past it always do.
     def initialize(engine, columns: nil, mask: nil, rows: [], owner: engine.accounts_memory? ? engine.query_memory_owner : nil)

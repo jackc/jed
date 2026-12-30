@@ -338,9 +338,12 @@ module JedNative
     # WITH ----------------------------------------------------------------
 
     def plan_common_reference(source, binding, base)
-      table = @common_tables[binding]
+      own = @common_tables[binding]
+      # An expression of a write is planned by itself, for the common tables of
+      # the statement around it.
+      table = own || binding.table
       relation = Relation.new(**base, kind: :cte, cte: table)
-      return relation unless table&.at_reference && !@planning_shape && !@expansion_off && !table.expanded
+      return relation unless table&.at_reference && !@planning_shape && !@expansion_off && !(own && table.expanded)
 
       table.expanded = true
       plan_body(table.query, ctes: binding.ctes, outer: []).each { |field, value| relation[field] = value }

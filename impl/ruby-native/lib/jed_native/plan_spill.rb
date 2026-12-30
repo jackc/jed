@@ -139,9 +139,9 @@ module JedNative
     end
 
     # Every sort expression is evaluated before a collation can refuse a key.
-    def sort_spooled(plan, rows)
+    def sort_spooled(plan, rows, code)
       charge_order_work(rows.length, row_number_sort?(plan) ? 0 : order_units(plan.physical.top_k))
-      rows.extend_rows { |row| plan.order_expressions.map { |expression| evaluate(expression, row) } } unless plan.order_expressions.empty?
+      rows.extend_rows { |row| code.keys.call(self, row, @params) } unless plan.order_expressions.empty?
       facts, sorter = block_facts(plan), key_sorter(plan)
       rows.each do |row|
         keys = sort_keys(plan, facts, row)
