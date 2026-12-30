@@ -5,6 +5,13 @@ module JedNative
   # contain only raw PAX regions and keys; typed/decompressed values belong to
   # the caller's row or operator, never this cache.
   class DecodedLeafCache
+    PAGE_BITS = 32
+
+    # One Integer names a page under a table's columns. Hashing the identity of
+    # the columns avoids hashing each descriptor for every field read. A cached
+    # leaf retains that exact object, so its identity is not reused meanwhile.
+    def self.key(page, columns) = columns.object_id << PAGE_BITS | page
+
     def initialize(limit)
       @limit, @entries, @generation = [limit, 1].max, {}, 0
       @mutex = Mutex.new
@@ -13,10 +20,12 @@ module JedNative
     def fetch(key)
       generation = nil
       @mutex.synchronize do
+        # A scan reads one leaf many times in a row.
+        return @entries[key] if key == @latest
         value = @entries.delete(key)
         if value
-          @entries[key] = value
-          return value
+          @latest = key
+          return @entries[key] = value
         end
         generation = @generation
       end
@@ -28,7 +37,7 @@ module JedNative
         if generation == @generation
           @entries.delete(key)
           @entries.shift while @entries.length >= @limit
-          @entries[key] = value
+          @entries[@latest = key] = value
         end
       end
       value
@@ -37,9 +46,10 @@ module JedNative
     def invalidate(indices = nil)
       @mutex.synchronize do
         @generation += 1
+        @latest = nil
         if indices
           selected = indices.to_set
-          @entries.delete_if { |(page, _), _| selected.include?(page) }
+          @entries.delete_if { |key, _| selected.include?(key & (1 << PAGE_BITS) - 1) }
         else
           @entries.clear
         end

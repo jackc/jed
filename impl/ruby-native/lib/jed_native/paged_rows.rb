@@ -117,10 +117,7 @@ module JedNative
     end
 
     def leaf(index, columns, key = nil)
-      # Hash the schema's identity, rather than recursively hashing every
-      # column descriptor for every field read. The cached value retains that
-      # exact object, so its identity cannot be reused while this key is live.
-      key ||= [index, columns.object_id]
+      key ||= DecodedLeafCache.key(index, columns)
       decoded_cache.fetch(key) do
         raw = page(index)
         raise Error.new('XX001', 'expected a B-tree leaf') unless raw[:type] == FileFormat::PAGE_LEAF
@@ -154,9 +151,10 @@ module JedNative
   class PagedLeaf
     attr_reader :page, :pool, :columns
     EMPTY = [].freeze
+    NO_UNITS = [0, 0].freeze
     def initialize(pool, page, columns)
       @pool, @page, @columns = pool, page, columns
-      @cache_key = [page, columns.object_id].freeze
+      @cache_key = DecodedLeafCache.key(page, columns)
     end
 
     def [](key)
@@ -190,35 +188,67 @@ module JedNative
     end
 
     def units(slot, selected = nil)
+      return NO_UNITS if @large_units && @large_units.empty?
       pages = slabs = 0
       data[:regions].each_with_index do |region, column|
         next if region[:width] || selected && !selected.include?(column)
         low = slot.zero? ? 0 : region[:ends][slot - 1]
         length = region[:ends][slot] - low
-        next if length.zero?
-        body = region[:body]
-        # Overflow pages hold a chain slab (C less a successor tag when encrypted); decompression
-        # units count C-sized slabs (cost.md §3).
-        capacity = @pool.codec.payload_capacity(@pool.page_size)
-        slab = @pool.codec.chain_capacity(capacity)
-        case body.getbyte(low)
-        when FileFormat::TAG_EXTERNAL
-          raise Error.new('XX001', 'short external value span') if length < 9
-          pages += (body.unpack1('N', offset: low + 5) + slab - 1) / slab
-        when FileFormat::TAG_INLINE_COMP
-          raise Error.new('XX001', 'short compressed value span') if length < 5
-          slabs += (body.unpack1('N', offset: low + 1) + capacity - 1) / capacity
-        when FileFormat::TAG_EXTERNAL_COMP
-          raise Error.new('XX001', 'short compressed external value span') if length < 13
-          pages += (body.unpack1('N', offset: low + 5) + slab - 1) / slab
-          slabs += (body.unpack1('N', offset: low + 9) + capacity - 1) / capacity
-        end
+        next if length.zero? || region[:body].getbyte(low) == FileFormat::TAG_INLINE_BARE
+        a, b = value_units(region[:body], low, length)
+        pages += a
+        slabs += b
       end
       [pages, slabs]
     rescue Error
       raise
     rescue StandardError => error
       raise Error.new('XX001', error.message)
+    end
+
+    # The units of the whole leaf, by column with a large value. A page never changes, so
+    # they are counted once: a scan owes them again each time it runs.
+    def large_units
+      @large_units ||= begin
+        found = {}
+        data[:regions].each_with_index do |region, column|
+          next if region[:width]
+          body, low, pages, slabs = region[:body], 0, 0, 0
+          region[:ends].each do |finish|
+            if finish > low && body.getbyte(low) != FileFormat::TAG_INLINE_BARE
+              a, b = value_units(body, low, finish - low)
+              pages += a
+              slabs += b
+            end
+            low = finish
+          end
+          found[column] = [pages, slabs].freeze unless pages.zero? && slabs.zero?
+        end
+        found.freeze
+      end
+    rescue Error
+      raise
+    rescue StandardError => error
+      raise Error.new('XX001', error.message)
+    end
+
+    # The overflow pages and decompression slabs of one stored value. Overflow pages hold a chain
+    # slab (C less a successor tag when encrypted); decompression units count C-sized slabs (cost.md §3).
+    def value_units(body, low, length)
+      capacity = @pool.codec.payload_capacity(@pool.page_size)
+      slab = @pool.codec.chain_capacity(capacity)
+      case body.getbyte(low)
+      when FileFormat::TAG_EXTERNAL
+        raise Error.new('XX001', 'short external value span') if length < 9
+        [(body.unpack1('N', offset: low + 5) + slab - 1) / slab, 0]
+      when FileFormat::TAG_INLINE_COMP
+        raise Error.new('XX001', 'short compressed value span') if length < 5
+        [0, (body.unpack1('N', offset: low + 1) + capacity - 1) / capacity]
+      when FileFormat::TAG_EXTERNAL_COMP
+        raise Error.new('XX001', 'short compressed external value span') if length < 13
+        [(body.unpack1('N', offset: low + 5) + slab - 1) / slab, (body.unpack1('N', offset: low + 9) + capacity - 1) / capacity]
+      else NO_UNITS
+      end
     end
 
     def overflow_pages
@@ -569,26 +599,72 @@ module JedNative
       slot && keys[slot] == key ? [node, slot] : [nil, nil]
     end
 
+    # The overflow pages and decompression slabs of some rows, or of all.
     def scan_units(ordinals = nil, columns = nil)
-      return [0, 0] if columns&.empty?
-      # Fixed-width columns cannot spill or compress. Their zero payload block
-      # must not force later leaves merely to price a short LIMIT scan.
-      selected = columns || @columns.each_index
-      return [0, 0] if selected.all? { |column| @pool.codec.fixed_width(@columns[column]) }
+      return range_units(nil, nil, columns) unless ordinals
+      return PagedLeaf::NO_UNITS unless large_values?(columns)
       pages = slabs = 0
-      if ordinals
-        ordinals.each do |ordinal|
-          leaf, slot = ordinal.is_a?(PagedRow) ? [ordinal.storage_leaf, ordinal.storage_slot] : locate(ordinal)
-          a, b = leaf.units(slot, columns)
-          pages += a; slabs += b
-        end
-      else
-        each_leaf_row do |leaf, slot, _|
-          a, b = leaf.units(slot, columns)
-          pages += a; slabs += b
-        end
+      ordinals.each do |ordinal|
+        leaf, slot = ordinal.is_a?(PagedRow) ? [ordinal.storage_leaf, ordinal.storage_slot] : locate(ordinal)
+        a, b = leaf.units(slot, columns)
+        pages += a; slabs += b
       end
       [pages, slabs]
+    end
+
+    # The same for the rows of a key range. A node wholly inside it remembers what lies under
+    # it, so once those leaves have been counted only the ends of the range are read.
+    def range_units(lower, upper, columns)
+      return PagedLeaf::NO_UNITS unless @tree && large_values?(columns)
+      add_range_units(@tree, lower, upper, columns, [0, 0])
+    end
+
+    private
+
+    # Fixed-width columns cannot spill or compress. Their zero payload block
+    # must not force later leaves merely to price a short LIMIT scan.
+    def large_values?(columns)
+      (columns || @columns.each_index).any? { |column| !@pool.codec.fixed_width(@columns[column]) }
+    end
+
+    def add_range_units(node, lower, upper, columns, totals)
+      leaf = node[:children].empty?
+      if lower.nil? && upper.nil?
+        subtree_units(node).each do |column, (pages, slabs)|
+          next if columns && !columns.include?(column)
+          totals[0] += pages
+          totals[1] += slabs
+        end
+        return totals
+      end
+      keys = node[:keys]
+      first = lower ? keys.bsearch_index { |key| leaf ? key >= lower : key > lower } || keys.length : 0
+      last = upper ? keys.bsearch_index { |key| key >= upper } || keys.length : keys.length
+      if leaf
+        # One row is counted alone; the leaf's own count pays only for more.
+        return totals if last - first > 1 && node.large_units.empty?
+        (first...last).each do |slot|
+          pages, slabs = node.units(slot, columns)
+          totals[0] += pages
+          totals[1] += slabs
+        end
+      else
+        (first..last).each do |index|
+          add_range_units(node[:children][index], index == first ? lower : nil, index == last ? upper : nil, columns, totals)
+        end
+      end
+      totals
+    end
+
+    # What a node's leaves hold, by column with a large value.
+    def subtree_units(node)
+      return node.large_units if node[:children].empty?
+      node[:large_units] ||= node[:children].each_with_object({}) do |child, sums|
+        subtree_units(child).each do |column, (pages, slabs)|
+          before = sums[column] || PagedLeaf::NO_UNITS
+          sums[column] = [before[0] + pages, before[1] + slabs].freeze
+        end
+      end.freeze
     end
 
     private

@@ -218,6 +218,13 @@ module JedNative
       end
       [pages, slabs]
     end
+    def large_units
+      @large_units ||= @columns.each_index.with_object({}) do |column, found|
+        next if @node[:recs].all? { |record| record[:forms][column] == :inline }
+        sums = @node[:recs].each_index.map { |slot| units(slot, [column]) }
+        found[column] = [sums.sum(&:first), sums.sum(&:last)].freeze
+      end.freeze
+    end
   end
 
   # The one-leaf root retains newly written resident values, matching B4. A
@@ -237,5 +244,6 @@ module JedNative
     def payload_length(slot, column) = @resident.payload_length(slot, column)
     def large?(slot, column) = @resident.large?(slot, column)
     def units(slot, selected = nil) = @resident.units(slot, selected)
+    def large_units = @resident.large_units
   end
 end
