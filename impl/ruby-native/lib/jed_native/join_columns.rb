@@ -309,8 +309,12 @@ module JedNative
     # Whether every relation is read once or looked up by row.
     def joins_columns?(plan) = !plan.contradiction? && plan.relations.length > 1 && plan.relations.none?(&:lateral)
 
+    # How many rows the scans of a join may read. The few that points find are not worth a program.
     def join_input_rows(plan)
-      plan.relations.each_with_index.sum { |relation, index| relation.base? ? (plan.physical.probes[index] ? 0 : relation.stored[:rows].length) : MIN_ROWS }
+      plan.relations.each_with_index.sum do |relation, index|
+        next MIN_ROWS unless relation.base?
+        plan.physical.probes[index] || plan.physical.accesses[index]&.point? ? 0 : relation.stored[:rows].length
+      end
     end
 
     # Inputs ------------------------------------------------------------------------
