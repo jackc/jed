@@ -262,7 +262,8 @@ SQL does. The row operators then run the block from the start, and only their wo
 **Programs** (`column_program.rb`). A generated method takes the columns and at most 256 slots, and runs
 filter and output or folds in one `while` loop over integer locals. Neither Ruby JIT replaces a running
 loop, so one call per run is also what lets a method warm up. Each plan has two programs: one for dense
-columns without a NULL test, one for the rest. A node costs the same whatever its value, so each branch
+columns without a NULL test, one for the rest. Both are given the inputs of the second, so where the first
+would read others, as when a COALESCE of a dense column drops a parameter, the second runs for all. A node costs the same whatever its value, so each branch
 counts the rows that reach it and the counts are multiplied at the end of the run. Only work that depends
 on the size of a value is added up row by row. A program supports integer, decimal and f64 arithmetic, integer
 and decimal casts, comparisons of one type, IN lists, BETWEEN, three-valued logic, CASE, COALESCE, NULLIF, ROUND
@@ -382,8 +383,10 @@ All are made when the first row reaches the test. A subquery that fails there le
 lanes, and under a ceiling an `IN` or a scalar subquery is read this way only if it has run before the block.
 
 **Cursors.** Rows that a run finishes together wait in the cursor while the host takes them one at a time,
-so the executor's Fiber resumes once per run. A row that is priced by delivery is paid for when the host
-takes it. A finished result without a query-memory limit is handed over in the same runs. A cursor whose
+so the executor's Fiber resumes once per run. A projection of bare columns settles its scan before the
+first row leaves. A row that is priced by delivery is owed once the host has taken it. Under a ceiling it is
+paid for then; otherwise the rows taken from a run are paid for when it ends, when the cursor closes, or
+before anyone reads the meter of the cursor or its session. A finished result without a query-memory limit is handed over in the same runs. A cursor whose
 types are all immutable hands out the engine's values without copying them. The class of a `Row` holds its
 column names, since Ruby keeps an instance variable of an Array outside the object at several times the cost
 of the row; at most 256 such classes are kept.
