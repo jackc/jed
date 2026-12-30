@@ -346,6 +346,8 @@ module NativeCompiledTextTests
 
   def invalidation_and_control(database)
     current = session(database)
+    # The column tier would take this query from the text kernels.
+    current.engine.instance_variable_set(:@native_columns_disabled, true)
     sql = 'SELECT label, label >= $1 FROM text_t WHERE label <> $2'
     prepared = current.prepare(sql)
     3.times { outcome(current, prepared, sql, ['a', 'skip'], :query_prepared) }

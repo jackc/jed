@@ -73,7 +73,16 @@ module NativeCompiledColumnsTests
     end
   end
 
-  def spell(value) = value.is_a?(Float) ? [value].pack('G') : value.is_a?(Array) ? value.map { |part| spell(part) } : value
+  # A value with what `==` does not compare: the bits of a float, and the collation of a text.
+  def spell(value)
+    case value
+    when Float then [value].pack('G')
+    when Array then value.map { |part| spell(part) }
+    when JedNative::CollatedText then [String.new(value), value.collation_label.to_h]
+    when String then [value, value.class]
+    else value
+    end
+  end
 
   def typed_columns_hold_the_rows
     [[700, true], [700, false], [3, true]].each do |count, nulls|

@@ -42,7 +42,10 @@ module JedNative
 
     # The form of a stored column, or nil when only the engine's own values will do.
     def of(column)
-      case type = column[:type]
+      type = column[:type]
+      # The file names a host type by the scalar it is stored as.
+      return if type.is_a?(HostStandIn)
+      case type
       when *INTEGER_TYPES then :integer
       when 'boolean' then :boolean
       when 'f32', 'f64' then :float

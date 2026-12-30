@@ -666,12 +666,12 @@ module JedNative
 
     # Output ------------------------------------------------------------------------------
 
-    # Bare columns, as the engine's values.
     # Each kept row as an Array of the engine's values, or its slot alone for :slots.
     def emit_output(expressions)
       return line('output << row') if expressions == :slots
       raise Unsupported if expressions.length > MAX_NODES
       values = expressions.map do |expression|
+        label = expression.kind == :collate ? expression.value : expression.collation
         expression = expression.args.first while expression.kind == :collate
         read = loaded(expression)
         type = expression.type
@@ -679,6 +679,9 @@ module JedNative
           made = "::JedNative::Decimal.new(#{read.code}, #{read.scale}, check: false)"
         elsif TEMPORAL.include?(type)
           made = "::JedNative::Types.from_storage_value(#{constant(type)}, #{read.code})"
+        elsif read.form == :text && label
+          # Text takes its collation with it.
+          made = "::JedNative::CollatedText.new(#{read.code}, #{constant(label)})"
         else next read.code
         end
         read.nullable ? "(#{read.code}.nil? ? nil : #{made})" : made

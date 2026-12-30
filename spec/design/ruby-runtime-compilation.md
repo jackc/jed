@@ -252,7 +252,8 @@ columns without a NULL test, one for the rest. A node costs the same whatever it
 counts the rows that reach it and the counts are multiplied at the end of the run. Only work that depends
 on the size of a value is added up row by row. A program supports integer and decimal arithmetic, integer
 and decimal casts, comparisons of one type, IN lists, BETWEEN, three-valued logic, CASE, COALESCE, LIKE
-with a simple pattern, and text length. One unsupported part declines the block.
+with a simple pattern, and text length. One unsupported part declines the block. Text leaves a program with
+the collation label of its expression, as it leaves the evaluator.
 
 A fold of bare columns without a filter or groups needs no program. Each batch keeps the count, sum,
 least and greatest value of a column, and the fold adds those up. The size work of a decimal sum is
