@@ -34,14 +34,18 @@ module JedNative
     end
 
     def resolve_group_nodes(statement, columns)
-      aliases = (statement[:columns] || []).to_h { |item| [item[:alias], item[:expr]] }
+      aliases = (statement[:columns] || []).group_by { |item| item[:alias] }.transform_values { |items| items.map { |item| item[:expr] } }
       resolve = lambda do |node|
         if node[:kind] == :literal && node[:value].is_a?(Integer)
           index = node[:value] - 1
           raise Error.new('42P10', 'GROUP BY position out of range') unless index.between?(0, statement[:columns].length - 1)
           statement[:columns][index][:expr]
         elsif node[:kind] == :column && !node[:table] && columns.none? { |column| column[:name] == node[:name] } && aliases[node[:name]]
-          aliases[node[:name]]
+          named = aliases[node[:name]]
+          unless named.length == 1 || same_outputs?(named) { |expr| compile(expr, columns) }
+            raise Error.new('42702', "GROUP BY \"#{node[:name]}\" is ambiguous")
+          end
+          named.first
         elsif %i[rollup cube grouping_sets].include?(node[:kind])
           node.merge(sets: node[:sets].map { |set| set.map { |item| resolve.call(item) } })
         else
@@ -262,6 +266,19 @@ module JedNative
     def aggregate_expression_key(expression)
       [expression.kind, expression.type, expression.value,
        (expression.args || []).map { |arg| arg.is_a?(Expression) ? aggregate_expression_key(arg) : arg }]
+    end
+
+    # Whether output columns of one name are one expression written again (grammar.md §10). A cast that
+    # resolves to its operand is still another expression.
+    def same_outputs?(nodes)
+      return false if nodes.map { |node| written_casts(node) }.uniq.length > 1
+      nodes.map { |node| aggregate_expression_key(yield(node)) }.uniq.length == 1
+    end
+
+    def written_casts(node)
+      count = 0
+      visit_view_nodes(node) { |child| count += 1 if child[:kind] == :cast }
+      count
     end
 
     def local_aggregate?(value)

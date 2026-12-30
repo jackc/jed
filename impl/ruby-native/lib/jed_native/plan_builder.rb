@@ -774,8 +774,9 @@ module JedNative
         node = output_occurrence(frame[:aliases][node[:value] - 1][:expr])
       elsif node[:kind] == :column && !node[:table] && !node.key?(:native_ordinal) && collation.nil?
         named = frame[:aliases].select { |item| item[:name] == node[:name] }
-        targets = named.map { |item| written_key(item[:expr], frame[:scope]) }.uniq
-        raise Error.new('42702', 'ORDER BY name is ambiguous', position: position) if targets.length > 1
+        if named.length > 1 && !@engine.send(:same_outputs?, named.map { |item| item[:expr] }) { |expr| resolve(expr, frame[:scope]) }
+          raise Error.new('42702', 'ORDER BY name is ambiguous', position: position)
+        end
 
         node = output_occurrence(named.first[:expr]) unless named.empty?
       end
