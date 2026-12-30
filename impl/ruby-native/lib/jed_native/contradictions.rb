@@ -124,16 +124,22 @@ module JedNative
 
     def contradiction_compare(left, right, operator)
       # Text orders under a collation the literal does not carry, so only
-      # equality is decided here; that holds inside arrays and records too.
+      # equality is decided here.
       return nil if (contradiction_text?(left) || contradiction_text?(right)) && operator != '='
+      # The estimator's literal order covers scalars only (estimator.md §7.1).
+      return nil if container_literal?(left) || container_literal?(right)
       return nil unless left.class == right.class || left.is_a?(Numeric) && right.is_a?(Numeric)
       Types.compare(left, right)
     end
 
-    def contradiction_text?(value)
-      return true if value.is_a?(String)
-      value.is_a?(Array) && value.any? { |item| contradiction_text?(item) }
+    def container_literal?(value)
+      case value
+      when Array, RangeValue, EnumValue, Bpchar, JsonValue then true
+      else false
+      end
     end
+
+    def contradiction_text?(value) = value.is_a?(String)
 
     def contradiction_accepts?(comparison, operator)
       case operator

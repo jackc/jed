@@ -232,7 +232,10 @@ module JedNative
                 column[:nullable] = false
                 check_virtual_not_null(t, index)
               else
-                raise not_null_violation(t, column[:name]) if t[:rows].any? { |r| r[index].nil? }
+                if t[:rows].any? { |r| r[index].nil? }
+                  charge_alter_scan(original, [sources[column]])
+                  raise not_null_violation(t, column[:name])
+                end
               end
               column[:nullable] = false
             when :drop_not_null

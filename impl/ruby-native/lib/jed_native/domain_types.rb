@@ -625,11 +625,19 @@ module JedNative
     # columns in ordinal order, rows in storage order.
     def scan_domain_values(name)
       ordered_domain_tables.each do |table|
-        table[:columns].each_with_index do |column, index|
-          use = column[:domain]
-          next unless use && !use.end_with?('[]') && domain_chain_includes?(use, name)
+        ordinals = table[:columns].each_index.select do |index|
+          use = table[:columns][index][:domain]
+          use && !use.end_with?('[]') && domain_chain_includes?(use, name)
+        end
+        next if ordinals.empty?
 
-          table[:rows].each { |row| yield row[index], column[:name], table[:name] }
+        debit(full_scan_pages(table))
+        charge_scan_payload(table, nil, ordinals)
+        ordinals.each do |index|
+          table[:rows].each do |row|
+            charge
+            yield row[index], table[:columns][index][:name], table[:name]
+          end
         end
       end
     end

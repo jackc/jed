@@ -49,6 +49,7 @@ module JedNative
             else
               expression = fold_constants(compile(node, []))
               require_assignable(expression, column)
+              next composite_literal_rows(expression, column[:type]) unless literal_container?(expression)
               expression.extra = expression.extra.merge(values_slot: true) if site_bare_literal?(expression)
               expression
             end
@@ -243,7 +244,7 @@ module JedNative
         end
         if node[:kind] == :default
           node = column_default_node(t[:columns][target]) || { kind: :literal, type: 'unknown', value: nil }
-          expr = fold_constants(compile(node, []))
+          expr = composite_literal_rows(fold_constants(compile(node, [])), t[:columns][target][:type])
         else
           expr = fold_constants(compile(node, scope))
           require_assignable(expr, t[:columns][target])
@@ -283,9 +284,23 @@ module JedNative
       if composite_type?(type.delete_suffix('[]')) && expression.kind == :array && expression.args.any? { |arg| arg.type == 'record' }
         raise Error.new('42804', "column #{column[:name]} is of type #{type} but expression is of type record[]")
       end
-      return expression unless composite_type?(type) && site_bare_literal?(expression) || type == 'bpchar[]' && expression.type == 'text[]'
+      return Expression.new(kind: :cast, type: type, args: [expression]) if type == 'bpchar[]' && expression.type == 'text[]'
 
-      Expression.new(kind: :cast, type: type, args: [expression])
+      composite_literal_rows(expression, type)
+    end
+
+    # A string read as a composite is the ROW nodes it builds, nested ones included.
+    def composite_literal_rows(expression, type)
+      fields = @types[type]
+      return expression unless fields
+      if site_bare_literal?(expression)
+        value = deferring_domain_checks { cast_value(expression.value, type, source_type: 'text') }
+        return Expression.new(kind: :composite_literal, type: type, value: value)
+      end
+      if expression.kind == :row && expression.args.length == fields.length
+        expression.args = expression.args.zip(fields).map { |arg, field| composite_literal_rows(arg, field[:type]) }
+      end
+      expression
     end
 
     def mutation_copy_row(table, original)
