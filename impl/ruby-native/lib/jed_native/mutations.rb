@@ -281,6 +281,7 @@ module JedNative
       if expression.kind == :array && expression.args.any? { |arg| arg.kind == :row && arg.extra&.dig(:parenthesized) }
         raise Error.new('42804', "column #{column[:name]} is of type #{column[:type]} but expression is of type record[]")
       end
+      read_field_literals(expression, column[:type], node) { |written, type| stored_literal?(written, type) }
     rescue Error => error
       bare = node[:kind] == :literal && SourcePosition.of(node) == start
       store_error(error, t) if bare && stored_literal?(node, column[:type])
@@ -366,8 +367,20 @@ module JedNative
       if numeric_literal_node?(node) && expression.kind == :literal && %w[i16 i32 i64 f32 f64].include?(type)
         cast_value(expression.value, type, source_type: expression.type)
       end
+      refuse_bare_array_fields(type, node)
+      read_field_literals(expression, type, node)
     rescue Error => error
       raise place_value_error(error, node, scope)
+    end
+
+    def refuse_bare_array_fields(type, node)
+      fields = @types[type]
+      return unless fields && node[:kind] == :row && node[:args].length == fields.length
+      fields.zip(node[:args]) do |field, written|
+        refuse_bare_array_fields(field[:type], written)
+        next unless field[:type].end_with?('[]') && !BARE_ARRAY_TYPES.include?(field[:type]) && bare_array_node?(written)
+        raise Error.new('42846', "cannot cast type record to #{type}")
+      end
     end
 
     BARE_ARRAY_TYPES = %w[text[] varchar[] bpchar[]].freeze
@@ -387,20 +400,33 @@ module JedNative
       return if %w[unknown null].include?(expression.type)
 
       validate_composite_assignment(expression, column[:type]) if composite_type?(column[:type])
-      if context_assignable?(expression, Types.normalize(column[:type]))
-        # A string literal is read when the statement resolves; its type modifier applies at the store.
-        if site_bare_literal?(expression) && !(column[:type] == 'date' && date_clock_offset(expression.value))
-          uncharged { deferring_domain_checks { cast_value(expression.value, column[:type], source_type: 'text') } }
-        elsif expression.kind == :literal && expression.extra&.dig(:untyped) && expression.value.is_a?(Numeric) && expression.type != column[:type] &&
-              Resolution::NUMERIC_CAST_TYPES.include?(column[:type])
-          # So is a number written bare, whose range is the column type's. One with a type of its own is
-          # converted at the store.
-          deferring_domain_checks { cast_value(expression.value, column[:type]) }
-        end
-        return
-      end
+      return read_written_literal(expression, column[:type]) if context_assignable?(expression, Types.normalize(column[:type]))
 
       raise Error.new('42804', "column #{column[:name]} is of type #{column[:type]} but expression is of type #{expression.type}")
+    end
+
+    # A string literal is read when the statement resolves; its type modifier applies at the store.
+    def read_written_literal(expression, type)
+      if site_bare_literal?(expression) && !(type == 'date' && date_clock_offset(expression.value))
+        uncharged { deferring_domain_checks { cast_value(expression.value, type, source_type: 'text') } }
+      elsif expression.kind == :literal && expression.extra&.dig(:untyped) && expression.value.is_a?(Numeric) && expression.type != type &&
+            Resolution::NUMERIC_CAST_TYPES.include?(type)
+        # So is a number written bare, whose range is the column type's. One with a type of its own is
+        # converted at the store.
+        deferring_domain_checks { cast_value(expression.value, type) }
+      end
+    end
+
+    # The literals written as fields of a ROW, but for those that the block says are read later.
+    def read_field_literals(expression, type, node, &later)
+      fields = @types[type]
+      return unless fields && expression.kind == :row && node[:kind] == :row && node[:args].length == fields.length
+      fields.zip(expression.args, node[:args]) do |field, value, written|
+        next read_field_literals(value, field[:type], written, &later) if value.kind == :row
+        # An integer or a decimal is held to its field's range as the row is stored.
+        next if value.value.is_a?(Numeric) && !%w[f32 f64].include?(field[:type])
+        read_written_literal(value, field[:type]) unless later&.call(written, field[:type])
+      end
     end
 
     # The registered cast a written value takes to its column's type, or nil.

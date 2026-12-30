@@ -173,7 +173,6 @@ module JedNative
       end
       return if field && !@types[target] && context_assignable?(source, Types.normalize(target))
       return if source.kind == :literal && source.extra&.dig(:untyped) && source.value.is_a?(String) && (!field || @types[target])
-      return if !@types[target] && target.end_with?('[]') && source.type.end_with?('[]')
       raise Error.new(field || source.type == 'record' ? '42846' : '42804', 'value is not assignable to composite field')
     end
 

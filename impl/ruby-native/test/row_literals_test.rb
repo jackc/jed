@@ -15,4 +15,17 @@ free = cost.call('ROW(2, 1)')
   found = cost.call(slot) - free
   raise "#{slot} costs #{found} more than a literal ROW" if found != extra
 end
-puts 'ruby-native literal_value cost: ROW slots passed'
+
+# A field that no value could fill fails when the statement resolves, though it writes no row.
+db.execute('CREATE TYPE dated AS (d date, a i32[])')
+db.execute('CREATE TABLE u (id i32 PRIMARY KEY, v dated)')
+{ "ROW('x', NULL)" => '22007', "ROW(NULL, '{x}')" => '22P02', "ROW(NULL, ARRAY['1'])" => '42846', "ROW(NULL, ARRAY['1'::text])" => '42846',
+  "ROW('2020-01-01', '{1}')" => nil, 'ROW(NULL, ARRAY[1])' => nil }.each do |value, state|
+  found = begin
+    db.execute("UPDATE u SET v = #{value} WHERE false") && nil
+  rescue JedNative::Error => error
+    error.sqlstate
+  end
+  raise "an update to #{value} gave #{found.inspect}" unless found == state
+end
+puts 'ruby-native literal_value: ROW slots and fields passed'
