@@ -238,6 +238,9 @@ module JedNative
 
     def domain_key(database, name) = "\u0001#{database}\0#{name}"
 
+    # The statements whose plans are kept, by the identity of their syntax.
+    PLANNED_KINDS = %i[select values setop set_operation with insert update delete merge].freeze
+
     def route_domains(node)
       return node if node.is_a?(Hash) && node[:native_routed]
       # Prepared statements retain their routed syntax. Recheck qualifications
@@ -250,7 +253,7 @@ module JedNative
       end
       checks = []
       routed = route_domain_node(node, checks)
-      return routed unless node.is_a?(Hash) && (node[:kind] == :select ? !node[:into] : CursorExecution::CURSOR_KINDS.include?(node[:kind]) && !Session.statement_writes?(node))
+      return routed unless node.is_a?(Hash) && PLANNED_KINDS.include?(node[:kind]) && !node[:into]
       @native_domain_routes.shift if @native_domain_routes.length >= 64
       @native_domain_routes[node] = [routed, checks]
       routed

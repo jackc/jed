@@ -85,6 +85,16 @@ module NativePreparedCacheTests
       database.execute('CREATE TABLE other(x i32)')
       assert(session.query_prepared(temp).rows == [['temporary']], 'publication lost session temporary table')
 
+      write = session.prepare('UPDATE main.t SET x = x WHERE x IS NULL')
+      error('42P01') { session.execute_prepared(write) }
+      session.execute('DROP TABLE t')
+      session.execute('CREATE TABLE t(x i32 PRIMARY KEY)')
+      session.execute_prepared(write)
+      plans = session.engine.instance_variable_get(:@native_execution_plans)
+      kept = plans.length
+      3.times { session.execute_prepared(write) }
+      assert(plans.length == kept, 'a prepared write planned again')
+
       attached = session.prepare('SELECT x FROM ref.t')
       database.attach('ref')
       session.execute('CREATE TABLE ref.t(x i32)')
