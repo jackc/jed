@@ -58,16 +58,21 @@ module JedNative
       predicates = edges.each_with_index.filter_map do |edge, index|
         next unless edge[:on]
         expression = compile_filter(edge[:on], scope)
-        ordinals = expression_nodes(expression).select { |entry| entry.kind == :column }.map do |entry|
-          offsets.each_index.find { |i| entry.value >= offsets[i] && entry.value < offsets[i] + scopes[i].length }
+        # The clause as written is compiled at the same step, and a conjunct
+        # moved out of it can read a table the rest does not.
+        gate = inputs[index + 1][:native_original_on] || edge[:on]
+        read = nway_read_slots(expression, scope)
+        read |= nway_read_slots(compile_filter(gate, scope), scope) unless gate.equal?(edge[:on])
+        ordinals = read.map do |slot|
+          offsets.each_index.find { |i| slot >= offsets[i] && slot < offsets[i] + scopes[i].length }
         end
         { owner: index + 1, dependencies: (ordinals + [index + 1]).uniq.reduce(0) { |mask, i| mask | (1 << i) },
-          ast: edge[:on], gate: inputs[index + 1][:native_original_on] || edge[:on], kind: edge[:kind] }
+          ast: edge[:on], gate: gate, kind: edge[:kind] }
       end
       access = inputs.each_with_index.map do |source, index|
         join_scan_candidates(source, scopes[index])
       end
-      context = { sources: inputs, scopes: scopes, scope: scope, offsets: offsets, predicates: predicates,
+      context = { sources: inputs, edges: edges, scopes: scopes, scope: scope, offsets: offsets, predicates: predicates,
                   available: access, where: where, statement: statement }
       prefix = nil
       start = 0
@@ -87,6 +92,21 @@ module JedNative
     end
 
     private
+
+    # The input columns an ON clause reads, those its subqueries read included.
+    # A whole-row reference names no column, so it waits for every table.
+    def nway_read_slots(expression, scope)
+      marked = nil
+      expression_nodes(expression).flat_map do |entry|
+        next [entry.value] if entry.kind == :column
+        next [] unless %i[query_value query_membership].include?(entry.kind)
+
+        marked ||= @outer.flat_map(&:first) + scope.each_with_index.map { |column, slot| column.merge(nway_slot: slot) }
+        metadata = query_metadata(entry.value, marked)
+        slots = metadata[:external_columns].filter_map { |column| column[:nway_slot] }
+        slots.empty? && metadata[:correlated] ? scope.each_index.to_a : slots
+      end
+    end
 
     def nway_access_key(access)
       [AccessPlanning::ACCESS_RANK.fetch(access[:kind]), access[:name].to_s.b]
@@ -148,14 +168,19 @@ module JedNative
 
     def nway_extension_inputs(context, state, ordinal, fixed:)
       mask = state[:mask] | (1 << ordinal)
-      ready = context[:predicates].select { |entry| entry[:dependencies] & mask == entry[:dependencies] && entry[:dependencies] & state[:mask] != entry[:dependencies] }
+      # An ON clause runs at the first join that has every table it reads; the
+      # first join also runs those that read the driver alone.
+      ready = context[:predicates].select do |entry|
+        entry[:dependencies] & mask == entry[:dependencies] &&
+          (entry[:dependencies] & state[:mask] != entry[:dependencies] || state[:order].length == 1)
+      end
       left_scope = state[:order].flat_map { |i| context[:scopes][i] }
       scope = left_scope + context[:scopes][ordinal]
       expressions = ready.map { |entry| compile_filter(entry[:ast], scope) }
       gates = ready.map { |entry| entry[:gate] }
       gate = join_conjunctions(gates)
       keys = gate && hash_join_keys(compile_filter(gate, scope), left_scope.length, costed: !fixed)
-      kind = fixed ? ready.first&.dig(:kind) || :cross : ready.empty? ? :cross : :inner
+      kind = fixed ? context[:edges][ordinal - 1][:kind] : ready.empty? ? :cross : :inner
       source = context[:sources][ordinal].merge(native_original_on: gate, native_join_where: context[:where])
       indexes = join_index_plan(Relation.new(columns: left_scope, rows: []), source, kind, join_conjunctions(ready.map { |entry| entry[:ast] }), nil, choose: false, all: !fixed)
       indexes = fixed ? [indexes].compact : indexes || []

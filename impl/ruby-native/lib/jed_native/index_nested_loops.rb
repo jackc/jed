@@ -86,6 +86,9 @@ module JedNative
     end
 
     def join_bound_expression(expression, width)
+      return expression.map { |item| join_bound_expression(item, width) } if expression.is_a?(Array)
+      return expression unless expression.is_a?(Expression)
+
       expression = expression.dup
       if expression.kind == :column
         if expression.value < width
