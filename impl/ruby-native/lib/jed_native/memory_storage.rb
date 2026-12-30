@@ -13,9 +13,9 @@ module JedNative
       @codec, @page_size = codec, page_size
       image ||= codec.build_image([], [], [], page_size)
       @pages = PendingPages.new(page_size)
-      @page_count = image.bytesize / page_size
-      # The catalog root, for the integrity check: the image's meta names it until a commit moves it.
-      @root = (codec.select_meta(image, page_size)[:root_page] rescue FileFormat::ROOT_PAGE)
+      # The bytes of a file may end with preallocated pages, which its meta does not count. The root is
+      # the image's until a commit moves it.
+      @page_count, @root = codec.select_meta(image, page_size).values_at(:page_count, :root_page)
       @page_count.times { |page| @pages[page] = image.byteslice(page * page_size, page_size) }
       @free = free_pages
       @last_written = []

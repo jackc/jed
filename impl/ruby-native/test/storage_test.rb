@@ -515,6 +515,9 @@ module RubyStorageTest
         db.close
         database.close
         JedNative.open(path) { |reopened| assert(reopened.session.query('select count(*) from t').rows == [[200]]) }
+        copy = JedNative.from_image(File.binread(path))
+        assert(copy.storage_bytes == used, 'an image counts the slack')
+        copy.close
       end
     end
   end
