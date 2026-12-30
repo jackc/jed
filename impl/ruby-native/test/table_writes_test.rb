@@ -43,21 +43,52 @@ module RubyTableWritesTest
     database&.close
   end
 
-  # Ascending keys enter a writer's last leaf in place: the tree must be the one that separate writers
+  # Keys enter a leaf that its writer owns in place: the tree must be the one that separate writers
   # give, and a root that was read must keep its records.
-  def self.appended_leaves
-    codec = JedNative::FileFormat.new
-    keys = [5, 1, *6..400, 3, 900, 450, *901..1300].map { |n| [n].pack('N') }
-    apart = nil
-    keys.each { |key| apart = JedNative::IndexWriter.new(codec, apart, 256).tap { |writer| writer.add(key) }.root }
-    writer = JedNative::IndexWriter.new(codec, nil, 256)
-    read = keys.each_with_index.filter_map do |key, index|
-      writer.add(key)
-      [index + 1, writer.root] if (index % 97).zero?
+  def self.leaves_in_place
+    ascending = [5, 1, *6..400, 3, 900, 450, *901..1300]
+    [ascending, (1..1300).to_a.shuffle(random: Random.new(1)), (1..600).flat_map { |n| [n * 2, n * 2 - 1] }].each do |numbers|
+      codec = JedNative::FileFormat.new
+      keys = numbers.map { |n| [n].pack('N') }
+      edits = keys.each_with_index.flat_map { |key, index| index % 11 == 10 ? [[:add, key], [:remove, keys[index / 2]]] : [[:add, key]] }.uniq
+      apart = nil
+      edits.each { |action, key| apart = JedNative::IndexWriter.new(codec, apart, 256).tap { |writer| writer.public_send(action, key) }.root }
+      writer, held = JedNative::IndexWriter.new(codec, nil, 256), {}
+      read = edits.each_with_index.filter_map do |(action, key), index|
+        writer.public_send(action, key)
+        action == :add ? held[key] = true : held.delete(key)
+        [held.keys.sort, writer.root] if (index % 97).zero?
+      end
+      raise 'keys that entered in place gave another tree' unless tree_keys(writer.root) == tree_keys(apart)
+      raise 'a root changed after it was read' unless read.all? { |present, root| leaf_keys(root) == present }
     end
-    raise 'appended keys gave another tree' unless tree_keys(writer.root) == tree_keys(apart)
-    read.each do |count, root|
-      raise 'a root changed after it was read' unless leaf_keys(root) == keys.first(count).sort
+  end
+
+  # Counts how often an engine resolves the SET list of an UPDATE.
+  module CountAssignments
+    attr_accessor :resolved
+    def resolve_assignments(...) = (self.resolved = resolved.to_i + 1) && super
+  end
+
+  # A prepared write keeps its expressions while its table only gets other rows, and still chooses its
+  # access path from the table as it is.
+  def self.kept_expressions
+    JedNative.memory do |database|
+      session = database.session
+      session.engine.singleton_class.prepend(CountAssignments)
+      session.execute('CREATE TABLE t (id i32 PRIMARY KEY, v i32, w i32)')
+      session.execute('INSERT INTO t SELECT g::i32, g::i32, 0 FROM generate_series(1,2000) g')
+      update = database.prepare('UPDATE t SET w = w + 1 WHERE v = $1 RETURNING w')
+      cost = ->(v) { session.query_prepared(update, v).tap(&:to_a).cost }
+      scan = cost.call(5)
+      raise 'the write found another cost' unless cost.call(6) == scan
+      raise "resolved the SET list #{session.engine.resolved} times" unless session.engine.resolved == 1
+      session.execute('CREATE INDEX t_v ON t(v)')
+      raise 'the write did not take the new index' unless cost.call(7) < scan / 10
+      session.execute('ALTER TABLE t ALTER COLUMN w TYPE i64')
+      session.query_prepared(update, 8).to_a
+      raise 'the write kept expressions of another definition' unless session.engine.resolved > 1
+      session.close
     end
   end
 
@@ -287,7 +318,8 @@ module RubyTableWritesTest
 
   def self.run
     one_row_keys
-    appended_leaves
+    leaves_in_place
+    kept_expressions
     added_constraint_names
     Dir.mktmpdir('jed-ruby-table-writes') do |directory|
       one_row_pages(directory)
@@ -300,6 +332,7 @@ module RubyTableWritesTest
     end
     puts 'ruby-native table writes: one-row edits read only their paths and compute only their keys, emptied indexes stay empty after reopen, ' \
          'catalog-only ALTERs and REINDEX keep every table tree, mutations commit whatever values they leave, a commit describes the tables it changed, ' \
+         'keys enter owned leaves in place, prepared writes keep their expressions, ' \
          'and added constraints get free names'
   end
 end

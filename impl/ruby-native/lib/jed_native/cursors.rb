@@ -170,7 +170,7 @@ module JedNative
     include Enumerable
     attr_reader :columns, :column_types
     alias column_names columns
-    SHARED_CACHES = %i[@native_execution_plans @native_select_plans @native_compiled_arguments @native_compiled_aggregates @native_compiled_relations @native_compiled_join_predicates
+    SHARED_CACHES = %i[@native_execution_plans @native_lasting_writes @native_select_plans @native_compiled_arguments @native_compiled_aggregates @native_compiled_relations @native_compiled_join_predicates
                        @native_cte_validation].freeze
     REPLACED_STATE = (SharedDatabase::CATALOGS + %i[@native_binding_plans @savepoints
       @params @queued_references @native_query_shape_cache @subquery_hoists]).freeze

@@ -165,10 +165,25 @@ module JedNative
       # Deriving the output's collations finds the ones that conflict, and where.
       query_metadata(statement) if labeled_collations?
       planner = QueryPlanner.new(self, @params)
-      plan = planner.plan(statement)
+      plan = write_plan(planner, statement, types, context) || planner.plan(statement)
       plan.programs = cached.programs if plan.is_a?(QueryPlan::SelectPlan)
       cached.plans.shift if cached.plans.length >= CUSTOM_PLANS
       CustomPlan.new(planner, plan, []).tap { |custom| cached.plans << custom }
+    end
+
+    # The plan of an UPDATE or a DELETE that runs again. Its table has other rows after each run, which
+    # drops the plan above, but its expressions last as long as the table's definition.
+    def write_plan(planner, statement, types, context)
+      return unless %i[update delete].include?(statement[:kind]) && @outer.empty? && @ctes.empty?
+      @native_lasting_writes ||= {}.compare_by_identity
+      kept_types, kept_context, kept = @native_lasting_writes[statement]
+      plan = planner.renew(*kept) if kept && kept_types == types && kept_context == context
+      return plan if plan
+      plan = planner.plan(statement)
+      @native_lasting_writes.shift if @native_lasting_writes.length >= PLAN_CACHE_ENTRIES
+      kept = planner.lasting_part(plan)
+      kept ? @native_lasting_writes[statement] = [types, context, kept] : @native_lasting_writes.delete(statement)
+      plan
     end
 
     # What EXPLAIN shows of a kept plan, for the bound parameters.

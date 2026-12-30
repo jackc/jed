@@ -32,9 +32,41 @@ module JedNative
       scope = @engine.send(:table_columns, stored, statement[:alias] || stored[:name])
       assignments = plan_assignments(stored, statement[:assignments], scope) if statement[:kind] == :update
       filter = statement[:where] && compile_filter(statement[:where], scope)
+      lasting = @values_read.empty? && @nulls_read.empty? && only_plain_expressions?(statement)
       read = @engine.send(:scan_column_inventory, statement, mutation: true)[stored[:name]] || []
-      QueryPlan::MutationPlan.new(statement: statement, kind: statement[:kind], name: name, target: target_scan(table, filter, read),
-                                  detail: assignments ? "sets=#{assignments.length}" : '', assignments: assignments, **plan_returning(statement, stored))
+      plan = QueryPlan::MutationPlan.new(statement: statement, kind: statement[:kind], name: name, target: target_scan(table, filter, read),
+                                         detail: assignments ? "sets=#{assignments.length}" : '', assignments: assignments, **plan_returning(statement, stored))
+      # DDL may still change the columns of an unpublished definition in place.
+      @lasting = [plan, stored[:columns]] if lasting && stored[:columns].frozen?
+      plan
+    end
+
+    # The plan of an UPDATE or a DELETE as far as other rows in its table leave it as it is, for `renew`.
+    # It holds the table's columns and not its rows. nil when the plan has a part that may differ.
+    def lasting_part(plan)
+      planned, columns = @lasting
+      return unless planned && planned.equal?(plan)
+      kept = plan.dup
+      kept.target = QueryPlan::TargetScan.new(filter: plan.target.filter, touched: plan.target.touched)
+      [kept, columns]
+    end
+
+    # The whole plan again, with the target's access path chosen anew. nil when the table's definition
+    # changed.
+    def renew(kept, columns)
+      statement = kept.statement
+      return if @engine.send(:plain_view?, statement[:table])
+      stored = @engine.send(:table, statement[:table])
+      return unless columns.equal?(stored[:columns])
+      target = @engine.with_planner(self) { target_scan(PlanTable.new(@engine, stored, 0), kept.target.filter, nil, kept.target.touched) }
+      kept.dup.tap { |plan| plan.target = target }
+    end
+
+    # Whether each of a write's expressions reads only its row and the parameters.
+    def only_plain_expressions?(statement)
+      nodes = [statement[:where], *(statement[:assignments] || []).map { |assignment| assignment[:expr] },
+               *(statement[:returning] || []).map { |item| item[:expr] }]
+      nodes.all? { |node| node.nil? || node[:kind] == :default || @engine.send(:cacheable_expression?, node) }
     end
 
     def plan_assignments(stored, assignments, scope) = @engine.send(:resolve_assignments, stored, assignments, scope)
@@ -45,8 +77,8 @@ module JedNative
     end
 
     # How a write reads its target. A partial index may serve an unbounded scan.
-    def target_scan(table, filter, read)
-      touched = Array.new(table.columns.length) { |column| read.include?(column) }
+    def target_scan(table, filter, read, touched = nil)
+      touched ||= Array.new(table.columns.length) { |column| read.include?(column) }
       QueryPlan::TargetScan.new(table: table, filter: filter, access: target_access(table, filter), touched: touched, contradiction: contradiction?(conjuncts(filter)))
     end
 
