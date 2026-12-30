@@ -530,10 +530,6 @@ module JedNative
                      previous: @snapshot, force_page: @synchronous == :off, committed_free: @free_pages)
     rescue NotImplementedError => error
       raise Error.new('0A000', error.message)
-    rescue Error
-      raise
-    rescue StandardError => error
-      raise Error.new('54000', "cannot encode database: #{error.message}")
     end
 
     def effective_reader_watermark
@@ -551,10 +547,6 @@ module JedNative
                          start_page: start_page, definitions: snapshot.fetch(:definitions, []), views: snapshot[:views] || [])
     rescue NotImplementedError => error
       raise Error.new("0A000", error.message)
-    rescue Error
-      raise
-    rescue StandardError => error
-      raise Error.new("54000", "cannot encode database: #{error.message}")
     end
 
     def discover_page_size

@@ -213,7 +213,13 @@ module RubyStorageTest
       store = JedNative::Storage.new(path: path, create: true, page_size: 256, max_storage_bytes: 256)
       error('54P06') { store.commit(snapshot([[1, 'more than just a catalog page']])) }
       assert(store.meta[:txid] == 1)
-      error('54000') { store.commit(tables: [{ name: 'bad', columns: [{ name: 'x', type: 'unavailable' }], rows: [[1]] }]) }
+      # No statement reaches this: a defect in what the engine hands over surfaces as itself.
+      raised = begin
+        store.commit(tables: [{ name: 'bad', columns: [{ name: 'x', type: 'unavailable' }], rows: [[1]] }])
+      rescue KeyError => error
+        error
+      end
+      assert(raised.is_a?(KeyError), 'an unknown type was encoded')
       assert(store.load[:tables].empty?, 'serialization error poisoned or altered the committed snapshot')
       store.close
     end

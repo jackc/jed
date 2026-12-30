@@ -135,8 +135,6 @@ module JedNative
         stored[:native_page_signature] = resident_signatures(stored, page_size)[:native_page_signature]
         @tables[name] = stored
       end
-    rescue RuntimeError, KeyError => error
-      raise Error.new('54000', error.message)
     end
 
     # Whether only the definition of a table changed: its rows, their keys and its pages are the same.
@@ -232,8 +230,6 @@ module JedNative
         @tables[name] = stored.merge(native_secondary_signature: signature, native_secondary_inputs: inputs, native_secondary_metadata: metadata.freeze,
                                     native_secondary_indexes: indexes.freeze, native_secondary_codec: codec)
       end
-    rescue RuntimeError, KeyError => error
-      raise Error.new('54000', error.message)
     end
 
     def secondary_prefix_key(table, name, values)
@@ -274,8 +270,6 @@ module JedNative
         @tables[name] = stored.merge(native_auxiliary_signature: signature, native_auxiliary_inputs: inputs, native_auxiliary_indexes: indexes.freeze,
                                     native_auxiliary_codec: codec)
       end
-    rescue RuntimeError, KeyError => error
-      raise Error.new('54000', error.message)
     end
 
     # A GIN posting dictionary maps canonical terms to row ordinals. Multi-key

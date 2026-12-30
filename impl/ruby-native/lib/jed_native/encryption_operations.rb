@@ -124,10 +124,6 @@ module JedNative
                            state[:collations] || [], definitions: state.fetch(:definitions, []), views: state[:views] || [], txid: @meta[:txid] + 1)
       rescue NotImplementedError => error
         raise Error.new('0A000', error.message)
-      rescue Error
-        raise
-      rescue StandardError => error
-        raise Error.new('54000', "cannot encode database: #{error.message}")
       end
       live = image.page_count - writer.first_body
       if @max_storage_bytes.positive? && live * @page_size > @max_storage_bytes
