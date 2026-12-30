@@ -73,6 +73,13 @@ module JedNative
     def binary_type(operator, left, right)
       numeric = %w[i16 i32 i64 decimal f32 f64 unknown null]
       return 'interval' if %w[+ -].include?(operator) && [left, right].include?('interval') && [left, right].any? { |type| %w[unknown null].include?(type) }
+      untyped = [left, right].index { |type| %w[unknown null].include?(type) }
+      if %w[+ -].include?(operator) && untyped && %w[date time timestamp timestamptz].include?(other = untyped.zero? ? right : left)
+        # The operand takes the other's type for `-`, and an interval beside a timestamp for `+`.
+        return other == 'date' ? 'i32' : 'interval' if operator == '-'
+        return other if %w[timestamp timestamptz].include?(other)
+        raise Error.new('42725', "operator is not unique: #{left} + #{right}")
+      end
       if %w[+ - * / %].include?(operator) && ([left, right] & %w[date timestamp timestamptz interval]).any?
         return 'date' if operator == '+' && left == 'date' && Types::INTEGER_BITS.key?(right) || operator == '+' && right == 'date' && Types::INTEGER_BITS.key?(left)
         return 'date' if operator == '-' && left == 'date' && Types::INTEGER_BITS.key?(right)

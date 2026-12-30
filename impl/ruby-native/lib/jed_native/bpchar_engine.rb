@@ -59,6 +59,8 @@ module JedNative
           bpchar_nullif(expression)
         elsif %w[coalesce greatest least].include?(expression.value) && !expression.extra&.dig(:over)
           bpchar_unify(expression, expression.args) { |args| expression.args = args }
+        elsif %w[timezone date_trunc].include?(expression.value)
+          expression.args = expression.args.map { |arg| arg.type == 'bpchar' ? bpchar_to_text(arg) : arg }
         end
       when :case
         operand, branches, fallback = expression.args

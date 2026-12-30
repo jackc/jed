@@ -449,9 +449,8 @@ module JedNative
       end
       return unless expression.kind == :literal
 
-      base = { name: domain[:name], type: domain[:type], type_mod: domain[:type_mod], nullable: true }
-      base[:domain] = domain[:base] if @domains.key?(domain[:base].delete_suffix('[]')) && false
-      assign(expression.value, base, expression)
+      # The value is read here; its length or precision is checked where it is stored.
+      assign(expression.value, { name: domain[:name], type: domain[:type], nullable: true }, expression)
     end
 
     def domain_expression_walk(node, &block)

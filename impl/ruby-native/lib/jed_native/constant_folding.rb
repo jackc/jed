@@ -300,10 +300,15 @@ module JedNative
           fold_refund_subqueries(right)
           return Expression.new(kind: :literal, type: 'boolean', value: decides, extra: { folded: true })
         end
-        return right
+        return fold_kept_operand(right)
       end
-      return left if fold_boolean_constant?(right) && right.value != decides
+      return fold_kept_operand(left) if fold_boolean_constant?(right) && right.value != decides
       expression
+    end
+
+    # An untyped operand was boolean beside the connective.
+    def fold_kept_operand(operand)
+      operand.type == 'boolean' ? operand : operand.dup.tap { |copy| copy.type = 'boolean' }
     end
 
     # An independent subquery in a dropped operand would not have run (§3.7);

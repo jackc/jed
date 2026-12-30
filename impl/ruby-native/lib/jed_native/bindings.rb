@@ -528,7 +528,7 @@ module JedNative
           value
         end
         values.unshift(node[:else]) if node[:else] # CASE considers ELSE first (bpchar.md §5)
-        unify(values, scope, wanted)
+        null_text(unify(values, scope, wanted), values)
       when :in
         nodes = [node[:expr] || node[:left]] + (node[:values] || node[:list] || [])
         unify(nodes, scope, comparison: true)
@@ -593,6 +593,7 @@ module JedNative
         lt = rt if rt.end_with?('[]') || Types::RANGES.key?(rt)
         lt = 'interval' if op == '+' && %w[timestamp timestamptz].include?(rt)
         lt = op == '+' ? 'interval' : 'time' if %w[+ -].include?(op) && rt == 'time'
+        lt = 'jsonb' if %w[? ?| ?& #-].include?(op)
       end
       if Types.untyped_string?(right)
         rt = lt if lt.end_with?('[]') || Types::RANGES.key?(lt)
@@ -650,8 +651,14 @@ module JedNative
       @engine.respond_to?(:binary_type) ? @engine.binary_type(op, lt, rt) : common(lt, rt)
     end
 
+    # Values that are all NULL are text, as PostgreSQL's select_common_type decides.
+    def null_text(type, nodes)
+      !known?(type) && nodes.all? { |node| node[:kind] == :literal } ? 'text' : type
+    end
+
     def values_type(nodes, scope, wanted)
-      unify(nodes, scope, wanted)
+      type = unify(nodes, scope, wanted)
+      wanted ? type : null_text(type, nodes)
     rescue Error => error
       raise @engine.place_column_error(error, nodes, scope)
     end
@@ -739,7 +746,7 @@ module JedNative
           next false unless variadic ? args.length >= families.length - 1 : args.length.between?(families.length - defaults, families.length)
           types.each_with_index.all? do |type, i|
             family = families[[i, families.length - 1].min]
-            !known?(type) || family_match?(family, type, promote, types)
+            !known?(type) || family_match?(family, type, promote, types) || name == 'div' && Functions.family(type) == 'integer'
           end
         end
         if candidates.empty?

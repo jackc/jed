@@ -71,7 +71,7 @@ module JedNative
         unless skip_refresh
           @native_refreshed_tables, @native_refreshed_types, @native_refreshed_environment = @tables, @types, @environment
         end
-        Result.new(columns: result.columns, column_types: result.column_types,
+        Result.new(columns: result.columns, column_types: result.column_types.map { |type| Types.result_name(type) },
                    rows: result.rows, rows_affected: result.rows_affected, cost: @cost)
       rescue StandardError => error
         restore(before)

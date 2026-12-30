@@ -6,12 +6,13 @@ module JedNative
   module ZonedFunctions
     def return_type(name, types)
       if name == 'timezone'
-        unless types.length == 2 && %w[text unknown null].include?(types[0]) && %w[timestamp timestamptz unknown null].include?(types[1])
+        unless types.length == 2 && %w[text bpchar unknown null].include?(types[0]) && %w[timestamp timestamptz unknown null].include?(types[1])
           raise Error.new('42883', 'timezone requires a text zone and timestamp')
         end
-        return types[1] == 'timestamptz' ? 'timestamp' : 'timestamptz'
+        # timestamptz is the preferred type of an untyped value.
+        return types[1] == 'timestamp' ? 'timestamptz' : 'timestamp'
       elsif name == 'date_trunc'
-        unless types.length.between?(2, 3) && %w[text unknown null].include?(types[0]) && %w[timestamp timestamptz interval].include?(types[1]) && (types.length == 2 || types[1] == 'timestamptz' && %w[text unknown null].include?(types[2]))
+        unless types.length.between?(2, 3) && %w[text bpchar unknown null].include?(types[0]) && %w[timestamp timestamptz interval].include?(types[1]) && (types.length == 2 || types[1] == 'timestamptz' && %w[text bpchar unknown null].include?(types[2]))
           raise Error.new('42883', 'invalid date_trunc argument types')
         end
         return types[1] == 'unknown' ? 'timestamptz' : types[1]
@@ -94,7 +95,7 @@ module JedNative
           next column unless column[:default] && literal_default?(column[:default]) && timezone_type?(column[:type]) && !expression_default?(column)
           expression = compile(column[:default], [])
           next column unless expression.kind == :literal
-          value = assign(expression.value, column, expression)
+          value = assign(expression.value, column.merge(nullable: true), expression)
           column.merge(default: { kind: :literal, type: column[:type], value: value })
         end
         @tables[statement[:name]] = stored.merge(columns: columns)

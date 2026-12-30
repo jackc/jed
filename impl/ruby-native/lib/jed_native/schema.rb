@@ -175,7 +175,10 @@ module JedNative
                 raise Error.new('42704', 'no exclusion operator class') if element[:op] == '=' && Types::RANGES.key?(type)
               end
             end
-            compile(constraint[:expr], table_columns(t)) if constraint[:kind] == :check
+            if constraint[:kind] == :check
+              schema_expression_structure(constraint[:expr], :check)
+              compile_boolean_value(constraint[:expr], table_columns(t))
+            end
             resolve_foreign_key(t, constraint) if constraint[:kind] == :foreign_key
             reject_constraint_name(original, t, constraint) if constraint[:name]
             t[:constraints] << constraint

@@ -35,7 +35,7 @@ module JedNative
       definition = statement[:definition]
       places = SourcePosition.part(definition, :tokens)
       query = parse_definition(definition, places: places)
-      if old && !statement[:recursive] && view_reaches?(view_references(query).map { |source| source[:name] }, name)
+      if old && statement[:replace] && !statement[:recursive] && view_reaches?(view_references(query).map { |source| source[:name] }, name)
         raise Error.new('42P17', 'infinite recursion in view definition')
       end
       if statement[:recursive]

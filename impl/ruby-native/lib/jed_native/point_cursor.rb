@@ -93,7 +93,7 @@ module JedNative
       # Admission already required both ceilings to be off.
       @max_cost = @lifetime_max_cost = 0
       @session_cost = @meter.instance_variable_get(:@session_cost)
-      @columns, @column_types = plan.names.map(&:dup), plan.types.map(&:dup)
+      @columns, @column_types = plan.names.map(&:dup), plan.types.map { |type| Types.result_name(type) }
       @service_roles = session.engine.instance_variable_get(:@service_roles)&.dup
       @cost = 0
       @closed = @started = @block_bound = @collecting = false

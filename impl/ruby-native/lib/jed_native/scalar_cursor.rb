@@ -170,7 +170,7 @@ module JedNative
     def initialize(session, plan, params)
       @session, @database, @plan = session, session.database, plan
       @engine = session.engine.dup.initialize_scalar_cursor(self, session, plan, params)
-      @columns, @column_types = plan.names.map(&:dup), plan.types.map(&:dup)
+      @columns, @column_types = plan.names.map(&:dup), plan.types.map { |type| Types.result_name(type) }
       @service_roles = session.engine.instance_variable_get(:@service_roles)&.dup
       @closed = @started = @block_bound = @collecting = false
       @database.shared_cursor_pin(self, session)
@@ -198,7 +198,7 @@ module JedNative
       end
       values = @engine.with_host_registry { @engine.scalar_cursor_values(@plan) }
       return finish unless values
-      @columns, @column_types = @plan.names.map(&:dup), @plan.types.map(&:dup)
+      @columns, @column_types = @plan.names.map(&:dup), @plan.types.map { |type| Types.result_name(type) }
       Row.new(values.map { |value| HostValues.copy(value) }, @plan.names)
     rescue Exception
       finish

@@ -602,6 +602,9 @@ module JedNative
     BUILTIN_NAMES = (ALIASES.keys + ALIASES.values + RANGES.keys + %w[unknown null record date time interval bytea uuid json jsonb jsonpath boolean decimal i16 i32 i64 f32 f64 text bpchar timestamp timestamptz]).uniq.freeze
     CANONICAL_NAMES = (BUILTIN_NAMES - ALIASES.keys - ['null']).to_h { |name| [name, name] }.freeze
     module_function
+    # The name of a result column's type; a bare NULL's is "unknown".
+    def result_name(type) = type == 'null' ? 'unknown' : type.dup
+
     def normalize(type)
       # Execution already carries canonical scalar names. Parsing them again
       # for every value allocates strings and regex captures; only external

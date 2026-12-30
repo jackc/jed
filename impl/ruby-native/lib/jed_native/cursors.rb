@@ -185,7 +185,7 @@ module JedNative
         @engine.instance_variable_set(:@native_binding_plans, { ast => [@engine.parameter_binding_schema, binding] }.compare_by_identity)
       end
       @columns = metadata.map { |column| column[:name].dup }
-      @column_types = metadata.map { |column| column[:type].dup }
+      @column_types = metadata.map { |column| Types.result_name(column[:type]) }
       @engine.send(:authorize_node, ast, {}, true, []) unless @engine.unrestricted_capabilities?
       @closed, @collecting, @cached_rows = false, false, nil
       @block_bound = session.engine.transaction_open?
@@ -232,7 +232,7 @@ module JedNative
       unless @row_names
         @row_names = columns.map { |column| column[:name].dup.freeze }.freeze
         @columns = @row_names.map(&:dup)
-        @column_types = columns.map { |column| column[:type].dup }
+        @column_types = columns.map { |column| Types.result_name(column[:type]) }
       end
       delivered = Row.new(row.map { |value| HostValues.copy(value) }, @row_names)
       @captured_plan ? @captured_plan.profile.suspend { Fiber.yield(delivered) } : Fiber.yield(delivered)

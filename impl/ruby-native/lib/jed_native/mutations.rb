@@ -8,14 +8,7 @@ module JedNative
       t = table(stmt[:table])
       names = stmt[:columns] || t[:columns].map { |c| c[:name] }
       indices = mutation_target_indices(t, names, SourcePosition.part(names, :names))
-      validate_generated_insert(t, stmt, indices)
-      indices.each_with_index do |ordinal, position|
-        next unless t[:columns][ordinal][:identity] == :always
-        next if %w[system user].include?(stmt[:overriding])
-        if stmt[:query] || (stmt[:rows] || []).any? { |row| row[position] && row[position][:kind] != :default }
-          raise identity_write_error(t[:columns][ordinal], 'Use OVERRIDING SYSTEM VALUE to override.')
-        end
-      end
+      refuse_always_columns(t, stmt, indices) if stmt[:query]
       defaults = t[:columns].each_with_index.map do |column, ordinal|
         position = indices.index(ordinal)
         needed = stmt[:default_values] || position.nil? || column[:identity] && stmt[:overriding] == 'user' ||
@@ -59,6 +52,7 @@ module JedNative
           end
         end
       end
+      refuse_always_columns(t, stmt, indices) unless source
       assignment_columns = t[:columns].map { |column| column.merge(nullable: true) }
       positions = Array.new(t[:columns].length) { |ordinal| indices.index(ordinal) unless stmt[:default_values] }
       # Every VALUES slot is evaluated before a row is coerced to its columns.
@@ -236,6 +230,18 @@ module JedNative
     def identity_write_error(column, hint = nil)
       Error.new('428C9', "cannot write a non-DEFAULT value to column #{column[:name]}", hint: hint,
                 detail: "Column \"#{column[:name]}\" is an identity column defined as GENERATED ALWAYS.")
+    end
+
+    # A generated column, and an identity column GENERATED ALWAYS, take only DEFAULT.
+    def refuse_always_columns(t, stmt, indices)
+      validate_generated_insert(t, stmt, indices)
+      return if %w[system user].include?(stmt[:overriding])
+
+      indices.each_with_index do |ordinal, position|
+        next unless t[:columns][ordinal][:identity] == :always
+        next unless stmt[:query] || (stmt[:rows] || []).any? { |row| row[position] && row[position][:kind] != :default }
+        raise identity_write_error(t[:columns][ordinal], 'Use OVERRIDING SYSTEM VALUE to override.')
+      end
     end
 
     # An INSERT ... VALUES slot of the wrong type. A bare literal is read as it is stored.

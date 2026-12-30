@@ -32,7 +32,7 @@ module JedNative
     end
 
     def binary_type(op, left, right)
-      if %w[+ - * / %].include?(op) && [left, right].include?('time')
+      if [left, right].none? { |type| %w[unknown null].include?(type) } && %w[+ - * / %].include?(op) && [left, right].include?('time')
         return 'interval' if op == '-' && left == 'time' && right == 'time'
         return 'time' if %w[+ -].include?(op) && left == 'time' && right == 'interval'
         return 'time' if op == '+' && left == 'interval' && right == 'time'

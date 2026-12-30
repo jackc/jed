@@ -93,7 +93,8 @@ module JedNative
         end
         if node[:op] == '||'
           right ||= compile(node[:right], columns)
-          left = json_adapt_argument(left, 'jsonb') if right.type == 'jsonb' && left.kind == :literal && (%w[unknown null].include?(left.type) || left.extra&.dig(:untyped))
+          untyped = %w[unknown null].include?(left.type) || left.kind == :literal && left.extra&.dig(:untyped)
+          left = json_adapt_argument(left, 'jsonb') if right.type == 'jsonb' && untyped
           text_concat = left.type == 'json' || right.type == 'json' ||
             [left, right].any? { |argument| argument.type == 'text' && !(argument.kind == :literal && argument.extra&.dig(:untyped)) }
         end
