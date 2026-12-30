@@ -814,6 +814,7 @@ module JedNative
           raise Error.new('42804', 'boolean operands required')
         end
         contextual_binary(op, left, right) if respond_to?(:contextual_binary)
+        left, right = assign_range_element(op, left, right)
         comparison = %w[= <> != < <= > >= and or like ilike not\ like not\ ilike ~ ~* !~ !~* is\ distinct\ from is\ not\ distinct\ from @> <@ && ? ?| ?&].include?(op)
         type = respond_to?(:binary_type) ? binary_type(op, left.type, right.type) : (comparison ? 'boolean' : common_type(left.type, right.type))
         Expression.new(kind: kind, type: type, value: op, args: [left, right])

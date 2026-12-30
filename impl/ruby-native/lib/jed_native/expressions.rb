@@ -153,7 +153,25 @@ module JedNative
 
       range, element = op == '@>' ? [left, right] : [right, left]
       %w[@> <@].include?(op) && Types::RANGES.key?(range) &&
-        (Types::RANGES[range] == element || FunctionCatalog::CAST_MODES[[element, Types::RANGES[range]]] == 'implicit')
+        (Types::RANGES[range] == element || FunctionCatalog::CAST_MODES[[element, Types::RANGES[range]]] == 'implicit' ||
+         narrowed_range_element?(range, element))
+    end
+
+    # An integer element is assigned to a narrower integer range's element type (range-functions.md §3).
+    def narrowed_range_element?(range, element)
+      wanted = Types::INTEGER_BITS[Types::RANGES[range]]
+      actual = Types::INTEGER_BITS[element]
+      !!(wanted && actual && actual > wanted)
+    end
+
+    def assign_range_element(op, left, right)
+      if op == '@>' && narrowed_range_element?(left.type, right.type)
+        [left, Expression.new(kind: :host_conversion, type: Types::RANGES[left.type], args: [right])]
+      elsif op == '<@' && narrowed_range_element?(right.type, left.type)
+        [Expression.new(kind: :host_conversion, type: Types::RANGES[right.type], args: [left]), right]
+      else
+        [left, right]
+      end
     end
 
     def binary_type(op, left, right)
