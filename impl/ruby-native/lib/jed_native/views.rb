@@ -653,7 +653,8 @@ module JedNative
       query = query.dup
       ctes = ctes.dup
       if query[:with]
-        query[:with] = query[:with].map do |cte|
+        frozen = {}.compare_by_identity
+        cte_planning_order(query).each do |cte|
           body = cte[:query]
           additions = []
           if query[:recursive] && body[:kind] == :set_operation
@@ -666,39 +667,39 @@ module JedNative
           ctes[cte[:name]] = view_query_columns(frozen_body, ctes, outer).each_with_index.map do |column, index|
             column.merge(name: cte[:columns]&.at(index) || column[:name])
           end + additions
-          cte.merge(query: frozen_body)
+          frozen[cte] = cte.merge(query: frozen_body)
         end
+        query[:with] = query[:with].map { |cte| frozen.fetch(cte) }
       end
       case query[:kind]
       when :select
         scope = []
-        query[:from] = (query[:from] || []).map do |source|
-          frozen_source, columns = freeze_view_source(source, ctes, scope + outer, dependencies)
-          scope.concat(columns)
+        visible = ->(source, siblings) { source[:lateral] || %i[function join_group].include?(source[:kind]) ? siblings + outer : outer }
+        joins = (query[:joins] || []).dup
+        query[:from] = (query[:from] || []).each_with_index.map do |source, item|
+          frozen_source, component = freeze_view_source(source, ctes, visible.call(source, scope), dependencies)
+          joins.each_index.select { |index| (joins[index][:from_index] || 0) == item }.each do |index|
+            join = joins[index]
+            joined, columns = freeze_view_source(join[:relation], ctes, visible.call(join[:relation], component + scope), dependencies)
+            merged = join[:natural] ? [component, columns].map { |side| side.reject { |column| column[:qualified_only] }.map { |column| column[:name] } }.reduce(:&) : join[:using] || []
+            component = query_join_columns(component, columns, join)
+            component.each { |column| record_view_dependency(column, dependencies) if merged.include?(column[:name]) }
+            joins[index] = join.merge(relation: joined, on: freeze_view_expression(join[:on], ctes, component + outer, dependencies))
+          end
+          scope.concat(component)
           frozen_source
         end
-        query[:joins] = (query[:joins] || []).map do |join|
-          source, columns = freeze_view_source(join[:relation], ctes, scope + outer, dependencies)
-          using = join[:natural] ? (scope.map { |column| column[:name] } & columns.map { |column| column[:name] }) : (join[:using] || [])
-          using.each do |name|
-            (scope + columns).select { |column| column[:name] == name }.each { |column| record_view_dependency(column, dependencies) }
-          end
-          scope = scope.map { |column| using.include?(column[:name]) ? column.merge(using_merged: true) : column }
-          columns = columns.map { |column| using.include?(column[:name]) ? column.merge(qualified_only: true) : column }
-          scope.concat(columns)
-          join.merge(relation: source, on: freeze_view_expression(join[:on], ctes, scope + outer, dependencies))
-        end
+        query[:joins] = joins
         query[:columns] = query[:columns].flat_map do |item|
           relation = RelationFields.label(item[:expr], scope + outer) if item[:expr][:kind] == :field_star
           item = item.merge(expr: { kind: :star, table: relation, span: item[:expr][:span] }) if relation
           if item[:expr][:kind] == :star
-            visible = scope.select { |column| item[:expr][:table] ? column[:table] == item[:expr][:table] : !column[:qualified_only] }
+            # A star may name a relation of an enclosing query.
+            columns = item[:expr][:table] && scope.none? { |column| column[:table] == item[:expr][:table] } ? outer : scope
+            visible = columns.select { |column| item[:expr][:table] ? column[:table] == item[:expr][:table] : !column[:qualified_only] }
             query[:ambiguous_star] = true if visible.group_by { |column| [column[:table], column[:name]] }.any? { |_, fields| fields.length > 1 }
-            expanded_items = expand_stars([item], scope).map do |expanded|
-              original = scope[expanded[:expr][:native_ordinal]]
-              expression = expanded[:expr].except(:native_ordinal)
-              expression[:table] = nil if original&.dig(:using_merged) && !item[:expr][:table]
-              expanded.merge(expr: expression)
+            expanded_items = expand_stars([item], columns).map do |expanded|
+              expanded.merge(expr: expanded[:expr].except(:native_ordinal))
             end
             @view_stars[item[:expr][:span]] = expanded_items.map { |expanded| expanded[:expr] } if @view_stars && item[:expr][:span]
             expanded_items
@@ -738,9 +739,9 @@ module JedNative
                     table_columns(table).map { |column| column.merge(view_relation: source[:name], view_column: column[:name]) }
                   end
                 when :subquery
-                  query = freeze_view_query(source[:query], ctes, source[:lateral] ? outer : [], dependencies)
+                  query = freeze_view_query(source[:query], ctes, outer, dependencies)
                   source = source.merge(query: query)
-                  view_query_columns(query, ctes, source[:lateral] ? outer : [])
+                  view_query_columns(query, ctes, outer)
                 when :join_group
                   inner = { kind: :select, columns: [{ expr: { kind: :star } }], from: source[:from], joins: source[:joins] }
                   frozen = freeze_view_query(inner, ctes, outer, dependencies)
