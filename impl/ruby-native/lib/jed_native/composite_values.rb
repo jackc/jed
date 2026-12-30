@@ -120,7 +120,7 @@ module JedNative
     def contextual_binary(operator, left, right)
       [[left, right], [right, left]].each do |record, named|
         next unless @types[named.type]
-        if record.kind == :row
+        if record.kind == :row && Resolution::COMPARISONS.include?(operator)
           validate_record_fields(record, @types[named.type].map { |field| field[:type] })
           record.type = named.type
         elsif record.kind == :literal && record.extra&.dig(:untyped) && !record.value.nil? && !record.value.is_a?(String) && !@types[record.type]

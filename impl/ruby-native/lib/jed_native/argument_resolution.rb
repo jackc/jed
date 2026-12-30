@@ -16,10 +16,11 @@ module JedNative
         valid = true
         provided.each_with_index do |arg, index|
           position = names[index] ? parameters.index(names[index]) : index
-          if position.nil? || args[position]
+          if position.nil?
             valid = false
             break
           end
+          raise Error.new('42601', "argument #{names[index]} is given twice") if args[position]
           args[position] = arg
         end
         next unless valid

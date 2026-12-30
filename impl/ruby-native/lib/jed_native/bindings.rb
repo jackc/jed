@@ -423,16 +423,18 @@ module JedNative
         return HostRegistry.on_new_stack { input_columns(node, outer) }
       end
       @metadata_depth = stack_depth + 1
-      scope = []
+      scope, labels = [], []
       # A LATERAL body sees its FROM siblings at this level's depth, so its own columns shadow them.
       sibling = ->(columns) { columns.map { |column| column[:binding_scope] ? column : column.merge(binding_scope: @scope_depth) } }
       (node[:from] || []).each_with_index do |source, index|
         visible = source[:lateral] || %i[function join_group].include?(source[:kind]) ? sibling.call(scope) + outer : outer
         component = relation(source, visible)
+        add_relation_labels(source, labels)
         (node[:joins] || []).select { |join| (join[:from_index] || 0) == index }.each do |join|
           joined = join[:relation]
           visible = joined[:lateral] || %i[function join_group].include?(joined[:kind]) ? sibling.call(component + scope) + outer : outer
           right = @engine.send(:query_joined_columns, joined, component, join[:kind], scope) { relation(joined, visible) }
+          add_relation_labels(joined, labels)
           if join[:on]
             columns = component + right + outer
             type = expression(join[:on], columns, 'boolean')
@@ -445,6 +447,16 @@ module JedNative
       scope
     ensure
       @metadata_depth = stack_depth
+    end
+
+    # A repeated name is refused before a join condition reads through it.
+    def add_relation_labels(source, labels)
+      if source[:kind] == :join_group && !source[:alias]
+        return [*source[:from], *(source[:joins] || []).map { |join| join[:relation] }].each { |member| add_relation_labels(member, labels) }
+      end
+      return unless (label = source[:alias] || source[:name])
+      raise Error.new('42712', "table name #{label} specified more than once") if labels.include?(label)
+      labels << label
     end
 
     def relation(node, outer)
@@ -606,7 +618,7 @@ module JedNative
         fields&.find { |field| field[:name] == node[:name] }&.dig(:type) || UNKNOWN
       when :subscript
         type = expression(node[:expr], scope)
-        (node[:specs] || []).each { |spec| spec.each_value { |v| expression(v, scope, 'i64') if v.is_a?(Hash) } }
+        (node[:specs] || []).each { |spec| spec.each_value { |v| expression(v, scope, 'i32') if v.is_a?(Hash) } }
         (node[:specs] || []).any? { |spec| spec[:slice] } ? type : type.sub(/\[\]\z/, '')
       else
         node.each_value { |value| expression(value, scope) if value.is_a?(Hash) && value[:kind] }
@@ -628,6 +640,9 @@ module JedNative
         return 'boolean'
       end
       lt, rt = expression(left, scope), expression(right, scope)
+      if %w[+ - * / %].include?(op) && [left, right].all? { |operand| Types.untyped_string?(operand) }
+        raise Error.new('42725', "operator is not unique: unknown #{op} unknown")
+      end
       if Types.untyped_string?(left)
         lt = rt if rt.end_with?('[]') || Types::RANGES.key?(rt)
         lt = 'interval' if op == '+' && %w[timestamp timestamptz].include?(rt)

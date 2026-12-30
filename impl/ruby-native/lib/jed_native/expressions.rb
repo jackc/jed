@@ -42,6 +42,13 @@ module JedNative
             unless Types::INTEGER_BITS.key?(index.type) || %w[unknown null].include?(index.type)
               raise Error.new('42804', "array subscript must be an integer, not #{index.type}")
             end
+            # A constant is assigned to i32, so one beyond it is an error of the statement.
+            begin
+              Types.check_integer(index.value, 'i32') if index.kind == :literal && index.value
+            rescue Error => error
+              error.position = expression_location(bound, columns)
+              raise
+            end
             operands << index
             operands.length - 1
           end
