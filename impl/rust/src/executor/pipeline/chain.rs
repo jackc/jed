@@ -1145,11 +1145,10 @@ impl Chain {
         let demand = column_demands(producers, plan);
         let (text_cols, mut text) =
             text_inputs(types, demand.first().unwrap_or(&plan.rel_masks[0]));
-        let mut fixed = fixed::Program::default();
-        if let Some(m) = data.and_then(|d| d.mixed.as_ref()) {
-            fixed.columns = m.slots.clone();
-            fixed.values.resize(m.width, None);
-        }
+        let mut fixed = data
+            .and_then(|d| d.mixed.as_ref())
+            .map(|m| fixed::Program::from_inputs(&m.slots, m.width))
+            .unwrap_or_default();
         let mut stages = Vec::new();
         let mut projected = None;
         for (i, p) in producers.iter().enumerate() {
@@ -1170,28 +1169,19 @@ impl Chain {
         // one final projection after the consumer's residual WHERE.
         // A FILTER or callback binds against the final producer, never
         // an eager terminal projection of every aggregate argument.
-        let payload = match data
-            .and_then(|d| d.mixed.as_ref())
-            .filter(|m| m.has_bodies())
-        {
-            Some(m) => Some(Box::new(mixed::ReaderPayload::bind(
-                m,
-                producers.first().copied(),
-                plan,
-            )?)),
-            None => None,
-        };
+        let payload = data.and_then(|d| {
+            let m = d.mixed.as_ref()?;
+            let stage = producers.first().copied();
+            (m.variable() && !m.plain_reduction(stage, plan, d.len))
+                .then(|| Box::new(mixed::ReaderPayload::bind(m, stage, plan)))
+        });
         let mixed = payload.is_some()
             || !direct
                 && plan.agg_specs.iter().any(|s| {
                     !vectorized_spec_eligible(s)
                         || matches!(s.operand, Some(RExpr::Neg { .. } | RExpr::Cast { .. }))
                 });
-        if mixed
-            && (!plan.group_exprs.is_empty()
-                || (payload.is_none()
-                    && data.is_some_and(|d| d.mixed.as_ref().is_some_and(Mixed::variable))))
-        {
+        if mixed && !plan.group_exprs.is_empty() {
             return None;
         }
         let computed = !direct
@@ -2053,27 +2043,6 @@ pub(super) fn materialized(
     {
         return Ok(None);
     }
-    // Fixed-width words need no extra payload reservation. Reuse the
-    // integer reader's filtered and decorated spool accounting.
-    let mixed = data.mixed.as_ref().filter(|m| m.variable());
-    if mixed.is_some_and(|m| !m.has_bodies())
-        && (plan.filter.get().is_some()
-            || !plan.rel_masks[0].iter().all(|v| *v)
-            || stage.is_some_and(|p| {
-                // A permutation has the same logical payload at both boundaries.
-                let mut seen = vec![false; data.types.len()];
-                p.filter.get().is_some()
-                    || p.offset.unwrap_or(0) != 0
-                    || p.limit.is_some_and(|k| k < data.len as i64)
-                    || p.projections.len() != seen.len()
-                    || p.projections.iter().any(|e| match e {
-                        RExpr::Column(c) => std::mem::replace(&mut seen[*c], true),
-                        _ => true,
-                    })
-            }))
-    {
-        return Ok(None);
-    }
     let Some(mut fold) = Chain::bind(plan, stage.as_slice(), &data.types, env.exec, Some(data))
     else {
         return Ok(None);
@@ -2100,7 +2069,7 @@ pub(super) fn materialized(
         return Ok(None);
     }
     meter.charge(scan);
-    if let Some(m) = mixed {
+    if let Some(m) = data.mixed.as_ref().filter(|m| m.variable()) {
         return mixed::consume(m, data, fold, plan, env, meter).map(|result| {
             if result.is_none() {
                 meter.rewind(mark)

@@ -138,14 +138,15 @@ func TestLeafTypedOwnedHostSpans(t *testing.T) {
 	}
 	path, env := filepath.Join(t.TempDir(), "owned.jed"), b.Build()
 	createGeoFile(t, path, env,
-		"CREATE TABLE t(id i64 PRIMARY KEY, k blobkey)",
-		"INSERT INTO t SELECT g,CASE WHEN g%4=0 THEN NULL WHEN g%4=1 THEN '\\x'::blobkey WHEN g%4=2 THEN '\\xff00'::blobkey ELSE ('item'||g::text)::blobkey END FROM generate_series(1,1025) g")
+		"CREATE TABLE t(id i64 PRIMARY KEY,k blobkey,label text,d numeric(30,2),e numeric(8,-2))",
+		"INSERT INTO t SELECT g,CASE WHEN g%4=0 THEN NULL WHEN g%4=1 THEN '\\x'::blobkey WHEN g%4=2 THEN '\\xff00'::blobkey ELSE ('item'||g::text)::blobkey END,"+
+			"CASE WHEN g%11<>0 THEN 'é'||(g%5)::text END,CASE WHEN g%5<>0 THEN 123456789012345678901.25+g END,g*101 FROM generate_series(1,1025) g")
 	db := openGeoFile(t, path, env)
 	t.Cleanup(func() { db.Close() })
 	const high = 1 << 24
 	s := mustSession(db, SessionOptions{MaxCost: high, LifetimeMaxCost: 10_000_000})
 	s.setMaxQueryMemoryBytesRaw(high)
-	const source = "WITH p AS MATERIALIZED (SELECT k,id,k AS spare FROM t) "
+	const source = "WITH p AS MATERIALIZED (SELECT k,id,k AS spare,d,label,e FROM t) "
 	out, err := queryOutcome(s, source+"SELECT k,spare FROM p WHERE id<=4 ORDER BY id", nil)
 	if err != nil || len(out.Rows) != 4 {
 		t.Fatalf("read host aliases: %v, %v", out.Rows, err)
@@ -161,6 +162,8 @@ func TestLeafTypedOwnedHostSpans(t *testing.T) {
 	for _, query := range []string{
 		"SELECT a,sum(host_twice(id)),count(b) FROM (SELECT id,k AS a,k AS b,k AS unused FROM p WHERE id>1) d GROUP BY a ORDER BY a",
 		"SELECT sum(host_twice(id)),count(a) FROM (SELECT k AS unused,id,k AS a FROM p WHERE id>1) d",
+		"SELECT k,label,d,sum(host_twice(id)),count(a),sum(d),sum(e) FROM (SELECT d AS unused,label,k,e,id,d,d AS a FROM p WHERE id>1) r GROUP BY k,label,d ORDER BY k,label,d",
+		"SELECT sum(host_twice(id)),count(k),count(label),sum(d),avg(e) FROM (SELECT e,label,d,id,k,d AS unused FROM p WHERE id>1) r",
 		"SELECT (SELECT count(k) FROM p WHERE id<700),(SELECT count(spare) FROM p WHERE id>400),(SELECT sum(id) FROM p)",
 	} {
 		sql := source + query

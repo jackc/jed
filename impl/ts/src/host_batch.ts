@@ -97,7 +97,7 @@ export type FoldLane = NonNullable<HostLaneScratch["numeric"]>;
 // Exact integers (including SQL NULL). Once an operand consumes a call
 // we may no longer decline and retry a calculation in another representation.
 type IntegerRead = (m: Meter, at: ColumnAt, leaf?: PackedLeaf) => bigint | null;
-type WindowRead = (offset: number) => bigint | number | null;
+type WindowRead = ((offset: number) => bigint | number | null) & { scale?: number };
 // Direct results need no expression reader. Only a proven identical
 // immutable result can share its lane and compact positions.
 export type OrderedInput = WindowRead | { lane: FoldLane; member: number[]; price: number };
@@ -519,6 +519,17 @@ export function bindOrderedFold(
       continue;
     }
     if (spec.plan === "sumDecimal" || spec.plan === "avg") bound += 9n * COSTS.decimalWork;
+    if (
+      projected &&
+      spec.operand.kind === "column" &&
+      (spec.plan === "sumDecimal" || spec.plan === "avg")
+    ) {
+      const exact = projected.decimals[spec.operand.index];
+      if (exact) {
+        reads.push(exact);
+        continue;
+      }
+    }
     if (callbacks && spec.operand.kind === "hostFunc") {
       const slot = callbacks.slots[next++];
       if (!slot || slot.node !== spec.operand) return;

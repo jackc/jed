@@ -47,6 +47,7 @@ export class ProjectedColumns {
   rows = new Uint8Array(0);
   readonly wide = new Map<Float64Array, bigint[]>();
   floats: (FloatView | undefined)[] = [];
+  decimals: (((offset: number) => bigint | null) & { scale: number })[] = [];
 
   bindCount(c: number) {
     const f = this.floats[c];

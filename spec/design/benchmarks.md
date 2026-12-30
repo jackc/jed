@@ -204,9 +204,29 @@ values. Check both materialized forms with the following consumers.
 - Read one producer from four independent scalar subqueries, one
   each for the product, the two presence counts and COUNT(*) (2).
 
-This makes 362 cases per core. Require the same complete batch input,
-profile and result checks. Reject row or column projections of the
-owned inputs, allowing the final four scalar results. Scalar subplans
+These 362 cases also serve as controls for mixing host columns with
+text and fixed decimals. Add 37 pairs of materialized cases. Each
+pair compares a SQL product with the equivalent callback.
+
+- Count a host label and text, then a binary host column and decimal.
+  Repeat with all four columns, with all four ignored, with duplicate
+  and unused aliases, and with an exact decimal SUM alongside the counts.
+  Run each grouped by integer and ungrouped on both materialized forms (48).
+- Use all four counts and group by text, by decimal, and by a tuple of
+  binary host, text and decimal. Check 7, 10 and 95 groups respectively
+  on both materialized forms (12).
+- Read a shared result six times with independent demand for the
+  product, each of the four counts and COUNT(*) (2).
+- Combine the product with a real ratio, both decimal sums (including
+  a 16-byte decimal slot) and counts of the text and host columns.
+  Run both materialized forms ungrouped, grouped by integer and grouped
+  by the same mixed tuple (12).
+
+Also compare text and decimal MIN and MAX alongside both host counts
+and COUNT(*). Use both materialized forms, grouped by integer and
+ungrouped (4). This makes 440 cases per core. Require the same complete
+batch input, profile and result checks. Reject row or column projections of the
+owned inputs, allowing the final scalar results. Scalar subplans
 are absent from the outer tree, so check their combined input counts.
 
 ### Registered engine kernels and host callbacks

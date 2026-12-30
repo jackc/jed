@@ -78,8 +78,8 @@ export function* ownedWindow(data: IntegerBlocks, plan: SelectPlan, meter: Meter
   if (
     (partition !== undefined && plan.order[0]?.idx !== partition) ||
     !plan.windowSpecs.length ||
-    data.mixed ||
-    data.bodies ||
+    data.floats ||
+    data.payloads ||
     plan.isAgg ||
     plan.distinct ||
     plan.distinctOn ||

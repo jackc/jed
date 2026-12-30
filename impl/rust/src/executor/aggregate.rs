@@ -15,7 +15,7 @@ pub(super) fn add_integer(sum: &mut i64, seen: &mut bool, n: i64) -> Result<()> 
 }
 
 #[inline]
-fn add_decimal(
+pub(super) fn add_decimal(
     sum: &mut Decimal,
     d: Decimal,
     m: &mut Meter,

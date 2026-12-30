@@ -18,11 +18,12 @@ import {
   type DecimalOp,
 } from "./pipeline_decimal.ts";
 import {
-  bodyBytes,
-  type BodyColumns,
-  type BodyLane,
+  payloadBytesOf,
+  coefficientAt,
+  type PayloadColumns,
+  type PayloadLane,
   type CteBuffer,
-  type MixedLane,
+  sealBytes,
   type FloatLane,
 } from "./integer_cte.ts";
 import {
@@ -348,7 +349,14 @@ function bindProject(
       cols.push(null);
       continue;
     }
-    const exact = direct ? direct[c]!.exact : plan.columnTypes[c]?.kind === "decimal";
+    // Forward a sealed payload's ordinal through bare aliases. Its
+    // aggregate reader binds the coefficient or bytes when needed.
+    const sealed =
+      expr.kind === "column" &&
+      "data" in source &&
+      source.data.payloads?.[expr.index] &&
+      !prior[expr.index];
+    const exact = direct ? direct[c]!.exact : !sealed && plan.columnTypes[c]?.kind === "decimal";
     if (exact) {
       if (!("store" in source)) {
         if (expr.kind !== "column" || !prior[expr.index]) return null;
@@ -682,32 +690,18 @@ export function bindTerminal(
       if (!retry) yield* cursor.returnSteps();
     }
   }
-  function* materialize(bound: KeyBound, gather: boolean): Steps<Owned | null> {
-    if (
-      gather &&
-      (body.filter ||
-        body.limit !== null ||
-        body.offset !== null ||
-        new Set(body.projections.map((e) => (e.kind === "column" ? e.index : -1))).size !==
-          output.length ||
-        body.projections.some((e) => e.kind !== "column"))
-    )
-      return null;
-    const lanes = output.map((_, c): MixedLane | undefined =>
+  // Computed projections are streaming producers. Capture their
+  // admitted values in the same blocks used by bare projected columns.
+  function* materialize(bound: KeyBound): Steps<Owned | null> {
+    const lanes = output.map((_, c): PayloadLane | undefined =>
       text[c]
-        ? { kind: "text", bytes: [], points: [] }
+        ? { kind: "bytes", blocks: [], payload: 0 }
         : decimal[c]
-          ? { kind: "decimal", scale: decimal[c]!.scale, values: [] }
+          ? { kind: "decimal", scale: decimal[c]!.scale, blocks: [], payload: 0 }
           : undefined,
     );
     const rowBytes = MEMORY_ROW + output.length * MEMORY_VALUE;
-    const extra = !gather
-      ? 0
-      : store.isFileBacked()
-        ? output.length * MEMORY_VALUE
-        : MEMORY_ROW + store.columnTypes().length * MEMORY_VALUE;
-    const mixed = { lanes, payload: 0 };
-    const data: Owned = { blocks: [], length: 0, rowBytes, mixed };
+    const data: Owned = { blocks: [], length: 0, rowBytes, payloads: lanes };
     const mark = meter.mark();
     const u = yield* store.overlapScanUnitsSteps(bound, body.relMasks[0]!);
     meter.charge(
@@ -723,6 +717,15 @@ export function bindTerminal(
         meter.guard();
         inputs.reset(first);
         const block: Float64Array[] = [];
+        const pending = lanes.map(
+          (lane) =>
+            lane && {
+              offsets: new Uint32Array(end - first + 1),
+              points: lane.kind === "bytes" ? new Uint32Array(end - first) : undefined,
+              values: [] as bigint[],
+              buffers: [] as Uint8Array[],
+            },
+        );
         let n = 0;
         let i = first;
         for (; i < end && !done; i++) {
@@ -739,26 +742,50 @@ export function bindTerminal(
             const x = decimal[c]?.value;
             if (x != null) payload += decimalPayload(x);
           }
-          if (!meter.query.tryReserve(rowBytes + extra + payload * (gather ? 2 : 1))) {
+          if (!meter.query.tryReserve(rowBytes + payload)) {
             failed = true;
             return false;
           }
-          mixed.payload += payload;
           for (let c = 0; c < output.length; c++) {
             block[c] ??= new Float64Array(end - first);
             const col = block[c];
             const lane = lanes[c];
-            if (lane?.kind === "decimal") lane.values.push(decimal[c]!.value);
-            else if (lane?.kind === "text") {
+            if (!lane) {
+              col[n] = output[c]![0]!;
+              continue;
+            }
+            const p = pending[c]!;
+            let bytes = 0;
+            col[n] = NULL_INTEGER;
+            if (lane.kind === "decimal") {
+              const x = decimal[c]!.value;
+              if (x !== null) {
+                p.values[n] = x;
+                bytes = decimalPayload(x);
+                col[n] = lane.blocks.length * INTEGER_BATCH + n;
+              }
+            } else {
               const s = text[c]!;
-              lane.bytes.push(s.missing ? null : s.copy(undefined));
-              lane.points.push(s.points);
-            } else col[n] = output[c]![0]!;
+              if (!s.missing) {
+                p.buffers[n] = s.buf;
+                p.points![n] = s.points;
+                bytes = s.end - s.start;
+                col[n] = s.start;
+              }
+            }
+            lane.payload += bytes;
+            p.offsets[n + 1] = p.offsets[n]! + bytes;
           }
           n++;
         }
         meter.paths?.record("project/typed", i - first, 0);
         if (n) {
+          for (const [c, lane] of lanes.entries()) {
+            if (!lane) continue;
+            const p = pending[c]!;
+            if (lane.kind === "decimal") lane.blocks.push({ values: p.values, offsets: p.offsets });
+            else sealBytes(lane, block[c]!.subarray(0, n), p.offsets, p.buffers, p.points);
+          }
           data.blocks.push(block.map((col) => (n === col.length ? col : col.slice(0, n))));
           data.length += n;
         }
@@ -770,7 +797,6 @@ export function bindTerminal(
       meter.rewind(mark);
       return null;
     }
-    if (gather) meter.releaseQuery(data.length * extra + mixed.payload);
     return data;
   }
   return { rows, stages, materialize };
@@ -805,10 +831,10 @@ function projectionDemand(plan: SelectPlan, producers: SelectPlan[]) {
 // body may be counted several times in a projection, or never read.
 // Keep validity in the compact slots, and only follow the ordinal to
 // the actual bytes for grouping, size accounting or a row consumer.
-function bindOwnedBodies(source: BodyColumns, plan: SelectPlan, producers: SelectPlan[]) {
+function bindOwnedPayloads(source: PayloadColumns, plan: SelectPlan, producers: SelectPlan[]) {
   const producer = producers[0];
   const mask = (producer ?? plan).relMasks[0]!;
-  const unused = (e: RExpr | null | undefined, columns: BodyColumns) => {
+  const unused = (e: RExpr | null | undefined, columns: PayloadColumns) => {
     if (!e) return true;
     const touched = new Array<boolean>(columns.length).fill(false);
     collectTouched(e, 0, touched);
@@ -823,43 +849,76 @@ function bindOwnedBodies(source: BodyColumns, plan: SelectPlan, producers: Selec
   const columns = producer
     ? producer.projections.map((e) => (e.kind === "column" ? source[e.index] : undefined))
     : source;
-  // An ordinal is never a numeric operand. Only bare COUNT consumes
-  // validity without needing the layout's comparison rules.
+  // An ordinal is never a numeric operand. COUNT needs only validity.
+  // A fixed SUM or AVG must explicitly bind the exact coefficient.
+  const extrema = new Set<number>();
+  const sums = new Set<number>();
+  let exactSums = 0;
   if (
     plan.groupExprs.length ||
     !unused(plan.filter, columns) ||
-    plan.aggSpecs.some(
-      (s) =>
-        !unused(s.filter, columns) ||
-        (!(s.plan === "count" && s.operand?.kind === "column") && !unused(s.operand, columns)),
-    )
+    plan.aggSpecs.some((s) => {
+      if (!unused(s.filter, columns)) return true;
+      if (s.operand?.kind !== "column") return !unused(s.operand, columns);
+      const lane = columns[s.operand.index];
+      if (!lane || s.plan === "count") return false;
+      if (s.plan === "min" || s.plan === "max") {
+        if (s.collation || (lane.kind === "bytes" && lane.host)) return true;
+        extrema.add(s.operand.index);
+        return false;
+      }
+      if (lane.kind !== "decimal" || (s.plan !== "sumDecimal" && s.plan !== "avg")) return true;
+      sums.add(s.operand.index);
+      exactSums++;
+      return false;
+    })
   )
     return null;
   const fields: { body: ByteGroupSlot }[] = [];
-  const keys: { slot: ByteGroupSlot; lane: BodyLane }[] = [];
-  let keyBytes = 0;
-  for (const c of plan.groupKeys) {
+  const loads: ((values: Slots, row: number) => void)[] = [];
+  const text: TextSlots = [];
+  const decimal: DecimalSlots = [];
+  const keyBytes = plan.groupKeys.reduce((size, c) => size + (columns[c]?.payload ?? 0), 0);
+  // The same source slot supplies both the key and the extrema. When
+  // extrema also need a sum, the general transition consumes that exact
+  // slot too. COUNT needs no reader beyond the ordinal's validity.
+  const needed = new Set(plan.groupKeys);
+  if (extrema.size) {
+    for (const c of extrema) needed.add(c);
+    for (const c of sums) needed.add(c);
+  }
+  for (const c of needed) {
     const lane = columns[c];
     if (!lane) continue;
-    if (!byteGroupColumn(hostColType(lane.host))) return null;
-    keyBytes += lane.payload;
-    const slot = new ByteGroupSlot(c, lane.host, 0);
-    keys.push({ slot, lane });
-    fields[c] = { body: slot };
-  }
-  function loadKeys(values: Slots, row: number) {
-    for (const { slot, lane } of keys) {
-      const ordinal = values[slot.col]![row]!;
+    if (lane.kind === "decimal") {
+      const slot: DecimalSlot = { scale: lane.scale, value: null, mulGroups: 0 };
+      decimal[c] = slot;
+      loads.push((values, row) => {
+        const ordinal = values[c]![row]!;
+        slot.value = ordinal === NULL_INTEGER ? null : coefficientAt(lane, ordinal);
+      });
+      continue;
+    }
+    if (lane.host && !byteGroupColumn(hostColType(lane.host))) return null;
+    const slot = lane.host ? new ByteGroupSlot(c, lane.host, 0) : new TextSlot(c);
+    if (slot instanceof TextSlot) text[c] = slot;
+    else fields[c] = { body: slot };
+    loads.push((values, row) => {
+      const ordinal = values[c]![row]!;
       slot.missing = ordinal === NULL_INTEGER;
-      if (slot.missing) continue;
-      const { bytes, offsets } = lane.blocks[Math.floor(ordinal / INTEGER_BATCH)]!;
+      if (slot.missing) return;
+      const { bytes, offsets, points } = lane.blocks[Math.floor(ordinal / INTEGER_BATCH)]!;
       const j = ordinal % INTEGER_BATCH;
       slot.buf = bytes;
       slot.start = offsets[j]!;
       slot.end = offsets[j + 1]!;
-    }
+      if (slot instanceof TextSlot) slot.points = points![j]!;
+    });
   }
-  function measure(lanes: BodyColumns, mask?: boolean[], projected?: number[]) {
+  function loadSlots(values: Slots, row: number) {
+    for (const load of loads) load(values, row);
+  }
+  function measure(lanes: PayloadColumns, mask?: boolean[], projected?: number[]) {
     const bindings = lanes.flatMap((lane, c) =>
       lane && mask?.[c] !== false ? [{ lane, c: projected?.[c] ?? c }] : [],
     );
@@ -896,8 +955,12 @@ function bindOwnedBodies(source: BodyColumns, plan: SelectPlan, producers: Selec
   }
   return {
     columns,
+    text,
+    decimal,
+    exactSums,
     fields,
-    loadKeys: keys.length ? loadKeys : undefined,
+    extrema: extrema.size !== 0,
+    loadSlots: loads.length ? loadSlots : undefined,
     keyBytes,
     selected,
     filtered,
@@ -954,8 +1017,8 @@ export function* typedChainSteps(
   }
   let text = sourceText;
   const data = "data" in source ? source.data : null;
-  const bodies = data?.bodies && bindOwnedBodies(data.bodies, plan, producers);
-  if (data?.bodies && !bodies) return null;
+  const payloads = data?.payloads && bindOwnedPayloads(data.payloads, plan, producers);
+  if (data?.payloads && !payloads) return null;
   const input: Slots | undefined = data
     ? Array.from(
         { length: producers[0]?.rels[0]?.colCount ?? plan.rels[0]!.colCount },
@@ -975,7 +1038,7 @@ export function* typedChainSteps(
     values: Float64Array;
     missing?: Uint8Array;
   }[] = [];
-  for (const [c, lane] of data?.mixed?.lanes.entries() ?? []) {
+  for (const [c, lane] of data?.floats?.entries() ?? []) {
     if (lane?.kind !== "float") continue;
     const word: Word = { kind: lane.width, value: null };
     ownedWords[c] = word;
@@ -985,34 +1048,6 @@ export function* typedChainSteps(
     input![c] = undefined;
   }
   let words = ownedWords;
-  const mixed = data?.mixed?.lanes.some((lane) => lane && lane.kind !== "float")
-    ? data.mixed
-    : undefined;
-  let position = 0;
-  if (mixed) {
-    if (plan.filter || !mask.every(Boolean) || !plan.relMasks[0]!.every(Boolean)) return null;
-    // Forward the same logical payload through an optional permutation.
-    for (const p of producers) {
-      if (
-        p.filter ||
-        p.offset ||
-        (p.limit !== null && Number(p.limit) < data!.length) ||
-        p.projections.length !== mixed.lanes.length
-      )
-        return null;
-      const seen = new Set<number>();
-      for (const e of p.projections) {
-        if (e.kind !== "column" || seen.has(e.index)) return null;
-        seen.add(e.index);
-      }
-    }
-    for (const [c, lane] of mixed.lanes.entries()) {
-      if (lane?.kind === "text") text[c] = new TextSlot(c);
-      else if (lane?.kind === "decimal")
-        decimal[c] = { scale: lane.scale, value: null, mulGroups: 0 };
-    }
-  }
-  const ownedDecimal = decimal;
   const stages: Stage[] = [];
   const inputs = new IntegerInputs(
     "store" in source ? source.store.columnTypes() : [],
@@ -1033,7 +1068,7 @@ export function* typedChainSteps(
       data?.aliases,
       projected,
       sealedFloats,
-      bodies?.selected,
+      payloads?.selected,
     );
   }
   // FILTER and callbacks require the original slots. For mixed numeric
@@ -1044,9 +1079,11 @@ export function* typedChainSteps(
   const expressions = plan.aggSpecs.some((s) => s.operand && s.operand.kind !== "column");
   const candidate =
     !base &&
-    !mixed &&
+    !payloads?.extrema &&
     !reads.length &&
-    (required || (expressions && floats.length > 0) || (bodies && (expressions || floats.length)))
+    (required ||
+      (expressions && floats.length > 0) ||
+      (payloads && (expressions || floats.length || payloads.exactSums)))
       ? new ProjectedColumns()
       : undefined;
   const operandWindow = candidate && bindWindow(undefined, candidate);
@@ -1061,11 +1098,11 @@ export function* typedChainSteps(
       meter,
       !data,
       work ? replace : undefined,
-      bodies?.columns,
+      payloads?.columns,
     );
-  if (required && !ordered) return null;
+  if ((required || (payloads?.exactSums && !payloads.extrema)) && !ordered) return null;
   const project = base || (!ordered && (plan.groupExprs.length > 0 || expressions));
-  if ((mixed || bodies) && project) return null;
+  if (payloads && project) return null;
   for (const p of project ? [...producers, plan] : producers) {
     if (p === plan) {
       aggregate ??= aggregateFields(plan, null, decimal);
@@ -1108,10 +1145,10 @@ export function* typedChainSteps(
   const groups = new GroupIndex(
     keys,
     values,
-    decimal,
-    text,
+    payloads?.decimal ?? decimal,
+    payloads?.text ?? text,
     words,
-    aggregate?.fields ?? bodies?.fields,
+    aggregate?.fields ?? payloads?.fields,
   );
   // Grouping compares carriers. Tag each output once so projection,
   // HAVING and ordered reads all materialize the declared value.
@@ -1133,7 +1170,6 @@ export function* typedChainSteps(
     ? operandWindow
     : !base &&
         !reads.length &&
-        !mixed &&
         !floats.length &&
         stages.every(
           (s, i) =>
@@ -1159,8 +1195,8 @@ export function* typedChainSteps(
     // Every physical transition can share an aliased operand. The
     // accumulator and reservation charges still count logical uses.
     const c = window?.aliases?.[ordinal] ?? ordinal;
-    const slot = decimal[c];
-    const lane = text[c];
+    const slot = decimal[c] ?? (op === "count" ? undefined : payloads?.decimal[ordinal]);
+    const lane = text[c] ?? (op === "count" ? undefined : payloads?.text[ordinal]);
     const body = direct?.fields[c]?.body;
     if (body && op !== "count") return null;
     const word = words[c];
@@ -1214,9 +1250,7 @@ export function* typedChainSteps(
   const numericSlots = bindNumericSlots(folds, dynamic, work ? replace : undefined);
   const unit = COSTS.aggregateAccumulate * BigInt(plan.aggSpecs.length);
   let capacity = 0;
-  const original = data
-    ? data.rowBytes * data.length + (mixed?.payload ?? 0) + bodyBytes(data.bodies, mask)
-    : 0;
+  const original = data ? data.rowBytes * data.length + payloadBytesOf(data.payloads, mask) : 0;
   // The logical input row still owns all its slots, even if several
   // aggregates use the same projected operand or omit a source column.
   const width = MEMORY_ROW + plan.rels[0]!.colCount * MEMORY_VALUE;
@@ -1229,7 +1263,7 @@ export function* typedChainSteps(
     return true;
   }
   let variableBytes = 0;
-  const trackVariable = !!(work && data && !mixed && (totals.size || ordered));
+  const trackVariable = !!(work && data && (totals.size || ordered || payloads?.extrema));
   let stateChanged = false;
   function replace(change: number) {
     if (data) {
@@ -1274,14 +1308,6 @@ export function* typedChainSteps(
   let declined = false;
   // Owe only the largest overlapping phase (memory.md §§5–6). A bounded
   // aggregate holds the key spool and map through the last output push.
-  function mixedOverlap(bytes: number) {
-    const state = groups.size * entry + groups.retained + variableBytes;
-    const keyBytes = groups.size * (MEMORY_ROW + keys.length * MEMORY_VALUE) + groups.retained;
-    return work
-      ? Math.max(state, keyBytes, bytes, original) <= work &&
-          admit(original + state + keyBytes + bytes)
-      : admit(original + Math.max(state, bytes));
-  }
   let statePeak = 0;
   // Only a new group or a change in payload can increase the peak.
   // Check after all transitions on that row, before any later shrink.
@@ -1294,22 +1320,21 @@ export function* typedChainSteps(
     return true;
   }
   function resident(reader: Owned, finalized?: number) {
-    if (mixed) return mixedOverlap(finalized ?? 0);
     const stage = producers.length ? stages[0] : undefined;
     // Projection owns every emitted alias while its input is live. The
     // next relation spool keeps only the payloads its own mask touches.
-    const bytes = stage ? stage.emitted * width + (bodies?.bytes.admitted ?? 0) : original;
+    const bytes = stage ? stage.emitted * width + (payloads?.bytes.admitted ?? 0) : original;
     if (
       stage &&
       !admit(
         stage.matches * reader.rowBytes +
-          (bodies?.bytes.matched ?? 0) +
+          (payloads?.bytes.matched ?? 0) +
           bytes +
-          (bodies?.bytes.unused ?? 0),
+          (payloads?.bytes.unused ?? 0),
       )
     )
       return false;
-    const filtered = width * kept + (bodies?.bytes.filtered ?? 0);
+    const filtered = width * kept + (payloads?.bytes.filtered ?? 0);
     const extended = filtered + kept * plan.groupExprs.length * MEMORY_VALUE + decoratedPayload;
     const state = groups.size * entry + groups.retained + variableBytes;
     // A consumer can fail before the first output is finalized. Until
@@ -1340,17 +1365,18 @@ export function* typedChainSteps(
     base && !eager && !variable && reads.length === 0
       ? bindIntegerGroups(plan, inputs.types, groups, folds, values, create)
       : null;
-  const loadKeys = bodies?.loadKeys;
+  const loadSlots = payloads?.loadSlots;
+  const transition = numericSlots ?? (payloads?.extrema ? foldSlots : null);
   const ordinal =
     window &&
-    numericSlots &&
-    (loadKeys
+    transition &&
+    (loadSlots
       ? (columns: Slots, row: number) => {
-          loadKeys(columns, row);
+          loadSlots(columns, row);
           return groups.probe(row, columns) ?? create();
         }
       : bindIntegerProbe(groups, keys, create));
-  if ((ordered || bodies) && !ordinal) return null;
+  if ((ordered || payloads) && !ordinal) return null;
   // A callback answer cannot be discarded on a later refusal. For these
   // readers prove the complete fold can stay resident before dispatching
   // its first window. Otherwise the ordinary spill-capable reader starts
@@ -1370,12 +1396,17 @@ export function* typedChainSteps(
     const decimals = plan.aggSpecs.filter(
       (s) => s.plan === "sumDecimal" || s.plan === "avg",
     ).length;
-    const payload = bodies?.keyBytes ?? 0;
-    const state = maxGroups * (entry + decimals * 10 * MEMORY_DECIMAL_GROUP) + payload;
-    const rows = maxGroups * (output + decimals * 16 * MEMORY_DECIMAL_GROUP) + payload;
+    const payload = payloads?.keyBytes ?? 0;
+    // A fixed coefficient may carry 38 digits plus 38 trailing zeros
+    // from a negative scale. Allow another 19 digits for summation.
+    const exact = payloads?.exactSums ?? 0;
+    const state =
+      maxGroups * (entry + (decimals * 10 + exact * 14) * MEMORY_DECIMAL_GROUP) + payload;
+    const rows =
+      maxGroups * (output + (decimals * 16 + exact * 16) * MEMORY_DECIMAL_GROUP) + payload;
     const groupKeys = maxGroups * (MEMORY_ROW + keys.length * MEMORY_VALUE) + payload;
     const inputBytes = data
-      ? Math.max(original, n * width + (producer ? bodyBytes(bodies?.columns) : 0))
+      ? Math.max(original, n * width + (producer ? payloadBytesOf(payloads?.columns) : 0))
       : 0;
     // Pure SQL over sealed blocks has no callback to replay. Admit its
     // actual groups and transitions like the other numeric reductions.
@@ -1393,7 +1424,9 @@ export function* typedChainSteps(
     // row for callback programs. Ordinary operands have no key reader.
     const groupUnit = keys.length && !ordered.callbacks ? COSTS.stateEntry : 0n;
     return !meter.pendingTrips(
-      BigInt(n) * (unitCost + groupUnit + ordered.maxInputCost) + BigInt(payload) * COSTS.hashKey,
+      BigInt(n) *
+        (unitCost + groupUnit + ordered.maxInputCost + BigInt(14 * exact) * COSTS.decimalWork) +
+        BigInt(payload) * COSTS.hashKey,
     );
   }
   function selected(node: PNode | null, first: number, end: number, block?: Float64Array[]) {
@@ -1414,7 +1447,7 @@ export function* typedChainSteps(
 
   function foldWindow(count: number, columns: Slots) {
     const { rows, counts } = window!;
-    if (bodies) bodies.bytes.filtered += bodies.filtered(columns, rows, count);
+    if (payloads) payloads.bytes.filtered += payloads.filtered(columns, rows, count);
     for (let i = 0; i < stages.length; i++) {
       const s = stages[i]!;
       const n = counts[i + 1]!;
@@ -1432,9 +1465,8 @@ export function* typedChainSteps(
       for (; j < count; j++) {
         const r = rows[j]!;
         const at = ordinal!(columns, r);
-        if (loadKeys) hashUnits += groups.hashUnits;
-        if (at < 0 || !(ordered ? ordered.apply(at, j) : numericSlots!(columns, r, at)))
-          return false;
+        if (loadSlots) hashUnits += groups.hashUnits;
+        if (at < 0 || !(ordered ? ordered.apply(at, j) : transition!(columns, r, at))) return false;
         if (work && (data ? stateChanged && !trackState() : held > work)) return false;
       }
     } catch (error) {
@@ -1455,6 +1487,98 @@ export function* typedChainSteps(
   }
   function replaceExact(delta: number) {
     return !work || (replace(delta) && held <= work);
+  }
+  // Both checked rows and selected block positions share these
+  // transitions, including winner replacement and text comparison charges.
+  function foldSlots(values: Slots, j: number, at: number) {
+    for (let a = 0; a < folds.length; a++) {
+      const fold = folds[a]!;
+      if (fold.kind === "float") {
+        const x = fold.word.value;
+        if (fold.first && x !== null) fold.totals.add(at, x);
+        continue;
+      }
+      if (fold.kind === "numeric") {
+        const t = fold.totals;
+        if (typeof fold.input === "number") {
+          const x = values[fold.input]![j]!;
+          if (x === NULL_INTEGER) continue;
+          if (fold.first && !t.addInteger(at, x)) return false;
+        } else {
+          const x = fold.input.value;
+          if (x === null) continue;
+          if (fold.first && !t.add(at, x)) return false;
+        }
+        dynamic.decimal += t.work;
+        if (work && !replace(t.change)) return false;
+        continue;
+      }
+      if (fold.kind === "extremum") {
+        const x = fold.slot.value;
+        if (x === null) continue;
+        const winner = fold.values[at];
+        if (winner !== undefined && (fold.min ? x >= winner : x <= winner)) continue;
+        const change = decimalPayload(x) - decimalPayload(winner);
+        if (work && !replace(change)) return false;
+        fold.payload += change;
+        fold.values[at] = x;
+        continue;
+      }
+      if (fold.kind === "text") {
+        const lane = fold.lane;
+        if (lane.missing) continue;
+        const winner = fold.bytes[at];
+        if (winner) {
+          chargeText(dynamic, lane.points, fold.points[at]!);
+          const d = lane.compare(winner);
+          if (fold.min ? d >= 0 : d <= 0) continue;
+        }
+        const change = lane.end - lane.start - (winner?.length ?? 0);
+        if (work && !replace(change)) return false;
+        fold.payload += change;
+        fold.bytes[at] = lane.copy(winner);
+        fold.points[at] = lane.points;
+        continue;
+      }
+      if (fold.kind === "word") {
+        const x = fold.word.value;
+        if (x !== null) {
+          const old = fold.values[at];
+          if (
+            old === undefined ||
+            (fold.min ? floatTotalCmp(x, old) < 0 : floatTotalCmp(x, old) > 0)
+          )
+            fold.values[at] = x;
+        }
+        continue;
+      }
+      const op = fold.op;
+      const old = fold.values[at]!;
+      if (op === "countStar") {
+        fold.values[at] = old + 1;
+        continue;
+      }
+      if (op === "count") {
+        if (fold.word) {
+          if (fold.word.value === null) continue;
+        } else if (fold.slot) {
+          if (fold.slot.value === null) continue;
+        } else if (fold.lane) {
+          if (fold.lane.missing) continue;
+        } else if (values[fold.c]![j] === NULL_INTEGER) continue;
+        fold.values[at] = old + 1;
+        continue;
+      }
+      const x = values[fold.c]![j]!;
+      if (x === NULL_INTEGER) continue;
+      if (op === "sumInt") {
+        // Leave wider prefixes to the exact bigint fold, even if later terms cancel.
+        const sum = old === NULL_INTEGER ? x : old + x;
+        if (!Number.isSafeInteger(sum)) return false;
+        fold.values[at] = sum;
+      } else if (old === NULL_INTEGER || (op === "min" ? x < old : x > old)) fold.values[at] = x;
+    }
+    return true;
   }
   function batch(node: PNode | null, first: number, end: number, block?: Float64Array[]) {
     meter.guard();
@@ -1507,7 +1631,7 @@ export function* typedChainSteps(
       tested = window!.counts[stages.length]!;
       folded = count;
       first = end;
-    } else if (ordered || bodies) return false;
+    } else if (ordered || payloads) return false;
     else if (block && input) {
       for (let c = 0; c < block.length; c++) if (input[c]) input[c] = block[c]!;
     }
@@ -1519,24 +1643,6 @@ export function* typedChainSteps(
       const size = eager ? rowBytesMasked(node!.vals[i]!, mask) : 0;
       eagerInput += size;
       for (let c = 0; c < reads.length; c++) if (!reads[c]!.read(node!, i)) return false;
-      if (mixed) {
-        for (let c = 0; c < mixed.lanes.length; c++) {
-          const lane = mixed.lanes[c];
-          if (lane?.kind === "decimal") ownedDecimal[c]!.value = lane.values[position]!;
-          else if (lane?.kind === "text") {
-            const s = sourceText[c]!,
-              b = lane.bytes[position];
-            s.missing = !b;
-            if (b) {
-              s.buf = b;
-              s.start = 0;
-              s.end = b.length;
-              s.points = lane.points[position]!;
-            }
-          }
-        }
-        position++;
-      }
       for (let c = 0; c < floats.length; c++) {
         const f = floats[c]!;
         f.word.value = f.missing?.[i] ? null : f.values[i]!;
@@ -1579,103 +1685,11 @@ export function* typedChainSteps(
       hashBytes += groups.hashUnits;
       // On a fixed-width owned reader the only variable payloads are
       // computed keys. Decoration holds every survivor, including duplicates.
-      if (data && !mixed) decoratedPayload += groups.payload;
+      if (data) decoratedPayload += groups.payload;
       if (at < 0) return false;
       folded++;
       survivors += size;
-      if (numericSlots) {
-        if (!numericSlots(values, j, at)) return false;
-      } else {
-        for (let a = 0; a < folds.length; a++) {
-          const fold = folds[a]!;
-          if (fold.kind === "float") {
-            const x = fold.word.value;
-            if (fold.first && x !== null) fold.totals.add(at, x);
-            continue;
-          }
-          if (fold.kind === "numeric") {
-            const t = fold.totals;
-            if (typeof fold.input === "number") {
-              const x = values[fold.input]![j]!;
-              if (x === NULL_INTEGER) continue;
-              if (fold.first && !t.addInteger(at, x)) return false;
-            } else {
-              const x = fold.input.value;
-              if (x === null) continue;
-              if (fold.first && !t.add(at, x)) return false;
-            }
-            dynamic.decimal += t.work;
-            if (work && !replace(t.change)) return false;
-            continue;
-          }
-          if (fold.kind === "extremum") {
-            const x = fold.slot.value;
-            if (x === null) continue;
-            const winner = fold.values[at];
-            if (winner !== undefined && (fold.min ? x >= winner : x <= winner)) continue;
-            const change = decimalPayload(x) - decimalPayload(winner);
-            if (work && !replace(change)) return false;
-            fold.payload += change;
-            fold.values[at] = x;
-            continue;
-          }
-          if (fold.kind === "text") {
-            const lane = fold.lane;
-            if (lane.missing) continue;
-            const winner = fold.bytes[at];
-            if (winner) {
-              chargeText(dynamic, lane.points, fold.points[at]!);
-              const d = lane.compare(winner);
-              if (fold.min ? d >= 0 : d <= 0) continue;
-            }
-            const change = lane.end - lane.start - (winner?.length ?? 0);
-            if (work && !replace(change)) return false;
-            fold.payload += change;
-            fold.bytes[at] = lane.copy(winner);
-            fold.points[at] = lane.points;
-            continue;
-          }
-          if (fold.kind === "word") {
-            const x = fold.word.value;
-            if (x !== null) {
-              const old = fold.values[at];
-              if (
-                old === undefined ||
-                (fold.min ? floatTotalCmp(x, old) < 0 : floatTotalCmp(x, old) > 0)
-              )
-                fold.values[at] = x;
-            }
-            continue;
-          }
-          const op = fold.op;
-          const old = fold.values[at]!;
-          if (op === "countStar") {
-            fold.values[at] = old + 1;
-            continue;
-          }
-          if (op === "count") {
-            if (fold.word) {
-              if (fold.word.value === null) continue;
-            } else if (fold.slot) {
-              if (fold.slot.value === null) continue;
-            } else if (fold.lane) {
-              if (fold.lane.missing) continue;
-            } else if (values[fold.c]![j] === NULL_INTEGER) continue;
-            fold.values[at] = old + 1;
-            continue;
-          }
-          const x = values[fold.c]![j]!;
-          if (x === NULL_INTEGER) continue;
-          if (op === "sumInt") {
-            // Leave wider prefixes to the exact bigint fold, even if later terms cancel.
-            const sum = old === NULL_INTEGER ? x : old + x;
-            if (!Number.isSafeInteger(sum)) return false;
-            fold.values[at] = sum;
-          } else if (old === NULL_INTEGER || (op === "min" ? x < old : x > old))
-            fold.values[at] = x;
-        }
-      }
-      if (mixed && !mixedOverlap(0)) return false;
+      if (!(numericSlots ?? foldSlots)(values, j, at)) return false;
       if (stateChanged && !trackState()) return false;
       if (work && !data && held > work) return false;
     }
@@ -1755,7 +1769,7 @@ export function* typedChainSteps(
     if (declined) return null;
   } else if (data && input) {
     const scan = COSTS.cteScanRow * BigInt(data.length);
-    if (!admit(mixed && (work || producers.length) ? 2 * original : original)) return null;
+    if (!admit(original)) return null;
     meter.charge(scan);
     if (costs) costs.scan = scan;
     if (ordered && !canDispatch(data.length)) return null;

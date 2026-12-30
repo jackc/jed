@@ -102,8 +102,15 @@ func (w *hostFoldWindow) bindOperands(b *hostBatch, types []colType, specs []agg
 			if spec.operand.kind == reColumn {
 				t, ok = types[spec.operand.index], true
 			}
-			if !ok || !batchReduction(spec, &t) || !(leafIntegerLayout(&t) || leafFloatType(&t) || leafBool(&t) ||
-				spec.plan == planCount && spec.operand.kind == reColumn && t.Scalar.isClass(layoutVarbytes)) {
+			if !ok || !batchReduction(spec, &t) {
+				return false
+			}
+			// COUNT reads only validity. A projected reader also has
+			// exact coefficient transitions, unlike the packed window's
+			// integer-only SUM/AVG accumulator.
+			direct := spec.operand.kind == reColumn
+			exact := w.borrowInputs && fixedDecimalColumn(&t) && (spec.plan == planSumDecimal || spec.plan == planAvg)
+			if !(leafIntegerLayout(&t) || leafFloatType(&t) || leafBool(&t) || direct && (spec.plan == planCount || exact)) {
 				return false
 			}
 			x := w.bindProjection(spec.operand, types, env)

@@ -1041,11 +1041,11 @@ func (p *typedProjection) forward(dest *typedRelation, reader *typedReader, m *c
 	mask := reader.plan.relMasks[0]
 	var untouched int64
 	for j, e := range p.plan.projections {
-		t := &p.source.types[e.index]
-		if t.Scalar != dest.types[j].Scalar || t.Host != dest.types[j].Host || t.Scalar.IsDecimal() {
+		t, out := &p.source.types[e.index], &dest.types[j]
+		if t.Scalar != out.Scalar || t.Host != out.Host || t.DecSlot != out.DecSlot || t.DecScale != out.DecScale {
 			return false, nil
 		}
-		if t.Scalar.isClass(layoutVarbytes) {
+		if t.Scalar.isClass(layoutVarbytes) || t.Scalar.IsDecimal() {
 			payload := p.columnPayload(e.index)
 			size += payload
 			if j < len(mask) && !mask[j] {

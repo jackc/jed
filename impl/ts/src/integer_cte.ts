@@ -6,10 +6,12 @@ import type { Acc, RExpr, SelectPlan } from "./executor.ts";
 import { hostColType } from "./catalog.ts";
 import { type HostTypeEntry, hostValueOf, intEntryValue } from "./host_type.ts";
 import { ByteGroupSlot } from "./typed_group_keys.ts";
+import { TextSlot } from "./pipeline_text.ts";
+import { decimalPayload, fixedInput } from "./pipeline_decimal.ts";
 import { rowBytesMasked } from "./memsize.ts";
 import type { KeyBound } from "./pmap.ts";
 import type { Row, TableStore } from "./storage.ts";
-import { inRange } from "./types.ts";
+import { inRange, isText } from "./types.ts";
 import { Decimal } from "./decimal.ts";
 import {
   decimalValue,
@@ -39,30 +41,71 @@ export type FloatLane = {
   width: "f32" | "f64";
   missing: (Uint8Array | undefined)[];
 };
-export type MixedLane =
-  | FloatLane
-  | { kind: "text"; bytes: (Uint8Array | null)[]; points: number[] }
-  | { kind: "decimal"; scale: number; values: (bigint | null)[] };
 // One arena per sealed block. A present slot addresses (block, row)
-// at stride INTEGER_BATCH even when a block ends early. Empty bodies
+// at stride INTEGER_BATCH even when a block ends early. Empty payloads
 // have equal offsets. Only NULL_INTEGER represents a missing value.
-export type BodyLane = {
-  host: HostTypeEntry;
-  blocks: { bytes: Uint8Array; offsets: Uint32Array }[];
+type ByteLane = {
+  kind: "bytes";
+  host?: HostTypeEntry;
+  blocks: { bytes: Uint8Array; offsets: Uint32Array; points?: Uint32Array }[];
   payload: number;
 };
-export type BodyColumns = (BodyLane | undefined)[];
+export type CoefficientLane = {
+  kind: "decimal";
+  scale: number;
+  blocks: { values: bigint[]; offsets: Uint32Array }[];
+  payload: number;
+};
+export type PayloadLane = ByteLane | CoefficientLane;
+export type PayloadColumns = (PayloadLane | undefined)[];
+type PayloadSource =
+  | { kind: "bytes"; slot: ByteGroupSlot | TextSlot; lane: ByteLane; columns: number[] }
+  | {
+      kind: "decimal";
+      slot: NonNullable<ReturnType<typeof fixedInput>>;
+      lane: CoefficientLane;
+      columns: number[];
+    };
 
-export function bodyValue(lane: BodyLane, ordinal: number) {
+const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
+// During capture an ordinal holds the source offset. Publish the
+// owned ordinal only after the complete logical payload is admitted.
+export function sealBytes(
+  lane: ByteLane,
+  ordinals: Float64Array,
+  offsets: Uint32Array,
+  buffers: Uint8Array[],
+  points?: Uint32Array,
+) {
+  const bytes = new Uint8Array(offsets[ordinals.length]!);
+  const base = lane.blocks.length * INTEGER_BATCH;
+  for (let j = 0; j < ordinals.length; j++) {
+    const from = ordinals[j]!;
+    if (from === NULL_INTEGER) continue;
+    const dest = offsets[j]!;
+    const length = offsets[j + 1]! - dest;
+    bytes.set(buffers[j]!.subarray(from, from + length), dest);
+    ordinals[j] = base + j;
+  }
+  lane.blocks.push({ bytes, offsets, points });
+}
+
+export function coefficientAt(lane: CoefficientLane, ordinal: number) {
+  return lane.blocks[Math.floor(ordinal / INTEGER_BATCH)]!.values[ordinal % INTEGER_BATCH]!;
+}
+export function payloadValue(lane: PayloadLane, ordinal: number) {
   if (ordinal === NULL_INTEGER) return nullValue();
+  if (lane.kind === "decimal")
+    return decimalValue(Decimal.fromCoefficient(coefficientAt(lane, ordinal), lane.scale));
   const { bytes, offsets } = lane.blocks[Math.floor(ordinal / INTEGER_BATCH)]!;
   const j = ordinal % INTEGER_BATCH;
+  if (!lane.host) return textValue(decoder.decode(bytes.subarray(offsets[j], offsets[j + 1])));
   return hostValueOf(lane.host, bytes.slice(offsets[j], offsets[j + 1]));
 }
 
 export type IntegerBlocks = {
-  mixed?: { lanes: (MixedLane | undefined)[]; payload: number };
-  bodies?: BodyColumns;
+  floats?: (FloatLane | undefined)[];
+  payloads?: PayloadColumns;
   // The block stores the primitive carrier. Ordinary consumers still
   // need its nominal SQL type when a value crosses the row boundary.
   hosts?: HostTypeEntry[];
@@ -94,7 +137,7 @@ export function integerBlockWriter(
   // A floating-point column needs a separate NULL map. Copy selected
   // positions in the same order as the values, including across a seal.
   type Mask = { input: Uint8Array; blocks: FloatLane["missing"]; current?: Uint8Array };
-  const masks = data.mixed?.lanes.flatMap<Mask>((lane, c) =>
+  const masks = data.floats?.flatMap<Mask>((lane, c) =>
     lane?.kind === "float" ? [{ input: floats![c]!.missing!, blocks: lane.missing }] : [],
   );
 
@@ -148,10 +191,10 @@ export function integerBlockWriter(
 export function cteBytes(acct: QueryAccount, buf: CteBuffer): number {
   return Array.isArray(buf)
     ? acct.measureRows(buf)
-    : buf.rowBytes * buf.length + (buf.mixed?.payload ?? 0) + bodyBytes(buf.bodies);
+    : buf.rowBytes * buf.length + payloadBytesOf(buf.payloads);
 }
 
-export function bodyBytes(columns?: BodyColumns, mask?: boolean[]): number {
+export function payloadBytesOf(columns?: PayloadColumns, mask?: boolean[]): number {
   return columns?.reduce((n, col, i) => n + (col && mask?.[i] !== false ? col.payload : 0), 0) ?? 0;
 }
 
@@ -173,27 +216,17 @@ export function* integerRowsSteps(
   mask: boolean[],
 ): Steps<Row[]> {
   const rows: Row[] = [];
-  const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
   for (const [b, block] of data.blocks.entries()) {
     if (shouldCooperate(block[0]!.length)) yield COOPERATE;
     for (let i = 0; i < block[0]!.length; i++) {
-      if (data.mixed || data.hosts || data.bodies) {
-        const j = rows.length;
+      if (data.floats || data.hosts || data.payloads) {
         const row = block.map((col, c) => {
-          const body = data.bodies?.[c];
-          if (body) return mask[c] === false ? nullValue() : bodyValue(body, col[i]!);
-          const lane = data.mixed?.lanes[c];
+          const body = data.payloads?.[c];
+          if (body) return mask[c] === false ? nullValue() : payloadValue(body, col[i]!);
+          const lane = data.floats?.[c];
           if (lane?.kind === "float") {
             if (lane.missing[b]?.[i]) return nullValue();
             return lane.width === "f32" ? float32Value(col[i]!) : float64Value(col[i]!);
-          }
-          if (lane?.kind === "text") {
-            const b = lane.bytes[j];
-            return b ? textValue(decoder.decode(b)) : nullValue();
-          }
-          if (lane) {
-            const v = lane.values[j]!;
-            return v === null ? nullValue() : decimalValue(Decimal.fromCoefficient(v, lane.scale));
           }
           if (col[i] === NULL_INTEGER) return nullValue();
           const host = data.hosts?.[c];
@@ -223,33 +256,51 @@ export function* integerBlocksSteps(
 ): Steps<IntegerBlocks | null> {
   let hosts: HostTypeEntry[] | undefined;
   const types = store.columnTypes();
-  const bodies: BodyColumns = [];
-  const sources = new Map<number, { slot: ByteGroupSlot; lane: BodyLane; columns: number[] }>();
+  const payloads: PayloadColumns = [];
+  const sources = new Map<number, PayloadSource>();
   for (const [c, t] of (sink?.plan ?? plan).columnTypes.entries()) {
-    if (t.kind !== "host") continue;
     const e = plan.projections[c];
     if (
       !sink &&
       e?.kind === "column" &&
-      t.t.cls === "varbytes" &&
-      !t.t.inline &&
-      !t.t.storedValid
+      (t.kind === "text" ||
+        t.kind === "decimal" ||
+        (t.kind === "host" && t.t.cls === "varbytes" && !t.t.inline && !t.t.storedValid))
     ) {
       const source = types[e.index];
-      if (source?.kind !== "scalar" || source.host !== t.t) return null;
+      if (source?.kind !== "scalar" || source.host !== (t.kind === "host" ? t.t : undefined))
+        return null;
       let binding = sources.get(e.index);
       if (!binding) {
-        binding = {
-          slot: new ByteGroupSlot(e.index, t.t, source.hostWidth ?? 0),
-          lane: { host: t.t, blocks: [], payload: 0 },
-          columns: [],
-        };
+        if (t.kind === "decimal") {
+          const d = source.fixedDec;
+          const slot = d && fixedInput(e.index, d.scale, d.width);
+          if (!slot) return null;
+          binding = {
+            kind: "decimal",
+            slot,
+            lane: { kind: "decimal", scale: slot.scale, blocks: [], payload: 0 },
+            columns: [],
+          };
+        } else {
+          if (t.kind === "text" && !isText(source.scalar)) return null;
+          const host = source.host;
+          binding = {
+            kind: "bytes",
+            slot: host
+              ? new ByteGroupSlot(e.index, host, source.hostWidth ?? 0)
+              : new TextSlot(e.index),
+            lane: { kind: "bytes", host, blocks: [], payload: 0 },
+            columns: [],
+          };
+        }
         sources.set(e.index, binding);
       }
       binding.columns.push(c);
-      bodies[c] = binding.lane;
+      payloads[c] = binding.lane;
       continue;
     }
+    if (t.kind !== "host") continue;
     if (!integerColumn(hostColType(t.t)) || t.t.valueKind) return null;
     hosts ??= [];
     hosts[c] = t.t;
@@ -268,7 +319,7 @@ export function* integerBlocksSteps(
   let project = COSTS.rowProduced;
   for (const expr of plan.projections) {
     if (gather && expr.kind === "column") touched.add(expr.index);
-    if (bodies[cols.length]) {
+    if (payloads[cols.length]) {
       cols.push(null);
       continue;
     }
@@ -315,12 +366,12 @@ export function* integerBlocksSteps(
   const rowBytes = MEMORY_ROW + MEMORY_VALUE * writers.length;
   const unit = COSTS.storageRowRead + (source?.cost ?? 0n);
   const data: IntegerBlocks = { blocks: [], length: 0, rowBytes, hosts };
-  if (bodies.length) data.bodies = bodies;
-  if (lanes.length) data.mixed = { lanes, payload: 0 };
+  if (payloads.length) data.payloads = payloads;
+  if (lanes.length) data.floats = lanes;
   const mark = meter.mark();
   const units = yield* store.overlapScanUnitsSteps(bound, plan.relMasks[0]!);
   // Deferred reads must be handled by the ordinary scan, in its own order.
-  if (data.bodies && (units.slabs || units.pages !== store.overlapNodeCount(bound))) return null;
+  if (data.payloads && (units.slabs || units.pages !== store.overlapNodeCount(bound))) return null;
   meter.charge(
     COSTS.pageRead * BigInt(units.pages) +
       COSTS.valueDecompress * BigInt(units.slabs) +
@@ -334,7 +385,7 @@ export function* integerBlocksSteps(
   const keep = source || slots || reverse ? new Uint32Array(width) : null;
   const projections = [{ filter: plan.filter, expressions: plan.projections }];
   if (sink) projections.push({ filter: sink.filter, expressions: sink.plan.projections });
-  const window = !reverse && !data.bodies ? bindColumnWindow(types, projections, null) : null;
+  const window = !reverse && !data.payloads ? bindColumnWindow(types, projections, null) : null;
   const writer = window && integerBlockWriter(data, window.values!, window.floats);
   const cursor = store.scanRowsStepsIter(bound, reverse);
   let declined = false;
@@ -411,7 +462,7 @@ export function* integerBlocksSteps(
         (project + (test?.cost ?? 0n)) * BigInt(projected) +
         emit * BigInt(count);
       // An eager scan owns every input, then only survivors overlap the result.
-      if (eager && data.bodies) {
+      if (eager && data.payloads) {
         for (let j = first; j !== i; j += step)
           inputBytes += rowBytesMasked(node.vals[j]!, plan.relMasks[0]!);
       } else inputBytes += eager * scanned;
@@ -429,42 +480,52 @@ export function* integerBlocksSteps(
         // The gathered input owns one copy per source column. The
         // materialized result owes its payload for every logical alias.
         const buffers: Uint8Array[] = [];
-        for (const { slot, lane, columns } of sources.values()) {
+        for (const { kind, slot, lane, columns } of sources.values()) {
           const ordinals = new Float64Array(count);
           const offsets = new Uint32Array(count + 1);
+          const base = lane.blocks.length * INTEGER_BATCH;
+          const points = kind === "bytes" && !lane.host ? new Uint32Array(count) : undefined;
+          const coefficients: bigint[] = [];
           let size = 0;
-          for (let j = 0; j < count; j++) {
-            if (!slot.read(node, keep ? keep[j]! : start + j)) return false;
-            ordinals[j] = slot.missing ? NULL_INTEGER : slot.start;
-            if (!slot.missing) {
-              buffers[j] = slot.buf;
-              size += slot.end - slot.start;
-              if (size > 0xffffffff) return false;
+          if (kind === "decimal") {
+            for (let j = 0; j < count; j++) {
+              const x = slot.read(node, keep ? keep[j]! : start + j);
+              if (x === undefined) return false;
+              ordinals[j] = x === null ? NULL_INTEGER : base + j;
+              if (x !== null) {
+                coefficients[j] = x;
+                size += decimalPayload(x);
+              }
+              offsets[j + 1] = size;
             }
-            offsets[j + 1] = size;
+          } else {
+            for (let j = 0; j < count; j++) {
+              if (!slot.read(node, keep ? keep[j]! : start + j)) return false;
+              ordinals[j] = slot.missing ? NULL_INTEGER : slot.start;
+              if (!slot.missing) {
+                buffers[j] = slot.buf;
+                size += slot.end - slot.start;
+                if (points && "points" in slot) points[j] = slot.points;
+                if (size > 0xffffffff) return false;
+              }
+              offsets[j + 1] = size;
+            }
+            slot.release();
           }
-          slot.release();
           payload += size * (columns.length + Number(gather));
           if (fixed + payload > held) {
             if (!meter.query.tryReserve(fixed + payload - held)) return false;
             held = fixed + payload;
           }
-          const bytes = new Uint8Array(size);
-          const base = lane.blocks.length * INTEGER_BATCH;
-          for (let j = 0; j < count; j++) {
-            const from = ordinals[j]!;
-            if (from === NULL_INTEGER) continue;
-            const dest = offsets[j]!;
-            const length = offsets[j + 1]! - dest;
-            bytes.set(buffers[j]!.subarray(from, from + length), dest);
-            ordinals[j] = base + j;
+          if (kind === "decimal") lane.blocks.push({ values: coefficients, offsets });
+          else {
+            sealBytes(lane, ordinals, offsets, buffers, points);
           }
-          lane.blocks.push({ bytes, offsets });
           lane.payload += size;
           for (const c of columns) block[c] = ordinals;
         }
         for (let c = 0; c < writers.length; c++) {
-          if (bodies[c]) continue;
+          if (payloads[c]) continue;
           const values = new Float64Array(count);
           const get = writers[c];
           if (!get) {
@@ -519,7 +580,7 @@ export function* integerBlocksSteps(
     return null;
   }
   writer?.seal();
-  meter.releaseQuery(held - rowBytes * data.length - bodyBytes(data.bodies));
+  meter.releaseQuery(held - rowBytes * data.length - payloadBytesOf(data.payloads));
   return data;
 }
 
@@ -535,7 +596,7 @@ export function* foldIntegerBlocksSteps(
   meter: Meter,
   record: (scan: bigint, filter: bigint, kept: number) => void,
 ): Steps<boolean> {
-  if (data.mixed || data.bodies) return false;
+  if (data.floats || data.payloads) return false;
   const test = filter && integerPredicate(filter);
   if (filter && !test) return false;
   const columns: number[] = [];

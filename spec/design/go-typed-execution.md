@@ -5742,10 +5742,9 @@ perform the prescribed handover or report the first error. Compare against the
 The first resident readers use the following eligibility boundaries.
 
 - An owned mixed projection reads a single base scan. Readers can use
-  [owned host columns](#owned-host-columns) with numeric slots across a
-  selection or a projection. Separate text and decimal lanes retain
-  their earlier permutation-only rules. Other consumers can read the
-  same blocks through the masked row adapter.
+  [owned host columns](#owned-host-columns) with text, fixed decimals
+  and numeric slots across a selection or a projection. Other consumers
+  can read the same blocks through the masked row adapter.
 - A direct group can carry Boolean and floating-point keys and extrema.
   A single integer comparison can select between two integer expressions
   in CASE. COALESCE reads integer expressions until one is present.
@@ -5794,6 +5793,22 @@ properties through permutations and additional filtering. In particular
 a numeric aggregate or callback need not reconstruct rows to cross a
 block containing variable-width data. A row adapter must reconstruct
 the original typed values for other consumers.
+
+Bind each projected column to its source positions, including when
+host bodies, text and fixed decimals occur together. COUNT can read
+validity alone. Text keeps its original UTF-8, and decimal keeps its
+exact coefficient and display scale. Each part of a grouping tuple
+uses its own equality and hash charge. A fixed decimal sum follows the
+[decimal transition rules](#fixed-decimals-in-rust-and-typescript-inline-chains)
+alongside ordinary expressions and typed callbacks. An internal offset
+or payload length can never supply a numeric operand. A projection can
+drop, duplicate or reorder any of these inputs independently.
+
+Keep the stored coefficient slots distinct from slots bound later for
+reader predicates and expressions. A reader of mixed columns can
+maintain text and decimal extrema together with presence counts. Keep
+the original representative and account for each change in winner
+payload, including shrinkage. Preserve text comparison costs.
 
 Apply the [ordinary memory accounting](memory.md#3-the-logical-size-schedule)
 to each logical copy. Count aliases separately, measure reference rows

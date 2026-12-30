@@ -496,8 +496,10 @@ reads, error order and logical charges. Stop at a materialization
 boundary. The producer still owes the complete owned result, including
 payloads a particular reader ignores.
 
-Allow exact integers, floating-point inputs and host-defined layouts
-in the same window. Bind by capability, including for narrow signed
+Allow exact integers, floating-point inputs, text, fixed decimals and
+host-defined layouts in the same window, including when the source is
+an [owned result](go-typed-execution.md#owned-host-columns).
+Bind by capability, including for narrow signed
 host inputs. Preserve the declared width and semantics at each operation.
 Do not pass an exact integer through a floating-point representation
 or reassociate floating-point transitions. Bind each component of a

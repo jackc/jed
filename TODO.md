@@ -648,6 +648,11 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     for selection, grouping, aggregation and repeated references. The
     [362-case matrix](spec/design/benchmarks.md#aggregate-combinations)
     passes on all three cores with both cost ceilings enabled.
+  - [x] Bind host bodies, text and fixed decimal columns together in
+    [materialized readers](spec/design/go-typed-execution.md#owned-host-columns).
+    Exercise independent selections, aliases, mixed grouping keys, counts,
+    exact sums and extrema. The [440-case matrix](spec/design/benchmarks.md#aggregate-combinations)
+    passes on all three cores with both cost ceilings enabled.
   - [ ] _follow-on:_ batch index-driven streaming scans, streaming joins and join conditions,
     filters evaluated inside tree walks, filtered operands without a ready selection,
     spilled aggregate operands, remaining

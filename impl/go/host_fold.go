@@ -14,7 +14,7 @@ type hostFoldRun struct {
 
 // Every key must be a stored word with no payload charge. Every
 // transition must consume an already prepared result, with no dynamic
-// work except the bounded integer-to-decimal addition (cost.md §6.1).
+// work except a bounded exact addition (cost.md §6.1).
 func (b *hostBatch) foldBound(specs []aggSpec, types []colType, keys []int, filtered bool) int64 {
 	if len(b.outputs) == 0 || filtered && b.filter == nil {
 		return 0
@@ -35,8 +35,15 @@ func (b *hostBatch) foldBound(specs []aggSpec, types []colType, keys []int, filt
 		}
 		bound = satAddInt64(bound, out.units)
 		if specs[i].plan == planSumDecimal || specs[i].plan == planAvg {
-			// At most ten coefficient groups, with one included.
-			bound = satAddInt64(bound, 9*costs.DecimalWork)
+			// Integer inputs need at most ten coefficient groups. A
+			// fixed decimal can also align the initial zero up to its
+			// display scale. The transition already includes one group.
+			groups := int64(10)
+			if op := specs[i].operand; op != nil && op.kind == reColumn {
+				t := &types[op.index]
+				groups = max(decimalPrefixGroups(t), decGroups(uint32(max(t.DecScale, 0))))
+			}
+			bound = satAddInt64(bound, (groups-1)*costs.DecimalWork)
 		}
 	}
 	if bound > math.MaxInt64/typedBatchRows {

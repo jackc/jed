@@ -8,13 +8,13 @@ enum Lane {
     Host(HostEntry),
     Body(usize),
     Word(Word),
-    Text(Vec<Option<String>>),
-    Decimal(Vec<Option<i128>>),
+    Text(usize),
+    Decimal(usize),
 }
 
-// One immutable arena per distinct projected byte source. The block
-// slot is its nullable length, so COUNT and memory accounting do not
-// need to visit the bytes. A present empty body has length Some(0).
+// Each distinct source owns its payload. The logical block slot holds
+// the nullable payload size. An empty string, empty host body or zero
+// coefficient is present with length Some(0).
 struct Bodies {
     column: usize,
     ty: HostEntry,
@@ -22,9 +22,30 @@ struct Bodies {
     bytes: Vec<u8>,
 }
 
+struct Text {
+    source: usize,
+    starts: Vec<usize>,
+    data: String,
+}
+
+impl Text {
+    fn get(&self, row: usize, len: Option<i64>) -> Option<&str> {
+        let start = self.starts[row];
+        Some(&self.data[start..start + len? as usize])
+    }
+}
+
+struct Coefficients {
+    slot: fixed::Slot,
+    values: Vec<Option<i128>>,
+    payload: i64,
+}
+
 pub(in crate::executor::pipeline) struct Mixed {
     lanes: Vec<Lane>,
     bodies: Vec<Bodies>,
+    text: Vec<Text>,
+    decimals: Vec<Coefficients>,
     starts: Vec<usize>,
     pub(super) slots: Vec<Option<fixed::Slot>>,
     pub(super) width: usize,
@@ -33,22 +54,61 @@ pub(in crate::executor::pipeline) struct Mixed {
 
 impl Mixed {
     pub(super) fn variable(&self) -> bool {
-        !self.bodies.is_empty()
-            || self
-                .lanes
-                .iter()
-                .any(|c| matches!(c, Lane::Text(_) | Lane::Decimal(_)))
+        !self.bodies.is_empty() || !self.text.is_empty() || !self.decimals.is_empty()
     }
 
-    pub(super) fn has_bodies(&self) -> bool {
-        !self.bodies.is_empty()
+    // The specialized text/decimal reduction only needs a single
+    // payload total when every stage forwards a complete permutation.
+    // All other readers measure each selected column independently.
+    pub(super) fn plain_reduction(
+        &self,
+        stage: Option<&SelectPlan>,
+        plan: &SelectPlan,
+        rows: usize,
+    ) -> bool {
+        self.bodies.is_empty()
+            && plan.filter.get().is_none()
+            && plan.rel_masks[0].iter().all(|v| *v)
+            && plan.agg_specs.iter().all(|spec| {
+                vectorized_spec_eligible(spec)
+                    && matches!(spec.operand, None | Some(RExpr::Column(_)))
+            })
+            && stage.is_none_or(|p| {
+                let mut seen = vec![false; self.lanes.len()];
+                p.filter.get().is_none()
+                    && p.offset.unwrap_or(0) == 0
+                    && p.limit.is_none_or(|k| k >= rows as i64)
+                    && p.projections.len() == seen.len()
+                    && p.projections.iter().all(|e| match e {
+                        RExpr::Column(c) => !std::mem::replace(&mut seen[*c], true),
+                        _ => false,
+                    })
+            })
     }
 
-    fn body_len(&self, c: usize) -> Option<i64> {
-        let Lane::Body(slot) = self.lanes[c] else {
-            return None;
+    fn payload_len(&self, c: usize) -> Option<i64> {
+        Some(match self.lanes[c] {
+            Lane::Body(slot) => self.bodies[slot].bytes.len() as i64,
+            Lane::Text(slot) => self.text[slot].data.len() as i64,
+            Lane::Decimal(slot) => self.decimals[slot].payload,
+            _ => return None,
+        })
+    }
+
+    pub(in crate::executor::pipeline) fn decimal(
+        &self,
+        c: usize,
+        b: usize,
+        i: usize,
+    ) -> Option<Decimal> {
+        let Lane::Decimal(slot) = self.lanes[c] else {
+            unreachable!("bound decimal column")
         };
-        Some(self.bodies[slot].bytes.len() as i64)
+        let column = &self.decimals[slot];
+        Some(Decimal::from_unscaled_i128(
+            column.values[self.starts[b] + i]?,
+            column.slot.scale as i32,
+        ))
     }
 
     pub(in crate::executor::pipeline) fn value(
@@ -68,10 +128,10 @@ impl Mixed {
                 crate::host_type::host_value_of(&column.ty, body.to_vec())
             }),
             Lane::Word(ty) => col[i].map_or(Value::Null, |v| ty.value(v)),
-            Lane::Text(v) => v[self.starts[b] + i]
-                .clone()
-                .map_or(Value::Null, Value::Text),
-            Lane::Decimal(v) => self.slots[c].unwrap().value(v[self.starts[b] + i]),
+            Lane::Text(slot) => self.text[*slot]
+                .get(self.starts[b] + i, col[i])
+                .map_or(Value::Null, |s| Value::Text(s.to_owned())),
+            Lane::Decimal(_) => self.decimal(c, b, i).map_or(Value::Null, Value::Decimal),
         }
     }
 }
@@ -81,12 +141,14 @@ impl Mixed {
 // its consumer does not touch. Keep the original column ordinals so a
 // filter, OFFSET or LIMIT can measure precisely its surviving spans.
 pub(super) struct ReaderPayload {
+    pub sources: Vec<Option<usize>>,
     touched: Vec<usize>,
     projected: Vec<usize>,
     input: Vec<usize>,
     pub original: i64,
     pub max_projection: i64,
     pub max_keys: i64,
+    pub max_winners: i64,
     pub matched: i64,
     pub emitted: i64,
     pub admitted: i64,
@@ -94,17 +156,12 @@ pub(super) struct ReaderPayload {
 }
 
 impl ReaderPayload {
-    pub fn bind(m: &Mixed, stage: Option<&SelectPlan>, plan: &SelectPlan) -> Option<Self> {
-        if m.lanes
-            .iter()
-            .any(|l| matches!(l, Lane::Text(_) | Lane::Decimal(_)))
-        {
-            return None;
-        }
+    pub fn bind(m: &Mixed, stage: Option<&SelectPlan>, plan: &SelectPlan) -> Self {
+        let mut sources = vec![None; plan.rel_masks[0].len()];
         let touched: Vec<_> = stage.unwrap_or(plan).rel_masks[0]
             .iter()
             .enumerate()
-            .filter_map(|(c, &used)| (used && m.body_len(c).is_some()).then_some(c))
+            .filter_map(|(c, &used)| (used && m.payload_len(c).is_some()).then_some(c))
             .collect();
         let mut projected = Vec::new();
         let mut input = Vec::new();
@@ -117,7 +174,8 @@ impl ReaderPayload {
                 },
                 None => c,
             };
-            if let Some(size) = m.body_len(source) {
+            if let Some(size) = m.payload_len(source) {
+                sources[c] = Some(source);
                 projected.push(source);
                 if used {
                     input.push(source);
@@ -125,8 +183,24 @@ impl ReaderPayload {
                 }
             }
         }
-        let total = |cols: &[usize]| cols.iter().map(|&c| m.body_len(c).unwrap()).sum();
-        Some(Self {
+        let total = |cols: &[usize]| cols.iter().map(|&c| m.payload_len(c).unwrap()).sum();
+        // Each MIN or MAX can retain at most one input per group.
+        // Bound all their payloads before any callback can be issued.
+        let max_winners = plan
+            .agg_specs
+            .iter()
+            .filter_map(|spec| {
+                let Some(RExpr::Column(c)) = spec.operand else {
+                    return None;
+                };
+                if !matches!(spec.plan, AggPlan::Min | AggPlan::Max) {
+                    return None;
+                }
+                m.payload_len(sources[c]?)
+            })
+            .sum();
+        Self {
+            sources,
             original: total(&touched),
             max_projection: if stage.is_some() {
                 total(&projected)
@@ -134,6 +208,7 @@ impl ReaderPayload {
                 total(&input)
             },
             max_keys,
+            max_winners,
             touched,
             projected,
             input,
@@ -141,7 +216,7 @@ impl ReaderPayload {
             emitted: 0,
             admitted: 0,
             filtered: 0,
-        })
+        }
     }
 
     fn sum(block: &owned::Block, cols: &[usize], rows: &[u8]) -> i64 {
@@ -210,6 +285,8 @@ pub(in crate::executor::pipeline) fn mixed_cte(
     };
     let mut lanes = Vec::new();
     let mut bodies = Vec::<Bodies>::new();
+    let mut texts = Vec::<Text>::new();
+    let mut decimals = Vec::<Coefficients>::new();
     let mut distinct = Vec::new();
     let mut gathered = vec![false; source.len()];
     for (c, expr) in plan.projections.iter().enumerate() {
@@ -219,10 +296,32 @@ pub(in crate::executor::pipeline) fn mixed_cte(
             };
             distinct.push(!std::mem::replace(&mut gathered[*i], true));
         }
-        lanes.push(if aliases[c].is_some() {
-            Lane::Text(vec![])
-        } else if fixed.columns[c].is_some() {
-            Lane::Decimal(vec![])
+        lanes.push(if let Some(source) = aliases[c] {
+            let index = texts
+                .iter()
+                .position(|t| t.source == source)
+                .unwrap_or_else(|| {
+                    texts.push(Text {
+                        source,
+                        starts: Vec::new(),
+                        data: String::new(),
+                    });
+                    texts.len() - 1
+                });
+            Lane::Text(index)
+        } else if let Some(slot) = fixed.columns[c] {
+            let index = decimals
+                .iter()
+                .position(|d| d.slot == slot)
+                .unwrap_or_else(|| {
+                    decimals.push(Coefficients {
+                        slot,
+                        values: Vec::new(),
+                        payload: 0,
+                    });
+                    decimals.len() - 1
+                });
+            Lane::Decimal(index)
         } else if let Some(ty) = p.word(c) {
             Lane::Word(ty)
         } else if let Some(input) = p.bytes.iter().find(|b| b.slot == c) {
@@ -255,6 +354,8 @@ pub(in crate::executor::pipeline) fn mixed_cte(
     let mut m = Mixed {
         lanes,
         bodies,
+        text: texts,
+        decimals,
         starts: vec![],
         slots: fixed.columns.clone(),
         width: fixed.values.len(),
@@ -370,14 +471,17 @@ pub(in crate::executor::pipeline) fn mixed_cte(
                 let mut payload = 0;
                 let mut temporary = 0;
                 for (c, lane) in m.lanes.iter().enumerate() {
-                    let len = match lane {
-                        Lane::Integer | Lane::Word(_) | Lane::Host(_) => 0,
-                        Lane::Body(slot) => bodies[*slot].map_or(0, <[u8]>::len),
-                        Lane::Text(_) => text[aliases[c].unwrap()].map_or(0, str::len),
-                        Lane::Decimal(_) => {
-                            fixed.values[m.slots[c].unwrap().index].map_or(0, fixed::payload)
+                    let size = match lane {
+                        Lane::Integer | Lane::Word(_) | Lane::Host(_) => continue,
+                        Lane::Body(slot) => bodies[*slot].map(<[u8]>::len),
+                        Lane::Text(slot) => text[m.text[*slot].source].map(str::len),
+                        Lane::Decimal(slot) => {
+                            fixed.values[m.decimals[*slot].slot.index].map(fixed::payload)
                         }
-                    } as i64;
+                    }
+                    .map(|n| n as i64);
+                    p.slots[c] = size;
+                    let len = size.unwrap_or(0);
                     payload += len;
                     if gather && distinct[c] {
                         temporary += len;
@@ -397,14 +501,19 @@ pub(in crate::executor::pipeline) fn mixed_cte(
                         column.bytes.extend_from_slice(span);
                     }
                 }
-                for (c, lane) in m.lanes.iter_mut().enumerate() {
-                    match lane {
-                        Lane::Integer | Lane::Word(_) | Lane::Host(_) => {}
-                        Lane::Body(slot) => p.slots[c] = bodies[*slot].map(|b| b.len() as i64),
-                        Lane::Decimal(v) => v.push(fixed.values[m.slots[c].unwrap().index]),
-                        Lane::Text(v) => v.push(text[aliases[c].unwrap()].map(str::to_owned)),
+                for column in &mut m.text {
+                    column.starts.push(column.data.len());
+                    if let Some(s) = text[column.source] {
+                        column.data.push_str(s);
                     }
-                    block[c].push(p.slots[c]);
+                }
+                for column in &mut m.decimals {
+                    let v = fixed.values[column.slot.index];
+                    column.payload += v.map_or(0, fixed::payload) as i64;
+                    column.values.push(v);
+                }
+                for (col, &value) in block.iter_mut().zip(&p.slots) {
+                    col.push(value);
                 }
                 m.payload += payload;
                 data.len += 1;
@@ -471,12 +580,10 @@ pub(super) fn consume(
                 let Lane::Text(col) = &m.lanes[c] else {
                     return Ok(None);
                 };
-                *v = col[j].as_deref();
+                *v = m.text[*col].get(j, block[c][i]);
             }
-            for (c, lane) in m.lanes.iter().enumerate() {
-                if let Lane::Decimal(col) = lane {
-                    fold.fixed.values[m.slots[c].unwrap().index] = col[j]
-                }
+            for column in &m.decimals {
+                fold.fixed.values[column.slot.index] = column.values[j]
             }
             if fold
                 .push(Source::Block(block, i), &mut text, &[], &mut pending, meter)

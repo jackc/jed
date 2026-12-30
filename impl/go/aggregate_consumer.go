@@ -285,7 +285,7 @@ func (c *aggregateConsumer) nextAnswer() *hostBatch {
 // Before submitting any calls, prove that the resident map, key spool and
 // output can all fit, even if every row starts a new group. These bounds
 // are private probes. The existing state and output owners still charge
-// actual sizes. Each selected span can occur once in each of the three
+// actual sizes. Each selected payload can occur once in each of the three
 // owners, and its hash work is bounded by its length in bytes.
 func (r *typedReader) callbackGroupsFit(g *pipelineGroups) bool {
 	var payload int64
@@ -294,7 +294,7 @@ func (r *typedReader) callbackGroupsFit(g *pipelineGroups) bool {
 			return false // computed keys have a separate, fallible decoration pass
 		}
 		t := &r.source.types[j]
-		if leafTextKey(t) || typedHostSpan(t) {
+		if leafTextKey(t) || typedHostSpan(t) || fixedDecimalColumn(t) {
 			payload = saturatingCostAdd(payload, r.columnPayload(j))
 			continue
 		}
@@ -318,9 +318,8 @@ func (r *typedReader) callbackGroupsFit(g *pipelineGroups) bool {
 	return g.buffered == nil || n*(entry+keys+output) <= g.buffered.free-saturatingCostMul(payload, 3)
 }
 
-// Only exact sums have a variable-size state among the admitted
-// callback consumers. The ten-group integer prefix also bounds the
-// final result, including an average's fractional digits.
+// The prefix bound for each exact sum also covers the final result,
+// including an average's fractional digits.
 func (r *typedReader) callbackGrowth() int64 {
 	var size int64
 	for j, spec := range r.plan.aggSpecs {

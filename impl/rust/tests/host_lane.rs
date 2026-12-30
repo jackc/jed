@@ -498,19 +498,26 @@ fn materialized_bodies_keep_their_type_across_independent_readers() {
         ..Default::default()
     })
     .unwrap();
-    db.execute("CREATE TABLE t (id i64 PRIMARY KEY, b opaque)", &[])
-        .unwrap();
     db.execute(
-        "INSERT INTO t SELECT g, CASE WHEN g%3=0 THEN NULL WHEN g%3=1 THEN ''::opaque ELSE '00ff'::opaque END FROM generate_series(1,600) g",
+        "CREATE TABLE t (id i64 PRIMARY KEY, b opaque, s text, d numeric(38,2))",
+        &[],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO t SELECT g,
+           CASE WHEN g%3=0 THEN NULL WHEN g%3=1 THEN ''::opaque ELSE '00ff'::opaque END,
+           CASE WHEN g%3=0 THEN NULL WHEN g%3=1 THEN '' ELSE '漢é' END,
+           CASE WHEN g%3=0 THEN NULL WHEN g%3=1 THEN 0.00 ELSE 999999999999999999999999999999999999.99 END
+         FROM generate_series(1,600) g",
         &[],
     ).unwrap();
     // The first reader ignores both aliases. The second needs validity
     // only. A final row reader must still see the intact binary bodies.
     let mut cursor = db
         .query(
-            "WITH p AS MATERIALIZED (SELECT id,b AS a,b AS b FROM t)
+            "WITH p AS MATERIALIZED (SELECT id,b AS a,b AS b,s,s AS u,d,d AS z FROM t)
          SELECT id,a,b,(SELECT sum(host_twice(id))::i64 FROM p WHERE id>300),
-                (SELECT count(a) FROM p WHERE id>150)
+                (SELECT count(a) FROM p WHERE id>150),s,u,d::text,z::text
          FROM p ORDER BY id",
             &[],
         )
@@ -535,7 +542,48 @@ fn materialized_bodies_keep_their_type_across_independent_readers() {
         }
         assert_eq!(row[3], Value::Int(270_300));
         assert_eq!(row[4], Value::Int(300));
+        assert_eq!(row[5], row[6]);
+        assert_eq!(row[7], row[8]);
+        let expected = match i % 3 {
+            0 => [Value::Text(String::new()), Value::Text("0.00".into())],
+            1 => [
+                Value::Text("漢é".into()),
+                Value::Text(format!("{}.99", "9".repeat(36))),
+            ],
+            _ => [Value::Null, Value::Null],
+        };
+        assert_eq!(row[5], expected[0]);
+        assert_eq!(row[7], expected[1]);
     }
+    drop(cursor);
+    // Each coefficient fits i128. Their sum does not. Expanding the
+    // live numerator must not replay a single callback.
+    calls.lock().unwrap().clear();
+    let mut cursor = db
+        .query(
+            "WITH p AS MATERIALIZED (SELECT d,b,s,id FROM t)
+         SELECT sum(host_twice(id))::i64,sum(z)::text,count(d),count(a),count(u)
+         FROM (SELECT s AS u,b AS a,id,d,d AS z FROM p WHERE id>300) q",
+            &[],
+        )
+        .unwrap();
+    let rows = cursor.by_ref().collect::<jed::Result<Vec<_>>>().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0][0], Value::Int(270_300));
+    assert_eq!(rows[0][1], Value::Text(format!("{}.00", "9".repeat(38))));
+    assert_eq!(
+        rows[0][2..],
+        [Value::Int(200), Value::Int(200), Value::Int(200)]
+    );
+    assert!(
+        cursor
+            .stats()
+            .paths
+            .iter()
+            .any(|p| p.path == "aggregate/typed")
+    );
+    assert_eq!(calls.lock().unwrap().iter().sum::<usize>(), 300);
+    assert!(largest(&calls) > 1);
 }
 
 /// Host types of every class a host may claim, for the round trip.

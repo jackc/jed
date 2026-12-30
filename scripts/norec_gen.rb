@@ -9828,14 +9828,16 @@ def gen_host_fold(seed)
   # Vary body lengths, null masks and repeated values independently.
   # Move an alias and the selection across the materialization fence.
   # A guarded row fold reads the original table as an independent route.
-  stmt(out, "CREATE TABLE packets(id i32 PRIMARY KEY,v i64,t label,b rawbytes)")
+  stmt(out, "CREATE TABLE packets(id i32 PRIMARY KEY,v i64,t label,b rawbytes,s text,d numeric(12,2))")
+  cents = ->(x) { x ? format("%s%d.%02d", x.negative? ? "-" : "", x.abs / 100, x.abs % 100) : "NULL" }
   packets = Array.new(531) do |i|
     [i, rng.rand(-30..30), [nil, "", "é", "éa", "aa", "a" * 79].sample(random: rng),
-     [nil, "", "00", "00ff", "ff00", "00" * 67].sample(random: rng)]
+     [nil, "", "00", "00ff", "ff00", "00" * 67].sample(random: rng),
+     [nil, "", "ab", "漢"].sample(random: rng), [nil, 0, -1, 1, -5234567, 5234567].sample(random: rng)]
   end
   packets.each_slice(128) do |chunk|
-    values = chunk.map do |i, v, t, b|
-      "(#{i},#{v},#{t ? "'#{t}'" : 'NULL'},#{b ? "'\\x#{b}'" : 'NULL'})"
+    values = chunk.map do |i, v, t, b, s, d|
+      "(#{i},#{v},#{t ? "'#{t}'" : 'NULL'},#{b ? "'\\x#{b}'" : 'NULL'},#{s ? "'#{s}'" : 'NULL'},#{cents.call(d)})"
     end
     stmt(out, "INSERT INTO packets VALUES #{values.join(',')}")
   end
@@ -9856,6 +9858,23 @@ def gen_host_fold(seed)
           "GROUP BY #{key} ORDER BY sum(id),count(t)#{ROW_FOLD_FILTER},count(b),sum(v*3)"
     out << "# max_cost: 80000" << "# max_query_memory_bytes: 1048576"
     q(out, "IIIT", sql, expected)
+  end
+  # Hex strings sort in byte order. Use integer cents for both the
+  # partition and the sum, including zero and the all-NULL partition.
+  by_tuple = packets.drop(start).group_by { |row| row.last(3) }
+  expected = by_tuple.keys.sort_by { |ks| ks.map { |v| [v.nil? ? 1 : 0, v] } }.flat_map do |keys|
+    members = by_tuple.fetch(keys)
+    totals = members.map(&:last).compact
+    [members.sum(&:first), *[2, 3, 4, 5].map { |i| members.count { |r| r[i] } },
+     members.sum { |r| r[1] * 3 }, cents.call(totals.empty? ? nil : totals.sum)]
+  end.map(&:to_s)
+  ["WITH p AS MATERIALIZED (SELECT d,t,b,v,s,id FROM packets) " \
+   "SELECT sum(id),count(t),count(b),count(u),count(d),sum(lane_scale(v,3)),sum(z) " \
+   "FROM (SELECT id,t,b,v,s,s AS u,d,d AS z,t AS spare FROM p WHERE id>=#{start}) q",
+   "SELECT sum(id),count(t)#{ROW_FOLD_FILTER},count(b),count(s),count(d),sum(v*3),sum(d) " \
+   "FROM packets WHERE id>=#{start}"].each do |sql|
+    out << "# max_cost: 80000" << "# max_query_memory_bytes: 1048576"
+    q(out, "IIIIITD", "#{sql} GROUP BY b,s,d ORDER BY b,s,d", expected)
   end
   out.join("\n") + "\n"
 end

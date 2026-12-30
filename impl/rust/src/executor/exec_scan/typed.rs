@@ -58,7 +58,8 @@ impl Keys {
                 && cols.iter().all(|&c| {
                     types.get(c).is_some_and(|t| {
                         pipeline::word_carrier(t).is_some()
-                            || (sealed && stored_byte_key(t).is_some())
+                            || (sealed && (stored_byte_key(t).is_some()
+                                || matches!(t, ColType::Scalar(s) if s.is_text() || s.is_decimal())))
                     })
                 }) =>
             {

@@ -25816,11 +25816,12 @@ export class Engine {
     const sink = scan === plan ? null : { plan, filter: postJoinFilter(plan) };
     const costs = this.explainActualProfile ? chainCosts(sink ? 2 : 1) : undefined;
     const record = () => { if (costs) this.recordChain(plan, sink ? [scan] : [], costs, meter.accrued); };
-    if (!sink && plan.columnTypes.some(t => t.kind === "decimal" || t.kind === "text")) {
+    if (!sink && plan.columnTypes.some(t => t.kind === "decimal" || t.kind === "text")
+        && plan.projections.some(e => e.kind !== "column")) {
       if (scan.phys.pkReverse) return null;
       const writer = bindTerminal([plan], store, meter, costs);
       if (!writer) return null;
-      const data = yield* writer.materialize(bound, gather);
+      const data = yield* writer.materialize(bound);
       return data && { data, cost: meter.accrued, record };
     }
     const data = yield* integerBlocksSteps(scan, store, bound, gather, meter, sink, costs);
@@ -28967,7 +28968,7 @@ export class Engine {
       const mark = attempt.mark();
       const a = yield* this.integerCteSteps(plan.lhs, outer, params, ctes);
       const b = a && (yield* this.integerCteSteps(plan.rhs, outer, params, ctes));
-      if (a && b && !a.data.mixed && !b.data.mixed) {
+      if (a && b && !a.data.floats && !b.data.floats && !a.data.payloads && !b.data.payloads) {
         const rows = yield* unionPositions([a.data, b.data], plan, attempt);
         a.record();
         b.record();
@@ -39280,7 +39281,7 @@ export class Engine {
       if (ci === undefined) return null;
       const data = env.ctes.buffers[ci]!;
       const set = plan.groupSets[0];
-      if (Array.isArray(data) || (!grouped && !typedWhole && !data.bodies) ||
+      if (Array.isArray(data) || (!grouped && !typedWhole && !data.payloads) ||
           !pipelineBlock(plan) || pushedFilter(plan, 0).local !== null ||
           !set || plan.groupSets.length !== 1 || plan.groupingSpecs.length ||
           set.keyCols.length !== plan.groupKeys.length || set.slotSrc.length !== plan.groupKeys.length ||
@@ -59082,7 +59083,9 @@ export function bindOrderedTransitions(
       const pos = input.member[j]!;
       return pos < 0 ? null : input.lane.values![pos]!;
     };
-    // Only the scale-zero decimal numerators have variable size.
+    // Preserve a stored coefficient's display scale on both the compact
+    // and wide transition. Integer operands have scale zero.
+    const scale = typeof input === "function" ? input.scale ?? 0 : 0;
     // Keep wide inputs exact when the compact coefficient cannot add them.
     if (spec.plan === "sumDecimal" || spec.plan === "avg") return (accs, j) => {
       const x = read(j);
@@ -59090,9 +59093,9 @@ export function bindOrderedTransitions(
       const a = accs[s]!;
       const before = grow ? decimalSumBytes(a) : 0;
       const n = Number(x);
-      const work = Number.isSafeInteger(n) ? foldSmallDecimal(a, n, 0) : -1;
+      const work = Number.isSafeInteger(n) ? foldSmallDecimal(a, n, scale) : -1;
       if (work >= 0) debit.pending += work * debit.decimal;
-      else foldDecimalInput(a, BigInt(x), meter, debit);
+      else foldDecimalInput(a, scale ? Decimal.fromCoefficient(BigInt(x), scale) : BigInt(x), meter, debit);
       if (grow) grow(a, before);
     };
     return (accs, j) => foldNumber(accs[s]!, read(j), meter, spec, debit);

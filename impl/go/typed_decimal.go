@@ -369,11 +369,15 @@ func compareShifted(a, b u128, shift int) int {
 
 // Maximum retained prefix after at most 2^63 inputs. Integer inputs
 // need at most 38 digits. Wider slots can have 39 before accumulation.
-func decimalPrefixBytes(t *colType) int64 {
+func decimalPrefixGroups(t *colType) int64 {
 	if fixedDecimalColumn(t) {
-		return decGroups(39+19+uint32(max(-t.DecScale, 0))) * memoryDecimalGroup
+		return decGroups(39 + 19 + uint32(max(-t.DecScale, 0)))
 	}
-	return 10 * memoryDecimalGroup
+	return 10
+}
+
+func decimalPrefixBytes(t *colType) int64 {
+	return decimalPrefixGroups(t) * memoryDecimalGroup
 }
 
 // Extrema compare coefficients at one scale. Track the exact size change

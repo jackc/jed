@@ -1,6 +1,6 @@
 # Jed's layouts extension supplies observable batch, lane and context
 # behavior. These registrations have no PostgreSQL counterpart.
-# requires: host.types, host.engine_kernels, host.aggregates, host.engine_aggregates, host.lane_kernels, host.kernel_context, host.class_lanes, host.type_codecs, ddl.create_table, ddl.primary_key, dml.insert, dml.insert_select, dml.insert_multi_row, query.select, query.derived_table, query.table_alias, query.cte, query.subquery_scalar, query.select_no_from, query.limit, query.where_eq, query.comparison_order, query.group_by, query.group_by_expr, query.order_by, query.order_by_expr, query.order_by_keys, query.aggregates, query.aggregate_filter, query.set_returning, expr.case, expr.arithmetic, cast.explicit, cast.string_literal, types.i16, types.i32, types.i64, types.boolean, types.f32, types.f64, types.decimal, types.text, null.three_valued, resource.cost_limit, resource.cost_metering, resource.query_memory, error.overflow_trap
+# requires: host.types, host.engine_kernels, host.aggregates, host.engine_aggregates, host.lane_kernels, host.kernel_context, host.class_lanes, host.type_codecs, ddl.create_table, ddl.primary_key, dml.insert, dml.insert_select, dml.insert_multi_row, query.select, query.derived_table, query.table_alias, query.cte, query.subquery_scalar, query.select_no_from, query.limit, query.where_eq, query.comparison_order, query.logical_connectives, query.group_by, query.group_by_expr, query.order_by, query.order_by_expr, query.order_by_keys, query.aggregates, query.aggregate_filter, query.set_returning, expr.case, expr.arithmetic, expr.text_concat, cast.explicit, cast.string_literal, types.i16, types.i32, types.i64, types.boolean, types.f32, types.f64, types.decimal, types.text, null.three_valued, resource.cost_limit, resource.cost_metering, resource.query_memory, error.overflow_trap
 # load-extension: layouts
 
 statement ok
@@ -1075,3 +1075,135 @@ FROM (SELECT v,t AS a,t AS b,t AS spare FROM p WHERE id<=1024) q
 statement error 54P01
 WITH p AS MATERIALIZED (SELECT t,id,v FROM measures WHERE k<2)
 SELECT count(t),sum(lane_scale(v,3)) FROM p WHERE id>2
+
+# Mix binary host, text and exact decimal columns in one result. Two
+# large opposite-signed amounts leave a cent that a float could lose.
+statement ok
+CREATE TABLE lines(id i32 PRIMARY KEY, v i64, l label, b rawbytes, s text, d numeric(12,2), w numeric(24,2))
+
+statement ok
+INSERT INTO lines VALUES
+ (1,1,'a','\xff00','漢',12.5,9007199254740993.01),
+ (2,2,'B','\xff00','漢',12.50,-9007199254740993.00),
+ (4,NULL,'','\x','',-0.00,NULL),
+ (5,-3,NULL,'\xff00',NULL,-12.50,0),
+ (6,3,'é',NULL,'漢',NULL,2.01),
+ (7,7,'c','\xff00','漢',-12.50,-2.01)
+
+# Keep the full tuple representative and count each alias by its own
+# validity. The first group combines two different labels.
+# max_cost: 8000
+query ITTDIT nosort
+WITH p AS MATERIALIZED (SELECT d,s,b,l,v,id FROM lines)
+SELECT sum(id),b,'['||s||']',d,count(a),sum(lane_scale(v,3))
+FROM (SELECT id,s,d,b,l AS a,v,d AS spare FROM p WHERE id>0) q
+GROUP BY b,s,d ORDER BY sum(id)
+----
+3
+\xff00
+[漢]
+12.50
+2
+9
+4
+\x
+[]
+0.00
+1
+NULL
+5
+\xff00
+NULL
+-12.50
+0
+-9
+6
+NULL
+[漢]
+NULL
+1
+9
+7
+\xff00
+[漢]
+-12.50
+1
+21
+
+# A second reader can still recover the full original host value,
+# UTF-8 text and decimal scale after an aggregate with a narrower mask.
+# max_cost: 8000
+query DDTTT nosort
+WITH p AS MATERIALIZED (SELECT d,w,b,s,l,id FROM lines)
+SELECT (SELECT sum(d) FROM p),(SELECT sum(w) FROM p),
+       (SELECT lane_tag(l,true) FROM p WHERE id=1),
+       (SELECT s FROM p WHERE id=6),(SELECT b FROM p WHERE id=4)
+----
+0.00
+0.01
+A
+漢
+\x
+
+# The same column can feed a grouping key, a count and an exact sum.
+# max_cost: 8000
+query DIIIIDT nosort
+WITH p AS MATERIALIZED (SELECT w,d,s,b,v,l,id FROM lines)
+SELECT d,count(t),count(l),count(b),count(x),sum(x),sum(lane_scale(v,3))
+FROM (SELECT s AS t,d AS x,d,b,l,v,w AS spare FROM p WHERE id>0) q
+GROUP BY d ORDER BY d
+----
+-12.50
+1
+1
+2
+2
+-25.00
+12
+0.00
+1
+1
+1
+1
+0.00
+NULL
+12.50
+2
+2
+2
+2
+25.00
+9
+NULL
+1
+1
+0
+0
+NULL
+9
+
+# Reader literals need their own slots even when the producer has
+# more than one decimal input, and both slots are used in the predicate.
+# max_cost: 8000
+query IIDD nosort
+WITH p AS MATERIALIZED (SELECT w,l,b,s,d FROM lines)
+SELECT count(l),count(s),sum(d),sum(w) FROM p WHERE d<13.5 AND w<d
+----
+1
+1
+12.50
+-9007199254740993.00
+
+# Combine unrelated host counts with changing text and decimal winners.
+# max_cost: 8000
+query IITTDD nosort
+WITH p AS MATERIALIZED (SELECT d,b,l,id,s FROM lines)
+SELECT count(l),count(b),'['||min(t)||']',max(t),min(d),max(d)
+FROM (SELECT s AS t,d,b,l FROM p WHERE id>1) q
+----
+4
+4
+[]
+漢
+-12.50
+12.50

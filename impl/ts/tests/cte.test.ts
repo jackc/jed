@@ -82,6 +82,54 @@ test("owned host columns share sealed bodies without exposing writable aliases o
   }
 });
 
+test("sealed projections preserve text extrema and wide decimal scale across reader bindings", () => {
+  const db = createMemoryDatabase({ environment: registerLayouts(Environment.builder()).build() });
+  const s = db.session({
+    maxCost: 500000n,
+    lifetimeMaxCost: 5000000n,
+    maxQueryMemoryBytes: 1n << 20n,
+    capturePaths: true,
+  });
+  try {
+    s.execute("CREATE TABLE t(id i32 PRIMARY KEY,k i32,l label,v i64,t text,d numeric(28,4))");
+    s.execute(
+      "INSERT INTO t VALUES (1,1,'é',1,'漢',1234567890123456789.1234),(2,1,'é',2,'',-1234567890123456789.1233),(3,1,NULL,3,NULL,NULL)",
+    );
+    const run = (sql: string) => {
+      const q = s.query(sql);
+      const rows = [...q];
+      q.close();
+      assert(
+        q.stats.paths.some((p) => p.path === "group/typed"),
+        sql,
+      );
+      return rows[0]!;
+    };
+    const [sum, avg, total] = run(
+      "WITH c AS MATERIALIZED (SELECT d,t,l,v,k FROM t) SELECT sum(d),avg(d),sum(lane_scale(v,3)) FROM c GROUP BY k",
+    );
+    assert(sum?.kind === "decimal" && avg?.kind === "decimal" && total?.kind === "decimal");
+    assert.equal(sum.dec.render(), "0.0001");
+    assert.equal(total.dec.render(), "18");
+    assert.equal(Number(avg.dec.render()), 0.00005);
+    for (const input of ["k,t,d", "k,t,d+d AS d"]) {
+      const [lo, hi, max] = run(
+        `WITH c AS MATERIALIZED (SELECT ${input} FROM t) SELECT min(t),max(t),max(d) FROM c GROUP BY k`,
+      );
+      assert(lo?.kind === "text" && hi?.kind === "text" && max?.kind === "decimal");
+      assert.equal(lo.text, "");
+      assert.equal(hi.text, "漢");
+      assert.equal(
+        max.dec.render(),
+        input === "k,t,d" ? "1234567890123456789.1234" : "2469135780246913578.2468",
+      );
+    }
+  } finally {
+    s.close();
+    db.close();
+  }
+});
+
 test("sealed integer blocks own selected slots across windows and share aliases", () => {
   const result: IntegerBlocks = { blocks: [], rowBytes: 128, length: 0 };
   const x = Float64Array.from({ length: INTEGER_BATCH }, (_, i) => i);
@@ -119,7 +167,7 @@ test("sealed mixed blocks keep independent validity through compaction and a spl
     blocks: [],
     rowBytes: 128,
     length: 0,
-    mixed: { lanes: [a, undefined, b], payload: 0 },
+    floats: [a, undefined, b],
   };
   const x = new Float64Array(INTEGER_BATCH).fill(Number.NaN);
   const ids = Float64Array.from({ length: INTEGER_BATCH }, (_, i) => i);

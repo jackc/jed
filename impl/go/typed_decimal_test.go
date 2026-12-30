@@ -9,10 +9,14 @@ import (
 // Every physical bit pattern is readable, even the signed endpoints
 // beyond the declared precision. Compare every prefix with the limb fold.
 func TestTypedDecimalSlots(t *testing.T) {
+	b := hostBatch{outputs: []hostFoldOutput{{fixed: true}}}
+	specs := []aggSpec{{plan: planAvg, operand: &rExpr{kind: reColumn}}}
 	for _, width := range []int{2, 4, 8, 16} {
 		for _, scale := range []int16{-1000, -38, -2, 0, 4, 1000} {
+			ct := colType{Scalar: scalarDecimal, DecSlot: uint8(width), DecScale: scale}
+			bound := b.foldBound(specs, []colType{ct}, nil, false)
 			var col batchColumn
-			col.initDecimal(&colType{DecSlot: uint8(width), DecScale: scale})
+			col.initDecimal(&ct)
 			r := paxRegion{width: width, body: make([]byte, width*6)}
 			for i := range width {
 				r.body[width+i] = 255
@@ -33,8 +37,14 @@ func TestTypedDecimalSlots(t *testing.T) {
 					t.Fatalf("width %d scale %d row %d: slot or charge mismatch", width, scale, i)
 				}
 				sameDecimal(t, "expanded slot", *col.value(i).decimal(), *v.decimal())
+				before := m.Accrued
 				if err := a.addSlot(col.words(i), scale, costs.DecimalWork, m); err != nil {
 					t.Fatal(err)
+				}
+				// A projected callback can rely on this bound before
+				// submitting its first row, even for extreme scales.
+				if delta := m.Accrued - before; delta > bound {
+					t.Fatalf("width %d scale %d row %d: prefix cost %d exceeds bound %d", width, scale, i, delta, bound)
 				}
 				if err := ref.addDecimal(*v.decimal(), rm); err != nil {
 					t.Fatal(err)

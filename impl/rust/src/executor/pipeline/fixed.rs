@@ -6,6 +6,16 @@ use crate::costs::MEMORY_DECIMAL_GROUP;
 use crate::decimal::Decimal;
 use std::collections::HashMap;
 
+// A fixed input has at most 39 coefficient digits. Even a full i64
+// count adds at most 19 digits to SUM. AVG keeps the input scale or
+// selects a scale for 16 significant digits (plus base-10000 rounding).
+// Also cover alignment of the initial zero to the input scale.
+const MAX_FIXED_SCALE: u32 = 76;
+pub(in crate::executor) const DECIMAL_GROUP_BOUND: i64 = 20;
+const _: () = assert!(
+    DECIMAL_GROUP_BOUND * 4 >= MAX_FIXED_SCALE as i64 + 1 && DECIMAL_GROUP_BOUND * 4 >= 39 + 19
+);
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct Slot {
     pub index: usize,
@@ -25,6 +35,7 @@ pub(super) struct Comparison {
 }
 
 enum Op {
+    Input,
     Stored(usize, i16, i128),
     Integer(IntegerInput),
     Checked(ArithOp, Slot, Slot, ScalarType),
@@ -116,6 +127,17 @@ pub(in crate::executor) fn checked_integer(
 }
 
 impl Program {
+    // The CTE supplies these coefficients before evaluation. Keep the
+    // producer's indices reserved in both arrays, so a predicate's
+    // first literal or expression cannot reuse a live input slot.
+    pub fn from_inputs(columns: &[Option<Slot>], width: usize) -> Self {
+        Self {
+            ops: (0..width).map(|_| Op::Input).collect(),
+            values: vec![None; width],
+            columns: columns.to_vec(),
+        }
+    }
+
     // Only aggregate inputs admit these nodes. Other decimal
     // programs retain their own arithmetic and variable-work rules.
     pub fn bind_group(
@@ -259,10 +281,11 @@ impl Program {
             }
             _ => (Op::Integer(IntegerInput::bind(expr, types)?), 0),
         };
-        if scale > 76 {
+        if scale > MAX_FIXED_SCALE {
             return None;
         }
         let key = match op {
+            Op::Input => unreachable!("a materialized input already has a slot"),
             Op::Stored(c, ..) | Op::Integer(IntegerInput::Column(c, _)) => Key::Column(c),
             Op::Integer(IntegerInput::Literal(n)) => Key::Integer(n),
             Op::Constant(n) => Key::Decimal(n, scale),
@@ -300,6 +323,7 @@ impl Program {
     ) -> std::result::Result<(), ()> {
         for i in range {
             self.values[i] = match self.ops[i] {
+                Op::Input => continue,
                 Op::Stored(c, s, factor) => {
                     let Source::Leaf(node, j) = row else {
                         return Err(());

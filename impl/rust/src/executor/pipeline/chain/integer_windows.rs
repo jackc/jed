@@ -397,7 +397,10 @@ impl<'a> Bind<'a> {
         types: &'a [ColType],
         leaf: bool,
     ) -> Option<(Self, Vec<Option<usize>>)> {
-        if !fold.text_cols.is_empty() || !fold.floats.is_empty() || fold.stages.len() > MAX_SLOTS {
+        if (!fold.text_cols.is_empty() && fold.budget.payload.is_none())
+            || !fold.floats.is_empty()
+            || fold.stages.len() > MAX_SLOTS
+        {
             return None;
         }
         let mut bind = Bind::new(types, leaf);
@@ -811,17 +814,8 @@ impl<'a> Projected<'a> {
                 if !plan.rel_masks[0][c] {
                     return Some(None);
                 }
-                if fold.budget.payload.is_some()
-                    && matches!(&types[c], ColType::Host(h) if h.class() == crate::layout_gen::LayoutClass::Varbytes)
-                {
-                    let source = match plans.last() {
-                        Some(p) => match p.projections[c] {
-                            RExpr::Column(source) => source,
-                            _ => return None,
-                        },
-                        None => c,
-                    };
-                    return Some(Some(BoundSlot::Body(source)));
+                if let Some(source) = fold.budget.payload.as_ref().and_then(|p| p.sources[c]) {
+                    return Some(Some(BoundSlot::Payload(source)));
                 }
                 Some(Some(BoundSlot::Word(bind.column(c)?)))
             })
@@ -1087,20 +1081,26 @@ impl<'a> Projected<'a> {
 
 impl Budget {
     // Check the worst case without reserving it. Every input could
-    // introduce a group. Integer sums need at most ten base-10000
-    // groups, with room for the fractional digits of a finalized AVG.
+    // introduce a group. Cover both a running exact numerator and its
+    // finalized result before dispatching any callbacks.
     fn resident_reader_fits(&self, meter: &Meter, n: usize, groups: usize, columns: usize) -> bool {
         let groups = groups as i128;
-        let digits = 20 * i128::from(crate::costs::MEMORY_DECIMAL_GROUP) * columns as i128;
+        let digits =
+            i128::from(DECIMAL_GROUP_BOUND * crate::costs::MEMORY_DECIMAL_GROUP) * columns as i128;
         let key_payload = self.payload.as_ref().map_or(0, |p| i128::from(p.max_keys));
         let projection = self
             .payload
             .as_ref()
             .map_or(0, |p| i128::from(p.max_projection));
         let input = n as i128 * i128::from(self.input_width) + projection;
-        let state = groups * (i128::from(self.state) + digits) + key_payload;
+        let winners = self
+            .payload
+            .as_ref()
+            .map_or(0, |p| i128::from(p.max_winners));
+        let state = groups * (i128::from(self.state) + digits) + key_payload + winners;
         let keys = groups * i128::from(self.key_row) + key_payload;
-        let output = keys + groups * (digits + i128::from(MEMORY_VALUE) * columns as i128);
+        let output =
+            keys + groups * (digits + i128::from(MEMORY_VALUE) * columns as i128) + winners;
         let original = i128::from(self.original);
         let peak = (original + input)
             .max(input * 2)

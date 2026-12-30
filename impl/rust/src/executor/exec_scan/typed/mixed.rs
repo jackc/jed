@@ -25,6 +25,8 @@ struct Filter {
 enum Operand {
     Star,
     Present(usize),
+    Decimal(usize),
+    Extremum(usize),
     Integer(Program),
     Float(WordProjection, Box<[Option<i64>]>),
 }
@@ -81,11 +83,23 @@ impl MixedWindow {
             let mut float_units = 0;
             let operand = if let Some(RExpr::Column(c)) = &spec.operand
                 && matches!(spec.plan, AggPlan::Count)
-                && (pipeline::word_carrier(types.get(*c)?).is_some()
-                    || (sealed
-                        && matches!(&types[*c], ColType::Host(h) if h.class() == crate::layout_gen::LayoutClass::Varbytes)))
+                && (sealed || pipeline::word_carrier(types.get(*c)?).is_some())
             {
                 Operand::Present(*c)
+            } else if sealed
+                && let Some(RExpr::Column(c)) = &spec.operand
+                && matches!(spec.plan, AggPlan::SumDecimal | AggPlan::Avg)
+                && matches!(&types[*c], ColType::Scalar(t) if t.is_decimal())
+            {
+                units =
+                    units.checked_add((pipeline::DECIMAL_GROUP_BOUND - 1) * COSTS.decimal_work)?;
+                Operand::Decimal(*c)
+            } else if sealed
+                && let Some(RExpr::Column(c)) = &spec.operand
+                && matches!(spec.plan, AggPlan::Min | AggPlan::Max)
+                && matches!(&types[*c], ColType::Scalar(t) if t.is_text() || t.is_decimal())
+            {
+                Operand::Extremum(*c)
             } else if let Some(e) = &spec.operand {
                 let word = WordProjection::bind_with(e, types, |item| {
                     let (slot, ty) = calls?.numeric_input(item, db, &mut float_units)?;
@@ -234,7 +248,10 @@ impl MixedWindow {
                 None => (keep, batch),
             };
             let result = match &mut input.operand {
-                Operand::Star | Operand::Present(_) => continue,
+                Operand::Star
+                | Operand::Present(_)
+                | Operand::Decimal(_)
+                | Operand::Extremum(_) => continue,
                 Operand::Integer(program) => {
                     let slots = calls.map(|b| (b, env.exec));
                     match source {
@@ -361,6 +378,54 @@ impl MixedWindow {
                             Source::Projected(cols) => cols.present(*c, offset),
                         };
                         *n += i64::from(present);
+                    }
+                    Operand::Extremum(c) => {
+                        let Source::Projected(cols) = source else {
+                            unreachable!("owned extremum input")
+                        };
+                        if !cols.present(*c, offset) {
+                            continue;
+                        }
+                        // Use the ordinary comparison, collation, and
+                        // winner replacement rules on this one operand.
+                        let before = blocking_spill::acc_variable_bytes(acc);
+                        acc.fold(cols.value(*c, offset), meter)?;
+                        let delta = blocking_spill::acc_variable_bytes(acc) - before;
+                        if delta != 0
+                            && let Some(groups) = table.as_deref_mut()
+                            && groups.bounded
+                        {
+                            groups.resize(delta, &mut rejected);
+                        }
+                    }
+                    Operand::Decimal(c) => {
+                        let Source::Projected(cols) = source else {
+                            unreachable!("owned decimal input")
+                        };
+                        let Some(value) = cols.decimal(*c, offset) else {
+                            continue;
+                        };
+                        let sum = match acc {
+                            Acc::SumDecimal { sum, seen } => {
+                                *seen = true;
+                                sum
+                            }
+                            Acc::Avg { sum, count } => {
+                                *count += 1;
+                                sum
+                            }
+                            _ => unreachable!("bound decimal transition"),
+                        };
+                        let before = sum.codec_group_count();
+                        aggregate::add_decimal(sum, value, meter, Some(&mut progress.work))?;
+                        let delta = sum.codec_group_count() as i64 - before as i64;
+                        if delta != 0
+                            && let Some(groups) = table.as_deref_mut()
+                            && groups.bounded
+                        {
+                            groups
+                                .resize(delta * crate::costs::MEMORY_DECIMAL_GROUP, &mut rejected);
+                        }
                     }
                     Operand::Integer(program) => {
                         if let Some(v) = program.read(0, pos, &mut progress.work) {

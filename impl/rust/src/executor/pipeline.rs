@@ -5,7 +5,7 @@ mod chain;
 pub(crate) use chain::{GroupOutput, direct};
 mod fixed;
 pub(super) use chain::{Word, WordProjection, integer_tag};
-pub(super) use fixed::{IntegerSum, checked_integer};
+pub(super) use fixed::{DECIMAL_GROUP_BOUND, IntegerSum, checked_integer};
 mod owned;
 mod positions;
 pub(super) mod resident;
@@ -20,7 +20,7 @@ pub(crate) use owned::CteBuffer;
 #[derive(Clone, Copy)]
 enum BoundSlot {
     Word(usize),
-    Body(usize),
+    Payload(usize),
 }
 
 #[derive(Clone, Copy)]
@@ -44,14 +44,22 @@ impl BoundColumns<'_> {
     pub fn present(self, c: usize, i: usize) -> bool {
         let row = self.rows[i] as usize;
         match self.slots[c] {
-            Some(BoundSlot::Body(source)) => self.owned.unwrap().1[source][row].is_some(),
+            Some(BoundSlot::Payload(source)) => self.owned.unwrap().1[source][row].is_some(),
             Some(BoundSlot::Word(slot)) => self.columns[slot][row].is_some(),
             None => false,
         }
     }
 
+    pub fn decimal(self, c: usize, i: usize) -> Option<Decimal> {
+        let BoundSlot::Payload(source) = self.slots[c]? else {
+            unreachable!("bound decimal slot")
+        };
+        let (m, _, b) = self.owned.unwrap();
+        m.decimal(source, b, self.rows[i] as usize)
+    }
+
     pub fn value(self, c: usize, i: usize) -> Value {
-        if let Some(BoundSlot::Body(source)) = self.slots[c] {
+        if let Some(BoundSlot::Payload(source)) = self.slots[c] {
             let (m, block, b) = self.owned.unwrap();
             return m.value(source, b, self.rows[i] as usize, &block[source]);
         }

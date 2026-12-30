@@ -94,6 +94,14 @@ function stored(
   };
 }
 
+// A sealed column stores the exact same normalized coefficient and
+// display scale as a projected decimal, including negative typmod scales.
+export function fixedInput(c: number, scale: number, width: number) {
+  if (scale < -38 || scale > maxScale) return null;
+  const slot: DecimalSlot = { scale: Math.max(0, scale), value: null, mulGroups: 0 };
+  return { scale: slot.scale, read: stored(slot, c, scale, width) };
+}
+
 // Count base-10000 groups directly for common coefficients. Zero has
 // no payload, but arithmetic always charges for at least one group.
 export function decimalPayload(x: bigint | undefined): number {

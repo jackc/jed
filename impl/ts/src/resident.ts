@@ -142,7 +142,14 @@ function* read(
   if (framedKey !== undefined && (rel.cte !== undefined || !mask[framedKey] || f)) return null;
   if (rel.cte !== undefined) {
     const d = env.ctes.buffers[rel.cte]!;
-    if (Array.isArray(d) || d.mixed || test || !b.phase(prior, d.rowBytes * d.length)) return null;
+    if (
+      Array.isArray(d) ||
+      d.floats ||
+      d.payloads ||
+      test ||
+      !b.phase(prior, d.rowBytes * d.length)
+    )
+      return null;
     const cost = COSTS.cteScanRow * BigInt(d.length);
     m.charge(cost);
     for (const block of d.blocks) {
