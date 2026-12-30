@@ -21,6 +21,20 @@ type Test = { column: Slot; low: number; high: number; invert: boolean };
 type Step = { test?: Test; calculations: ((rows: Uint8Array, n: number) => boolean)[] };
 type Slots = (Float64Array | undefined)[];
 
+// The first predicate reads a contiguous range. Later predicates
+// compact the previous selection in place, keeping source order.
+function selectPositions(test: Test, rows: Uint8Array, n: number, first: boolean) {
+  const { column, low, high, invert } = test;
+  const xs = column.values;
+  let kept = 0;
+  for (let j = 0; j < n; j++) {
+    const r = first ? j : rows[j]!;
+    const x = xs[r]!;
+    if (x !== NULL_INTEGER && (x >= low && x <= high) !== invert) rows[kept++] = r;
+  }
+  return kept;
+}
+
 // The consumer indexes surviving positions, while its input columns stay
 // in the producer's original order. Wide integers occur only in a packed
 // or decoded scan. Preserve their exact carriers for an ordered consumer.
@@ -28,6 +42,33 @@ export class ProjectedIntegers {
   columns: Slots = [];
   rows = new Uint8Array(0);
   readonly wide = new Map<Float64Array, bigint[]>();
+
+  // A projected callback must never require restarting a previous
+  // window. Decoded leaves and i64 values outside the compact range
+  // still supply an exact column to that consumer. Wide values are
+  // ordered correctly against the safe integer bounds of these tests.
+  decodeExact(node: PNode, s: Slot & { col: number }, first: number, end: number) {
+    for (let i = first; i < end; i++) {
+      const v = colAtNow(node, i, s.col);
+      if (!v) return false;
+      if (v.kind === "null") {
+        s.values[i - first] = NULL_INTEGER;
+        continue;
+      }
+      if (v.kind !== "int" && !(v.kind === "host" && v.int !== undefined)) return false;
+      const n = Number(v.int);
+      s.values[i - first] = n;
+      if (!Number.isSafeInteger(n)) {
+        let wide = this.wide.get(s.values);
+        if (!wide) {
+          wide = [];
+          this.wide.set(s.values, wide);
+        }
+        wide[i - first] = v.int!;
+      }
+    }
+    return true;
+  }
 
   read(c: number, j: number): number | bigint | null {
     const col = this.columns[c]!;
@@ -127,20 +168,27 @@ export function bindIntegerWindow(
   const firstTest = source.find((slot) => slot === steps[0]?.test?.column);
   const rows = new Uint8Array(INTEGER_BATCH);
   // No selection will overwrite these positions between sealed blocks.
-  const identity = !steps.some((s) => s.test);
+  const lastFilter = steps.findLastIndex((s) => s.test);
+  const identity = lastFilter < 0;
   if (identity) for (let i = 0; i < rows.length; i++) rows[i] = i;
   const counts = new Uint16Array(steps.length + 1);
-  // Inline readers settle only the inputs through a trapped operand.
-  // Keep the stage that rejected a position, so a failure can account
-  // for the producer prefix without repeating any predicate.
-  const rejected = projected && types && !identity ? new Uint16Array(INTEGER_BATCH) : undefined;
-  function prefix(end: number) {
+  // The failing survivor gives both endpoints of the consumed prefix.
+  // Only earlier filters between them can have a different count. Record
+  // the last such filter each position passed, in one bounded vector.
+  const passed =
+    projected && types && steps.findIndex((s) => s.test) < lastFilter
+      ? new Uint16Array(INTEGER_BATCH)
+      : undefined;
+  function prefix(j: number) {
+    const end = rows[j]! + 1;
     const reached = new Uint16Array(counts.length);
-    if (rejected) {
-      for (let j = 0; j < end; j++) reached[rejected[j]!]!++;
+    if (passed) {
+      for (let r = 0; r < end; r++) reached[passed[r]!]!++;
+      for (let i = lastFilter - 1; i > 0; i--) reached[i]! += reached[i + 1]!;
     }
     reached[0] = end;
-    for (let i = 1; i < reached.length; i++) reached[i] = reached[i - 1]! - reached[i]!;
+    for (let i = 0; i < lastFilter; i++) if (!steps[i]!.test) reached[i + 1] = reached[i]!;
+    reached.fill(j + 1, lastFilter + 1);
     return reached;
   }
   const output = prior;
@@ -159,60 +207,27 @@ export function bindIntegerWindow(
     meter: Meter,
     node?: PNode | null,
   ) {
-    // A projected callback must never require restarting a previous
-    // window. Decoded leaves and i64 values outside the compact range
-    // still supply an exact column to that consumer. Wide values are
-    // ordered correctly against the safe integer bounds of these tests.
-    function exact(s: (typeof source)[number]) {
-      if (!projected || !node) return false;
-      for (let i = first; i < end; i++) {
-        const v = colAtNow(node, i, s.col);
-        if (!v) return false;
-        if (v.kind === "null") {
-          s.values[i - first] = NULL_INTEGER;
-          continue;
-        }
-        if (v.kind !== "int" && !(v.kind === "host" && v.int !== undefined)) return false;
-        const n = Number(v.int);
-        s.values[i - first] = n;
-        if (!Number.isSafeInteger(n)) {
-          let wide = projected.wide.get(s.values);
-          if (!wide) {
-            wide = [];
-            projected.wide.set(s.values, wide);
-          }
-          wide[i - first] = v.int!;
-        }
-      }
-      return true;
-    }
     if (block) {
       for (const s of source) s.values = block[s.col]!;
       if (output) for (let i = 0; i < output.length; i++) values![i] = output[i]!.values;
     } else if (firstTest) {
       if (
         (!packed || !decodeWindow(packed, firstTest.col, first, end, firstTest.values, meter)) &&
-        !exact(firstTest)
+        !(node && projected?.decodeExact(node, firstTest, first, end))
       )
         return -1;
     }
     let n = end - first;
     counts[0] = n;
-    rejected?.fill(0, 0, n);
+    passed?.fill(0, 0, n);
     for (let i = 0; i < steps.length; i++) {
       const step = steps[i]!;
       const test = step.test;
       if (test) {
-        let kept = 0;
-        const xs = test.column.values;
-        for (let j = 0; j < n; j++) {
-          const r = i ? rows[j]! : j;
-          const x = xs[r]!;
-          if (x !== NULL_INTEGER && (x >= test.low && x <= test.high) !== test.invert)
-            rows[kept++] = r;
-          else if (rejected) rejected[r] = i + 1;
+        n = selectPositions(test, rows, n, i === 0);
+        if (passed && i < lastFilter) {
+          for (let j = 0; j < n; j++) passed[rows[j]!] = i + 1;
         }
-        n = kept;
       } else if (i === 0 && !identity) {
         for (let j = 0; j < n; j++) rows[j] = j;
       }
@@ -223,7 +238,7 @@ export function bindIntegerWindow(
           if (
             s !== firstTest &&
             (!packed || !selectedWindow(s, packed, first, end, rows, n, meter)) &&
-            !exact(s)
+            !(node && projected?.decodeExact(node, s, first, end))
           )
             return -1;
         }

@@ -503,6 +503,11 @@ the current row when switching to spill. Account for the complete scan
 range in path capture, even for an empty selection. Keep selections and
 callback scratch private to the reader. A consumer cannot mutate a
 shared column or retain a borrowed position beyond its input window.
+An ordered selection already identifies the original position and the
+number of surviving rows through a failing operand. Use that information
+for a single filter. Across several filtering stages, retain enough
+information within the window to recover the intermediate counts. Only
+consumers that can expose a partial producer charge need this bookkeeping.
 The existing rules for barriers, unsafe expressions, unavailable inputs
 and spill still apply. Before dispatching a callback, establish that
 its result can be consumed in order or carried through a handover.
@@ -696,6 +701,14 @@ rules:
 
 Because results, cost and errors are fixed by §7.3, cores may differ here freely, and a core with
 no SIMD is fully conforming.
+
+**TypeScript integer windows.** A base-plus-offset region without
+exceptions may use the compact number decoder when the signed base
+and the largest possible base plus offset both fit exactly. Respect
+the physical slot width and JavaScript's safe integer range. A failed
+proof leaves the usual checked readers available. Use the same rule
+for compatible host and built-in slots. Preserve the NULL bitmap and
+the original positions of selected inputs.
 
 **Rust integer selection.** For the [bounded integer windows](packed-leaf.md)
 the Rust core may use AVX2 on x86-64 to build comparison and NULL masks.

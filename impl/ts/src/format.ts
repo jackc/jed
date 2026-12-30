@@ -10488,6 +10488,13 @@ function safeSlot64(hi: number, lo: number): number {
   return Number.isSafeInteger(n) ? n : Number.NaN;
 }
 
+// Undo the sign bias once for the whole run. Plain words are offsets
+// from the minimum signed value of their layout.
+export function narrowBase(r: FixedRegion): number {
+  if (r.width === 8) return safeSlot64(r.baseHi, r.baseLo);
+  return (r.lazy === 0 ? 0 : r.baseLo) - (r.width === 4 ? 0x80000000 : 0x8000);
+}
+
 // fixedSlotNum is the signed integer of a sign-flipped big-endian 2/4/8-byte slot at buf[at], or NaN
 // for an 8-byte value whose magnitude is 2^53 or more (readFixedDecimal's split).
 function fixedSlotNum(buf: Uint8Array, at: number, w: number): number {
@@ -11047,8 +11054,14 @@ export function decodeLeafNode(
     numSlot,
     narrowRegion(c) {
       const r = regions[c]!;
-      if (!numCol[c] || r.kind !== "fixed" || r.width > 4 || r.bitmap < 0) return undefined;
-      return r.lazy === 0 || (r.lazy === 2 && r.pf === null) ? r : undefined;
+      if (!numCol[c] || r.kind !== "fixed" || r.bitmap < 0) return undefined;
+      if (r.lazy === 0) return r.width <= 4 ? r : undefined;
+      if (r.lazy !== 2 || r.pf !== null) return undefined;
+      // Prove that even the largest encoded offset cannot wrap the
+      // signed slot or lose precision, including a carry across words.
+      const last = narrowBase(r) + (2 ** (8 * r.bw) - 1);
+      const limit = r.width === 8 ? Number.MAX_SAFE_INTEGER : r.width === 4 ? 0x7fffffff : 0x7fff;
+      return last <= limit ? r : undefined;
     },
     arrayCounts(c) {
       const r = regions[c]!;

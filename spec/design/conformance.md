@@ -769,6 +769,8 @@ always true and the row constructor is outside the direct fold's
   the same independently grouped values, including under forced spill.
   Compare an ordered row fold with exact SUM and AVG over renamed
   integer slots, both inline and above a materialization boundary.
+  Exercise compressed runs crossing zero, a 32-bit carry and both
+  limits of binary64's exact integer range, including nullable rows.
   Include values beyond binary64's exact integer range, totals beyond
   signed 64 bits, a NULL key and an all-NULL group. Check duplicated
   aliases and a computed operand across two windows where keys with

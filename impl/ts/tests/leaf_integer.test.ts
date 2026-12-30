@@ -3,8 +3,10 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { ColType } from "../src/catalog.ts";
+import { LifetimeBudget, Meter } from "../src/cost.ts";
 import { encodeInt, encodeTerminated } from "../src/encoding.ts";
 import { decodeLeafNode, encodeLeafPax, IndexKeyReader, makePage, Sealer } from "../src/format.ts";
+import { decodeWindow } from "../src/integer_selection.ts";
 import { LEAF_FLAG_FIXED_KEY, LEAF_FLAG_PREFIX } from "../src/leaf_compact.ts";
 import { intValue, nullValue, textValue } from "../src/value.ts";
 
@@ -169,9 +171,42 @@ test("bound offset readers preserve NULL bits and decline unsafe bigints", () =>
   );
   const leaf = decodeLeafNode(makePage(4096, 2, ns.length, 0, payload), 1, cols, null).packed!;
   assert.equal(leaf.bindNumSlot(0), undefined);
+  assert.equal(leaf.narrowRegion(2), undefined);
   for (const c of [1, 2]) {
     const read = leaf.bindNumSlot(c);
     assert.ok(read);
     for (let i = 0; i < ns.length; i++) assert.equal(read(i), leaf.numSlot(i, c));
+  }
+});
+
+test("offset windows prove exact signed ranges and keep partial NULL bitmaps", () => {
+  const cols: ColType[] = [
+    { kind: "scalar", scalar: "i32", keyAt: 1 },
+    { kind: "scalar", scalar: "i64" },
+  ];
+  const ns = Array.from({ length: 137 }, (_, i) => BigInt(i));
+  const limit = BigInt(Number.MAX_SAFE_INTEGER);
+  const meter = new Meter(10000n, new LifetimeBudget(50000n));
+  for (const [base, step, width] of [
+    [-limit, 0n, 0],
+    [limit - 255n, 1n, 1],
+    [-5000n, 100n, 2],
+    [(1n << 32n) - 3000000n, 50000n, 4],
+    [limit - 254n, 1n, null], // Actual values fit but the full offset range does not.
+  ] as const) {
+    const payload = encodeLeafPax(
+      cols,
+      4,
+      ns.map((n) => encodeInt("i32", n)),
+      ns.map((n) => [intValue(n), n % 9n === 2n ? nullValue() : intValue(base + n * step)]),
+      Sealer.plain(4096),
+      () => assert.fail("unexpected overflow"),
+      [],
+    );
+    const leaf = decodeLeafNode(makePage(4096, 2, ns.length, 0, payload), 1, cols, null).packed!;
+    assert.equal(leaf.narrowRegion(1)?.bw ?? null, width);
+    const out = new Float64Array(ns.length);
+    assert.ok(decodeWindow(leaf, 1, 3, 134, out, meter));
+    for (let i = 3; i < 134; i++) assert.equal(out[i - 3], leaf.numSlot(i, 1));
   }
 });

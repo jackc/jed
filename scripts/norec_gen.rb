@@ -8759,6 +8759,24 @@ def gen_leaf_pipeline_group(seed)
               query.aggregate_distinct query.distinct expr.coalesce query.subquery_in query.subquery_quantified
               types.i16 cast.explicit]
   out, rows, str = seed_leaf_projections(seed, "grouped inline scan", extra + ROW_FOLD_REQ + %w[types.i64])
+  # An offset run can cross zero, a 32-bit carry or the limit of exact
+  # binary64 integers. Compare projected reductions to a forced row fold.
+  base = [-160, (1 << 32) - 160, (1 << 53) - 160, -(1 << 53) - 160][seed % 4]
+  offsets = rows.take(521).map { |id, k, _, v| [id, k && k.remainder(7), v && base + id] }
+  stmt(out, "CREATE TABLE shifted (id i32 PRIMARY KEY, k i32, v i64)")
+  offsets.each_slice(200) do |chunk|
+    values = chunk.map { |row| "(#{row.map(&str).join(',')})" }
+    stmt(out, "INSERT INTO shifted VALUES #{values.join(',')}")
+  end
+  expected = offsets.select { |_, k,| k && k != 3 }.group_by { |r| r[1] }.sort.flat_map do |key, rs|
+    xs = rs.filter_map(&:last)
+    [key, rs.size, xs.size, xs.empty? ? nil : xs.sum, xs.min, xs.max].map(&str)
+  end
+  ["", ROW_FOLD_FILTER].each do |guard|
+    out << "# max_cost: 100000" << "# max_query_memory_bytes: 1048576"
+    q(out, "IIIDII", "SELECT k,count(*)#{guard},count(v),sum(v),min(v),max(v) " \
+       "FROM (SELECT v,k FROM shifted WHERE k<>3) d GROUP BY k ORDER BY k", expected)
+  end
   # A projected integer feeds both the exact accumulator and ordinary
   # operators. Use values outside the exact range of a double, totals
   # wider than i64, a NULL key and a group with no non-NULL values.

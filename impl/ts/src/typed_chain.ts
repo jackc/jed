@@ -1221,7 +1221,7 @@ export function* typedChainSteps(
         // A streamed producer has only pulled through this position.
         // A sealed reference owes its entire input and all reached
         // group entries. The caller finishes the remaining input below.
-        let units = ordered.settle(j) + inputCost(data ? counts : window!.prefix(rows[j]! + 1));
+        let units = ordered.settle(j) + inputCost(data ? counts : window!.prefix(j));
         if (data && keys.length) units += BigInt(groups.size) * COSTS.stateEntry;
         meter.charge(units);
       }

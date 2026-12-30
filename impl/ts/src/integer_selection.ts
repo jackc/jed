@@ -5,7 +5,7 @@ import type { Meter } from "./cost.ts";
 import { COSTS } from "./costs.ts";
 import { operatorCost } from "./eval.ts";
 import type { RExpr } from "./executor.ts";
-import { dictionaryCodes, narrowSlot } from "./format.ts";
+import { dictionaryCodes, narrowBase, narrowSlot } from "./format.ts";
 import {
   integerColumn,
   integerPredicate,
@@ -69,25 +69,23 @@ export function decodeWindow(
   const n = end - first;
   const bw = r.lazy === 0 ? r.width : r.bw;
   const at = (r.lazy === 0 ? r.body : r.offs) + bw * first;
-  const base = r.lazy === 0 ? 0 : r.baseLo;
-  const bias = r.width === 4 ? 0x80000000 : 0x8000;
-  const mask = r.width === 4 ? -1 : 0xffff;
+  const base = narrowBase(r);
   switch (bw) {
     case 0:
-      out.fill(base - bias, 0, n);
+      out.fill(base, 0, n);
       break;
     case 1:
-      for (let i = 0; i < n; i++) out[i] = (((base + bytes[at + i]!) & mask) >>> 0) - bias;
+      for (let i = 0; i < n; i++) out[i] = base + bytes[at + i]!;
       break;
     case 2:
       for (let i = 0; i < n; i++) {
         const j = at + 2 * i;
-        out[i] = (((base + ((bytes[j]! << 8) | bytes[j + 1]!)) & mask) >>> 0) - bias;
+        out[i] = base + ((bytes[j]! << 8) | bytes[j + 1]!);
       }
       break;
     case 4: {
       const v = new DataView(bytes.buffer, bytes.byteOffset + at, n * 4);
-      for (let i = 0; i < n; i++) out[i] = ((base + v.getUint32(i * 4)) >>> 0) - bias;
+      for (let i = 0; i < n; i++) out[i] = base + v.getUint32(i * 4);
       break;
     }
     default:

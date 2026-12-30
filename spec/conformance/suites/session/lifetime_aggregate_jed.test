@@ -17,6 +17,14 @@ statement error 22003 lane_scale out of range
 SELECT count(*),sum(lane_scale(v,3000)) FILTER (WHERE v>1)
 FROM (SELECT v FROM t LIMIT 513) d
 
+# Separate stages reject different positions before and after the trap.
+# Only the prefix through the failing input contributes to each stage.
+# max_cost: 15000
+statement error 22003 lane_scale out of range
+SELECT sum(lane_scale(x,3000)) FROM
+  (SELECT id,v AS x FROM (SELECT v,id FROM t WHERE id<>3 LIMIT 513) p WHERE id<>9) d
+WHERE id<>480
+
 # max_cost: 15000
 statement error 22003 lane_scale out of range
 WITH p AS MATERIALIZED (SELECT v,id FROM t)
