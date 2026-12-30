@@ -117,7 +117,7 @@ module JedNative
         data_roots << data_root
         index_roots << roots
         next unless previous
-        @table_catalog << (table[:encoding] ? table[:encoding].committed([data_root, *roots]) { committed_entry(table, data_root, roots) } : committed_entry(table, data_root, roots))
+        @table_catalog << (table[:encoding] ? table[:encoding].committed([data_root, *roots]) { |earlier| committed_entry(table, data_root, roots, earlier) } : committed_entry(table, data_root, roots))
       end
       # v56: the catalog tree is edited once every other tree is allocated, since its table state
       # entries hold their roots (format.md *Catalog*, *Commit*), then planned and written last.
@@ -224,7 +224,14 @@ module JedNative
     end
 
     # A table's entry as a reader of the committed file has it.
-    def committed_entry(table, data_root, roots)
+    # `earlier` is the entry of a commit with the same definition.
+    def committed_entry(table, data_root, roots, earlier = nil)
+      if earlier
+        indexes = earlier[:indexes].each_with_index.map { |index, position| index.merge(root_page: roots[position]) }
+        metadata = earlier.merge(root_data_page: data_root, row_count: table[:row_count] || table[:rows].length, indexes: indexes)
+        metadata[:statistics] = table[:statistics] if table[:statistics]
+        return metadata
+      end
       metadata, = @codec.table_entry_round_trip(table, data_root, roots, table[:row_count] || table[:rows].length)
       metadata[:columns] = @codec.leaf_table_cols(metadata.merge(columns: @codec.erase_domain_columns(metadata[:columns])))
       fixed_key = @codec.tree_fixed_key?(metadata)

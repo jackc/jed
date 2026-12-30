@@ -137,7 +137,8 @@ module JedNative
       carried unless carried.nil? || carried.empty?
     end
 
-    def statistics_codec
+    # A codec of its own for a caller that changes it. statistics_codec is shared.
+    def new_codec
       codec = FileFormat.new(collation_key: ->(name, value) { resolve_collation(name).sort_key(value) })
       codec.instance_variable_set(:@ctypes, @types)
       codec

@@ -741,7 +741,7 @@ module JedNative
       end
       rows.each do |key, row|
         ok = begin
-          @catalog_engine.send(:unmetered_storage_evaluate, compiled, table, row, 'boolean')
+          @catalog_engine.send(:unmetered_storage_evaluate, compiled, table[:columns], row, 'boolean')
         rescue Error => e
           add('check_error', object: c[:name], key: key, detail: "#{e.sqlstate}: #{e.message}")
           next
@@ -1226,7 +1226,7 @@ module JedNative
     # (no live count, manifest or persisted free list — §2).
     def memory_integrity_target(name)
       domain = @engine.instance_variable_get(:@memory_domains)[name]
-      codec = @engine.send(:statistics_codec)
+      codec = @engine.send(:new_codec)
       unless domain
         page_size = self.page_size
         image = codec.build_image([], [], [], page_size)

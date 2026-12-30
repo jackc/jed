@@ -5,6 +5,9 @@ module JedNative
   # catalog keys include the owning attachment. SQL identifiers cannot contain
   # NUL, so this internal key cannot collide with an authored identifier.
   module Domains
+    # How many tables have their scopes kept, and how many names each.
+    SCOPE_COLUMNS = 64
+
     def self.main_slot(name) = "\u0002main\0#{name}"
 
     def initialize(**options)
@@ -250,7 +253,17 @@ module JedNative
 
     def table_columns(table, name = table[:name])
       name = table[:local_name] if name == table[:name] && table[:database]
-      super(table, name)
+      columns, constraints = table[:columns], table[:constraints]
+      # A published table's columns no longer change, and a write keeps them (SharedDatabase#shared_catalog).
+      return super(table, name) unless columns.is_a?(Array) && columns.frozen?
+      @scope_columns ||= {}.compare_by_identity
+      held, scopes = @scope_columns[columns]
+      unless scopes && held.equal?(constraints)
+        @scope_columns.clear if @scope_columns.length >= SCOPE_COLUMNS
+        @scope_columns[columns] = [constraints, scopes = {}]
+      end
+      scopes.clear if scopes.length >= SCOPE_COLUMNS
+      scopes[name] ||= super(table, name).each(&:freeze).freeze
     end
 
     def source_relation(source)

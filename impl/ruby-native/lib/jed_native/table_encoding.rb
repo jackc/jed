@@ -3,13 +3,18 @@
 module JedNative
   # What commits derive from one exported table and may use again while the table stays the same: the
   # types its catalog entries refer to, those entries as last written, and the entry read back for
-  # the committed snapshot. An export that differs in any way is another table with its own encoding.
+  # the committed snapshot. An export that differs in any way has its own encoding.
   class TableEncoding
     attr_reader :types
 
-    def initialize
-      @types = @index = @entries = @roots = @committed = nil
+    # `previous`: the encoding of an earlier export with the same definition and statistics, whose
+    # types and entries this one shares.
+    def initialize(previous = nil)
+      @types = @index = @entries = @roots = @committed = @earlier = nil
+      @types, @index, @entries, @earlier = previous.shared if previous
     end
+
+    def shared = [@types, @index, @entries, @committed || @earlier]
 
     # The type uses that writing the entries made (TypeDirectory::Writer#uses).
     def record_types(uses)
@@ -25,20 +30,42 @@ module JedNative
       @entries = entries
     end
 
-    # The entry as read back with these root pages.
+    # The entry as read back with these root pages. The block is given the entry of an earlier export,
+    # which differs from this one only in its roots and its row count, or nil.
     def committed(roots)
       return @committed if @roots == roots
 
-      committed = yield
+      committed = yield(@committed || @earlier)
+      @earlier = nil
       @roots = roots
       @committed = committed
     end
   end
 
+  # The part of a table's export that its rows do not decide, with its storage signature and the
+  # encoding of its last export.
+  class ExportedDefinition
+    attr_reader :state, :signature
+
+    def initialize(state, signature)
+      @state, @signature = state, signature
+      @encoding = @statistics = nil
+    end
+
+    def encoding(statistics)
+      @encoding = TableEncoding.new((@encoding if @encoding && @statistics.equal?(statistics)))
+      @statistics = statistics
+      @encoding
+    end
+  end
+
   # The last export of each table (Persistence#export_table), shared by the sessions of a database.
   class ExportedTables
+    # What an index holds beside its definition.
+    INDEX_TREES = %i[storage_tree_profile storage_gist_profile storage_index].freeze
+
     def initialize
-      @tables = {}
+      @tables, @definitions = {}, {}
       @inputs = nil
     end
 
@@ -51,17 +78,47 @@ module JedNative
     # The export of `table`, made again when the table, a table it refers to or `inputs` changed.
     def fetch(table, referenced, inputs)
       known = @tables[table[:name]]
-      return known.last if known && known[0].equal?(table) && known[1].equal?(inputs) &&
-                           known[2].length == referenced.length && known[2].each_index.all? { |index| known[2][index].equal?(referenced[index]) }
+      return known.last if known && known[0].equal?(table) && known[1].equal?(inputs) && same_objects?(known[2], referenced)
 
       exported = yield
       @tables[table[:name]] = [table, inputs, referenced, exported]
       exported
     end
 
+    # The definition of `table`, made again when it, a table it refers to or `inputs` changed.
+    def definition(table, referenced, inputs)
+      columns, constraints, indexes, *name = table.values_at(:columns, :constraints, :indexes, :local_name, :shadowed_main)
+      known = @definitions[table[:name]]
+      return known.last if known && same_objects?(known[0], [columns, constraints, inputs]) && known[1] == name &&
+                           same_objects?(known[2], referenced) && same_indexes?(known[3], indexes)
+
+      definition = yield
+      # An index that cannot be used now is exported with the tree it has.
+      if definition.state[:indexes].any? { |index| index.key?(:tree_profile) || index.key?(:gist_profile) }
+        @definitions.delete(table[:name])
+      else
+        @definitions[table[:name]] = [[columns, constraints, inputs], name, referenced, indexes.map { |index| index.except(*INDEX_TREES) }, definition]
+      end
+      definition
+    end
+
     # Forget the tables that are not among `names`.
     def retain(names)
-      @tables = @tables.slice(*names)
+      return if @tables.length <= names.length && @tables.each_key.all? { |name| names.include?(name) }
+      @tables, @definitions = @tables.slice(*names), @definitions.slice(*names)
+    end
+
+    private
+
+    def same_objects?(left, right)
+      left.length == right.length && left.each_index.all? { |index| left[index].equal?(right[index]) }
+    end
+
+    def same_indexes?(kept, indexes)
+      kept.length == indexes.length && kept.each_index.all? do |position|
+        definition, index = kept[position], indexes[position]
+        index.count { |key, _| !INDEX_TREES.include?(key) } == definition.length && definition.all? { |key, value| index[key].equal?(value) }
+      end
     end
   end
 end

@@ -17,7 +17,7 @@ module JedNative
       size = storage&.page_size || domain&.page_size || page_size
       state = attachment ? engine.export_attachment_storage(name) : engine.export_storage
       version = reader.instance_variable_get(:@serialization_versions).fetch(name, 0)
-      codec = engine.send(:statistics_codec)
+      codec = engine.send(:new_codec)
       pages = PageBuffer.new(size, 3)
       meta = PhysicalImage.new(codec, size).write(state, version) do |page, bytes|
         pages.resize(page + 1) if page >= pages.page_count

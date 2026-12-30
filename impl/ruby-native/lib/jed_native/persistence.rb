@@ -311,12 +311,18 @@ module JedNative
                                       .flat_map { |name| table(name).values_at(:name, :columns, :constraints) }
       inputs = @exported_tables.inputs(index_build_inputs << @stored_definitions)
       @exported_tables.fetch(table, referenced, inputs) do
-        exported = export_table_state(table)
-        exported.merge(encoding: TableEncoding.new, signature: storage_table_signature(exported))
+        definition = @exported_tables.definition(table, referenced, inputs) do
+          state = export_definition(table)
+          ExportedDefinition.new(state, storage_signature_form(state))
+        end
+        exported = export_table_state(table, definition.state)
+        rows = { row_store: RowStore.new(exported) }.merge(storage_signature_form(exported.slice(:statistics, :rebuild_generation)))
+        exported.merge(encoding: definition.encoding(exported[:statistics]), signature: definition.signature.merge(rows))
       end
     end
 
-    def export_table_state(table)
+    # What a table's rows do not decide.
+    def export_definition(table)
       columns = table[:columns].map { |column| export_column(column) }
       pk = table[:constraints].find { |constraint| constraint[:kind] == :primary_key }
       pk_order = pk ? pk[:columns].map { |name| column_ordinal(table, name) } : []
@@ -358,6 +364,14 @@ module JedNative
           exclusions << { name: name, index: name, elements: elements.map { |element| [column_ordinal(table, element[:expr][:name]), element[:op], element[:host_type]].compact } }
         end
       end
+      table_name = table[:shadowed_main] ? table[:local_name] : table[:name]
+      { name: table_name, columns: columns, pk_order: pk_order,
+        checks: checks.sort_by { |check| check[:name].b }, indexes: indexes.sort_by { |index| index[:name].b },
+        fks: fks.sort_by { |fk| fk[:name].b }, exclusions: exclusions.sort_by { |exclusion| exclusion[:name].b } }
+    end
+
+    def export_table_state(table, definition)
+      columns, pk_order = definition.values_at(:columns, :pk_order)
       rows = if table[:rows].is_a?(PagedRows)
         table[:rows].raw || table[:rows]
       else
@@ -365,10 +379,7 @@ module JedNative
         types = columns.map { |column| column[:type] }
         PageSequence.new(table[:rows].length, ->(index) { row = table[:rows][index]; types.each_with_index.map { |type, column| storage_value(type, row[column]) } })
       end
-      table_name = table[:shadowed_main] ? table[:local_name] : table[:name]
-      result = { name: table_name, columns: columns, rows: rows, pk_order: pk_order,
-                 checks: checks.sort_by { |check| check[:name].b }, indexes: indexes.sort_by { |index| index[:name].b },
-                 fks: fks.sort_by { |fk| fk[:name].b }, exclusions: exclusions.sort_by { |exclusion| exclusion[:name].b } }
+      result = definition.merge(rows: rows, indexes: definition[:indexes].map(&:dup))
       result[:next_rowid] = table[:next_rowid] if pk_order.empty?
       result[:physical_tree] = table[:native_primary_tree] if table.key?(:native_primary_tree)
       result[:indexes].each do |index|
@@ -392,8 +403,10 @@ module JedNative
         result[:storage_keys] = PageSequence.new(rowids.length, ->(index) { codec.encode_int(8, rowids[index]) })
       end
       if table[:storage_statistics]
-        stale = table[:rows] != table[:storage_rows]
-        result[:statistics] = table[:storage_statistics].map { |item| stale ? item.merge(stale: true) : item }
+        statistics = table[:storage_statistics]
+        # Statistics that are already stale stay one object, which keeps the table's encoding.
+        statistics = statistics.map { |item| item.merge(stale: true) } unless statistics.all? { |item| item[:stale] } || table[:rows] == table[:storage_rows]
+        result[:statistics] = statistics
       end
       result
     end
@@ -421,7 +434,7 @@ module JedNative
       trees = { tree_profile: index[:storage_tree_profile], gist_profile: index[:storage_gist_profile] }.compact if stale
       return index[:storage_index].merge(trees) if stale && index[:storage_index]
       elements = index[:elements] || (index[:columns] || []).map { |name| { expr: { kind: :column, name: name } } }
-      scope = table_columns(table)
+      scope, columns = table_columns(table), table[:columns]
       cols = elements.map do |element|
         node = element[:expr]
         if node[:kind] == :column
@@ -430,7 +443,7 @@ module JedNative
           reject_stateful_index(node)
           resolved = compile(node, scope)
           { expr: catalog_expression(node), type: resolved.type,
-            evaluate: ->(row) { unmetered_storage_evaluate(resolved, table, row, resolved.type) } }
+            evaluate: ->(row) { unmetered_storage_evaluate(resolved, columns, row, resolved.type) } }
         end
       end
       orders = elements.map do |element|
@@ -447,7 +460,7 @@ module JedNative
         reject_stateful_index(index[:where])
         predicate = compile_source_order_filter(index[:where], scope)
         result[:predicate] = catalog_expression(index[:where])
-        result[:where] = ->(row) { unmetered_storage_evaluate(predicate, table, row, 'boolean') == true }
+        result[:where] = ->(row) { unmetered_storage_evaluate(predicate, columns, row, 'boolean') == true }
       end
       result
     end
@@ -469,9 +482,9 @@ module JedNative
       end
     end
 
-    def unmetered_storage_evaluate(expression, table, stored_row, type)
+    def unmetered_storage_evaluate(expression, columns, stored_row, type)
       unmetered_storage_scope do
-        row = stored_row.each_with_index.map { |value, i| from_storage_value(table[:columns][i][:type], value) }
+        row = stored_row.each_with_index.map { |value, i| from_storage_value(columns[i][:type], value) }
         storage_value(type, evaluate(expression, row))
       end
     end

@@ -193,9 +193,16 @@ module JedNative
     end
     # A catalog for another owner. A table version is never changed, so it is shared: what a commit or a
     # plan keeps for it then serves every session.
+    # A definition replaces the whole container of these, so sessions share it, and the plans that depend
+    # on it last until a definition changes.
+    REPLACED_CATALOGS = %i[@types @enums @domains].freeze
+
     def shared_catalog(name, values)
-      return values.transform_values(&:freeze) if name == :@tables
-      %i[@types @enums @domains].include?(name) ? values.dup : values.transform_values(&:dup)
+      return values.freeze if REPLACED_CATALOGS.include?(name)
+      # A sequence advances in place.
+      return values.transform_values(&:dup) if name == :@sequences
+      values.each_value { |table| table[:columns].freeze } if name == :@tables
+      values.transform_values(&:freeze)
     end
     def shared_capture(child, pin: false, read: false)
       @shared_mutex.synchronize do
@@ -206,6 +213,7 @@ module JedNative
         # plans and index metadata survive repeated reads of the same roots.
         if child.instance_variable_get(:@captured_generation) != @publication_generation
           CATALOGS.each do |name|
+            next destination.instance_variable_set(name, @engine.instance_variable_get(name)) if REPLACED_CATALOGS.include?(name)
             previous = destination.instance_variable_get(name) || {}
             temporary = previous.select { |_, value| value.is_a?(Hash) && value[:temporary] }
             shared = @engine.instance_variable_get(name)
@@ -277,7 +285,7 @@ module JedNative
         end
         CATALOGS.each do |name|
           values = child.engine.instance_variable_get(name)
-          values = values.reject { |_, value| value.is_a?(Hash) && value[:temporary] }
+          values = values.reject { |_, value| value.is_a?(Hash) && value[:temporary] } unless REPLACED_CATALOGS.include?(name)
           if name == :@tables
             values = values.to_h do |key, table|
               next [key, table] unless table[:shadowed_main]

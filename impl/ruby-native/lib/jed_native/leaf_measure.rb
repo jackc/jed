@@ -343,10 +343,9 @@ module JedNative
       return INDEX_SHAPE if index_columns?(columns)
 
       registry = HostRegistry.current
-      @leaf_shapes ||= {}.compare_by_identity
       entry = @leaf_shapes[columns]
       if entry && entry[0].equal?(registry) && entry[1].equal?(table[:constraints]) &&
-         entry[2].equal?(table[:pk_order]) && entry[3].equal?(table[:pk])
+         entry[2] == table[:pk_order] && entry[3] == table[:pk]
         return entry[4]
       end
       @leaf_shapes.clear if @leaf_shapes.size >= LEAF_SHAPES

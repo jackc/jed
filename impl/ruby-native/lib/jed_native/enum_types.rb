@@ -131,10 +131,18 @@ module JedNative
 
     def domain_storage_list = []
 
-    def statistics_codec
+    def new_codec
       codec = super
       codec.set_types(codec_type_list)
       codec
+    end
+
+    # The engine's codec, kept for as long as the user types stay, with the leaf shapes it learned.
+    def statistics_codec
+      types = codec_type_list
+      return @native_codec if @native_codec && @native_codec_list_used.equal?(types)
+      @native_codec_list_used = types
+      @native_codec = new_codec
     end
 
     def export_storage

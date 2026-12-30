@@ -522,7 +522,7 @@ module JedNative
       scope = table_columns(t, name)
       returning_versions(stmt).each do |version, presence|
         next unless aliases[version] && aliases[version] != name
-        scope.concat(table_columns(t, aliases[version]).map { |column| row_version_column(column, version, presence) })
+        scope += table_columns(t, aliases[version]).map { |column| row_version_column(column, version, presence) }
       end
       projections = expand_stars(stmt[:returning], scope)
       expressions = projections.map { |projection| fold_constants(compile(projection[:expr], scope)) }

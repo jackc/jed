@@ -35,7 +35,7 @@ module JedNative
     # The committed state is the imported one in the form that a commit is compared with.
     def seed_memory_image(bytes, decoded)
       meta = decoded[:meta]
-      @memory_domains['main'] = MemoryStorage.new(statistics_codec, page_size: storage_page_size, image: bytes, state: export_storage,
+      @memory_domains['main'] = MemoryStorage.new(new_codec, page_size: storage_page_size, image: bytes, state: export_storage,
                                                   version: meta[:txid], meta: meta, free_pages: decoded[:free_pages])
     end
 
@@ -63,7 +63,7 @@ module JedNative
       staged = []
       oldest, cursors = @readers_provider ? @readers_provider.call : [nil, false]
       states.each do |name, state|
-        domain = @memory_domains[name] ||= MemoryStorage.new(statistics_codec, page_size: storage_page_size)
+        domain = @memory_domains[name] ||= MemoryStorage.new(new_codec, page_size: storage_page_size)
         signature, committed = storage_signature(state), storage_signature(domain.state)
         next if signature == committed && !(name != 'temp' && @changed_domains.include?(name == 'main' ? nil : name))
         limit = name == 'temp' ? 0 : @storage_limits.fetch(name, 0)

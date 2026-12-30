@@ -104,7 +104,7 @@ module RubyTableWritesTest
   # Counts the tables an engine describes for a commit.
   module CountExports
     attr_accessor :exported
-    def export_table_state(table) = (self.exported = exported.to_a << table[:name]) && super
+    def export_table_state(table, definition) = (self.exported = exported.to_a << table[:name]) && super
   end
 
   # A commit describes the tables it changed, and one whose definition refers to a changed table.

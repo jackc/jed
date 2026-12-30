@@ -461,8 +461,9 @@ module JedNative
     # image by `build_image` (encode) and `decode_image` (decode) before any value is coded, so the
     # recursive composite codec can resolve a column's / field's composite type by name. `{}` when no
     # composite types are defined (every existing fixture).
-    def initialize(collation_key: nil, expression: nil, crypto: nil)
+    def initialize(collation_key: nil, expression: nil, crypto: nil, leaf_shapes: {}.compare_by_identity)
       @ctypes = {}
+      @leaf_shapes = leaf_shapes
       @collation_key = collation_key
       @expression = expression
       @crypto = crypto
@@ -478,9 +479,10 @@ module JedNative
 
     def encrypted? = !@crypto.nil?
 
-    # A codec for the same database with the same collation and expression hooks.
+    # A codec for the same database with the same collation and expression hooks and the leaf shapes this
+    # one learned.
     def reader(crypto: @crypto)
-      FileFormat.new(collation_key: @collation_key, expression: @expression, crypto: crypto)
+      FileFormat.new(collation_key: @collation_key, expression: @expression, crypto: crypto, leaf_shapes: @leaf_shapes)
     end
 
     # The payload capacity C of a body page at page size ps in this codec's variant.

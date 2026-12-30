@@ -57,7 +57,7 @@ module JedNative
       previous = domains[name]
       version = (previous&.version || 0) + 1
       page_size = previous&.page_size || @engine.send(:storage_page_size)
-      codec = @engine.send(:statistics_codec)
+      codec = @engine.send(:new_codec)
       pages = PageBuffer.new(page_size, 3)
       meta = PhysicalImage.new(codec, page_size).write(state, version) do |page, bytes|
         pages.resize(page + 1) if page >= pages.page_count
@@ -85,7 +85,7 @@ module JedNative
       temporary = "#{destination}.jedtmp"
       page_size = engine.send(:storage_page_size)
       state = engine.export_storage
-      codec = engine.send(:statistics_codec)
+      codec = engine.send(:new_codec)
       Storage.open_temporary(temporary) do |file|
         meta = PhysicalImage.new(codec, page_size).write(state, current_logical_version + 1) do |page, bytes|
           written = 0
