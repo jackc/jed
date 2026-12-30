@@ -117,6 +117,11 @@ module JedNative
       return false if plan.physical.nearest || plan.relation_filter(0) || plan.filter && !discard_safe?(plan.filter)
       return false if QueryPlanner.new(self, @params).calls_host_function?(plan)
       return plan.projections.all? { |expression| discard_safe?(expression) } unless plan.aggregate
+      folds_by_row?(plan)
+    end
+
+    # Whether each row can be folded as it comes, into groups of one set of keys.
+    def folds_by_row?(plan)
       return false if plan.aggregates.empty? || plan.group_sets != [plan.group_keys] || !plan.groupings.empty?
       plan.aggregates.all? { |call| lane_aggregate?(call) && call.args.none? { |argument| host_expression?(argument) } } &&
         plan.group_keys.all? { |slot| lane_key_type?(input_slot_type(plan, slot)) } && plan.group_expressions.all? { |key| discard_safe?(key) }

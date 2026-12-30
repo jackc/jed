@@ -20,7 +20,7 @@ module JedNative
         end
         texts = [*@keys, *@folds.map(&:argument).select { |argument| argument.kind == :column }].select { |expression| expression.type == 'text' }
         # Limits on groups go by the widest text of a stored column.
-        @refused = texts.any? { |expression| stored_ordinal(expression.value).nil? }
+        @refused = texts.any? { |expression| expression.kind != :column || stored_ordinal(expression.value).nil? }
       end
 
       # The evaluator reads the columns of the table, not those of a block between.
@@ -52,12 +52,95 @@ module JedNative
       end
     end
 
+    # What a fold over rows in memory compiles to. `scales` are those of the decimal columns it was made for.
+    class BufferPlan < PlanColumns::ColumnPlan
+      attr_reader :definitions, :scales
+
+      def initialize(engine, plan, definitions, scales)
+        @scales = scales
+        prepare(engine, definitions, plan.residual_filter)
+        describe_folds(engine, plan)
+      end
+    end
+
+    # The rows of a computed relation, as a pass reads those of a table.
+    class BufferSource
+      def initialize(rows, definitions) = (@rows, @definitions = rows, definitions)
+      def length = @rows.length
+
+      def each
+        (0...@rows.length).step(BATCH_ROWS) do |first|
+          batch = RowBatch.new(@definitions, @rows[first, BATCH_ROWS])
+          yield batch, 0, batch.length
+        end
+      end
+      BATCH_ROWS = 4096
+    end
+
+    # The groups of a block whose only relation is computed first: a CTE that is kept, or a body that
+    # groups, sorts or combines. The row operators go on with the same rows when no program can.
+    def buffered_groups(plan)
+      return if !typed_operators? || @query_memory || @plan_run.profile || @paths || @host_batch_source_charges || plan.contradiction?
+      relation = plan.relations.first
+      return unless plan.relations.length == 1 && %i[cte derived].include?(relation.kind) && !relation.lateral && block_facts(plan).filters.first.nil?
+      columnar = plan.instance_variable_get(:@native_buffer_plan)
+      return if columnar == false || !folds_by_row?(plan)
+      input = computed_rows(plan, 0, nil)
+      fold_buffer(plan, relation, input) || begin
+        input = stage_rows(plan.touched.first).take(input) if @spilling
+        grouped_rows(plan, tested_input(plan, input))
+      end
+    end
+
+    def fold_buffer(plan, relation, input)
+      return if input.length < ColumnScans::MIN_ROWS
+      scales = buffer_scales(plan, relation, input.rows) or return
+      columnar = plan.instance_variable_get(:@native_buffer_plan)
+      unless columnar && columnar.scales == scales
+        definitions = relation.columns.each_with_index.map do |column, ordinal|
+          { name: column[:name], type: column[:type], type_mod: scales[ordinal] && { precision: ColumnProgram::MAX_DIGITS, scale: scales[ordinal] } }
+        end
+        columnar = plan.instance_variable_set(:@native_buffer_plan, BufferPlan.new(self, plan, definitions, scales))
+      end
+      unless columnar.bulk? || columnar.ready?(self)
+        plan.instance_variable_set(:@native_buffer_plan, false) if columnar.unsupported?
+        return
+      end
+      # Collated text takes its collation with it, which a typed column does not hold.
+      return if (labeled_collations? || @native_text_compilation_disabled) && columnar.text?
+      inputs = columnar.bulk? ? [] : column_inputs(columnar) or return
+      groups = PlanColumns::ColumnGroups.new(columnar.keys.length) if columnar.grouped?
+      run = PlanColumns::ColumnRun.new(self, columnar, BufferSource.new(input.rows, columnar.definitions), inputs,
+                                       state: columnar.state, units: 0, width: plan.aggregates.length, read: 0, groups: groups)
+      attempt = meter_mark
+      fold_columns(plan, columnar, run, groups, attempt) { discard_column_run(attempt) }
+    end
+
+    # The scale of each decimal column the block reads, or nil where one has several, or a value that no
+    # program holds.
+    def buffer_scales(plan, relation, rows)
+      limit = 10**ColumnProgram::MAX_DIGITS
+      relation.columns.each_with_index.map do |column, ordinal|
+        next unless column[:type] == 'decimal' && plan.touched.first[ordinal]
+        scale = nil
+        rows.each do |row|
+          value = row[ordinal]
+          next if value.nil?
+          scale ||= value.scale
+          return unless value.scale == scale && value.coefficient < limit && value.coefficient > -limit
+        end
+        return if scale && scale > ColumnProgram::MAX_DIGITS
+        scale || 0
+      end
+    end
+
     # The finished groups of a block that folds the output of the blocks below it, or nil.
     def fused_groups(plan)
       with_fused_plan(plan) do |columnar, base|
         attempt = meter_mark
+        run, groups = column_run(base, columnar, width: plan.aggregates.length)
         # The row pipeline folds everything itself where the groups may not fit.
-        fold_columns(plan, columnar, base) { discard_column_run(attempt) }
+        fold_columns(plan, columnar, run, groups, attempt) { discard_column_run(attempt) }
       end
     end
 

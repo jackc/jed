@@ -54,6 +54,11 @@ module JedNative
       order[:desc] || order[:direction].to_s.downcase == 'desc'
     end
 
+    def nulls_first_order?(order)
+      nulls = order[:nulls]
+      nulls ? nulls.to_s == 'first' : descending_order?(order)
+    end
+
     # Ruby's hash equality is SQL grouping equality except for NaN, which equals
     # itself. Hash lookup tests identity first, so one shared NaN object is enough.
     def grouping_key(values)

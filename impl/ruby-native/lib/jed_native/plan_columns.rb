@@ -221,10 +221,11 @@ module JedNative
       # What a sort keeps a row by (column_sort.rb), in the place of the groups.
       attr_writer :groups
 
-      # `units` are the pages and large values of the scan. `width` is what each kept row owes.
-      def initialize(engine, columnar, source, inputs, state:, units:, width: 0, groups: nil)
+      # `units` are the pages and large values of the scan. `width` is what each kept row owes, and `read`
+      # what each row of the source does.
+      def initialize(engine, columnar, source, inputs, state:, units:, width: 0, read: 1, groups: nil)
         @engine, @columnar, @source, @inputs = engine, columnar, source, inputs
-        @state, @units, @width, @groups = state, units, width, groups
+        @state, @units, @width, @read, @groups = state, units, width, read, groups
         @limited = engine.cost_limited?
         @absent = inputs.include?(nil)
         @visited = @folding = 0
@@ -234,7 +235,7 @@ module JedNative
 
       # What the scan and the folds owe by the row, settled at the end. A projection owes its pages only
       # then: they do not count at its checkpoints.
-      def owed = (@columnar.folds ? @units : 0) + @visited + folded * @width
+      def owed = (@columnar.folds ? @units : 0) + @visited * @read + folded * @width
 
       # Runs over the source, and pays for the filter and the values of each run of rows. `output` takes
       # the projected rows, and the block hands them on. `fits` says whether so many more rows of a batch
@@ -458,14 +459,14 @@ module JedNative
     # The finished groups of a columnar fold, or nil.
     def column_groups(plan)
       columnar = column_plan(plan) or return
-      fold_columns(plan, columnar) { |run, groups| resumed_groups(plan, columnar, run, groups) }
+      attempt = meter_mark
+      run, groups = column_run(plan, columnar, width: plan.aggregates.length)
+      fold_columns(plan, columnar, run, groups, attempt) { resumed_groups(plan, columnar, run, groups) }
     end
 
-    # The groups of a block whose rows come from the table that `base` reads. The block finishes a fold
+    # Runs a pass to its groups, or answers nil with the meter at `attempt`. The block finishes a fold
     # whose groups may not fit the limits.
-    def fold_columns(plan, columnar, base = plan)
-      attempt = meter_mark
-      run, groups = column_run(base, columnar, width: plan.aggregates.length)
+    def fold_columns(plan, columnar, run, groups, attempt)
       return unless run
       if !groups && @query_memory
         owner = query_memory_owner
@@ -477,11 +478,11 @@ module JedNative
       case outcome
       when :trap then return discard_column_run(attempt)
       when :ceiling then charge_checked(run.owed)
-      when :full then return yield(run, groups)
+      when :full then return yield
       end
       debit(run.owed)
       charge_state_entry(groups.length) if groups
-      trace_columns(plan, run) if base.equal?(plan)
+      trace_columns(plan, run)
       return finish_column_groups(plan, columnar, run, groups) if groups
       row = columnar.folds.map { |fold| fold_result(fold, run.state) }
       query_memory_release(owner) if owner
@@ -687,7 +688,7 @@ module JedNative
 
     # Reports a finished pass as the lane it stands for does (execution_paths.rb).
     def trace_columns(plan, run)
-      return unless @paths
+      return unless @paths && plan.relations.first.base?
       trace_scan(plan, run.source)
       @paths.filter(run.visited) if plan.residual_filter
       @paths.aggregate(plan, run.folded)

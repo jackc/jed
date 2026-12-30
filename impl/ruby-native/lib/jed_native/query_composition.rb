@@ -28,6 +28,9 @@ module JedNative
       right = nested_execution(whole: true) { select_arm(stmt, :right) }
       columns, literal_sides = set_operation_columns(stmt, left.columns, right.columns)
       operation = stmt[:op].to_s
+      if literal_sides.empty? && (relation = typed_set(stmt, columns, left, right))
+        return apply_query_tail(stmt, relation)
+      end
       lrows, rrows = [[left, :left], [right, :right]].map do |relation, side|
         relation.rows.map do |row|
           row.each_with_index.map do |value, index|
@@ -117,6 +120,48 @@ module JedNative
       apply_query_tail(stmt, relation)
     end
 
+    # Types whose values are equal exactly where Ruby's hashes hold them equal, and need no cast to
+    # their own type.
+    SET_TYPES = %w[i16 i32 i64 boolean decimal text date time timestamp timestamptz].freeze
+
+    # The combined rows of two arms that already have the types of the result, combined by Ruby's own
+    # Array operations, whose first row of several equal ones is the one the rows below keep. nil when a
+    # value may need a cast, or a limit would be reached.
+    def typed_set(stmt, columns, left, right)
+      return if !typed_operators? || @query_memory || @executing_set && @plan_run.profile || columns.empty?
+      return unless columns.each_with_index.all? do |column, index|
+        SET_TYPES.include?(column[:type]) && [left, right].all? { |relation| relation.columns[index][:type] == column[:type] }
+      end
+      operation = stmt[:op].to_s
+      return Relation.new(columns: columns, rows: left.rows + right.rows) if operation == 'union' && stmt[:all]
+      # The values of a lone column hash faster than rows of one value.
+      lone = columns.length == 1
+      units = 0
+      inputs = [left, right].map do |relation|
+        rows = relation.rows
+        held = rows.empty? ? [] : rows.transpose
+        return if held.each_with_index.any? { |values, index| columns[index][:type] == 'decimal' && !values.all? { |value| value.nil? || value.instance_of?(Decimal) } }
+        units += held.sum { |values| KeyOrder.hash_units(values) }
+        lone ? held.first || [] : rows
+      end
+      return if units.positive? && cost_limited? && units >= cost_headroom
+      debit(units)
+      rows = combine_sets(operation, stmt[:all], *inputs)
+      Relation.new(columns: columns, rows: lone ? rows.map { |value| [value] } : rows)
+    end
+
+    def combine_sets(operation, all, left, right)
+      return (left + right).uniq if operation == 'union'
+      return operation == 'intersect' ? left.uniq & right : left.uniq - right unless all
+      # Each row on the right matches one on the left.
+      counts = right.tally
+      left.select do |row|
+        found = (counts[row] || 0).positive?
+        counts[row] -= 1 if found
+        operation == 'intersect' ? found : !found
+      end
+    end
+
     def select_arm(stmt, side) = select(stmt[side])
 
     # The output columns of a set operation over arms of these columns, and the
@@ -183,12 +228,19 @@ module JedNative
     end
 
     # The ORDER BY, OFFSET and LIMIT of a set operation.
+    # The rows by their keys, or nil where a key has no Integer to sort by or a limit would be reached.
+    def typed_tail(orders, keys, rows)
+      return if !typed_operators? || @query_memory || rows.empty? || keys.any? { |key| key.kind != :column } || expression_labels(keys).any? { |label| label&.table }
+      sort_by_slots(rows, orders.map { |order| descending_order?(order) }, orders.map { |order| nulls_first_order?(order) }, keys.map(&:value))
+    end
+
     def apply_query_tail(stmt, relation)
       orders = stmt[:order_by] || []
       keys = query_tail_keys(stmt, relation.columns, set_operation: true)
       offset, limit = select_window_bounds(stmt)
       rows = relation.rows
-      unless keys.empty?
+      if !keys.empty? && (sorted = typed_tail(orders, keys, rows)) then rows = sorted
+      elsif !keys.empty?
         # The sort pays only for its keys (cost.md §3 "Set operations").
         keyed = rows.each_with_index.map { |row, index| [row, keys.map { |key| evaluate(key, row) }, index] }
         labels = expression_labels(keys)

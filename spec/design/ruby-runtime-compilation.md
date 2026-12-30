@@ -298,6 +298,32 @@ that run are processed one by one. With a LIMIT the first run is as long as the 
 up to 256 rows. An OFFSET qualifies only when every output is a bare column, since the rows it drops are
 not projected.
 
+**Order by Integer** (`key_order.rb`, `column_sort.rb`, `column_distinct.rb`). A sort turns its key
+columns into Integers that compare as the values do, and packs the keys of a row and the row's number into
+one Integer, which stays immediate where 62 bits are enough. Sorting those without a block gives the order,
+with ties in order of arrival. Text and decimals of several scales go by their rank among the values
+present. Text with a collation of its own and types without such a form stay with the comparator. A sort
+over one base table takes slots and keys from a scan program. With a LIMIT it holds a few times the rows it
+keeps and then drops the rest, and the program skips rows whose first key comes after the last row kept so
+far. DISTINCT is a grouped fold without aggregates, and DISTINCT ON keeps the first row of each run of
+equal keys in the sorted order. A sort pays for its keys and reserves its rows as the row operators do. One
+that would spill, or that query memory or a ceiling would stop, goes to them.
+
+**Windows by pass** (`typed_windows.rb`). Each definition sorts the rows once, by partition, order and
+arrival packed as above, and marks where partitions and groups of peers start. A function is then one pass
+over that order. A frame that moves with the row is a pair of places in the order: sums and counts are
+differences of running totals, and the pass charges for the rows that the engine's frames fold again. An
+operator computes what it owes and holds before it changes anything. If that would reach a limit, or a
+value has no typed form, the window entries do the work and report the error.
+
+**Fused blocks** (`column_pipelines.rb`). A block over derived tables, views or CTEs that are read once,
+down to one base table, compiles with the blocks below it into one program: the filter and the projections
+of each block in turn, then the folds or output of the outermost one. A block that folds a relation which
+has to be computed first, such as a materialized CTE or a set operation, runs a program over those rows as
+a resident table's runs, and charges only what the fold owes. It needs each decimal column that it reads to
+have one scale. A set operation whose arms have the types of its result uses Ruby's `Array` operations on
+rows or lone values, which keep the first of several equal rows.
+
 **Joins by column** (`join_columns.rb`, `join_steps.rb`, `join_frames.rb`). A join keeps the plan's order,
 keys and probes. A scan yields frames of up to 256 rows, and each frame goes through every step before the
 next one is read. A frame holds positions in its relations, and gathers a column only when a program or a

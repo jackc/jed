@@ -91,7 +91,7 @@ module NativeTypedOperatorsTests
            "(SELECT id, a + 1 AS a, b, n * 2 AS n, free, f, c, day, at, NOT flag AS flag, name, pad FROM (SELECT * FROM t#{where}) y) AS t")
     end
 
-    def where = pick('', " WHERE #{condition}")
+    def where = pick('', " WHERE #{condition}", " WHERE #{condition}", " WHERE #{pick('a', 'b')} IN (SELECT a FROM t WHERE id < #{@random.rand(60)})")
 
     def window
       partition = pick('', "PARTITION BY #{some(COLUMNS, 2).join(', ')} ")
@@ -115,7 +115,7 @@ module NativeTypedOperatorsTests
     end
 
     def query
-      case @random.rand(13)
+      case @random.rand(15)
       when 0, 1, 2
         "SELECT #{some(COLUMNS + ['a + 1', 'length(c)'], 4).join(', ')} FROM #{table}#{where} ORDER BY #{order(some(COLUMNS + ['a % 3'], 3))}#{limit}"
       when 3, 4, 5 then "SELECT id, #{Array.new(pick(1, 1, 2)) { window }.join(', ')} FROM #{table}#{where}#{pick('', ' ORDER BY id')}"
@@ -128,10 +128,22 @@ module NativeTypedOperatorsTests
       when 8 then "SELECT x.k, x.s FROM (SELECT a AS k, id + a AS s FROM #{table}#{where}) x WHERE x.s > #{@random.rand(200)}#{pick('', ' ORDER BY x.k, x.s')}"
       when 9
         "WITH x AS (SELECT a % 5 AS k, b AS v, n, c FROM #{table}#{where}) SELECT k, count(*), min(v), sum(n), max(c) FROM x#{pick('', ' WHERE k > 0')} GROUP BY k"
+      when 14
+        text = pick("upper(c)", "c || 'x'", 'lower(name)', "coalesce(c, name)")
+        pick("SELECT #{text} AS k, count(*), max(b), min(#{pick('c', text)}) FROM #{table}#{where} GROUP BY 1",
+             "SELECT DISTINCT #{text} AS k#{pick('', ', a')} FROM #{table}#{where}#{pick('', ' ORDER BY 1')}",
+             "SELECT id, #{text} AS k FROM #{table}#{where} ORDER BY #{text}, id#{limit}")
+      when 13
+        inner = "SELECT a AS k, c, count(*) AS n, sum(b) AS s, avg(n) AS v, min(day) AS d FROM #{table}#{where} GROUP BY a, c"
+        inner = "SELECT a AS k, c, b AS n, n AS s, free AS v, day AS d FROM t UNION ALL SELECT a, 'x', id, n + 1, 1.5, day FROM #{table}" if @random.rand(2).zero?
+        inner = "SELECT a AS k, name AS c, b AS n, n AS s, free AS v, day AS d FROM #{table}" if @random.rand(4).zero?
+        "WITH x AS #{pick('MATERIALIZED', 'MATERIALIZED', 'NOT MATERIALIZED')} (#{inner}) SELECT #{pick('k', 'c', 'd', "upper('z' || c)", "coalesce(c, k::text)")}, count(*), sum(#{pick('n', 's', 'v')}), max(#{pick('n', 's', 'v', 'c')}) FROM x#{pick('', ' WHERE k > 0', ' WHERE s > 1', ' WHERE s > (SELECT avg(s) FROM x)', ' WHERE k IN (SELECT a FROM t WHERE id < 30)')} GROUP BY 1"
       when 10 then "WITH x AS (SELECT a, n FROM #{table}#{where}) SELECT count(*), sum(n), min(a) FROM x WHERE a < (SELECT max(a) FROM x)"
       else
-        columns = some(COLUMNS - ['id'], 2).join(', ')
-        "SELECT #{columns} FROM #{table}#{where} #{pick('UNION', 'UNION ALL', 'INTERSECT', 'EXCEPT', 'EXCEPT ALL')} SELECT #{columns} FROM #{table}#{where}"
+        columns = some(COLUMNS - ['id'], 2)
+        names = columns.join(', ')
+        sets = "SELECT #{names} FROM #{table}#{where} #{pick('UNION', 'UNION', 'UNION ALL', 'INTERSECT', 'INTERSECT ALL', 'EXCEPT', 'EXCEPT ALL')} SELECT #{names} FROM #{table}#{where}"
+        sets + pick('', " ORDER BY #{order(columns)}#{limit}")
       end
     end
   end

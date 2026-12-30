@@ -547,7 +547,7 @@ module JedNative
       pipeline = open_pipeline(plan)
       return pipeline_groups(plan, pipeline) if pipeline
       (unnested_groups(plan) if folds_elements?(plan)) || (index_groups(plan) if folds_index?(plan)) ||
-        joined_groups(plan) || grouped_join(plan) ||
+        joined_groups(plan) || grouped_join(plan) || buffered_groups(plan) ||
         grouped_rows(plan, filtered_rows(plan))
     end
 
@@ -557,8 +557,12 @@ module JedNative
              elsif plan.relations.length == 1
                plan.relations.first.base? ? filter && column_rows(plan, 0, nil, filter, residual: true) : fused_rows(plan)
              end
-      return rows if rows
-      rows = joined_rows(plan)
+      rows || tested_input(plan, joined_rows(plan))
+    end
+
+    # The rows of a block's relations that pass its WHERE.
+    def tested_input(plan, rows)
+      filter = plan.residual_filter
       unless filter
         # The filter stage copies a spool even when it has nothing to test (memory.md §6.6).
         rows.keep { true } if @query_memory && rows.is_a?(SpooledRows)
@@ -634,12 +638,16 @@ module JedNative
     # no Integer to sort by, or when paying for the keys would reach a ceiling.
     def sorted_by_columns(rows, order, slots, facts, keep = nil)
       return if !typed_operators? || rows.empty? || facts.labels.any? { |label| label&.table }
+      sort_by_slots(rows, order.map(&:descending), order.map(&:nulls_first), slots, keep)
+    end
+
+    def sort_by_slots(rows, descending, nulls_first, slots, keep = nil)
       columns = slots.map { |slot| rows.map { |row| row[slot] } }
       codes = columns.map { |values| KeyOrder.codes(values) or return }
       units = columns.sum { |values| KeyOrder.key_units(values) }
       return if units.positive? && cost_limited? && units >= cost_headroom
       debit(units)
-      keys = order.each_with_index.map { |slot, index| KeyOrder::Key.new(codes[index], slot.descending, slot.nulls_first) }
+      keys = codes.each_with_index.map { |values, index| KeyOrder::Key.new(values, descending[index], nulls_first[index]) }
       KeyOrder.gather(rows, KeyOrder.permutation(keys, keep))
     end
 
