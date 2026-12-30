@@ -190,11 +190,7 @@ fn ok_handle(db: Database) -> *mut u8 {
 fn ok_result(mut rows: Rows) -> *mut u8 {
     let column_names: Vec<String> = rows.column_names().to_vec();
     let column_types: Vec<String> = rows.column_types().to_vec();
-    let drained: Vec<Vec<Value>> = match rows
-        .by_ref()
-        .map(|r| r.map(jed::Row::into_values))
-        .collect()
-    {
+    let drained: Vec<Vec<Value>> = match rows.values().collect() {
         Ok(drained) => drained,
         Err(e) => return err_buf(e.code(), e.message()),
     };

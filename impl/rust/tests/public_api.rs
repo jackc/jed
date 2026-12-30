@@ -36,6 +36,11 @@ fn prepared_stream_and_early_exit() -> jed::Result<()> {
     assert_eq!(first.get::<i32>(0)?, 1);
     assert_eq!(first[1], Value::Int(-1));
     assert_eq!(rows.next().unwrap().unwrap_err().code(), "22012");
+    let mut raw = db.query(&stmt, (1,))?;
+    assert_eq!(raw.values().next().unwrap()?, first.into_values());
+    assert_eq!(raw.next().unwrap().unwrap_err().code(), "22012");
+    assert!(raw.values().next().is_none());
+    assert_eq!(raw.cost(), rows.cost());
     let sql = String::from("SELECT $1::i64");
     assert_eq!(
         db.query_map(&sql, params_from_iter(&[42]), |r| r.get::<i64>(0))?,

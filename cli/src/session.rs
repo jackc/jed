@@ -70,10 +70,7 @@ impl Session {
     fn exec_output(&mut self, sql: &str) -> Result<ExecOutput, EngineError> {
         let mut rows = self.db.query(sql, &[])?;
         let columns = rows.column_names().to_vec();
-        let drained: Vec<Vec<Value>> = rows
-            .by_ref()
-            .map(|r| r.map(jed::Row::into_values))
-            .collect::<Result<_, _>>()?;
+        let drained: Vec<Vec<Value>> = rows.values().collect::<Result<_, _>>()?;
         let cost = rows.cost();
         if columns.is_empty() {
             Ok(ExecOutput::Statement {

@@ -419,7 +419,7 @@ impl Rows {
 /// surfaces a mid-drain streaming error (a `54P01` cost abort, `57014` cancellation, or an arithmetic
 /// trap — streaming.md §6) rather than silently dropping it.
 pub(crate) fn drain_affected(mut rows: Rows) -> Result<u64> {
-    while let Some(row) = rows.next_values() {
+    for row in rows.values() {
         row?;
     }
     Ok(rows.rows_affected().unwrap_or(0))
@@ -443,7 +443,13 @@ impl Iterator for Rows {
 }
 
 impl Rows {
-    // Discarding a result in execute needs no reference to the column names.
+    /// Stream the remaining rows as raw values, skipping the reference to
+    /// column names on each [`Row`](crate::Row). This borrows the same cursor,
+    /// so you can resume typed iteration or read [`Rows::stats`] afterward.
+    pub fn values(&mut self) -> impl Iterator<Item = Result<Vec<Value>>> + '_ {
+        std::iter::from_fn(|| self.next_values())
+    }
+
     fn next_values(&mut self) -> Option<Result<Vec<Value>>> {
         if self.failed || self.closed || self.exhausted {
             return None;
@@ -787,11 +793,7 @@ impl Engine {
 pub(crate) fn drain_to_outcome(mut rows: Rows) -> Result<Outcome> {
     let column_names = rows.column_names().to_vec();
     let column_types = rows.column_types().to_vec();
-    let mut out_rows = Vec::new();
-    for row in rows.by_ref() {
-        let row = row?;
-        out_rows.push(row.into_values());
-    }
+    let out_rows = rows.values().collect::<Result<Vec<_>>>()?;
     let cost = rows.cost();
     if column_names.is_empty() {
         Ok(Outcome::Statement {

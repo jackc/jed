@@ -158,13 +158,13 @@ pub fn dump(db: &mut jed::Session, out: &mut dyn Write) -> io::Result<()> {
             Some(cols) => (cols.clone(), format!(" ({cols})")),
             None => ("*".to_string(), String::new()),
         };
-        let rows = db
+        let mut rows = db
             .query(
                 &format!("SELECT {select_list} FROM {}{order_by}", q(name)),
                 &[],
             )
             .expect("a full-table scan of a cataloged table cannot fail");
-        for row in rows {
+        for row in rows.values() {
             // A read that fails part-way must fail the dump, never shorten it.
             let row = row.map_err(io::Error::other)?;
             let values: Vec<String> = row.iter().map(Value::sql_literal).collect();

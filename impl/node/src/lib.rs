@@ -168,7 +168,7 @@ fn encode_rows(mut rows: jed::Rows) -> Result<Buffer> {
     let column_count = rows.column_names().len() as u32;
     let mut body = Writer::new();
     let mut row_count = 0u32;
-    for row in &mut rows {
+    for row in rows.values() {
         let row = row.map_err(node_error)?;
         row_count = row_count
             .checked_add(1)
@@ -362,7 +362,7 @@ fn reader_query(
 ) -> std::result::Result<usize, String> {
     let mut rows = session.query(sql, params).map_err(|e| e.to_string())?;
     let mut count = 0usize;
-    for row in &mut rows {
+    for row in rows.values() {
         let row = row.map_err(|e| e.to_string())?;
         count += 1;
         if let Some(sum) = checksum.as_deref_mut() {

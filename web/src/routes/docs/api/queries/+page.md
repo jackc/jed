@@ -360,6 +360,9 @@ The rendered error message is unchanged — these fields are additive metadata a
 
 In Rust, pass `&[Value]` to the same methods to borrow raw parameters without cloning them.
 Read a raw value with `row[0]` or take the entire vector with `row.into_values()`.
+For bulk exports, iterate `rows.values()` to get a `Result<Vec<Value>>` for each
+remaining row. This skips attaching column names to every row. Read the names
+once with `rows.column_names()` before starting the loop.
 TypeScript accepts
 tagged values alongside native parameters and streams `Value[]` through `queryValues`. Go needs no separate method — a raw
 `jed.Value` passes straight through the same variadic `Query` / `Exec` / `QueryRow` args (mixed freely

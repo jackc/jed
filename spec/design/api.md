@@ -1867,6 +1867,9 @@ Only the host interface changes. A given SQL execution has the same metering, re
   pulls once, returning `None` at EOF. This avoids the cost and errors of later pulls.
   Writes finish before delivery. `query_map` admits each row against query memory before
   mapping it, stopping at the first error. Host collection via the iterator is outside that account.
+  For bulk consumers, `rows.values()` borrows the cursor and streams its remaining
+  `Result<Vec<Value>>` items without sharing column names per row. Raw and typed pulls
+  advance the same cursor and share cost, statistics, error and snapshot handling.
   Unavailable native counters use `None`, and affected counts use `Option<u64>`.
 - **Sessions and transactions.** `Database::session` returns a result, including `22023` for an
   unknown time zone. `begin(AccessMode::ReadOnly)` pins a snapshot, and `ReadWrite` takes the

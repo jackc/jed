@@ -1826,11 +1826,7 @@ fn drain_query(sess: &mut JedSession, sql: &str, params: &[jed::Value]) -> jed::
     let mut rows = sess.query(sql, params)?;
     let column_names = rows.column_names().to_vec();
     let column_types = rows.column_types().to_vec();
-    let mut values = Vec::new();
-    for row in rows.by_ref() {
-        let row = row?;
-        values.push(row);
-    }
+    let values = rows.values().collect::<jed::Result<Vec<_>>>()?;
     let cost = rows.cost();
     drop(rows);
     // EXPLAIN ANALYZE charges the inner execution separately from the displayed plan.

@@ -107,7 +107,8 @@ ORDER BY i.id LIMIT 1";
     })?;
     let sql = "SELECT count(*) FROM issues";
     let mut rows = session.query(sql, &[])?;
-    for row in rows.by_ref() {
+    // Stream raw values when the output positions are already known.
+    for row in rows.values() {
         println!("{:?}", row?);
     }
     let stats = rows.stats();

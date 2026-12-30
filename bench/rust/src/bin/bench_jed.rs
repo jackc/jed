@@ -350,13 +350,13 @@ impl Engine for JedEngine {
         let mut n = 0;
         match sum {
             None => {
-                for row in rows.by_ref() {
+                for row in rows.values() {
                     row.map_err(|e| e.to_string())?;
                     n += 1;
                 }
             }
             Some(sum) => {
-                for row in rows.by_ref() {
+                for row in rows.values() {
                     let row = row.map_err(|e| e.to_string())?;
                     n += 1;
                     for v in row {
@@ -427,7 +427,7 @@ impl Engine for JedEngine {
             .map_err(|e| e.to_string())?;
         let mut nodes = Vec::new();
         let dml = sql.starts_with("EXPLAIN (ANALYZE, VERBOSE) ");
-        for row in rows.by_ref() {
+        for row in rows.values() {
             let row = row.map_err(|e| e.to_string())?;
             if !dml {
                 continue;
@@ -683,17 +683,17 @@ fn reader_query(
     sum: Option<&mut Checksum>,
 ) -> Result<usize, String> {
     let params = bind_args(args);
-    let rows = sess.query(sql, &params).map_err(|e| e.to_string())?;
+    let mut rows = sess.query(sql, &params).map_err(|e| e.to_string())?;
     let mut n = 0;
     match sum {
         None => {
-            for row in rows {
+            for row in rows.values() {
                 row.map_err(|e| e.to_string())?;
                 n += 1;
             }
         }
         Some(sum) => {
-            for row in rows {
+            for row in rows.values() {
                 let row = row.map_err(|e| e.to_string())?;
                 n += 1;
                 for v in row {

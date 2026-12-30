@@ -144,7 +144,7 @@ fn ok_result(mut rows: Rows) -> *mut u8 {
     if !rows.column_names().is_empty() {
         return ok_rows(rows);
     }
-    for row in &mut rows {
+    for row in rows.values() {
         if let Err(e) = row {
             return err_buf(e.code(), e.message());
         }
@@ -166,7 +166,7 @@ fn ok_result(mut rows: Rows) -> *mut u8 {
 /// Drain a total-`query` [`Rows`] cursor into a QUERY buffer, surfacing a **mid-drain** error (a
 /// `54P01` cost abort, `57014` cancellation, or arithmetic trap) as an ERROR buffer rather than a
 /// silently truncated result. Reads stream (spec/design/streaming.md §4/§7), so the per-row error can
-/// surface *during* the drain rather than at `query`/`query_prepared` — the partial buffer is discarded
+/// surface *during* the drain rather than at `query` — the partial buffer is discarded
 /// if it does.
 fn ok_rows(mut rows: Rows) -> *mut u8 {
     let ncols = rows.column_names().len();
@@ -175,7 +175,7 @@ fn ok_rows(mut rows: Rows) -> *mut u8 {
     let nrows_pos = b.0.len();
     b.u32(0); // back-filled with the actual row count
     let mut nrows: u32 = 0;
-    for row in &mut rows {
+    for row in rows.values() {
         // A mid-drain error ends the result; report it (discarding the partial buffer `b`).
         let row = match row {
             Ok(row) => row,
@@ -510,7 +510,7 @@ pub extern "C" fn jed_stmt_query(
             Err(b) => return b,
         };
         match conn.sess.query(stmt, &params) {
-            // query_prepared now streams (spec/design/streaming.md §7), so drain via ok_rows, which
+            // A prepared query streams (spec/design/streaming.md §7), so drain via ok_rows, which
             // surfaces a mid-drain error instead of truncating.
             Ok(rows) => ok_rows(rows),
             Err(e) => err_buf(e.code(), e.message()),
