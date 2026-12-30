@@ -1257,11 +1257,11 @@ module JedNative
       recs = [[DATABASE_KEY, "".b]]
       types.each do |ct|
         recs << if ct[:labels]
-                  [cat_key(CAT_ENUM, ct[:name]), enum_type_entry_body(ct)]
+                  [cat_key(CAT_ENUM, ShadowedTypes.written(ct[:name])), enum_type_entry_body(ct)]
                 elsif ct[:domain]
-                  [cat_key(CAT_DOMAIN, ct[:name]), domain_entry_body(ct)]
+                  [cat_key(CAT_DOMAIN, ShadowedTypes.written(ct[:name])), domain_entry_body(ct)]
                 else
-                  [cat_key(CAT_TYPE, ct[:name]), strip_entry_name(composite_type_entry_bytes(ct))]
+                  [cat_key(CAT_TYPE, ShadowedTypes.written(ct[:name])), strip_entry_name(composite_type_entry_bytes(ct))]
                 end
       end
       sequences.each { |sq| recs << [cat_key(CAT_SEQUENCE, sq[:name]), strip_entry_name(sequence_entry_bytes(sq))] }
@@ -3262,7 +3262,7 @@ module JedNative
         fields << { name: fname, type: type, not_null: not_null, precision: precision, scale: scale,
                     varchar_len: varchar_len, temporal: tm }.merge(domain ? { domain: domain } : {})
       end
-      [{ name: name, fields: fields }, pos]
+      [{ name: ShadowedTypes.key(name), fields: fields }, pos]
     end
 
     # The v55 is_generated rules for a container column entry (generated-columns.md §6): bit7 requires
@@ -4690,14 +4690,14 @@ module JedNative
           whole.call("view", buf, pos)
           views << v
         when CAT_ENUM
-          et, pos = decode_enum_type_entry(name, body, 0)
+          et, pos = decode_enum_type_entry(ShadowedTypes.key(name), body, 0)
           whole.call("enum type", body, pos)
           raise "type #{et[:name]} is both a composite and an enum type" if @ctypes.key?(et[:name])
 
           types << et
           (@etypes ||= {})[et[:name]] = et[:labels]
         when CAT_DOMAIN
-          dt, pos = decode_domain_entry(name, body, 0)
+          dt, pos = decode_domain_entry(ShadowedTypes.key(name), body, 0)
           whole.call("domain", body, pos)
           raise "type #{dt[:name]} is both a domain and another type" if @ctypes.key?(dt[:name]) || enum_labels(dt[:name])
 

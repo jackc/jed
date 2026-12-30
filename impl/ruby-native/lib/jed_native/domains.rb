@@ -412,7 +412,7 @@ module JedNative
       name&.start_with?("\u0001") ? name[1...name.index("\0")] : nil
     end
 
-    def local_domain_name(name) = name&.start_with?("\u0001") ? name.split("\0", 2).last : name
+    def local_domain_name(name) = name&.start_with?("\u0001", ShadowedTypes::MARK) ? name.split("\0", 2).last : name
     public :local_domain_name
 
     def introspection_scope(database)

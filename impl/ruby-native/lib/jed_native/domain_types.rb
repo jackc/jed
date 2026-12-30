@@ -366,7 +366,7 @@ module JedNative
       (statement[:constraint_order] || []).each_with_index do |(kind, given), _|
         next unless kind == :not_null
 
-        domain[:not_null] = given || "#{name}_not_null"
+        domain[:not_null] = given || "#{ShadowedTypes.written(name)}_not_null"
       end
       names << domain[:not_null] if domain[:not_null]
       check_nodes = statement[:checks]
@@ -394,7 +394,7 @@ module JedNative
     end
 
     def choose_domain_check_name(domain, taken)
-      candidate = object_name(domain, nil, 'check')
+      candidate = object_name(ShadowedTypes.written(domain), nil, 'check')
       number = 0
       while taken.include?(candidate)
         number += 1
@@ -484,7 +484,7 @@ module JedNative
           raise Error.new('23502', "column \"#{column}\" of table \"#{table_fields(table)[:table_name]}\" contains null values",
                           column_name: column, **table_fields(table))
         end
-        domain[:not_null] = statement[:constraint] || "#{name}_not_null"
+        domain[:not_null] = statement[:constraint] || "#{ShadowedTypes.written(name)}_not_null"
       when :add_check
         check_name = statement[:constraint]
         taken = domain[:checks].map { |check| check[:name] } + [domain[:not_null]].compact
@@ -532,7 +532,7 @@ module JedNative
         end
         check ? check[:name] = new_name : domain[:not_null] = new_name
       when :rename
-        return rename_domain(name, statement[:new_name])
+        return rename_domain(name, ShadowedTypes.key(statement[:new_name]))
       else
         raise Error.new('0A000', "ALTER DOMAIN #{statement[:action]} is not supported")
       end

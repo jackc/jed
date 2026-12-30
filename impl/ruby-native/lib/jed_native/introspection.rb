@@ -167,9 +167,9 @@ module JedNative
         kinds = @types.keys.to_h { |type| [type, 'composite'] }
         @domains.each_key { |type| kinds[type] = 'domain' }
         @enums.each_key { |type| kinds[type] = 'enum' }
-        kinds.sort_by { |type, _| type.b }
+        kinds.map { |type, kind| [ShadowedTypes.written(type), kind] }.sort_by { |type, _| type.b }
       when 'jed_type_fields'
-        scope != 'main' ? [] : @types.sort_by { |type, _| type.b }.flat_map do |type, fields|
+        scope != 'main' ? [] : @types.map { |type, fields| [ShadowedTypes.written(type), fields] }.sort_by { |type, _| type.b }.flat_map do |type, fields|
           fields.each_with_index.map { |column, index| [type, column[:name], index + 1, introspection_type(column), column[:nullable] == false] }
         end
       when 'jed_views'
