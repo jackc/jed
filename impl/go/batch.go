@@ -1828,6 +1828,7 @@ func (db *engine) projectColumnar(plan *selectPlan, env *evalEnv, meter *costMet
 		}
 	}
 	if dest != nil {
+		lanes.owned.publish()
 		db.laneTools().typed.packedProjectionRows += uint64(lanes.owned.packedRows)
 	}
 	if p := db.explainActual; p != nil {

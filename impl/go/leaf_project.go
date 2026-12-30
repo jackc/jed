@@ -16,33 +16,42 @@ type projectionLanes struct {
 	owned  *ownedProjection
 }
 
-// A materialized projection gathers into its final blocks. Read each
-// column once in table order, then copy any aliases from that owned slot.
+// Read each column once in table order. A repeated column needs only
+// one writable lane while the producer fills its blocks.
 type ownedProjection struct {
 	dest       *typedRelation
-	output     []int // table ordinal to one output position
-	aliases    []projectionAlias
+	output     []int // table ordinal to gathered position
+	target     *typedRelation
+	projection []int // output to gathered position, only for aliases
 	packedRows int
 }
 
-type projectionAlias struct{ dst, src int }
-
 func (g *projectionLanes) initOwned(dest *typedRelation, projection []int, width int) {
 	o := &ownedProjection{dest: dest, output: make([]int, width)}
-	for j, c := range projection {
+	g.owned = o
+	if len(projection) == len(g.gather) {
+		for j, c := range projection {
+			o.output[c] = j
+		}
+		return
+	}
+	o.target = dest
+	o.dest = &typedRelation{types: make([]colType, len(g.gather))}
+	o.projection = make([]int, len(projection))
+	for j, c := range g.gather {
 		o.output[c] = j
 	}
 	for j, c := range projection {
-		if o.output[c] != j {
-			o.aliases = append(o.aliases, projectionAlias{j, o.output[c]})
-		}
+		o.projection[j] = o.output[c]
+		o.dest.types[o.output[c]] = dest.types[j]
 	}
-	g.owned = o
 }
 
-func (o *ownedProjection) copyAliases(cols []batchColumn, at int) {
-	for _, alias := range o.aliases {
-		cols[alias.dst].copySlot(at, &cols[alias.src], at)
+// Publish repeated columns only after the producer is finished. Full
+// blocks share immutable payloads. A UNION arm may still fill the tail.
+func (o *ownedProjection) publish() {
+	if o.target != nil {
+		o.target.appendDense(o.dest, o.projection)
 	}
 }
 
@@ -101,11 +110,6 @@ func (g *projectionLanes) appendPackedRange(l *paxLeaf, first, end int) {
 			}
 			for i := range n {
 				o.dest.text.store(out, at+i, tupleText(r, first+i, l.dw))
-			}
-		}
-		for _, alias := range o.aliases {
-			for i := range n {
-				cols[alias.dst].copySlot(at+i, &cols[alias.src], at+i)
 			}
 		}
 		first += n
@@ -171,7 +175,6 @@ func (g *projectionLanes) appendPacked(l *paxLeaf, i int) {
 		}
 		out.nulls[at/8] |= 0x80 >> (at % 8)
 	}
-	o.copyAliases(cols, at)
 }
 
 // Only the record filter can have decoded a projected value into scratch.
@@ -198,9 +201,6 @@ func (g *projectionLanes) appendRow(n *pnode, i int, scratch *scratchRow) error 
 		} else {
 			g.cols[c] = append(g.cols[c], v)
 		}
-	}
-	if g.owned != nil {
-		g.owned.copyAliases(cols, at)
 	}
 	g.rows++
 	return nil

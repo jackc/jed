@@ -205,6 +205,7 @@ type executionPaths struct {
 	groupResults, membership, rowNumber, reusedWindowOrder                   uint64
 	declinedShape, declinedLayout, declinedExpression, declinedBudget        uint64
 	replayed, materializedRows, materializedBlocks, multiWindowProbes        uint64
+	forwardedBlocks                                                          uint64
 }
 
 func (c *batchColumn) missing(i int) bool { return c.nulls[i/8]&(0x80>>(i%8)) != 0 }

@@ -1181,6 +1181,28 @@ fn execution_paths_projected_exact_integers() {
             stats.paths
         );
     }
+    // Two references share the producer's duplicate nullable output but
+    // apply independent selections, including across an incomplete block.
+    let sql = "WITH p AS MATERIALIZED (SELECT v AS x,k,v AS y FROM t WHERE k>=0 ORDER BY id DESC) \
+               SELECT (SELECT sum(x) FROM p WHERE k=0),(SELECT sum(y) FROM p WHERE k=11)";
+    let mut typed = s.query(sql, &[]).unwrap();
+    let actual = typed.by_ref().collect::<jed::Result<Vec<_>>>().unwrap();
+    let stats = typed.stats();
+    for (path, rows) in [("decode/integer", 1400), ("aggregate/typed", 1400)] {
+        assert!(
+            stats
+                .paths
+                .iter()
+                .any(|p| p.path == path && p.rows == Some(rows)),
+            "{sql}: {:?}",
+            stats.paths
+        );
+    }
+    s.set_work_mem(crate::Limit::At(1024)).unwrap();
+    let mut spilled = s.query(sql, &[]).unwrap();
+    let expected = spilled.by_ref().collect::<jed::Result<Vec<_>>>().unwrap();
+    assert_eq!(actual, expected);
+    assert_eq!(stats.plan, spilled.stats().plan);
 }
 
 #[test]

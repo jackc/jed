@@ -754,6 +754,10 @@ always true and the row constructor is outside the direct fold's
   Count characters after filtering, comparing direct aggregate operands
   against concatenation and the source strings. Include long ASCII runs,
   multibyte literals near the end of compressed text and empty results.
+  **leaf_relation** compares independent selections of repeated columns
+  in a materialized result against inline evaluation. Test an empty
+  reader, a selection across a block boundary and a full scan on results
+  ending just before, at and just after a full block.
   **leaf_pipeline_group** checks nested arithmetic on nullable keys
   after a bounded primary-key window. Compare a direct CTE reader, a
   derived projection over that reader and a conditional filter against

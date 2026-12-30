@@ -880,10 +880,15 @@ func TestLeafTypedProjectedIntegerPaths(t *testing.T) {
 	s.setMaxQueryMemoryBytesRaw(1 << 24)
 	s.engine.session.capturePlan = true
 	s.engine.session.capturePaths = true
+	const aliases = "WITH c AS MATERIALIZED (SELECT k,id,v,v AS w FROM r) SELECT k,sum(x),avg(y),count(*) FROM (SELECT k,v AS x,w AS y FROM c WHERE id%2=0) d GROUP BY k ORDER BY k"
 	run := func(sql string, ordered bool) (string, ExecutionStats) {
 		t.Helper()
 		s.engine.session.lane.relationsOff = ordered
-		rows, err := s.Query(context.Background(), sql)
+		ctx := context.Background()
+		if sql == aliases {
+			ctx = t.Context()
+		}
+		rows, err := s.Query(ctx, sql)
 		if err != nil {
 			t.Fatal(sql, err)
 		}
@@ -898,10 +903,15 @@ func TestLeafTypedProjectedIntegerPaths(t *testing.T) {
 	for _, tc := range []struct{ sql, kind string }{
 		{grouped + "(SELECT g AS k,x AS v FROM " + body + " p) d GROUP BY k ORDER BY k", "group"},
 		{"WITH c AS MATERIALIZED " + body + " " + grouped + "(SELECT g AS k,x AS v FROM c) d GROUP BY k ORDER BY k", "group"},
+		{aliases, "group"},
 		{"WITH c AS MATERIALIZED " + body + " SELECT sum(x),avg(x),count(*) FROM c", "aggregate"},
 		{"WITH c AS NOT MATERIALIZED " + body + " SELECT sum(x),avg(x),count(*) FROM c", "aggregate"},
 	} {
+		forwarded := s.engine.session.lane.typed.forwardedBlocks
 		got, typed := run(tc.sql, false)
+		if tc.sql == aliases && s.engine.session.lane.typed.forwardedBlocks == forwarded {
+			t.Fatal("missing projected blocks under cancellation", tc.sql)
+		}
 		want, rows := run(tc.sql, true)
 		if got != want || typed.ActualCost != rows.ActualCost || !reflect.DeepEqual(typed.Plan, rows.Plan) {
 			t.Fatalf("%s: typed %s %+v, ordered %s %+v", tc.sql, got, typed, want, rows)
@@ -918,6 +928,50 @@ func TestLeafTypedProjectedIntegerPaths(t *testing.T) {
 		if folded != 896 {
 			t.Fatal(tc.sql, typed.Paths)
 		}
+	}
+}
+
+// Views retain physical positions across a private window and its outer
+// predicate. Spilling must still see exactly the selected rows in order.
+func TestLeafTypedSealedSelection(t *testing.T) {
+	s := relationSession(t, "sealed.jed")
+	s.setLifetimeMaxCostRaw(20_000_000)
+	run := blockingMemoryRun(t, s, true)
+	const high = 1 << 25
+	const prefix = "WITH c AS MATERIALIZED (SELECT id,b,p,q FROM r) "
+	for _, tc := range []struct {
+		sql    string
+		blocks uint64
+	}{
+		{"SELECT g,sum(x),avg(y),count(k) FROM (SELECT q AS g,b AS x,b AS y,p AS k FROM c WHERE id<=40 OR id>1280 LIMIT 170 OFFSET 7) d WHERE k>0 GROUP BY g ORDER BY g", 2},
+		{"SELECT sum(b),count(p) FROM (SELECT id,b,p,q FROM c LIMIT 314 OFFSET 13) d WHERE q>=0", 2},
+		{"SELECT sum(v),count(k) FROM (SELECT b AS v,p AS k FROM c) d", 6},
+		{"SELECT (SELECT sum(v) FROM (SELECT b AS v FROM c WHERE id<0) d), (SELECT sum(v) FROM (SELECT b AS v FROM c WHERE id%2=1) e)", 6},
+		{"SELECT sum(x),avg(y) FROM (SELECT b AS x,b AS y FROM c WHERE id%133=0) d", 0},
+	} {
+		sql := prefix + tc.sql
+		base := run(sql, true, high, 0)
+		if !strings.HasPrefix(base.out, "cost ") {
+			t.Fatal(sql, base.out)
+		}
+		for _, limits := range [][3]int64{
+			{high, base.cost + 1, high},
+			{base.peak, base.cost + 1, high},
+			{base.peak - 1, base.cost + 1, high},
+			{high, base.cost - 1, high},
+			{high, base.cost + 1, 4096},
+		} {
+			s.setWorkMemRaw(int(limits[2]))
+			want := run(sql, true, limits[0], limits[1])
+			got := run(sql, false, limits[0], limits[1])
+			if !got.matches(want, limits[0]) {
+				t.Fatalf("%s limits %v: got %+v, want %+v", sql, limits, got, want)
+			}
+			if paths := s.engine.session.lane.typed; limits[0] == high && limits[1] > base.cost && limits[2] == high && paths.forwardedBlocks != tc.blocks {
+				t.Fatalf("%s: want %d borrowed blocks, paths %+v", sql, tc.blocks, paths)
+			}
+		}
+		s.setWorkMemRaw(high)
 	}
 }
 

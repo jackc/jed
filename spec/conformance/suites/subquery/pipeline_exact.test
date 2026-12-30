@@ -72,6 +72,18 @@ WITH d AS MATERIALIZED (SELECT k,v FROM amounts) SELECT (SELECT sum(v) FROM d WH
 NULL
 4
 
+# A private selection on a repeated slot must leave every other
+# reader's positions and NULLs intact, even when it selects nothing.
+# max_cost: 10000
+# max_query_memory_bytes: 65536
+query IDID nosort
+WITH p AS MATERIALIZED (SELECT v AS a,id,v AS b FROM amounts ORDER BY id DESC LIMIT 6) SELECT (SELECT count(*) FROM p WHERE id<2),(SELECT sum(x) FROM (SELECT a+b AS x FROM p WHERE id>3) d),(SELECT count(b) FROM p),(SELECT sum(a) FROM p WHERE id<4)
+----
+0
+4
+3
+5000000000000000003
+
 # An empty whole-table reduction still produces a result.
 query DDI nosort
 SELECT sum(v),avg(v),count(*) FROM (SELECT v FROM amounts LIMIT 0) d
@@ -103,3 +115,23 @@ SELECT sum(v+v) FROM (SELECT v FROM amounts) d
 
 statement error 22003
 WITH p AS MATERIALIZED (SELECT v FROM amounts) SELECT sum(v+v) FROM p
+
+# Strict and inclusive endpoints and NULL exclusion on a sealed integer
+# input. No comparison can admit a NULL, including the inverted point.
+statement ok
+CREATE TABLE endpoints (id i32 PRIMARY KEY, v i64)
+
+statement ok
+INSERT INTO endpoints VALUES (1,-9007199254740991),(2,0),(3,9007199254740991),(4,NULL)
+
+# max_cost: 10000
+# max_query_memory_bytes: 65536
+query IIIIII nosort
+WITH p AS MATERIALIZED (SELECT v FROM endpoints) SELECT (SELECT count(*) FROM p WHERE v < -9007199254740991),(SELECT count(*) FROM p WHERE v <= -9007199254740991),(SELECT count(*) FROM p WHERE v = 0),(SELECT count(*) FROM p WHERE v <> 0),(SELECT count(*) FROM p WHERE v >= 9007199254740991),(SELECT count(*) FROM p WHERE v > 9007199254740991)
+----
+0
+1
+1
+2
+1
+0

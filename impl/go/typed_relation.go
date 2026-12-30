@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"math"
 	"math/bits"
+	"slices"
 )
 
 // A relationBuffer owns one materialized result. Its columns are dense
@@ -332,17 +333,27 @@ func (db *engine) execRelation(q *queryPlan, outer []storedRow, params []Value, 
 		db.paths.add("project/row", int64(len(r.rows)), int64(len(r.rows)), -1)
 		return relationBuffer{rows: rowsFromValues(r.rows)}, r.cost, err
 	}
+	return db.execTypedRelation(q, types, outer, params, ctes, nil)
+}
+
+// A single aggregate reader may own a selection over a sealed input.
+// Other callers need a dense result that supports random row access.
+func (db *engine) execTypedRelation(q *queryPlan, types []colType, outer []storedRow, params []Value, ctes cteCtx, reader *typedReader) (relationBuffer, int64, error) {
 	dest := &typedRelation{types: types}
-	cost, err := db.appendQuery(q, dest, outer, params, ctes)
+	cost, err := db.appendQuery(q, dest, outer, params, ctes, reader)
 	if err != nil {
 		return relationBuffer{}, 0, err
 	}
 	db.laneTools().relations++
-	db.laneTools().typed.materializedBlocks += uint64(len(dest.blocks))
+	if reader != nil && reader.selected != nil {
+		db.laneTools().typed.forwardedBlocks += uint64(len(dest.blocks))
+	} else {
+		db.laneTools().typed.materializedBlocks += uint64(len(dest.blocks))
+	}
 	return relationBuffer{native: dest}, cost, nil
 }
 
-func (db *engine) appendSelect(p *selectPlan, dest *typedRelation, outer []storedRow, params []Value, ctes cteCtx) (int64, error) {
+func (db *engine) appendSelect(p *selectPlan, dest *typedRelation, outer []storedRow, params []Value, ctes cteCtx, reader *typedReader) (int64, error) {
 	if len(p.phys.existence) != 0 {
 		defer p.closeExistenceJoins()
 	}
@@ -362,7 +373,7 @@ func (db *engine) appendSelect(p *selectPlan, dest *typedRelation, outer []store
 		if em.identity {
 			em.typed.release(m)
 		}
-		err = em.typed.drain(dest, m, em.end)
+		err = em.typed.drain(dest, m, em.end, reader)
 	case emitColumnar:
 		// The gather filled arm directly. Hold its distinct-column charge
 		// until the output rows have been admitted in order.
@@ -384,7 +395,11 @@ func (db *engine) appendSelect(p *selectPlan, dest *typedRelation, outer []store
 		dest.appendDense(arm, nil)
 	}
 	if db.explainActual != nil && selectActualRootNode(p) == "Limit" {
-		db.explainActual.output("Limit", int64(dest.n-startRows))
+		n := dest.n - startRows
+		if reader != nil && reader.selected != nil {
+			n = reader.count
+		}
+		db.explainActual.output("Limit", int64(n))
 	}
 	db.explainActual.recordParent(selectActualRootNode(p), m.Accrued)
 	return m.Accrued, nil
@@ -575,22 +590,31 @@ func (db *engine) readTypedInput(p *selectPlan, ordinal int, env *evalEnv, m *co
 			outer = env.ctes.outers[*rel.cte]
 		}
 		db.explainActual.beginBody(ordinal)
-		result, cost, err := db.execRelation(body, outer, env.params, env.ctes)
+		var consumer *typedReader
+		if len(p.rels) == 1 && p.isAgg && r.countKey == nil {
+			consumer = r
+		}
+		result, cost, err := db.execTypedRelation(body, types, outer, env.params, env.ctes, consumer)
 		if err != nil {
 			return nil, err
 		}
 		m.chargeNested(cost)
 		buf = result
-		r.retained = buf.native.measure(mask, nil)
-		if m.queryMemoryActive() {
-			m.releaseQuery(buf.native.measure(nil, nil) - r.retained)
+		if r.selected == nil {
+			r.retained = buf.native.measure(mask, nil)
+			if m.queryMemoryActive() {
+				m.releaseQuery(buf.native.measure(nil, nil) - r.retained)
+			}
 		}
 	}
 	if r.branchBound != 0 {
 		db.laneTools().typed.conditional++
 	}
 	r.source = buf.native
-	r.count = r.source.n
+	if r.selected == nil {
+		r.count = r.source.n
+	}
+	scanned := r.count
 	if pushed != nil {
 		// A pushed CTE predicate cannot observe the account here.
 		// Release rejected rows together under this reference's mask.
@@ -605,7 +629,7 @@ func (db *engine) readTypedInput(p *selectPlan, ordinal int, env *evalEnv, m *co
 		m.releaseQuery(r.retained - kept)
 		r.retained = kept
 	}
-	db.explainActual.scan(ordinal, int64(r.source.n), int64(r.count))
+	db.explainActual.scan(ordinal, int64(scanned), int64(r.count))
 	db.laneTools().readers++
 	return r, nil
 }
@@ -965,8 +989,88 @@ func (p *typedProjection) release(m *costMeter) {
 	}
 }
 
-func (p *typedProjection) drain(dest *typedRelation, m *costMeter, n int64) error {
+// Transfer the private selection after applying the projection's window.
+// Immutable fixed-width columns can be aliased in any order. Each alias
+// still occupies its own logical slot while the input is retained.
+func (p *typedProjection) forward(dest *typedRelation, reader *typedReader, m *costMeter, n int64) (bool, error) {
+	if p.order != nil || p.mixed != nil || p.selected == nil || p.plan.isAgg ||
+		p.plan.hasWindow || p.plan.distinct || !projectsOnlyColumns(p.plan) ||
+		len(p.plan.rels) != 1 || !p.plan.rels[0].sealedInput(&p.env.ctes) {
+		return false, nil
+	}
+	identity := len(p.plan.projections) == len(p.source.types)
+	for j, e := range p.plan.projections {
+		t := &p.source.types[e.index]
+		if t.Scalar != dest.types[j].Scalar || t.Scalar.IsText() || t.Scalar.IsDecimal() || retainedBinary(t) {
+			return false, nil
+		}
+		identity = identity && j == e.index
+	}
+	// Allocate headers only for visible blocks. With very few rows per
+	// block, dense packing uses less space than a header for each alias.
+	blocks := 0
+	for _, active := range p.selected {
+		if active != [4]uint64{} {
+			blocks++
+		}
+	}
+	if !identity && n < int64(blocks)*16 {
+		return false, nil
+	}
+	size := n * dest.rowBytes()
+	if m.pendingTrips(n*costs.RowProduced) || !m.query.tryReserve(size) {
+		return false, nil
+	}
+	reader.count, reader.retained = int(n), size
+	if identity && blocks == len(p.source.blocks) && m.cancel == nil {
+		reader.selected = p.selected
+		dest.blocks, dest.n = p.source.blocks, p.source.n
+		m.Charge(n * costs.RowProduced)
+		return true, nil
+	}
+	reader.selected = p.selected[:0]
+	dest.blocks = make([]typedBlock, 0, blocks)
+	var cols []batchColumn
+	if !identity {
+		cols = make([]batchColumn, blocks*len(dest.types))
+	}
+	for k, b := range p.source.blocks {
+		if p.selected[k] == [4]uint64{} {
+			continue
+		}
+		if m.cancel != nil {
+			kept := selectedCount(&p.selected[k])
+			if err := m.pollBatch(kept); err != nil {
+				m.releaseQuery(size)
+				return true, err
+			}
+			m.Charge(int64(kept) * costs.RowProduced)
+		}
+		if !identity {
+			out := cols[:len(dest.types):len(dest.types)]
+			cols = cols[len(dest.types):]
+			for j, e := range p.plan.projections {
+				out[j] = b.columns[e.index]
+			}
+			b.columns = out
+		}
+		reader.selected = append(reader.selected, p.selected[k])
+		dest.blocks = append(dest.blocks, b)
+		dest.n += b.rows
+	}
+	if m.cancel == nil {
+		m.Charge(n * costs.RowProduced)
+	}
+	return true, nil
+}
+
+func (p *typedProjection) drain(dest *typedRelation, m *costMeter, n int64, reader *typedReader) error {
 	defer p.release(m)
+	if reader != nil {
+		if ok, err := p.forward(dest, reader, m, n); ok {
+			return err
+		}
+	}
 	// A complete direct projection can share the source blocks. If any
 	// row could hit a guard or fail admission, let next find that row.
 	if p.order == nil && n == int64(p.source.n) && p.mixed == nil && projectsOnlyColumns(p.plan) &&
@@ -979,7 +1083,11 @@ func (p *typedProjection) drain(dest *typedRelation, m *costMeter, n int64) erro
 			}
 		}
 		if m.query.tryReserve(size) {
-			dest.appendDense(p.source, p.plan.projections)
+			columns := make([]int, len(p.plan.projections))
+			for j, e := range p.plan.projections {
+				columns[j] = e.index
+			}
+			dest.appendDense(p.source, columns)
 			m.Charge(n * costs.RowProduced)
 			return nil
 		}
@@ -1281,7 +1389,11 @@ func (r *typedReader) filterSpool(dst *rowSpool, m *costMeter) error {
 		return nil
 	}
 	mark := m.mark()
-	count, size := r.count, r.retained
+	count, size, selected := r.count, r.retained, r.selected
+	if f != nil && selected != nil {
+		// The ordered spill path needs the projection's original mask.
+		r.selected = slices.Clone(selected)
+	}
 	r.copyFilter = true
 	err := r.selectRows(m)
 	r.copyFilter = false
@@ -1295,7 +1407,7 @@ func (r *typedReader) filterSpool(dst *rowSpool, m *costMeter) error {
 	} else if executionStopped(err) {
 		return err
 	}
-	r.count, r.retained, r.selected = count, size, nil
+	r.count, r.retained, r.selected = count, size, selected
 	m.rewind(mark)
 	return nil
 }

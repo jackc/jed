@@ -38,12 +38,12 @@ func (db *engine) unionSchema(s *setOpPlan, ctes *cteCtx) []colType {
 
 // Flatten only the transfer of admitted rows. Each leaf still finishes
 // on its own meter, in the order execSetOpPlan would run it.
-func (db *engine) appendQuery(q *queryPlan, dest *typedRelation, outer []storedRow, params []Value, ctes cteCtx) (int64, error) {
+func (db *engine) appendQuery(q *queryPlan, dest *typedRelation, outer []storedRow, params []Value, ctes cteCtx, reader *typedReader) (int64, error) {
 	db.explainActual.beginFrame()
 	defer db.explainActual.endFrame()
 	s := q.setop
 	if s == nil {
-		return db.appendSelect(q.sel, dest, outer, params, ctes)
+		return db.appendSelect(q.sel, dest, outer, params, ctes, reader)
 	}
 	if !s.hasSetWindow() {
 		return db.appendUnionArms(s, dest, outer, params, ctes)
@@ -62,11 +62,11 @@ func (s *setOpPlan) hasSetWindow() bool {
 
 func (db *engine) appendUnionArms(s *setOpPlan, dest *typedRelation, outer []storedRow, params []Value, ctes cteCtx) (int64, error) {
 	start := dest.n
-	left, err := db.appendQuery(&s.lhs, dest, outer, params, ctes)
+	left, err := db.appendQuery(&s.lhs, dest, outer, params, ctes, nil)
 	if err != nil {
 		return 0, err
 	}
-	right, err := db.appendQuery(&s.rhs, dest, outer, params, ctes)
+	right, err := db.appendQuery(&s.rhs, dest, outer, params, ctes, nil)
 	if err != nil {
 		return 0, err
 	}
@@ -186,12 +186,12 @@ func (dest *typedRelation) scanTarget(p *selectPlan) *typedRelation {
 // Append a dense run from immutable owned blocks. Whole, aligned blocks
 // can share column payloads. Keep the tail private because a later arm
 // may fill it, and repack when integer slots need widening.
-func (dest *typedRelation) appendDense(src *typedRelation, projection []*rExpr) {
+func (dest *typedRelation) appendDense(src *typedRelation, projection []int) {
 	share := dest.n%typedBatchRows == 0
 	for j := range dest.types {
 		column := j
 		if projection != nil {
-			column = projection[j].index
+			column = projection[j]
 		}
 		if dest.types[j].Scalar != src.types[column].Scalar {
 			share = false
@@ -206,8 +206,8 @@ func (dest *typedRelation) appendDense(src *typedRelation, projection []*rExpr) 
 	for _, b := range src.blocks {
 		if share && projection != nil && b.rows == typedBatchRows {
 			cols := make([]batchColumn, len(projection))
-			for j, e := range projection {
-				cols[j] = b.columns[e.index]
+			for j, c := range projection {
+				cols[j] = b.columns[c]
 			}
 			dest.blocks = append(dest.blocks, typedBlock{columns: cols, rows: b.rows})
 			dest.n += b.rows
@@ -218,7 +218,7 @@ func (dest *typedRelation) appendDense(src *typedRelation, projection []*rExpr) 
 			for j := range cols {
 				column := j
 				if projection != nil {
-					column = projection[j].index
+					column = projection[j]
 				}
 				for i := range n {
 					cols[j].copySlot(at+i, &b.columns[column], first+i)

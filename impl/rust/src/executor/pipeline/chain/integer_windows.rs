@@ -4,6 +4,7 @@
 use super::*;
 use crate::pmap::Node;
 use std::ops::Range;
+use std::rc::Rc;
 
 const MAX_SLOTS: usize = 64;
 
@@ -42,6 +43,7 @@ struct Program {
 // when the following stage does not use their result.
 struct Bind<'a> {
     types: &'a [ColType],
+    read_scratch: bool,
     aliases: Option<Vec<Option<ValueRef>>>,
     inputs: Vec<(usize, usize)>,
     slots: usize,
@@ -49,9 +51,10 @@ struct Bind<'a> {
 }
 
 impl<'a> Bind<'a> {
-    fn new(types: &'a [ColType]) -> Self {
+    fn new(types: &'a [ColType], read_scratch: bool) -> Self {
         Self {
             types,
+            read_scratch,
             aliases: None,
             inputs: Vec::new(),
             slots: 0,
@@ -82,9 +85,14 @@ impl<'a> Bind<'a> {
         }
         let slot = self.slots;
         self.slots += 1;
-        self.program
-            .steps
-            .push(Step::Column(op, vec![fill; INTEGER_BATCH]));
+        // Sealed input slots borrow their columns. A bare writer decodes
+        // straight into its final storage. Neither needs a second buffer.
+        let scratch = if !self.read_scratch && matches!(op, Operation::Read(..)) {
+            Vec::new()
+        } else {
+            vec![fill; INTEGER_BATCH]
+        };
+        self.program.steps.push(Step::Column(op, scratch));
         Some(slot)
     }
 
@@ -148,7 +156,7 @@ impl<'a> Bind<'a> {
 
 pub(super) enum SourceWindow<'a> {
     Leaf(&'a Node, Range<usize>, bool),
-    Block(&'a [Vec<Option<i64>>]),
+    Block(&'a owned::Block),
 }
 
 struct Window<'a> {
@@ -159,6 +167,24 @@ struct Window<'a> {
 }
 
 impl Program {
+    // A filtered column is already decoded. Reuse it for both transient
+    // expressions and retained output, including on a split destination.
+    #[inline]
+    fn decoded<'a>(
+        selection: Option<&'a selection::Selection>,
+        node: &Node,
+        c: usize,
+        span: Range<usize>,
+        scratch: &'a mut [i64; INTEGER_BATCH],
+        log: Option<&paths::PathLog>,
+    ) -> Option<&'a [i64]> {
+        if let Some(values) = selection.and_then(|s| s.values(c)) {
+            return Some(values);
+        }
+        let out = &mut scratch[..span.len()];
+        selection::decode(node.packed.as_ref()?, c, span, out, log).then_some(out)
+    }
+
     fn run<'a>(
         &'a mut self,
         source: SourceWindow<'a>,
@@ -239,19 +265,14 @@ impl Program {
                         Operation::Read(c, ty) => match &source {
                             SourceWindow::Block(cols) => &cols[c],
                             SourceWindow::Leaf(node, span, _) => {
-                                let decoded =
-                                    self.selection.as_ref().and_then(|s| s.values(c)).or_else(
-                                        || {
-                                            selection::decode(
-                                                node.packed.as_ref()?,
-                                                c,
-                                                span.clone(),
-                                                &mut scratch[..span.len()],
-                                                log,
-                                            )
-                                            .then_some(scratch.as_slice())
-                                        },
-                                    );
+                                let decoded = Self::decoded(
+                                    self.selection.as_ref(),
+                                    node,
+                                    c,
+                                    span.clone(),
+                                    &mut scratch,
+                                    log,
+                                );
                                 if let Some(xs) = decoded {
                                     let wide = ty.class_body_width() == 8;
                                     for &j in rows {
@@ -321,7 +342,7 @@ impl Reduction {
         if !fold.text_cols.is_empty() || !fold.floats.is_empty() || fold.stages.len() > MAX_SLOTS {
             return None;
         }
-        let mut bind = Bind::new(types);
+        let mut bind = Bind::new(types, leaf);
         if leaf && let Some(filter) = plans[0].filter.get() {
             bind.program.selection = selection::Selection::bind(filter, types, &[]);
         }
@@ -454,12 +475,16 @@ impl Reduction {
             } else {
                 0
             };
-            if id == groups {
+            let new_group = id == groups;
+            if new_group {
                 Chain::create(&mut fold.folds, &mut fold.totals, &mut fold.floats);
                 groups += 1;
             }
             ids[i] = id;
             if !self.exact.is_empty() {
+                // The map and key spool can only reach a new peak on
+                // group creation or a change in a retained coefficient.
+                let mut resized = new_group;
                 for t in &self.exact {
                     if let Some(x) = window.columns[t.input][j] {
                         let total = &mut fold.totals[t.total][id];
@@ -468,12 +493,15 @@ impl Reduction {
                         }
                         cost += total.charge;
                         let (old, new) = total.payload();
-                        if old != new && !fold.budget.replace(meter, old, new) {
-                            return Err(());
+                        if old != new {
+                            if !fold.budget.replace(meter, old, new) {
+                                return Err(());
+                            }
+                            resized = true;
                         }
                     }
                 }
-                if let Some(work) = fold.budget.work {
+                if resized && let Some(work) = fold.budget.work {
                     if fold.budget.reference != 0 {
                         fold.budget.reader_state(groups as i64);
                     } else if fold.budget.held > work {
@@ -517,78 +545,137 @@ impl Reduction {
 // The caller admits the output before copying any retained column.
 pub(in crate::executor::pipeline) struct Writer {
     program: Program,
+    bare: bool,
     outputs: Vec<usize>,
-}
-
-pub(in crate::executor::pipeline) struct Output<'a> {
-    window: Window<'a>,
-    outputs: &'a [usize],
+    aliases: Rc<[usize]>,
+    rows: [u8; INTEGER_BATCH],
 }
 
 impl Writer {
     pub fn bind(plan: &SelectPlan, exprs: &[IntegerProjection], types: &[ColType]) -> Option<Self> {
-        if exprs.len() > MAX_SLOTS {
-            return None;
-        }
-        let mut bind = Bind::new(types);
+        let bare = exprs
+            .iter()
+            .all(|p| matches!(p.left, IntegerInput::Column(..)) && p.arithmetic.is_none());
+        let mut bind = Bind::new(types, !bare);
         if let Some(filter) = plan.filter.get() {
             bind.program.selection = Some(selection::Selection::bind(filter, types, &[])?);
         }
-        let mut outputs = Vec::with_capacity(exprs.len());
+        let mut outputs = Vec::new();
+        let mut aliases = Vec::with_capacity(exprs.len());
         for p in exprs {
             let x = bind.project(p)?;
-            outputs.push(bind.slot(x)?);
+            let slot = bind.slot(x)?;
+            let physical = outputs.iter().position(|&s| s == slot).unwrap_or_else(|| {
+                outputs.push(slot);
+                outputs.len() - 1
+            });
+            aliases.push(physical);
         }
         Some(Self {
             program: bind.program,
+            bare,
             outputs,
+            aliases: aliases.into(),
+            rows: std::array::from_fn(|i| i as u8),
         })
     }
 
-    pub fn project<'a>(
-        &'a mut self,
-        node: &'a Node,
+    pub fn project(
+        &mut self,
+        node: &Node,
         span: Range<usize>,
         reverse: bool,
         log: Option<&paths::PathLog>,
-    ) -> std::result::Result<Output<'a>, ()> {
+    ) -> std::result::Result<usize, ()> {
+        // Plain reads cannot trap. Determine the surviving positions now,
+        // then decode directly into the owned columns after admission.
+        if self.bare {
+            let n = if let Some(s) = &mut self.program.selection {
+                let (n, _) = s.evaluate(node, span, log).ok_or(())?;
+                self.rows[..n].copy_from_slice(&s.rows[..n]);
+                n
+            } else {
+                if reverse {
+                    self.rows = std::array::from_fn(|i| i as u8);
+                }
+                span.len()
+            };
+            if reverse {
+                self.rows[..n].reverse();
+            }
+            return Ok(n);
+        }
         let window = self.program.run(
             SourceWindow::Leaf(node, span, reverse),
             &mut [],
             &mut 0,
             log,
         )?;
-        Ok(Output {
-            window,
-            outputs: &self.outputs,
-        })
-    }
-}
-
-impl Output<'_> {
-    pub fn len(&self) -> usize {
-        self.window.count
+        self.rows[..window.count].copy_from_slice(&window.rows[..window.count]);
+        Ok(window.count)
     }
 
-    pub fn copy(&self) -> Vec<Vec<Option<i64>>> {
-        let rows = &self.window.rows[..self.window.count];
-        self.outputs
-            .iter()
-            .map(|&c| {
-                let values = self.window.columns[c];
-                let mut out = Vec::with_capacity(rows.len());
-                let mut i = 0;
-                while i < rows.len() {
-                    let start = rows[i] as usize;
-                    let mut end = i + 1;
-                    while end < rows.len() && rows[end] as usize == start + end - i {
-                        end += 1;
+    pub fn append(
+        &self,
+        blocks: &mut Vec<owned::Block>,
+        n: usize,
+        node: &Node,
+        span: Range<usize>,
+        log: Option<&paths::PathLog>,
+    ) {
+        let mut scratch = [0; INTEGER_BATCH];
+        owned::Block::append(
+            blocks,
+            &self.aliases,
+            self.outputs.len(),
+            n,
+            |i, here, there| {
+                // A writer has only column steps, in slot order. Grouping
+                // readers can additionally have filters and windows.
+                let Step::Column(op, values) = &self.program.steps[self.outputs[i]] else {
+                    unreachable!()
+                };
+                let (first, second) = self.rows[..n].split_at(here.len());
+                if self.bare
+                    && let Operation::Read(c, ty) = *op
+                {
+                    let wide = ty.class_body_width() == 8;
+                    if let Some(xs) = Program::decoded(
+                        self.program.selection.as_ref(),
+                        node,
+                        c,
+                        span.clone(),
+                        &mut scratch,
+                        log,
+                    ) {
+                        for (rows, out) in [(first, here), (second, there)] {
+                            for (&j, v) in rows.iter().zip(out) {
+                                let j = j as usize;
+                                *v = integer_groups::decoded(xs[j], node, span.start + j, c, wide);
+                            }
+                        }
+                    } else {
+                        for (rows, out) in [(first, here), (second, there)] {
+                            for (&j, v) in rows.iter().zip(out) {
+                                *v = node.integer_at(span.start + j as usize, c, ty);
+                            }
+                        }
                     }
-                    out.extend_from_slice(&values[start..start + end - i]);
-                    i = end;
+                } else if self.rows[0] as usize + n - 1 == self.rows[n - 1] as usize {
+                    // Selections are strictly ordered. An ascending run
+                    // can cross a block boundary without a scalar gather.
+                    let start = self.rows[0] as usize;
+                    let (head, tail) = values[start..start + n].split_at(here.len());
+                    here.copy_from_slice(head);
+                    there.copy_from_slice(tail);
+                } else {
+                    for (rows, out) in [(first, here), (second, there)] {
+                        for (&j, v) in rows.iter().zip(out) {
+                            *v = values[j as usize];
+                        }
+                    }
                 }
-                out
-            })
-            .collect()
+            },
+        );
     }
 }

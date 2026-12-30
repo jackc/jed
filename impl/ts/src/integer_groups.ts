@@ -135,20 +135,15 @@ function bucket(x: number, y?: number) {
     : (Math.imul(x, 257) ^ y) & 4095;
 }
 
-export function bindIntegerProbe(
-  groups: GroupIndex,
-  keys: number[],
-  slots: Slots,
-  create: () => number,
-) {
+export function bindIntegerProbe(groups: GroupIndex, keys: number[], create: () => number) {
   if (!keys.length) return () => 0;
-  if (keys.length > 2) return (row: number) => groups.probe(row, slots) ?? create();
+  if (keys.length > 2) return (slots: Slots, row: number) => groups.probe(row, slots) ?? create();
   const columns = groups.columns();
   const first = columns[0]!;
   const second = columns[1];
   if (first.kind !== "integer" || (second && second.kind !== "integer")) return null;
   const recent = new Uint32Array(4096);
-  return (row: number) => {
+  return (slots: Slots, row: number) => {
     const x = slots[keys[0]!]![row]!;
     const y = second ? slots[keys[1]!]![row]! : undefined;
     const b = bucket(x, y);

@@ -1025,6 +1025,23 @@ boundary and each reader's independent position. Unsupported inputs,
 traps and spill keep the existing ordered handover. Both ceilings and
 path capture admit these windows.
 
+**Reading sealed CTEs.** Keep the producer's result immutable until the
+last reference finishes. Fixed-width projections may share owned backing
+storage across blocks or repeated output columns. Copy only the selected
+positions into the result in producer order. A block's visible extent
+must exclude unused capacity. Neither a page borrow nor temporary
+evaluation storage may escape into a sealed result.
+
+A consumer may bind directly to these columns and carry its own
+selection through a filter, permutation or duplicate alias into a
+reduction. Preserve each logical column, including its type, NULLs and
+reservation, even when aliases share bytes. Keep computed outputs and
+mutable group state private to the reader. Check memory at the logical
+peaks, including a variable accumulator prefix that later shrinks.
+Physical packing must preserve the blocking phases, bounded checkpoints,
+per-reference scan charges, operator counts and ordered handover above.
+An empty selection in one reader leaves every other reader unchanged.
+
 **Go text in typed pipelines.** For a scalar text column with class
 equality, a scratch slot may borrow validated UTF-8 payloads from plain
 or dictionary-encoded inline spans. Resolve codes within their leaf.

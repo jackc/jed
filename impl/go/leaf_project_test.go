@@ -23,6 +23,7 @@ func TestLeafTypedBareOwnership(t *testing.T) {
 	}
 	g.appendPacked(pk.dirs, 0)
 	g.appendPackedRange(pk.dirs, 1, len(r.codes))
+	g.owned.publish()
 	clear(r.body)
 	for _, c := range dest.blocks[0].columns {
 		if string(c.textAt(0)) != "x" || !c.missing(1) || c.missing(2) || c.textAt(2) == nil || len(c.textAt(2)) != 0 || string(c.textAt(3)) != "x" {
@@ -61,8 +62,15 @@ func TestLeafTypedPackedRanges(t *testing.T) {
 			want = append(want, first+i)
 		}
 	}
+	g.owned.publish()
 	if dest.n != len(want) {
 		t.Fatalf("got %d rows, want %d", dest.n, len(want))
+	}
+	for _, b := range dest.blocks {
+		shared := b.columns[0].truth == b.columns[1].truth
+		if shared != (b.rows == typedBatchRows) {
+			t.Fatalf("block with %d rows shares alias payload: %t", b.rows, shared)
+		}
 	}
 	for i, src := range want {
 		at := i % typedBatchRows

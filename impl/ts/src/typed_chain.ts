@@ -915,12 +915,34 @@ export function* typedChainSteps(
       if (type?.kind === "host") key.host = type.t;
     }
   }
+  // Both the checked row loop and this bounded window use the same stage
+  // counters, groups and reductions. The reader may switch between them
+  // at a leaf boundary or when a stage approaches its LIMIT.
+  const window =
+    !base &&
+    !reads.length &&
+    !mixed &&
+    !floats.length &&
+    stages.every((s) => !s.ops.length && s.cols.every(Boolean))
+      ? bindIntegerWindow(
+          data ? null : inputs.types,
+          stages.map((_, i) => {
+            const p = producers[i] ?? plan;
+            return {
+              filter: i || data ? postJoinFilter(p) : p.filter,
+              expressions: p === plan ? aggregate!.fields.map((f) => f.expr) : p.projections,
+            };
+          }),
+          aggregate ? null : postJoinFilter(plan),
+          data?.aliases,
+        )
+      : null;
   const totals = new Map<DecimalSlot | number, DecimalTotals>();
   const floatTotals = new Map<Word, FloatTotals>();
   const folds: GroupFold[] = [];
   for (const [i, spec] of plan.aggSpecs.entries()) {
     const op = spec.plan;
-    const c = aggregate
+    const ordinal = aggregate
       ? aggregate.operands[i]
       : spec.operand?.kind === "column"
         ? spec.operand.index
@@ -929,7 +951,10 @@ export function* typedChainSteps(
       folds.push({ kind: "integer", op, c: 0, values: new Float64Array(0) });
       continue;
     }
-    if (c === undefined) return null;
+    if (ordinal === undefined) return null;
+    // Every physical transition can share an aliased operand. The
+    // accumulator and reservation charges still count logical uses.
+    const c = window?.aliases?.[ordinal] ?? ordinal;
     const slot = decimal[c];
     const lane = text[c];
     const body = direct?.fields[c]?.body;
@@ -998,9 +1023,12 @@ export function* typedChainSteps(
     return true;
   }
   let variableBytes = 0;
+  const trackVariable = !!(work && data && !mixed && totals.size);
+  let stateChanged = false;
   function replace(change: number) {
     if (data) {
       variableBytes += change;
+      if (change) stateChanged = trackVariable;
       return true;
     }
     if (change >= 0) return admit(held + change);
@@ -1016,6 +1044,7 @@ export function* typedChainSteps(
       capacity = keys.length ? Math.max(8, capacity * 2) : 1;
       grow(folds, capacity);
     }
+    stateChanged = trackVariable;
     return groups.insert(capacity);
   }
   // With decoded leaves the ordinary path admits the masked input,
@@ -1037,9 +1066,10 @@ export function* typedChainSteps(
       : admit(original + Math.max(state, bytes));
   }
   let statePeak = 0;
-  // Check a variable map after all its logical transitions for the row.
-  // Its largest overlap with the key spool can precede finalization.
+  // Only a new group or a change in payload can increase the peak.
+  // Check after all transitions on that row, before any later shrink.
   function trackState() {
+    stateChanged = false;
     const state = groups.size * entry + groups.retained + variableBytes;
     if (state > work) return false;
     const keyBytes = groups.size * (MEMORY_ROW + keys.length * MEMORY_VALUE) + groups.retained;
@@ -1075,37 +1105,14 @@ export function* typedChainSteps(
     base && !eager && !variable && reads.length === 0
       ? bindIntegerGroups(plan, inputs.types, groups, folds, values, create)
       : null;
-  // Both the checked row loop and this bounded window use the same stage
-  // counters, groups and reductions. The reader may switch between them
-  // at a leaf boundary or when a stage approaches its LIMIT.
-  const window =
-    !base &&
-    numericSlots &&
-    !reads.length &&
-    !mixed &&
-    !floats.length &&
-    stages.every((s) => !s.ops.length && s.cols.every(Boolean))
-      ? bindIntegerWindow(
-          data ? null : inputs.types,
-          stages.map((_, i) => {
-            const p = producers[i] ?? plan;
-            return {
-              filter: i || data ? postJoinFilter(p) : p.filter,
-              expressions: p === plan ? aggregate!.fields.map((f) => f.expr) : p.projections,
-            };
-          }),
-          aggregate ? null : postJoinFilter(plan),
-        )
-      : null;
-  const columns = window?.values ?? values;
-  const ordinal = window && bindIntegerProbe(groups, keys, columns, create);
-  function selected(packed: PNode["packed"], first: number, end: number) {
+  const ordinal = window && numericSlots && bindIntegerProbe(groups, keys, create);
+  function selected(packed: PNode["packed"], first: number, end: number, block?: Float64Array[]) {
     if (!window || !ordinal || (!packed && !data) || first >= end) return -1;
     for (const stage of stages) if (stage.skip || stage.left < end - first) return -1;
-    return window.run(packed, input, first, end, meter);
+    return window.run(packed, block, first, end, meter);
   }
 
-  function foldWindow(count: number) {
+  function foldWindow(count: number, columns: Slots) {
     const { rows, counts } = window!;
     for (let i = 0; i < stages.length; i++) {
       const s = stages[i]!;
@@ -1119,16 +1126,16 @@ export function* typedChainSteps(
     }
     for (let j = 0; j < count; j++) {
       const r = rows[j]!;
-      const at = ordinal!(r);
+      const at = ordinal!(columns, r);
       if (at < 0 || !numericSlots!(columns, r, at)) return false;
-      if (work && (data ? totals.size && !trackState() : held > work)) return false;
+      if (work && (data ? stateChanged && !trackState() : held > work)) return false;
     }
     return true;
   }
   function replaceExact(delta: number) {
     return !work || (replace(delta) && held <= work);
   }
-  function batch(node: PNode | null, first: number, end: number) {
+  function batch(node: PNode | null, first: number, end: number, block?: Float64Array[]) {
     meter.guard();
     inputs.reset(first);
     let scanned = 0;
@@ -1170,13 +1177,17 @@ export function* typedChainSteps(
     }
     const units = { pages: 0, decompress: 0 };
     const step = first <= end ? 1 : -1;
-    const count = selected(node?.packed, first, end);
+    const count = selected(node?.packed, first, end, block);
     if (count >= 0) {
-      if (!foldWindow(count)) return false;
+      // A bare reader can use the sealed block directly. Bind the
+      // per-column row readers only if the ordered loop is needed.
+      if (!foldWindow(count, window!.values ?? block!)) return false;
       scanned = end - first;
       tested = window!.counts[stages.length]!;
       folded = count;
       first = end;
+    } else if (block && input) {
+      for (let c = 0; c < block.length; c++) if (input[c]) input[c] = block[c]!;
     }
     next: for (let i = first; i !== end; i += step) {
       if (done && !data) break;
@@ -1343,7 +1354,7 @@ export function* typedChainSteps(
         }
       }
       if (mixed && !mixedOverlap(0)) return false;
-      if (data && !mixed && work && totals.size && !trackState()) return false;
+      if (stateChanged && !trackState()) return false;
       if (work && !data && held > work) return false;
     }
     kept += folded;
@@ -1425,12 +1436,11 @@ export function* typedChainSteps(
     for (const [b, block] of data.blocks.entries()) {
       const n = block[0]!.length;
       if (shouldCooperate(n)) yield COOPERATE;
-      for (let c = 0; c < block.length; c++) if (input[c]) input[c] = block[c]!;
       for (const f of floats) {
         f.values = block[f.c]!;
         f.missing = f.lane.missing[b];
       }
-      if (!batch(null, 0, n)) return null;
+      if (!batch(null, 0, n, block)) return null;
     }
   }
   cancellationCheckpoint();

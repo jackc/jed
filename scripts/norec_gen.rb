@@ -9216,6 +9216,23 @@ def gen_leaf_relation(seed)
   out << "# max_query_memory_bytes: 1000000"
   q(out, "III", "WITH c AS MATERIALIZED (SELECT k,v*5 AS z FROM t) SELECT (SELECT sum(z) FROM c WHERE k>0),(SELECT count(z) FROM c WHERE k<0),(SELECT count(z) FROM c)", expected)
   q(out, "III", "SELECT sum(CASE WHEN k>0 THEN v*5 END),count(CASE WHEN k<0 THEN v END),count(v) FROM t", expected)
+  # An empty reader, a computed suffix, an overlapping prefix and the
+  # complete input each need their own positions over the same slots.
+  size = 767 + seed % 3
+  start = rows.size - size
+  sealed = rows.last(size)
+  suffix = sealed.drop(511).filter_map(&:last)
+  expected = [0, suffix.empty? ? nil : 2 * suffix.sum,
+              sealed.take(513).filter_map(&:last).min, sealed.filter_map(&:last).size].map(&str)
+  ["MATERIALIZED", "NOT MATERIALIZED"].each do |mode|
+    out << "# max_cost: 1000000"
+    out << "# max_query_memory_bytes: 1000000"
+    sql = "WITH p AS #{mode} (SELECT v AS x,id,v AS y FROM t WHERE id>=#{start}) " \
+          "SELECT (SELECT count(*) FROM p WHERE id<#{start})," \
+          "(SELECT sum(z) FROM (SELECT x+y AS z FROM p WHERE id>=#{start + 511}) d)," \
+          "(SELECT min(y) FROM p WHERE id<#{start + 513}),(SELECT count(x) FROM p)"
+    q(out, "IIII", sql, expected)
+  end
   # Both LIMIT windows can end mid-block. Compare an inline producer
   # with the same rows behind an explicit materialization fence.
   kept = rows.drop(47).take(923).select { |_, k,| k&.positive? }.drop(31).take(319)

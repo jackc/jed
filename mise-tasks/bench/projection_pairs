@@ -25,6 +25,10 @@ fixtures = {
    "INSERT INTO s SELECT g,#{key},(g-2048)::i64 FROM generate_series(1,4096) g"]
 end
 fixtures["nullable"] = nullable
+fixtures["sparse"] = [
+  "CREATE TABLE s(id i32 PRIMARY KEY, k i32 NOT NULL, v i64)",
+  "INSERT INTO s SELECT g,g%64,CASE WHEN g%7=0 THEN NULL ELSE (g-2048)::i64 END FROM generate_series(1,4157) g"
+]
 families = {
   "sum" => "sum(v)::i64",
   "narrow" => "sum(k)",
@@ -33,7 +37,8 @@ families = {
   "computed" => "sum(v)::i64,count(*)",
   "nullable" => "sum(v)::i64,avg(v)::i64,count(v),count(*)",
   "scattered" => "sum(v)::i64,count(v)",
-  "strided" => "sum(v)::i64,count(v)"
+  "strided" => "sum(v)::i64,count(v)",
+  "sparse" => "sum(v)::i64,count(v)"
 }
 cases = families.flat_map do |family, aggregates|
   grouped = family != "whole"
@@ -41,27 +46,40 @@ cases = families.flat_map do |family, aggregates|
   tail = grouped ? " GROUP BY k" : ""
   operand = family == "computed" ? "v+v" : "v"
   value = family == "computed" ? "v+v AS v" : "v"
-  body = "SELECT k,#{value} FROM s WHERE k>31"
+  cutoff = family == "sparse" ? 59 : 31
+  body = "SELECT k,#{value} FROM s WHERE k>#{cutoff}"
   outer = "SELECT #{key}#{aggregates} FROM"
   direct = family == "computed" ? "SELECT k,sum(v+v)::i64,count(*) FROM" : outer
   variants = {
-    "direct" => "#{direct} s WHERE k>31",
+    "direct" => "#{direct} s WHERE k>#{cutoff}",
     "derived" => "#{outer} (#{body}) d",
     "inline" => "WITH d AS NOT MATERIALIZED (#{body}) #{outer} d",
-    "chain" => "#{outer} (SELECT g AS k,x AS v FROM (SELECT #{operand} AS x,k AS g FROM s WHERE k>=16 LIMIT 4096) p WHERE g>31) d",
+    "chain" => "#{outer} (SELECT g AS k,x AS v FROM (SELECT #{operand} AS x,k AS g FROM s WHERE k>=16 LIMIT 4096) p WHERE g>#{cutoff}) d",
     "materialized" => "WITH d AS MATERIALIZED (#{body}) #{outer} d",
-    "reader" => "WITH c AS MATERIALIZED (SELECT #{operand} AS x,k AS g FROM s WHERE k>=16) #{outer} (SELECT g AS k,x AS v FROM c WHERE g>31) d"
+    "reader" => "WITH c AS MATERIALIZED (SELECT #{operand} AS x,k AS g FROM s WHERE k>=16) #{outer} (SELECT g AS k,x AS v FROM c WHERE g>#{cutoff}) d"
   }
   if family == "computed"
     # Move the addition across the boundary, keeping both the input
     # and the result fixed. Materialization must still happen once.
     variants["outer"] = "#{direct} (SELECT k,v FROM s WHERE k>31) d"
     variants["sealed"] = "WITH d AS MATERIALIZED (SELECT k,v FROM s WHERE k>31) #{direct} d"
+  elsif family == "mixed" || family == "nullable"
+    # Copy the same input across the fence once or under several aliases.
+    rest = family == "mixed" ? "min(d),max(e)" : "count(*)"
+    fold = "SELECT k,sum(a)::i64,avg(b)::i64,count(c),#{rest} FROM"
+    aliases = "SELECT k,v AS a,v AS b,v AS c"
+    aliases += ",v AS d,v AS e" if family == "mixed"
+    aliases += " FROM"
+    variants["producer"] = "WITH p AS MATERIALIZED (#{aliases} s WHERE k>=16) #{fold} p WHERE k>31"
+    variants["consumer"] = "WITH p AS MATERIALIZED (SELECT k,v FROM s WHERE k>=16) #{fold} (#{aliases} p WHERE k>31) t"
+  elsif family == "whole"
+    variants["shared"] = "WITH p AS MATERIALIZED (SELECT k,v FROM s WHERE k>=16) " \
+      "SELECT (SELECT sum(v)::i64 FROM p WHERE k>31),(SELECT count(v) FROM p WHERE k>31),(SELECT count(*) FROM p WHERE k>31)"
   end
   variants.map do |variant, query|
     {"name" => "projection_#{family}_#{variant}", "kind" => "query", "dataset" => "scratch",
      "seed" => 30, "warmup" => 4, "iterations" => 100_000, "unordered_rows" => true,
-     "expect_rows_per_iter" => grouped ? 32 : 1,
+     "expect_rows_per_iter" => grouped ? 63 - cutoff : 1,
      "setup_sql" => fixtures.fetch(family, BenchPaths::KERNEL_SETUP), "sql" => query + tail}
   end
 end
@@ -98,11 +116,23 @@ BenchRun.lock do
     folds = events.select { |event| event.first.start_with?("#{kind}/") }
     # Fused producer + consumer windows count all positions entering
     # the window. A separate consumer sees just the selected positions.
+    scanned, buffered, kept = family == "sparse" ? [4157, 3118, 258] : [4096, 3072, 2048]
+    # Require exactly one complete producer, even in the three-reader case.
+    expected_ctes = case variant
+    when "materialized", "sealed" then [kept]
+    when "reader", "producer", "consumer", "shared" then [buffered]
+    else []
+    end
+    ctes = profiles.fetch(name).filter_map do |node|
+      node[6][0] if node[4].start_with?("CTE ") && node[5] == "materialized"
+    end
+    abort "#{name} CTE row counts #{ctes.inspect} on #{core}" unless ctes == expected_ctes
     inputs = case variant
-    when "direct" then [4096]
-    when "materialized", "sealed" then [2048]
-    when "reader" then [2048, 3072]
-    else [2048, 4096]
+    when "direct" then [scanned]
+    when "materialized", "sealed" then [kept]
+    when "reader", "producer", "consumer" then [kept, buffered]
+    when "shared" then [3 * kept, 3 * buffered]
+    else [kept, scanned]
     end
     allowed = ["#{kind}/typed"]
     allowed << "#{kind}/packed" if variant == "direct"

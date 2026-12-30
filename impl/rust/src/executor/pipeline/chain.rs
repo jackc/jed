@@ -24,7 +24,7 @@ use tuple::TupleIndex;
 #[derive(Clone, Copy)]
 pub(super) enum Source<'a> {
     Leaf(&'a crate::pmap::Node, usize),
-    Block(&'a [Vec<Option<i64>>], usize),
+    Block(&'a owned::Block, usize),
     Slots(&'a [Option<i64>]),
 }
 impl Source<'_> {

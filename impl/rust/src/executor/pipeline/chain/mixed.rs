@@ -187,7 +187,7 @@ pub(in crate::executor::pipeline) fn mixed_cte(
                     return Ok(false);
                 };
                 m.starts.push(data.len);
-                data.blocks.push(block);
+                data.blocks.push(owned::Block::Columns(block));
                 data.len += n;
                 scanned += n;
                 kept += n;
@@ -275,7 +275,7 @@ pub(in crate::executor::pipeline) fn mixed_cte(
             meter.charge(pending);
             if data.len > start {
                 m.starts.push(start);
-                data.blocks.push(block)
+                data.blocks.push(owned::Block::Columns(block))
             }
             Ok(p.left > 0)
         },

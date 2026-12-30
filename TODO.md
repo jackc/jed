@@ -894,6 +894,9 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
   - [x] Reuse bounded integer windows, selections and group ordinals
     [through projection chains](spec/design/layout-classes.md#76-how-a-core-may-vectorize-and-what-each-route-costs).
     Compare direct, inline and materialized readers with `mise run bench:projection_pairs`.
+  - [x] Share immutable storage and avoid intermediate copies when
+    [reading materialized CTEs](spec/design/layout-classes.md#76-how-a-core-may-vectorize-and-what-each-route-costs).
+    Keep each reader's positions, window and reductions independent.
   - [x] [Computed grouping keys on typed inputs](spec/design/layout-classes.md#76-how-a-core-may-vectorize-and-what-each-route-costs)
     through buffered CTEs and derived projections with independent readers,
     cost limits and bounded-spill fallback.

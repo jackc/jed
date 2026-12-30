@@ -8,6 +8,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { EngineError, type Session } from "../src/tooling.ts";
+import { integerBlockWriter, type IntegerBlocks } from "../src/integer_cte.ts";
+import { INTEGER_BATCH, NULL_INTEGER } from "../src/integer_pipeline.ts";
 import { type Handle, dbWith, queryOutcome } from "./util.ts";
 import { memDb } from "./mem_db.ts";
 
@@ -22,6 +24,36 @@ function t3(): Session {
 function cost(db: Handle, sql: string): bigint {
   return queryOutcome(db, sql).cost;
 }
+
+test("sealed integer blocks own selected slots across windows and share aliases", () => {
+  const result: IntegerBlocks = { blocks: [], rowBytes: 128, length: 0 };
+  const x = Float64Array.from({ length: INTEGER_BATCH }, (_, i) => i);
+  const y = x.slice();
+  const writer = integerBlockWriter(result, [y, x, y]);
+  const rows = Uint8Array.from(x);
+  writer.append(rows, INTEGER_BATCH - 2);
+  x.fill(NULL_INTEGER);
+  y.fill(-1);
+  y[5] = 100;
+  writer.append(Uint8Array.of(0, 5, 8, 18, 35), 5);
+  writer.seal();
+  x.fill(0);
+  y.fill(0);
+  assert.equal(result.length, INTEGER_BATCH + 3);
+  assert.deepEqual(result.aliases, [0, 1, 0]);
+  assert.deepEqual(
+    result.blocks.map((b) => b[0]!.length),
+    [INTEGER_BATCH, 3],
+  );
+  for (const [a, b, c] of result.blocks) {
+    assert.equal(a, c);
+    assert.notEqual(a, b);
+    assert.notEqual(a!.buffer, y.buffer);
+    assert.notEqual(b!.buffer, x.buffer);
+  }
+  assert.deepEqual([...result.blocks[0]![0]!.slice(-3)], [INTEGER_BATCH - 3, -1, 100]);
+  assert.deepEqual([...result.blocks[1]![1]!], [NULL_INTEGER, NULL_INTEGER, NULL_INTEGER]);
+});
 
 test("MATERIALIZED / NOT MATERIALIZED hints force the mode", () => {
   const db = t3();

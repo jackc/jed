@@ -9,7 +9,93 @@ pub(crate) enum CteBuffer {
     Integers(Rc<IntegerBlocks>),
 }
 
-type Block = Vec<Vec<Option<i64>>>;
+// Mixed layouts and small ordered tails keep the producer's columns.
+// Pure integer windows append to one allocation per block. The logical
+// column map is immutable and shared across every block of this result.
+pub(super) enum Block {
+    Columns(Vec<Vec<Option<i64>>>),
+    Packed {
+        aliases: Rc<[usize]>,
+        columns: Vec<Option<i64>>,
+        len: usize,
+    },
+}
+
+impl std::ops::Index<usize> for Block {
+    type Output = [Option<i64>];
+
+    fn index(&self, col: usize) -> &Self::Output {
+        match self {
+            Self::Columns(cols) => &cols[col],
+            Self::Packed {
+                aliases,
+                columns,
+                len,
+            } => {
+                let start = aliases[col] * INTEGER_BATCH;
+                &columns[start..start + len]
+            }
+        }
+    }
+}
+
+impl Block {
+    pub(super) fn iter(&self) -> impl Iterator<Item = &[Option<i64>]> {
+        let width = match self {
+            Self::Columns(cols) => cols.len(),
+            Self::Packed { aliases, .. } => aliases.len(),
+        };
+        (0..width).map(|c| &self[c])
+    }
+
+    // A selected window can span the current tail and at most one
+    // further block. Hand both destinations to each decoder together.
+    pub(super) fn append(
+        blocks: &mut Vec<Block>,
+        aliases: &Rc<[usize]>,
+        width: usize,
+        count: usize,
+        mut copy: impl FnMut(usize, &mut [Option<i64>], &mut [Option<i64>]),
+    ) {
+        debug_assert!((1..=INTEGER_BATCH).contains(&count));
+        let (tail, start, first) = match blocks.last_mut() {
+            Some(Self::Packed { columns, len, .. }) => {
+                let start = *len;
+                let first = count.min(INTEGER_BATCH - start);
+                *len += first;
+                (columns.as_mut_slice(), start, first)
+            }
+            _ => (&mut [][..], 0, 0),
+        };
+        let rest = count - first;
+        let mut next = if rest > 0 {
+            vec![None; INTEGER_BATCH * width]
+        } else {
+            Vec::new()
+        };
+        for c in 0..width {
+            let offset = c * INTEGER_BATCH;
+            let here = if first != 0 {
+                &mut tail[offset + start..offset + start + first]
+            } else {
+                &mut []
+            };
+            let there = if rest != 0 {
+                &mut next[offset..offset + rest]
+            } else {
+                &mut []
+            };
+            copy(c, here, there);
+        }
+        if rest > 0 {
+            blocks.push(Self::Packed {
+                aliases: aliases.clone(),
+                columns: next,
+                len: rest,
+            });
+        }
+    }
+}
 
 pub(crate) struct IntegerBlocks {
     pub(super) mixed: Option<chain::Mixed>,
@@ -17,6 +103,38 @@ pub(crate) struct IntegerBlocks {
     pub(super) len: usize,
     pub(super) row_bytes: i64,
     pub(super) types: Vec<ColType>,
+}
+
+#[test]
+fn packed_blocks_share_aliases_and_hide_unused_rows() {
+    let aliases: Rc<[usize]> = Rc::from([1, 0, 1]);
+    let value = |c, i| match (c, i % 5) {
+        (0, _) => Some(i as i64),
+        (1, 0) => None,
+        (1, 1) => Some(i64::MAX),
+        _ => Some(-(i as i64)),
+    };
+    let mut blocks = Vec::new();
+    let mut len = 0;
+    for n in [17, 250, 1, 255, 2, 200] {
+        Block::append(&mut blocks, &aliases, 2, n, |c, here, there| {
+            for (i, v) in here.iter_mut().chain(there).enumerate() {
+                *v = value(c, len + i);
+            }
+        });
+        len += n;
+    }
+    assert_eq!(blocks.len(), len.div_ceil(INTEGER_BATCH));
+    for (b, block) in blocks.iter().enumerate() {
+        assert!(std::ptr::eq(&block[0], &block[2]));
+        let start = b * INTEGER_BATCH;
+        for (col, &c) in block.iter().zip(aliases.iter()) {
+            assert_eq!(col.len(), (len - start).min(INTEGER_BATCH));
+            for (i, &v) in col.iter().enumerate() {
+                assert_eq!(v, value(c, start + i));
+            }
+        }
+    }
 }
 
 impl CteBuffer {
@@ -235,7 +353,7 @@ impl Engine {
         let mut outer_left = sink.and_then(|s| s.limit).unwrap_or(i64::MAX);
         let mut emit = 0;
         let mut test = None;
-        let mut slots: Block = Vec::new();
+        let mut slots: Vec<Vec<Option<i64>>> = Vec::new();
         let mut width = INTEGER_BATCH;
         let output;
         let writers = if let Some(s) = sink {
@@ -313,15 +431,16 @@ impl Engine {
                 && left >= span.len() as i64
             {
                 scanned = span.len() as i64;
-                let Ok(w) = writer.project(node, span, reverse, self.paths.as_deref()) else {
+                let Ok(count) = writer.project(node, span.clone(), reverse, self.paths.as_deref())
+                else {
                     declined = true;
                     return Ok(false);
                 };
-                n = w.len();
+                n = count;
                 projected = n as i64;
                 left -= projected;
                 kept += n;
-                output = Some(w);
+                output = Some(writer);
             } else {
                 // fold_prefix presents a physical range even when the PK
                 // scan runs backwards. Apply OFFSET and LIMIT in scan order.
@@ -385,8 +504,8 @@ impl Engine {
             }
             held = peak;
             if n > 0 {
-                let block = if let Some(w) = output {
-                    w.copy()
+                if let Some(writer) = output {
+                    writer.append(&mut data.blocks, n, node, span, self.paths.as_deref());
                 } else {
                     let mut block = Vec::with_capacity(writers.len());
                     for expr in writers {
@@ -408,9 +527,8 @@ impl Engine {
                         }
                         block.push(values);
                     }
-                    block
-                };
-                data.blocks.push(block);
+                    data.blocks.push(Block::Columns(block));
+                }
                 data.len += n;
             }
             scan_cost += scanned * COSTS.storage_row_read;
@@ -557,20 +675,27 @@ impl IntegerBlocks {
             .map(|s| Acc::from_spec(s, zone))
             .collect();
         let mut kept = 0;
-        let mut selection = vec![0; INTEGER_BATCH];
+        // Resolve aliases once per block. COUNT(*) only needs the size
+        // of the selection, even when a predicate is present.
+        let positions = plan.agg_specs.iter().any(|s| s.operand.is_some());
+        let mut selection: [u8; INTEGER_BATCH] = std::array::from_fn(|i| i as u8);
         for block in &self.blocks {
             meter.checkpoint()?;
             let len = block[0].len();
-            let mut count = 0;
-            for i in 0..len {
-                if filter
-                    .as_ref()
-                    .is_none_or(|(c, test)| test.passes(block[*c][i]))
-                {
-                    selection[count] = i;
-                    count += 1;
+            let count = match filter {
+                None => len,
+                Some((c, test)) if !positions => {
+                    block[c].iter().filter(|&&v| test.passes(v)).count()
                 }
-            }
+                Some((c, test)) => {
+                    let mut count = 0;
+                    for (i, &v) in block[c].iter().enumerate() {
+                        selection[count] = i as u8;
+                        count += usize::from(test.passes(v));
+                    }
+                    count
+                }
+            };
             let pending =
                 unit * len as i64 + COSTS.aggregate_accumulate * count as i64 * accs.len() as i64;
             meter.charge(pending);
@@ -584,7 +709,7 @@ impl IntegerBlocks {
                 };
                 let col = &block[c];
                 for &i in &selection[..count] {
-                    let Some(v) = col[i] else { continue };
+                    let Some(v) = col[i as usize] else { continue };
                     match a {
                         Acc::Count(total) => *total += 1,
                         Acc::SumInt { sum, seen } => {

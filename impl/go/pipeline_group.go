@@ -227,11 +227,9 @@ func (g *pipelineGroups) bind(r *typedReader, types []colType) bool {
 		}
 		if plan == planAvg || plan == planSumDecimal {
 			// Decimal prefixes change the resident measure after every fold.
-			// With a finite account retain the exact sequence of reservations.
+			// Keep the exact sequence of reservations. Both streamed and
+			// sealed input poll in accumulate before committing this block.
 			if g.bounded && g.charge.active() || g.pipeline != nil && !g.meter.canBatchCosts() {
-				if g.pipeline == nil && g.meter.cancel != nil {
-					return false
-				}
 				if r.extrema == nil {
 					r.extrema = &pendingReductions{source: &r.typedExpressions}
 					f.extrema = r.extrema

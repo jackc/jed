@@ -329,6 +329,8 @@ test("projected integer reductions keep typed paths across aliases and sealed bl
   const shared = [
     "SELECT k,sum(x+y),avg(x),min(y) FROM (SELECT g AS k,v AS x,v AS y FROM (SELECT v,k AS g FROM s LIMIT 1024) p) d GROUP BY k ORDER BY k",
     "WITH d AS MATERIALIZED (SELECT v AS x,k,v AS y FROM s) SELECT k,sum(x+y),avg(x),min(y) FROM d GROUP BY k ORDER BY k",
+    "WITH d AS MATERIALIZED (SELECT v AS x,k,v AS y FROM s) SELECT k,sum(x),avg(y),count(y),min(x) FROM d GROUP BY k ORDER BY k",
+    "WITH d AS MATERIALIZED (SELECT k,v FROM s) SELECT k,sum(x),avg(y),count(y),min(x) FROM (SELECT v AS x,k,v AS y FROM d) p GROUP BY k ORDER BY k",
   ];
   const queries = [
     ...shared,
@@ -355,6 +357,8 @@ test("projected integer reductions keep typed paths across aliases and sealed bl
     assert.equal(a.paths.find((p) => p.path === kind + "/typed")?.materializedRows, 0n, sql);
     if (shared.includes(sql))
       assert.equal(a.paths.find((p) => p.path === "decode/integer")?.rows, 2048n, sql);
+    if (shared.includes(sql) && sql.startsWith("WITH"))
+      assert.equal(a.paths.find((p) => p.path === "group/typed")?.calls, 4n, sql);
     assert.ok(!a.paths.some((p) => p.path.startsWith("fallback/")), sql);
     const b = observe(small);
     if (kind === "group")

@@ -118,6 +118,11 @@ A fused window counts the positions entering its first stage. A separate
 fold counts positions supplied by its producer. Neither needs materialized
 aggregate input rows, even when the CTE itself owns a result.
 
+Compare repeated aliases on either side of a materialization boundary
+and independent consumers of one CTE. For a sparse reader, extend the
+fixture to 4,157 rows. Seal 3,118 positions, then select 258 rows in
+four groups. The final partial block contributes to the answer.
+
 ### Registered engine kernels and host callbacks
 
 `mise run bench:kernel_pairs` compares expressions using the same engine

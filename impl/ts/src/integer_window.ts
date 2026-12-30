@@ -15,9 +15,9 @@ import {
 import { decodeWindow, selectedWindow } from "./integer_selection.ts";
 import type { PackedLeaf } from "./pmap.ts";
 
-type Slot = { values: Float64Array };
+type Slot = { values: Float64Array; first?: number };
 type Projection = { filter: RExpr | null; expressions: RExpr[] };
-type Test = { column: Slot; pass: (x: number) => boolean };
+type Test = { column: Slot; low: number; high: number; invert: boolean };
 type Step = { test?: Test; calculations: ((rows: Uint8Array, n: number) => boolean)[] };
 type Slots = (Float64Array | undefined)[];
 
@@ -28,12 +28,14 @@ export function bindIntegerWindow(
   types: ColType[] | null,
   projections: Projection[],
   residual: RExpr | null,
+  sourceAliases?: number[],
 ) {
   let remaining = 32;
   const sources = new Map<number, Slot & { col: number }>();
   let prior: Slot[] | undefined;
   function column(col: number) {
     if (prior) return prior[col];
+    col = sourceAliases?.[col] ?? col;
     let slot = sources.get(col);
     if (!slot) {
       if (!remaining-- || (types && !integerColumn(types[col]))) return null;
@@ -52,7 +54,13 @@ export function bindIntegerWindow(
     const t = integerPredicate(e);
     if (!t) return null;
     const slot = column(t.lhs.index);
-    return slot && { column: slot, pass: t.test };
+    if (!slot) return null;
+    // The input and constant are exact integers. The adjacent endpoints
+    // beyond the safe range are still exact and describe an empty range.
+    const { op, k } = t;
+    const low = op === "gt" ? k + 1 : op === "le" || op === "lt" ? -Infinity : k;
+    const high = op === "lt" ? k - 1 : op === "ge" || op === "gt" ? Infinity : k;
+    return { column: slot, low, high, invert: op === "ne" };
   }
   const steps: Step[] = [];
   for (const { filter, expressions } of projections) {
@@ -97,9 +105,15 @@ export function bindIntegerWindow(
   const source = [...sources.values()];
   const firstTest = source.find((slot) => slot === steps[0]?.test?.column);
   const rows = new Uint8Array(INTEGER_BATCH);
+  // No selection will overwrite these positions between sealed blocks.
+  const identity = !steps.some((s) => s.test);
+  if (identity) for (let i = 0; i < rows.length; i++) rows[i] = i;
   const counts = new Uint16Array(steps.length + 1);
   const output = prior;
   const values = output?.map((slot) => slot.values);
+  // Bind by slot identity at the last projection. Separate computations
+  // get distinct slots even if the first block happens to compare equal.
+  const aliases = !types && output ? output.map((slot, i) => (slot.first ??= i)) : sourceAliases;
   // The caller keeps the ordered loop for reverse scans and for ranges
   // crossing a stage's OFFSET or LIMIT. No stage can stop this range early.
   function run(
@@ -125,10 +139,12 @@ export function bindIntegerWindow(
         const xs = test.column.values;
         for (let j = 0; j < n; j++) {
           const r = i ? rows[j]! : j;
-          if (test.pass(xs[r]!)) rows[kept++] = r;
+          const x = xs[r]!;
+          if (x !== NULL_INTEGER && (x >= test.low && x <= test.high) !== test.invert)
+            rows[kept++] = r;
         }
         n = kept;
-      } else if (i === 0) {
+      } else if (i === 0 && !identity) {
         for (let j = 0; j < n; j++) rows[j] = j;
       }
       counts[i + 1] = n;
@@ -140,8 +156,7 @@ export function bindIntegerWindow(
       }
       for (const compute of step.calculations) if (!compute(rows, n)) return -1;
     }
-    if (!steps.length) for (let j = 0; j < n; j++) rows[j] = j;
     return n;
   }
-  return { run, rows, counts, values };
+  return { run, rows, counts, values, aliases };
 }

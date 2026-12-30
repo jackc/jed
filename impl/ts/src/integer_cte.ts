@@ -40,12 +40,59 @@ export type MixedLane =
   | { kind: "decimal"; scale: number; values: (bigint | null)[] };
 export type IntegerBlocks = {
   mixed?: { lanes: (MixedLane | undefined)[]; payload: number };
+  // First logical ordinal for each equivalent projected column.
+  aliases?: number[];
   blocks: Float64Array[][];
   length: number;
   rowBytes: number;
 };
 
 export type CteBuffer = Row[] | IntegerBlocks;
+
+// A projection window keeps the same scratch arrays until the end of
+// the scan. Copy each distinct slot once, retaining every logical column
+// (and its charge) in the sealed result. A tail can span several leaves.
+export function integerBlockWriter(data: IntegerBlocks, columns: Float64Array[]) {
+  const inputs = [...new Set(columns)];
+  const aliases = inputs.length === columns.length ? null : columns.map((c) => inputs.indexOf(c));
+  if (aliases) {
+    const first = inputs.map((c) => columns.indexOf(c));
+    data.aliases = aliases.map((c) => first[c]!);
+  }
+  let block: Float64Array[] = [];
+  let used = 0;
+
+  function seal() {
+    if (!used) return;
+    if (used < INTEGER_BATCH)
+      for (let c = 0; c < block.length; c++) block[c] = block[c]!.subarray(0, used);
+    data.blocks.push(aliases ? aliases.map((c) => block[c]!) : block);
+    used = 0;
+  }
+  function append(rows: Uint8Array, count: number) {
+    let start = 0;
+    while (start < count) {
+      if (!used) {
+        const storage = new Float64Array(inputs.length * INTEGER_BATCH);
+        block = inputs.map((_, i) => storage.subarray(i * INTEGER_BATCH, (i + 1) * INTEGER_BATCH));
+      }
+      const n = Math.min(count - start, INTEGER_BATCH - used);
+      const first = rows[start]!;
+      const contiguous = rows[start + n - 1] === first + n - 1;
+      for (let c = 0; c < inputs.length; c++) {
+        const src = inputs[c]!,
+          dest = block[c]!;
+        if (contiguous) dest.set(n === src.length ? src : src.subarray(first, first + n), used);
+        else for (let j = 0; j < n; j++) dest[used + j] = src[rows[start + j]!]!;
+      }
+      used += n;
+      start += n;
+      if (used === INTEGER_BATCH) seal();
+    }
+    data.length += count;
+  }
+  return { append, seal };
+}
 
 export function cteBytes(acct: QueryAccount, buf: CteBuffer): number {
   return Array.isArray(buf)
@@ -193,13 +240,12 @@ export function* integerBlocksSteps(
   const projections = [{ filter: plan.filter, expressions: plan.projections }];
   if (sink) projections.push({ filter: sink.filter, expressions: sink.plan.projections });
   const window = !reverse && !lanes.length ? bindIntegerWindow(types, projections, null) : null;
+  const writer = window && integerBlockWriter(data, window.values!);
   const cursor = store.scanRowsStepsIter(bound, reverse);
   let declined = false;
   try {
     yield* cursor.foldPrefixSteps(width, (node, first, end) => {
       meter.guard();
-      // Repeated column scratch is indexed by physical position.
-      inputs.reset(reverse ? end + 1 : first);
       declined = true;
       let count = 0;
       let projected = 0;
@@ -216,6 +262,8 @@ export function* integerBlocksSteps(
         outerLeft >= end - first
           ? window.run(node.packed, undefined, first, end, meter)
           : -1;
+      // Only the ordered loop needs the per-position column cache.
+      if (selected < 0) inputs.reset(reverse ? end + 1 : first);
       if (selected >= 0) {
         count = selected;
         projected = window!.counts[1]!;
@@ -272,23 +320,11 @@ export function* integerBlocksSteps(
       if (!meter.query.tryReserve(peak - held)) return false;
       held = peak;
       if (count > 0 && selected >= 0) {
-        // Seal one owned copy of the selected slots. Scratch windows can
-        // be reused immediately, independent of every subsequent reader.
-        const rows = window!.rows;
-        const start = rows[0]!;
-        const contiguous = rows[count - 1] === start + count - 1;
-        const block: Float64Array[] = [];
-        for (const col of window!.values!) {
-          if (contiguous) block.push(col.slice(start, start + count));
-          else {
-            const values = new Float64Array(count);
-            for (let j = 0; j < count; j++) values[j] = col[rows[j]!]!;
-            block.push(values);
-          }
-        }
-        data.blocks.push(block);
-        data.length += count;
+        writer!.append(window!.rows, count);
       } else if (count > 0) {
+        // A short final LIMIT or an unbound leaf can enter the ordered
+        // writer between packed windows. Publish the preceding tail first.
+        writer?.seal();
         const block: Float64Array[] = [];
         for (let c = 0; c < writers.length; c++) {
           const values = new Float64Array(count);
@@ -344,6 +380,7 @@ export function* integerBlocksSteps(
     meter.rewind(mark);
     return null;
   }
+  writer?.seal();
   meter.releaseQuery(held - rowBytes * data.length);
   return data;
 }
