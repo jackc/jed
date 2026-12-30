@@ -326,7 +326,7 @@ module JedNative
     # `evaluate_apart` takes back for the program to owe.
     def evaluated(expression)
       raise Unsupported if !expression.is_a?(Expression) || @node_count >= MAX_NODES
-      raise Unsupported if ColumnProgram.nodes(expression).any? { |node| UNCALLED_KINDS.include?(node.kind) }
+      raise Unsupported if ColumnProgram.uncalled?(expression)
       @node_count += 1
       ColumnProgram.columns_read(expression).each { |ordinal| fill_cell(ordinal) }
       code = apart("evaluate_apart(#{pooled(expression)}, cells)")
@@ -366,6 +366,8 @@ module JedNative
 
     # What the evaluator may not be called for: a query, and the host's code.
     UNCALLED_KINDS = %i[initplan query_value query_membership host_call host_cast host_conversion aggregate_lane].freeze
+
+    def self.uncalled?(expression) = nodes(expression).any? { |node| UNCALLED_KINDS.include?(node.kind) }
 
     def self.columns_read(expression) = nodes(expression).filter_map { |node| node.value if node.kind == :column }.uniq
 

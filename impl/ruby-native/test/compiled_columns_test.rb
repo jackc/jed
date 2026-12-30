@@ -154,6 +154,8 @@ module NativeCompiledColumnsTests
     'SELECT id, sum(a) OVER (PARTITION BY s ORDER BY id) FROM t ORDER BY id',
     'SELECT DISTINCT c, flag FROM t WHERE a > 5 ORDER BY 1, 2',
     "SELECT c, string_agg(name, ',' ORDER BY id) FROM t WHERE 100 / (a - 7) >= 0 GROUP BY c ORDER BY c",
+    'SELECT s, array_agg(long ORDER BY id), sum(d) FROM t WHERE a > 100 GROUP BY s ORDER BY s',
+    'SELECT id, d, row_number() OVER (PARTITION BY c ORDER BY long, id) FROM t WHERE b * 2 < 100 ORDER BY id',
     'SELECT x.id, y.d FROM t x JOIN t y ON x.a = y.a WHERE x.s > 20 AND y.b > 5 ORDER BY 1, 2'
   ].freeze
 

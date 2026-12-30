@@ -25,6 +25,17 @@ module JedNative
       @bytes = 8 * (values || codes).length * (codes ? 2 : 1) + (form == :text ? (entries || values).sum { |value| value.is_a?(String) ? 40 + value.bytesize : 40 } : 0)
     end
 
+    # What `count` values from `first` hold beside their slots (memory.md §3).
+    def payload(first, count)
+      return 0 unless @form == :text || @form == :decimal
+      values[first, count].sum do |value|
+        if value.nil? then 0
+        elsif @form == :text then value.instance_of?(StoredReference) ? value.bytes : value.bytesize
+        else value.zero? ? 0 : ColumnProgram.groups(value.abs) * MemorySchedule::DECIMAL_GROUP
+        end
+      end
+    end
+
     # A dictionary's values are spelled out when something asks for them.
     def values = @values ||= @codes.map { |code| @entries[code] }.freeze
 

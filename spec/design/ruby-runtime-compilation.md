@@ -288,8 +288,10 @@ group as it opens and hands groups over to scratch.
 **Rows for later stages** (`column_scans.rb`). A sort, window, DISTINCT, join or other stage that needs
 rows gets them from the same columns. A program answers the slots that pass the conditions of a WHERE, and
 only those rows are built, with only the values the block reads. Conditions without a program are left to
-the evaluator on the surviving rows, provided that they come after the compiled ones. This path declines a
-query-memory limit, and a scan that a ceiling would stop is read by the row lanes.
+the evaluator on the surviving rows, provided that they come after the compiled ones. Each batch of rows is
+reserved, or goes to the stage's spool, before the next is read. Where the row lanes hold a relation whole and
+then narrow it, the bytes of every row are reserved from its columns, and those of the rejected rows are given
+back at the end. A refused reservation, or a ceiling that would stop the scan, leaves it to the row lanes.
 
 **Streamed blocks** (`column_stream.rb`). A computed projection or a LIMIT owes for each row as it leaves.
 Its program also records what was owed at each output row, so a cursor pays for exactly the rows it has

@@ -47,15 +47,17 @@ module JedNative
         name == 'lpad' ? padding + a : a + padding
       when 'replace'
         context&.charge_checked(a.bytesize)
-        count, position = 0, 0
+        count, position, first = 0, 0, nil
         unless b.empty?
           while (found = a.index(b, position))
             count += 1
+            first ||= found
             position = found + b.length
           end
         end
         reserve(context, a.bytesize + count * (c.bytesize - b.bytesize))
         return a if count.zero?
+        return "#{a[0, first]}#{c}#{a[first + b.length, a.length]}" if count == 1
         # A replacement String gives a backslash a meaning, which SQL does not.
         c.include?('\\') ? a.gsub(b) { c } : a.gsub(b, c)
       when 'array_replace'

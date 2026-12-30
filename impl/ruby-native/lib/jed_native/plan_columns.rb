@@ -277,7 +277,7 @@ module JedNative
             end
             first += count
             @visited += count
-            yield batch if output
+            yield batch, first - count, count if output
           end
         end
         :done

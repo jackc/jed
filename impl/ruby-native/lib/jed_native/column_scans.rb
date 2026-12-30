@@ -59,7 +59,7 @@ module JedNative
     # The rows of a relation that pass `filter`, or nil when they have to be read one by one, which is also
     # so for a scan that a ceiling would stop. `residual` says that the filter is the block's own.
     def column_rows(plan, index, left, filter, residual: false)
-      return if left || plan.contradiction? || @query_memory || @spilling || @plan_run.profile || @native_columns_disabled || @host_batch_source_charges
+      return if left || plan.contradiction? || @plan_run.profile || @native_columns_disabled || @host_batch_source_charges
       stored = plan.relations[index].stored
       return if plan.physical.probes[index] || !%i[full primary].include?((plan.physical.accesses[index] || PlanAccess::FULL).kind)
       return if plan.relations.length == 1 && plan.physical.reverse? && plan.windows.empty?
@@ -67,11 +67,21 @@ module JedNative
       scan = scan_plan(plan, index, filter, residual) if filter
       return if filter && scan.nil?
       attempt = meter_mark
-      rows = filter ? tested_rows(plan, index, scan) : whole_rows(plan, index)
-      return discard_column_run(attempt) unless rows
-      RowBuffer.adopt(self, rows, nil, mask: plan.touched[index])
+      # Under a limit each batch is reserved, or goes to its spool, before the next is read.
+      kept = accounts_memory? || @spilling ? stage_rows(plan.touched[index]) : RowBuffer.new(self, mask: plan.touched[index], owner: nil)
+      done = catch(:untyped) do
+        next whole_rows(plan, index, kept) unless filter
+        tested_rows(plan, index, scan, kept, whole: residual && kept.is_a?(RowBuffer) && !kept.owner.nil?)
+      end
+      return kept if done
+      discard_rows(kept, attempt)
     rescue Error
-      discard_column_run(attempt) if attempt
+      discard_rows(kept, attempt) if kept
+    end
+
+    def discard_rows(kept, attempt)
+      discard(kept) if kept.is_a?(SpooledRows)
+      discard_column_run(attempt)
     end
 
     def scan_plan(plan, index, filter, residual)
@@ -81,22 +91,43 @@ module JedNative
       scan if scan.ready?(self)
     end
 
-    def tested_rows(plan, index, scan)
+    # Hands the rows of a batch to the next stage.
+    def keep_batch(kept, rows)
+      return kept.rows.concat(rows) if kept.is_a?(RowBuffer) && kept.owner.nil?
+      rows.each { |row| kept << row }
+    end
+
+    # The filter of a block whose rows stay in memory narrows a relation that was read as a `whole`: all of
+    # its rows are reserved, and those that fail give theirs back at the end.
+    def tested_rows(plan, index, scan, kept, whole:)
+      # A subquery of the evaluator's conditions would reserve its own rows among these.
+      return if (@query_memory || @spilling) && scan.rest.any? { |step| step.is_a?(Expression) && ColumnProgram.uncalled?(step) }
       run, = column_run(plan, scan, index: index)
       return unless run
       reader = BatchRows.new(plan, index, touched_ordinals(plan, index), row_reference_columns(plan, index))
-      rows, slots = [], []
-      outcome = run.call(output: slots) do |batch|
+      slots, reserved = [], 0
+      outcome = run.call(output: slots) do |batch, first, count|
+        reserved += reserve_scanned(plan, index, kept, batch, first, count) if whole
         found = reader.read(batch, slots)
         found.select! { |row| passes?(scan.rest, row) } unless scan.rest.empty?
-        rows.concat(found)
+        whole ? kept.rows.concat(found) : keep_batch(kept, found)
         slots.clear
       end
       return if outcome != :done || cost_limited? && run.units + run.visited >= cost_headroom
+      query_memory_release(kept.owner, reserved - kept.rows.sum { |row| query_memory_row_bytes(row, nil, kept.mask) }) if whole
       debit(run.units + run.visited)
       @paths&.filter(run.visited)
       trace_scan(plan, run.source, index)
-      rows
+      true
+    end
+
+    # Reserves the rows of a run. One with a value that has no typed form is left to the row lanes.
+    def reserve_scanned(plan, index, kept, batch, first, count)
+      columns = touched_ordinals(plan, index).map { |ordinal| batch.column(ordinal) or throw(:untyped) }
+      bytes = count * (MemorySchedule::ROW + plan.relations[index].stored[:columns].length * MemorySchedule::VALUE)
+      bytes += columns.sum { |column| column.payload(first, count) }
+      query_memory_add(kept.owner, bytes)
+      bytes
     end
 
     def passes?(steps, row)
@@ -108,7 +139,7 @@ module JedNative
     end
 
     # Every row of a relation, paid for together.
-    def whole_rows(plan, index)
+    def whole_rows(plan, index, kept)
       stored = plan.relations[index].stored
       ranges = primary_ranges(stored, plan.physical.accesses[index] || PlanAccess::FULL)
       source = ColumnSource.open(stored, ranges) or return
@@ -116,18 +147,17 @@ module JedNative
       units = ranges.sum { |range| primary_range_units(stored, range, ordinals) }
       return if cost_limited? && units + stored[:rows].length >= cost_headroom
       reader = BatchRows.new(plan, index, ordinals, row_reference_columns(plan, index))
-      rows = []
       source.each do |batch, first, last|
-        rows.concat(batch.is_a?(LeafBatch) ? reader.read(batch, (first...last).to_a) : batch.slice(first, last))
+        keep_batch(kept, batch.is_a?(LeafBatch) ? reader.read(batch, (first...last).to_a) : batch.slice(first, last))
       end
-      debit(units + rows.length)
+      debit(units + kept.length)
       trace_scan(plan, source, index)
-      rows
+      true
     end
 
     # The large values a join keeps as references (plan_relations.rb).
     def row_reference_columns(plan, index)
-      return unless plan.relations.length > 1
+      return unless plan.relations.length > 1 && !@spilling
       (block_facts(plan).deferrable ||= deferrable_columns(plan))[index]
     end
 
