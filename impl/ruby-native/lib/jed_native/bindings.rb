@@ -16,7 +16,7 @@ module JedNative
     def initialize(engine, statement)
       @engine, @statement = engine, statement
       @cursor_metadata = engine.instance_variable_get(:@resolving_cursor_columns)
-      @types, @modifiers, @not_null = [], {}, {}
+      @types, @modifiers = [], {}
       @count = highest_parameter(statement)
       @ctes = engine.instance_variable_get(:@ctes).transform_values(&:columns)
       @scope_depth = 0
@@ -142,9 +142,6 @@ module JedNative
     def bind(values)
       Array.new(values.length) do |index|
         value = values[index]
-        if value.nil? && @not_null[index]
-          raise Error.new('23502', 'NULL parameter assigned to a NOT NULL column')
-        end
         validate_host_text(value, @types[index])
         result = coerce(value, @types[index])
         if (modifiers = @modifiers[index])
@@ -246,7 +243,7 @@ module JedNative
 
     private
 
-    def constrain(node, type, modifier = nil, not_null = false)
+    def constrain(node, type, modifier = nil)
       return unless node && node[:kind] == :param
       type = Types.normalize(type || UNKNOWN)
       return if [UNKNOWN, 'record', 'unknown[]'].include?(type)
@@ -262,7 +259,6 @@ module JedNative
       position = occurrence_position(node)
       @first_typed[index] = position if @first_typed[index].nil? || (position <=> @first_typed[index]) == -1
       (@modifiers[index] ||= []) << modifier if modifier && !(@modifiers[index] || []).include?(modifier)
-      @not_null[index] = true if not_null
     end
 
     # Once the scalar inputs have a single known scope, use the executor's
@@ -417,7 +413,7 @@ module JedNative
 
     def assignment(node, column, scope)
       return unless column
-      constrain(node, column[:type], nil, column[:nullable] == false)
+      constrain(node, column[:type])
       @assigned = node
       expression(node, scope, column[:type])
     end
