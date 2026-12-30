@@ -51,7 +51,6 @@ module JedNative
         raise Error.new('0A000', 'views cannot contain data-modifying CTEs') if %i[insert update delete merge].include?(node[:kind])
       end
       frozen_query, definition, dependencies = freeze_view_definition(definition, places)
-      resolve_view_body(frozen_query)
       temporary = statement[:temporary] || old&.dig(:temporary) || dependencies.keys.any? { |dependency| (@tables[dependency] || @views[dependency])&.dig(:temporary) }
       schema = view_query_columns(frozen_query)
       options = validated_view_options(statement[:options] || {})
@@ -67,7 +66,8 @@ module JedNative
       schema = schema.each_with_index.map { |column, index| column.merge(name: names[index] || column[:name], type: Types.normalize(column[:type])) }
       raise Error.new('0A000', 'view must have at least one column') if schema.empty?
       raise Error.new('42701', 'duplicate view column') unless schema.map { |column| column[:name] }.uniq.length == schema.length
-      frozen_query = verify_view_definition(definition, frozen_query)
+      written, frozen_query = frozen_query, verify_view_definition(definition, frozen_query)
+      resolve_view_body(written)
       raise Error.new('42P16', 'view column has pseudo-type record') if schema.any? { |column| %w[record record[]].include?(column[:type]) }
       schema.each { |column| column[:type] = 'text' if column[:type] == 'unknown' }
       view = statement.merge(query: frozen_query, definition: definition, columns: schema.map { |column| column[:name] }, schema: schema, temporary: temporary,
