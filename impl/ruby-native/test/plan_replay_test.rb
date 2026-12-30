@@ -100,7 +100,9 @@ module RubyPlanReplayTest
   def prepared(database)
     capturing = database.session(capture_plan: true)
     quiet = database.session
-    [PAIR, THREE, 'SELECT id FROM orders ORDER BY amount DESC LIMIT 4', 'SELECT id FROM orders WHERE id=2'].each do |sql|
+    ['SELECT id FROM orders WHERE id=2', 'SELECT id FROM orders ORDER BY id DESC LIMIT 4', 'SELECT id FROM orders ORDER BY amount DESC LIMIT 4',
+     PAIR, THREE, 'SELECT count(*) FROM orders a, orders b, orders c WHERE a.id=b.id AND b.id=c.id',
+     'SELECT count(*) FROM orders WHERE id=(SELECT max(id) FROM orders)'].each do |sql|
       natural, values = drain(capturing.query(sql))
       assert(natural.actual_rows == values.length && natural.plan.first.estimated_rows.positive?, "#{sql}: #{natural}")
       choices = natural.plan_choices.map(&:dup)
@@ -108,6 +110,7 @@ module RubyPlanReplayTest
       choices[1] << 'changed'
       stats, replayed = drain(quiet.query_prepared(statement))
       assert(stats.plan.empty? && stats.plan_choices.empty? && replayed == values, "#{sql}: #{stats}")
+      assert(stats.actual_cost == natural.actual_cost, "#{sql}: #{stats.actual_cost} for #{natural.actual_cost}")
       stats, replayed = drain(capturing.query_prepared(statement))
       assert(stats.plan_choices == natural.plan_choices && replayed == values, "#{sql}: #{stats}")
     end
@@ -129,6 +132,35 @@ module RubyPlanReplayTest
   ensure
     capturing&.close
     quiet&.close
+  end
+
+  # The work done is the requested plan's, whichever API runs it.
+  def execution(database)
+    session = database.session(capture_plan: true)
+    costs = ['1 inl pk', '1 hash full', '1 nested full'].map do |step|
+      request = ['v1', '2 scan full', step]
+      statement = session.prepare_with_plan(PAIR, request)
+      stats, rows = drain(session.query_prepared(statement))
+      result = session.execute_prepared(statement)
+      assert(stats.plan_choices == request && rows == [[10]] && result.rows == [[10]] && result.cost == stats.actual_cost, "#{step}: #{stats} #{result.cost}")
+      stats.actual_cost
+    end
+    assert(costs == [52, 133, 333], "costs of the join methods: #{costs}")
+
+    # A disconnected second input: both ON clauses are ready at the third step.
+    [['v1', '1 * *', '3 nested full'], ['v1', '1 scan full', '3 nested full', '2 inl@1 pk'], ['v1', '1 scan full', '3 nested full', '2 inl@2 pk']].each do |request|
+      stats, rows = drain(session.query_prepared(session.prepare_with_plan(THREE, request)))
+      assert(stats.plan_choices[2] == request[2] && rows == [[10]], "#{request}: #{stats} #{rows}")
+    end
+
+    statement = session.prepare_with_plan(PAIR, ['v1', '1 scan full', '2 nested full'])
+    { { max_cost: 50, lifetime_max_cost: 100_000 } => '54P01', { max_cost: 100_000, lifetime_max_cost: 50, capture_plan: true } => '54P02' }.each do |limits, code|
+      limited = database.session(**limits)
+      refused(code) { limited.execute_prepared(statement) }
+      limited.close
+    end
+  ensure
+    session&.close
   end
 
   def preparation(database)
@@ -155,6 +187,7 @@ module RubyPlanReplayTest
     unavailable(database)
     sites(database)
     prepared(database)
+    execution(database)
     preparation(database)
     puts 'plan replay: ok'
   end

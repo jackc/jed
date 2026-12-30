@@ -279,7 +279,7 @@ module JedNative
     end
 
     def cacheable_select?(statement)
-      return false unless (statement[:order_by] || []).empty?
+      return false if statement[:plan_request] || !(statement[:order_by] || []).empty?
       if @query_memory && statement[:from]&.any?
         bare = statement[:columns].all? { |projection| %i[column star].include?(projection[:expr][:kind]) }
         # A filtered bare projection gathers its survivors in StreamingSelect.
