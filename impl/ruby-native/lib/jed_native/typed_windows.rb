@@ -213,6 +213,7 @@ module JedNative
         answers, folded = MovingFrames.extremes(order, frames, values, codes, least)
         return WindowAnswer.new(answers, rows.length + folded, held)
       end
+      return float_window_answer(call, argument, order, values, extent, units, held) if call.type == 'f64'
       integers, scale = window_sum_inputs(values, call.type)
       return unless integers
       decimal = call.type == 'decimal' && scale
@@ -232,6 +233,19 @@ module JedNative
         totals.map! { |total| total && Decimal.new(total, scale, check: false).in_range }
       end
       WindowAnswer.new(extent ? WindowPasses.spread(order, totals, extent) : totals, units, held)
+    end
+
+    # The sum or average of finite floats up to each row, or nil. Infinity and NaN, and a total that
+    # leaves the type, are left to the fold (float.md §7).
+    def float_window_answer(call, argument, order, values, extent, units, held)
+      return unless extent && argument.type == 'f64' && values.all? { |value| value.nil? || value.finite? }
+      totals = WindowPasses.float_sums(order, values)
+      return unless totals.all? { |total| total.nil? || total.finite? }
+      if call.value == 'avg'
+        counts = WindowPasses.counts(order, values, :row)
+        totals = totals.each_with_index.map { |total, number| total && total / counts[number] }
+      end
+      WindowAnswer.new(WindowPasses.spread(order, totals, extent), units, held)
     end
 
     # The operands of a sum as Integers at one scale, or nil.
@@ -398,6 +412,23 @@ module JedNative
         end
       end
       spread(order, answers, extent)
+    end
+
+    # The sum of floats up to each row, added in the order of the window.
+    def float_sums(order, values)
+      rows = order.rows
+      answers = Array.new(rows.length)
+      each_partition(order) do |first, last|
+        total = nil
+        while first < last
+          number = rows[first]
+          value = values[number]
+          total = (total || 0.0) + value if value
+          answers[number] = total
+          first += 1
+        end
+      end
+      answers
     end
 
     # The sum up to each row, and what the additions cost. With a `scale` they are those of decimals

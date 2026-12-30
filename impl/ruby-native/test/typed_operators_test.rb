@@ -229,6 +229,7 @@ module NativeTypedOperatorsTests
     'SELECT f, count(*), sum(id) FROM t GROUP BY f ORDER BY f',
     'SELECT DISTINCT g FROM t ORDER BY g DESC',
     'SELECT DISTINCT f FROM t ORDER BY f',
+    'SELECT id, sum(h) OVER (PARTITION BY a ORDER BY id), avg(h) OVER (ORDER BY day) FROM (SELECT id, a, day, id / 7.0::f64 AS h FROM t) x',
     "SELECT id, sum(a * 2) OVER (ORDER BY id), count(*) FILTER (WHERE a > 5) OVER (ORDER BY id) FROM t"
   ].freeze
 
