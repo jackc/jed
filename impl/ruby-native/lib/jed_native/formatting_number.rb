@@ -255,9 +255,7 @@ module JedNative
         when 'TH', 'th'
           next if n.has?(:roman) || at(0) == '#' || @sign == '-' || n.has?(:decimal)
           if writing
-            number = @number.to_i
-            suffix = number % 100 >= 11 && number % 100 <= 13 ? 'th' : { 1 => 'st', 2 => 'nd', 3 => 'rd' }.fetch(number % 10, 'th')
-            @out << (id == 'TH' ? suffix.upcase : suffix)
+            @out << DateFormatting.ordinal(@number, id == 'TH')
           else skip_nondata(2)
           end
           next

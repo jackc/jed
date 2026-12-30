@@ -63,9 +63,10 @@ module JedNative
       text = value.to_s
       value.negative? ? '-' + text[1..].rjust([width - 1, 0].max, '0') : text.rjust(width, '0')
     end
+    # get_th: the suffix goes by the last two characters of the rendered number.
     def ordinal(text, upper)
-      n = text.to_i.abs
-      suffix = n % 100 >= 11 && n % 100 <= 13 ? 'th' : { 1=>'st', 2=>'nd', 3=>'rd' }.fetch(n % 10, 'th')
+      raise Error.new('22P02', "#{text.inspect} is not a number") unless text.match?(/\d\z/)
+      suffix = text[-2] == '1' ? 'th' : { '1' => 'st', '2' => 'nd', '3' => 'rd' }.fetch(text[-1], 'th')
       upper ? suffix.upcase : suffix
     end
     def decompose(value, context)
@@ -164,7 +165,8 @@ module JedNative
           y = 1 - y if !interval && y <= 0
           digits = key == 'I' ? 1 : key.start_with?('I') ? key.length : key.length
           y = remainder(y, 10**digits) if digits < 4
-          number = padded(y, digits == 1 ? 1 : width.call(digits, y))
+          # The sign of the calendar year makes room for a sign, an ISO year's too.
+          number = padded(y, digits == 1 ? 1 : width.call(digits, !interval && year <= 0 ? 1 - year : year))
         when 'RM','rm'
           if month.zero? && year.zero? then ''
           else

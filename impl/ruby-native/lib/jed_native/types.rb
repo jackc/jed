@@ -173,12 +173,18 @@ module JedNative
   # §3): a date, an optional time, an optional offset and a trailing era.
   class DatetimeText
     FORM = /\A\s*(\d+)-(\d+)-(\d+)(?:[ T](\d+):(\d+)(?::(\d+)(\.\d+)?)?)?(?:(Z)|([+-])(\d+)(?::(\d+)(?::(\d+))?)?)?(?:\s+(BC|AD))?\s*\z/i
+    # The text up to its offset, which is checked as it is read: before anything that follows it.
+    OFFSET = /\A\s*\d+-\d+-\d++(?:[ T]\d+:\d++(?::\d++(?:\.\d++)?)?)?[+-](\d++)(?::(\d++)(?::(\d++)|(?!:))|(?!:))/i
     attr_reader :date, :time_micros, :offset
 
     # offset is the seconds east of UTC the text names, or nil when it names none.
     def initialize(text, type)
       m = FORM.match(text)
-      raise Error.new('22007', "invalid input syntax for type #{type}") unless m
+      unless m
+        read = OFFSET.match(text)
+        offset_seconds(read[1], read[2], read[3]) if read
+        raise Error.new('22007', "invalid input syntax for type #{type}")
+      end
       year = m[1].to_i
       raise Error.new('22008', 'year out of range') if year.zero? || year > 999_999 && type != 'date'
       @date = DateValue.from_parts(m[13]&.casecmp?('BC') ? 1 - year : year, m[2].to_i, m[3].to_i)
@@ -191,10 +197,16 @@ module JedNative
       if m[8]
         @offset = 0
       elsif m[9]
-        hours, minutes, seconds = m[10].to_i, m[11].to_i, m[12].to_i
-        raise Error.new('22008', 'time zone offset out of range') if hours > 15 || minutes > 59 || seconds > 59
-        @offset = (hours * 3600 + minutes * 60 + seconds) * (m[9] == '-' ? -1 : 1)
+        @offset = offset_seconds(m[10], m[11], m[12]) * (m[9] == '-' ? -1 : 1)
       end
+    end
+
+    private
+
+    def offset_seconds(hours, minutes, seconds)
+      hours, minutes, seconds = hours.to_i, minutes.to_i, seconds.to_i
+      raise Error.new('22008', 'time zone offset out of range') if hours > 15 || minutes > 59 || seconds > 59
+      hours * 3600 + minutes * 60 + seconds
     end
   end
 
