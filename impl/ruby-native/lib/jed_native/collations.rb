@@ -261,6 +261,17 @@ module JedNative
       cost
     end
 
+    # The code points an ordering comparison of two collated values decorates.
+    # False when no collation orders them, so the pair is charged by length.
+    def charge_collated_ordering(left, right)
+      return false if left.nil? || right.nil?
+      return false unless left.is_a?(CollatedText) || right.is_a?(CollatedText) || left.is_a?(CollatedBpchar) || right.is_a?(CollatedBpchar) || left.is_a?(ArrayValue)
+      return false unless CollationRules.combine([CollationRules.label(left), CollationRules.label(right)])&.table
+      points = collation_comparison_points(left, right)
+      charge_checked(points) if points.positive?
+      true
+    end
+
     def order_compare(left, right, order)
       return super if left.is_a?(Integer) && right.is_a?(Integer)
       unless left.nil? || right.nil?

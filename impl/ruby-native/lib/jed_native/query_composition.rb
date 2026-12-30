@@ -200,11 +200,12 @@ module JedNative
       unless keys.empty?
         # The sort pays only for its keys (cost.md §3 "Set operations").
         keyed = rows.each_with_index.map { |row, index| [row, keys.map { |key| evaluate(key, row) }, index] }
-        keyed.each { |_, values| charge_sort_keys(values) }
+        labels = expression_labels(keys)
+        keyed.each { |_, values| charge_sort_keys(values, labels) }
         if @query_memory
           # Collated keys are decorated with their sort keys while sorting
           # (memory.md §6.8).
-          decoration_owner, labels = query_memory_owner, expression_labels(keys)
+          decoration_owner = query_memory_owner
           keyed.each { |_, values| query_memory_add(decoration_owner, query_memory_collation_bytes(values, labels)) }
         end
         keyed.sort! do |left, right|

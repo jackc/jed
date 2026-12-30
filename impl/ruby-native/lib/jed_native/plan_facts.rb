@@ -19,6 +19,8 @@ module JedNative
     def constant(expression)
       return nil unless expression
 
+      # COLLATE labels the constant under it.
+      expression = expression.args[0] while expression.kind == :collate
       case shape(expression).kind
       when :const, :null then expression
       when :param

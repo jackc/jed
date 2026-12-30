@@ -114,7 +114,7 @@ module JedNative
           args.each do |value|
             next if value.nil?
             if accumulator
-              context.scalar_work('<', accumulator, value)
+              context.scalar_work('<', accumulator, value) unless context.charge_collated_ordering(accumulator, value)
               comparison = Types.compare(accumulator, value)
               accumulator = value if name == 'greatest' ? comparison.negative? : comparison.positive?
             else

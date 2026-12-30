@@ -348,7 +348,7 @@ module JedNative
           profile&.at(:sort)
           debit(units)
           keys = sort_keys(plan, facts, row)
-          charge_sort_keys(keys)
+          charge_sort_keys(keys, facts.labels)
           sorter.push(row, keys)
           profile&.at(:scan)
         end

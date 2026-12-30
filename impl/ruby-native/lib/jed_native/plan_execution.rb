@@ -571,7 +571,7 @@ module JedNative
       entries = rows.map { |row| [row, sort_keys(plan, facts, row)] }
       decorations = query_memory_owner if @query_memory
       entries.each do |_, keys|
-        charge_sort_keys(keys)
+        charge_sort_keys(keys, facts.labels)
         query_memory_add(decorations, query_memory_collation_bytes(keys, facts.labels)) if decorations && labeled_collations?
       end
       sorted = stable_sort(entries, facts.orders).map(&:first)
@@ -667,12 +667,13 @@ module JedNative
       @paths&.sort(nil, rows.length)
       return sort_projected_spool(plan, rows, positions) if rows.is_a?(SpooledRows)
       charge_order_work(rows.length, OrderUnits::FULL_SORT)
+      facts = block_facts(plan)
       entries = rows.map do |row|
         keys = row.values_at(*positions)
-        charge_sort_keys(keys)
+        charge_sort_keys(keys, facts.labels)
         [row, keys]
       end
-      stable_sort(entries, block_facts(plan).orders).map(&:first)
+      stable_sort(entries, facts.orders).map(&:first)
     end
 
     # Which plans run here. The others still run from their syntax.

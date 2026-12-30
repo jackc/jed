@@ -4,6 +4,8 @@ module JedNative
   # Subquery bodies contribute their own cost. An independent body is folded once
   # per statement; a correlated body runs at the expression site for each row.
   module Subqueries
+    ORDERINGS = %w[< <= > >=].freeze
+
     ROW_QUERY_OPERATORS = %w[= <> != < <= > >=].freeze
 
     def run(statement, params = [])
@@ -79,6 +81,7 @@ module JedNative
         values.each do |right|
           charge_checked
           scalar_work(expression.extra[:op], left, right) if left.is_a?(Decimal) || right.is_a?(Decimal)
+          charge_collated_ordering(left, right) if ORDERINGS.include?(expression.extra[:op])
           value = Types.element_compare(expression.extra[:op], left, right)
           return !all if value == !all
           unknown ||= value.nil?
@@ -111,6 +114,7 @@ module JedNative
             compare_sql_rows(data[:op], left, right)
           else
             scalar_work(data[:op], left, right) if left.is_a?(Decimal) || right.is_a?(Decimal)
+            charge_collated_ordering(left, right) if ORDERINGS.include?(data[:op])
             data[:quantified] ? Types.element_compare(data[:op], left, right) : Types.binary(data[:op], left, right, type: 'boolean')
           end
           unknown ||= value.nil?

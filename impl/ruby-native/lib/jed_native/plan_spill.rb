@@ -161,7 +161,7 @@ module JedNative
       facts, sorter = block_facts(plan), key_sorter(plan)
       rows.each do |row|
         keys = sort_keys(plan, facts, row)
-        charge_sort_keys(keys)
+        charge_sort_keys(keys, facts.labels)
         sorter.push([row, sort_key_images(keys)])
       end
       sorted_spool(rows, sorter)
@@ -177,10 +177,10 @@ module JedNative
 
     def sort_projected_spool(plan, rows, positions)
       charge_order_work(rows.length, OrderUnits::FULL_SORT)
-      orders = block_facts(plan).orders
-      sorter = scratch(ExternalSorter) { |left, right| compare_order_keys(left.values_at(*positions), right.values_at(*positions), orders) }
+      facts = block_facts(plan)
+      sorter = scratch(ExternalSorter) { |left, right| compare_order_keys(left.values_at(*positions), right.values_at(*positions), facts.orders) }
       rows.each do |row|
-        charge_sort_keys(row.values_at(*positions))
+        charge_sort_keys(row.values_at(*positions), facts.labels)
         sorter.push(row)
       end
       discard(rows)

@@ -8,9 +8,10 @@ module JedNative
   # adds no guard, so fixed-width and NULL keys move no abort point.
   module KeyMetering
     # One sort-key value: collate per code point for a collated text or text[]
-    # key, otherwise sort_key per payload byte.
-    def charge_sort_key(value)
-      units = if (value.is_a?(String) || value.is_a?(Bpchar) || value.is_a?(Array)) && (label = CollationRules.label(value)) && label.table && !label.conflict
+    # key, otherwise sort_key per payload byte. An array without a text element
+    # carries no label of its own, so its slot names the collation.
+    def charge_sort_key(value, slot_label = nil)
+      units = if (value.is_a?(String) || value.is_a?(Bpchar) || value.is_a?(Array)) && (label = CollationRules.label(value) || value.is_a?(Array) && slot_label) && label.table && !label.conflict
         collation_points(value)
       else
         LogicalMemory.payload(value)
@@ -18,8 +19,8 @@ module JedNative
       charge_checked(units) if units.positive?
     end
 
-    def charge_sort_keys(values)
-      values.each { |value| charge_sort_key(value) }
+    def charge_sort_keys(values, labels = nil)
+      values.each_with_index { |value, index| charge_sort_key(value, labels && labels[index]) }
     end
 
     # The key values of a row a grouping, dedup, or partition table receives.

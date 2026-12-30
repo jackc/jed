@@ -472,7 +472,7 @@ module JedNative
         charge_checked if extra_charge
         if ordered
           keys = extra[:direct_args] ? values : orderings.map { |compiled, _| evaluate(compiled, row) }
-          charge_sort_keys(keys)
+          charge_sort_keys(keys, labels)
         end
         # Several arguments are one row value to DISTINCT and to the ORDER BY buffer.
         argument = values.length > 1 ? values : values.first
@@ -516,14 +516,15 @@ module JedNative
 
     def within_group_intake(expression, sink)
       orders = expression.extra[:aggregate_order]
+      labels = expression_labels(orders.map(&:first))
       lambda do |row|
         next if expression.extra[:filter_expr] && evaluate(expression.extra[:filter_expr], row) != true
         charge_checked
         values = orders.map { |compiled, _| evaluate(compiled, row) }
         if HYPOTHETICAL.include?(expression.value)
-          charge_sort_keys(values)
+          charge_sort_keys(values, labels)
         elsif !(expression.value == 'percentile_cont' && !values.first.is_a?(IntervalValue))
-          charge_sort_key(values.first)
+          charge_sort_key(values.first, labels.first)
         end
         if @query_memory && @query_memory_aggregate_owner
           bytes = HYPOTHETICAL.include?(expression.value) ? query_memory_row_bytes(values) : values.first.nil? ? 0 : LogicalMemory.value_bytes(values.first, orders.first.first.type)
