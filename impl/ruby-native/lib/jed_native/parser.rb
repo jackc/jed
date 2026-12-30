@@ -25,7 +25,7 @@ module JedNative
       '=' => 30, '<>' => 30, '<' => 30, '>' => 30, '<=' => 30, '>=' => 30,
       '~' => 30, '~*' => 30, '!~' => 30, '!~*' => 30,
       '||' => 40, '@>' => 40, '<@' => 40, '&&' => 40,
-      '<<' => 40, '>>' => 40, '<<=' => 40, '>>=' => 40, '&<' => 40, '&>' => 40, '-|-' => 40,
+      '<<' => 40, '>>' => 40, '&<' => 40, '&>' => 40, '-|-' => 40,
       '->' => 40, '->>' => 40, '#>' => 40, '#>>' => 40,
       '?' => 40, '?|' => 40, '?&' => 40, '#-' => 40, '@?' => 40, '@@' => 40,
       '+' => 50, '-' => 50, '*' => 60, '/' => 60, '%' => 60, '^' => 62
@@ -1216,6 +1216,7 @@ module JedNative
         return value
       end
       return typmod_literal(name) if at?('(') && (quoted || !RESERVED_WORDS.key?(name)) && typmod_literal?(name)
+      syntax("expected a string literal after #{name}") if !quoted && name.include?(' ')
       return function_call(name, quoted) if at?('(')
       @column_tokens << [nil, @index - 1] if @positions
       { kind: :column, name: name }
