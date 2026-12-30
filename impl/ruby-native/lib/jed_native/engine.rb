@@ -54,6 +54,7 @@ module JedNative
         end
         result = dispatch(statement)
         settle_queued_references
+        check_statement_memory(statement)
         apply_temp_commit_actions if !@transaction && !@read_only
         # A frozen reader already captured prepared catalog/index metadata.
         # Eager reads can also reuse a completed refresh, within the same

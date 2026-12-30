@@ -131,7 +131,7 @@ module JedNative
           codec = statistics_codec
           each_gist_entry(metadata[:tree]) do |bound, key|
             entry = codec.gist_encode_bound(metadata[:opclasses], bound) + key
-            stage_record([name, :index, index_name, entry], 4 + entry.bytesize)
+            stage_record([name, :index, index_name, entry], entry.bytesize)
           end
         else
           each_tree_key(metadata[:physical_tree] || metadata[:tree]) { |key| stage_record([name, :index, index_name, key], key.bytesize) }
@@ -247,12 +247,20 @@ module JedNative
     end
 
     # Computing entries belongs to the write, which row_write already pays.
+    # The keys a check has seen are no part of the statement's account either.
     def unmetered_index_entries
       cost, lifetime, maximum, lifetime_maximum = @cost, @session_cost.total, @max_cost, @lifetime_max_cost
       @max_cost = @lifetime_max_cost = 0
-      yield
+      unaccounted { yield }
     ensure
       @cost, @session_cost.total, @max_cost, @lifetime_max_cost = cost, lifetime, maximum, lifetime_maximum
+    end
+
+    def unaccounted
+      account, @query_memory = @query_memory, nil
+      yield
+    ensure
+      @query_memory = account
     end
 
     # Apply `moves` in the operation's order: UPDATE takes each row's old entries away just before it adds
@@ -324,7 +332,7 @@ module JedNative
       staged = lambda do |action, bound, key|
         next unless hooks[:staged]
         entry = codec.gist_encode_bound(operations, bound) + key
-        action == :insert ? hooks[:staged].call(entry, 4 + entry.bytesize) : hooks[:unstaged].call(entry)
+        action == :insert ? hooks[:staged].call(entry, entry.bytesize) : hooks[:unstaged].call(entry)
       end
       if tree.nil?
         entries = moves.flat_map { |_, move| move.insertions }

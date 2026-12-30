@@ -51,7 +51,7 @@ module JedNative
       index = key[:name] unless key[:kind] == :primary_key
       base = rows.base_table if rows.is_a?(PendingRows)
       indexed = base && indexed_key?(base, index)
-      seen = indexed ? {} : SpillStateMap.new(self)
+      seen = indexed ? {} : unaccounted { SpillStateMap.new(self) }
       (indexed ? rows.changed_rows : rows).each do |row|
         values = yield row
         next unless values

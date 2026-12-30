@@ -115,7 +115,7 @@ module NativeCorpusMemory
   module Account
     def reserve(bytes)
       reserved = super
-      NativeCorpusMemory.peak = used if used > NativeCorpusMemory.peak
+      NativeCorpusMemory.peak = used if reserved && used > NativeCorpusMemory.peak
       reserved
     end
 
@@ -129,9 +129,9 @@ module NativeCorpusMemory
       NativeCorpusMemory.peak = bytes
     end
 
-    def pending=(bytes)
+    def settle(bytes)
+      NativeCorpusMemory.peak = bytes if bytes > NativeCorpusMemory.peak
       super
-      NativeCorpusMemory.peak = used if used > NativeCorpusMemory.peak
     end
   end
 end

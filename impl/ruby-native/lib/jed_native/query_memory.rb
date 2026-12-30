@@ -10,7 +10,7 @@ module JedNative
     attr_accessor :peak
 
     def initialize(limit, pending = 0)
-      @limit, @used, @peak, @pending = limit, pending, pending, pending
+      @limit, @used, @peak, @pending = limit, pending, 0, pending
     end
 
     def reserve(bytes)
@@ -24,14 +24,30 @@ module JedNative
       @used = [@used - bytes, @pending].max
     end
 
+    # The pending writes this account holds, after a statement gave some back.
     def pending=(bytes)
       @used += bytes - @pending
       @pending = bytes
-      @peak = @used if @used > @peak
+    end
+
+    # Holds the pending writes after a write phase: false, and nothing held, when
+    # their growth does not fit (memory.md §7.3).
+    def sync_pending(bytes)
+      return false if bytes > @pending && !reserve(bytes - @pending)
+      @used -= @pending - bytes if bytes < @pending
+      @pending = bytes
+      true
+    end
+
+    # Whether the transaction's pending writes alone fit, at the end of a statement.
+    def settle(bytes)
+      @peak = bytes if bytes > @peak
+      bytes <= @limit
     end
   end
 
   module QueryMemory
+    TRANSACTION_CONTROL = %i[begin commit rollback savepoint rollback_to release].freeze
     attr_accessor :max_query_memory_bytes
     attr_reader :query_memory_peak
 
@@ -82,7 +98,6 @@ module JedNative
         @query_memory_pending, @query_memory_versions = 0, {}
         @query_memory.pending = 0 if @query_memory
       end
-      query_memory_guard if @query_memory && @query_memory.used > @query_memory.limit
       result
     end
 
@@ -177,6 +192,19 @@ module JedNative
       result = super
       stored = @tables[statement[:table]]
       stage_added_indexes(original, stored) if original && stored
+      query_memory_check_pending
+      result
+    end
+
+    # A rebuilt index is written whole.
+    def reindex(statement)
+      targets = reindex_targets(statement).map { |stored, indexes| [stored[:name], indexes.map { |index| index[:name] }] }
+      result = super
+      targets.each do |name, indexes|
+        next if indexes.empty? || @tables[name][:temporary]
+        query_memory_release_records { |key| key[0] == name && key[1] == :index && indexes.include?(key[2]) }
+        stage_built_indexes(name, indexes)
+      end
       query_memory_check_pending
       result
     end
@@ -349,10 +377,14 @@ module JedNative
     end
 
     def query_memory_check_pending
-      if @query_memory
-        @query_memory.pending = @query_memory_pending
-        query_memory_guard if @query_memory.used > @query_memory.limit
-      end
+      query_memory_guard if @query_memory && !@query_memory.sync_pending(@query_memory_pending)
+    end
+
+    # The check after each successful statement but transaction control (memory.md §7.3). A read's
+    # reservations have already had to fit beside the pending writes.
+    def check_statement_memory(statement)
+      return if !@query_memory || @native_root_read || TRANSACTION_CONTROL.include?(statement[:kind])
+      query_memory_guard unless @query_memory.settle(@query_memory_pending)
     end
 
     def query_memory_release_records
