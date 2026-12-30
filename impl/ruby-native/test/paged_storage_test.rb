@@ -316,7 +316,7 @@ module RubyPagedStorageTest
       JedNative.open(path, locking: :exclusive) do |database|
         writer = database.session
         assert(writer.engine.tables['t'][:next_rowid] == 200, 'reopening lost the next row id')
-        writer.engine.tables['t'][:next_rowid] = (1 << 63) - 1
+        writer.engine.tables['t'] = writer.engine.tables['t'].merge(next_rowid: (1 << 63) - 1)
         writer.execute("INSERT INTO t VALUES ('x')")
         writer.close
       end

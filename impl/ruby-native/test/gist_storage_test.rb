@@ -17,16 +17,16 @@ module RubyGistStorageTest
     session = database.session
     session.execute('CREATE TABLE t (id bigint PRIMARY KEY, span int4range)')
     session.execute("INSERT INTO t VALUES (1, '[1,11)')")
-    # One leaf entry stores two u16 lengths, a nine-byte bounded int4range,
-    # and the eight-byte primary key. Q3 excludes routing pages.
-    session.max_query_memory_bytes = 20
+    # An index entry is a record (memory.md §7.1): a nine-byte bounded int4range
+    # and the eight-byte primary key. Routing pages are not counted.
+    session.max_query_memory_bytes = 16
     begin
       session.execute('CREATE INDEX t_span ON t USING gist(span)')
-      raise 'GiST pending entry fit below its canonical21 bytes'
+      raise 'GiST pending entry fit below its 17 bytes'
     rescue JedNative::Error => error
       raise unless error.sqlstate == '54P05'
     end
-    session.max_query_memory_bytes = 21
+    session.max_query_memory_bytes = 17
     session.execute('CREATE INDEX t_span ON t USING gist(span)')
     session.close
     database.close
