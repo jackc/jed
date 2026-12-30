@@ -143,7 +143,7 @@ module JedNative
 
     def comparable_node?(node)
       case node.kind
-      when :column, :collate, :numeric_context, :aggregate_lane, :datetime_format, :number_format then true
+      when :column, :collate, :numeric_context, :host_conversion, :aggregate_lane, :datetime_format, :number_format then true
       when :literal
         node.value.nil? || %w[text unknown boolean].include?(node.type) || Types::INTEGER_BITS.key?(node.type) ||
           node.extra.is_a?(Hash) && !node.extra[:native_integer_bound].nil?
@@ -154,6 +154,11 @@ module JedNative
       when :call
         !UNCOMPARED_CALLS.include?(node.value) && !node.value.start_with?('array_') &&
           !(%w[lower upper].include?(node.value) && Types::RANGES.key?(node.args[0].type))
+      when :host_call
+        # A function over an engine kernel is the built-in node that runs it.
+        function = node.value
+        function.is_a?(InternalFunction) && FunctionCatalog::KERNELS.key?(function.definition[:kernel]) &&
+          (function.builtin.nil? || comparable_shape?(kernel_expression(function)))
       when :cast then node.extra&.dig(:type_mod).nil? && comparable_cast?(node.args[0].type, node.type)
       else false
       end

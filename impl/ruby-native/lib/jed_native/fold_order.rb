@@ -18,14 +18,19 @@ module JedNative
     def cost_limited? = @max_cost.positive? || @lifetime_max_cost.positive?
 
     def trap_free?(expression)
-      case expression.kind
-      when :column, :literal, :param, :star, :outer then true
-      when :unary then TRAP_FREE_UNARY.include?(expression.value) && trap_free?(expression.args[0])
-      when :binary
-        TRAP_FREE_BINARY.include?(expression.value) && expression.args.none? { |arg| host_involved?(arg.type.to_s) } &&
-          expression.args.all? { |arg| trap_free?(arg) }
-      else false
+      pending = [expression]
+      until pending.empty?
+        node = pending.pop
+        case node.kind
+        when :column, :literal, :param, :star, :outer then next
+        when :unary then return false unless TRAP_FREE_UNARY.include?(node.value)
+        when :binary
+          return false if !TRAP_FREE_BINARY.include?(node.value) || node.args.any? { |arg| host_involved?(arg.type.to_s) }
+        else return false
+        end
+        pending.concat(node.args)
       end
+      true
     end
 
     # The expressions a fold evaluates per row.

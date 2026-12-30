@@ -27,49 +27,69 @@ module JedNative
       !host.custom_key? && ![TypeDirectory::CLASS_INTERVAL, TypeDirectory::CLASS_JSONB].include?(host.cls)
     end
 
-    DISCARD_SAFE_TYPES = %w[i16 i32 i64 boolean text decimal f32 f64 bytea uuid timestamp timestamptz date interval null unknown].freeze
+    DISCARD_SAFE_TYPES = %w[i16 i32 i64 boolean text bpchar decimal f32 f64 bytea uuid timestamp timestamptz date time interval null unknown].freeze
+    DISCARD_SAFE_CASTS = [*DISCARD_SAFE_TYPES, 'json', 'jsonb', 'jsonpath'].freeze
     DISCARD_SAFE_UNARY = ['not', '-', '~', 'is null', 'is not null'].freeze
     DISCARD_SAFE_BINARY = ['and', 'or', '+', '-', '*', '/', '%', '=', '<>', '!=', '<', '<=', '>', '>=', 'is distinct from',
-                           'is not distinct from', 'like', 'ilike', 'not like', 'not ilike', *Bitwise::OPERATORS].freeze
+                           'is not distinct from', 'like', 'ilike', 'not like', 'not ilike', '||', *Bitwise::OPERATORS].freeze
+    # Resolved without a catalog row of their own.
+    DISCARD_SAFE_CALLS = %w[coalesce nullif greatest least extract date_trunc timezone gcd lcm mod div width_bucket cardinality].freeze
+    # Calls whose nodes the allowlist does not name.
+    DISCARD_UNSAFE_CALLS = [*Types::RANGES.keys, 'int4range', 'int8range', 'range_merge', 'isempty', 'lower_inc', 'upper_inc', 'lower_inf',
+                            'upper_inf', 'string_to_array', 'num_nulls', 'num_nonnulls'].freeze
 
     # The safe-to-discard allowlist of resolved nodes (cost.md §6.1). With
     # +groups+ the expression runs over a finished group, where an aggregate call
     # reads its result.
     def discard_safe?(expression, groups: false)
-      args = expression.args || []
-      safe = ->(arg) { arg.kind == :star || discard_safe?(arg, groups: groups) }
-      case expression.kind
-      when :column, :param then true
-      # An uncorrelated subquery runs once; a discarded attempt forgets that it ran.
-      when :initplan then !stateful_query?(expression.value)
-      when :query_value then !expression.extra[:correlated] && expression.extra[:native_subplan] && !stateful_query?(expression.value)
+      pending = [expression]
+      until pending.empty?
+        node = pending.pop
+        next if node.nil?
+        next pending.concat(node) if node.is_a?(Array)
+        next if node.kind == :star || groups && node.kind == :call && Functions.aggregate?(node.value)
+        return false unless discard_safe_node?(node)
+        case node.kind
+        # An uncorrelated subquery runs once; a discarded attempt forgets that it ran.
+        when :initplan, :query_value then next
+        when :query_membership then pending << node.args[0]
+        else pending.concat(node.args) if node.args
+        end
+      end
+      true
+    end
+
+    def discard_safe_node?(node)
+      args = node.args || []
+      case node.kind
+      when :column, :param, :case, :collate, :numeric_context, :host_conversion, :aggregate_lane, :datetime_format, :number_format then true
+      when :initplan then !stateful_query?(node.value)
+      when :query_value then !node.extra[:correlated] && node.extra[:native_subplan] && !stateful_query?(node.value)
       when :query_membership
-        data = expression.extra
-        !data[:correlated] && !data[:quantified] && !data[:row_value] && !stateful_query?(expression.value) &&
-          !point_source_types?(args[0].type, data[:field_types][0]) && safe.call(args[0])
+        data = node.extra
+        !data[:correlated] && !data[:quantified] && !data[:row_value] && !stateful_query?(node.value) &&
+          !point_source_types?(args[0].type, data[:field_types][0])
       when :literal
-        DISCARD_SAFE_TYPES.include?(expression.type) ||
-          expression.value.is_a?(ArrayValue) && DISCARD_SAFE_TYPES.include?(expression.type.delete_suffix('[]'))
-      when :unary then DISCARD_SAFE_UNARY.include?(expression.value) && args.all?(&safe)
+        DISCARD_SAFE_TYPES.include?(node.type) || node.value.is_a?(ArrayValue) || node.value.is_a?(EnumValue) || !host_type(node.type).nil?
+      when :unary then DISCARD_SAFE_UNARY.include?(node.value)
       when :binary
-        array = ScalarWork::ARRAY_MATCHES.include?(expression.value) && args.all? { |arg| arg.type.to_s.end_with?('[]') }
-        joined = expression.value == '||' && %w[text bytea].include?(expression.type)
-        (array || joined || DISCARD_SAFE_BINARY.include?(expression.value)) && args.all?(&safe)
+        return args.all? { |arg| arg.type.end_with?('[]') } if ScalarWork::ARRAY_MATCHES.include?(node.value)
+        return true if %w[= <> != < <= > >=].include?(node.value)
+        DISCARD_SAFE_BINARY.include?(node.value) && args.none? { |arg| container_type?(arg.type) || %w[json jsonb].include?(arg.type) }
       when :cast
-        source = args.first
-        DISCARD_SAFE_TYPES.include?(expression.type) && DISCARD_SAFE_TYPES.include?(source.type) && safe.call(source)
-      when :case
-        operand, branches, fallback = args
-        (!operand || safe.call(operand)) && branches.all? { |pair| pair.all?(&safe) } && safe.call(fallback)
-      when :array then args.none? { |arg| arg.type.to_s.end_with?('[]') } && args.all?(&safe)
-      when :host_call then expression.value.volatility != :volatile && args.all?(&safe)
+        source, target = args[0].type, node.type
+        DISCARD_SAFE_CASTS.include?(target) && DISCARD_SAFE_CASTS.include?(source) &&
+          !(%w[text bpchar unknown].include?(source) && %w[bytea uuid].include?(target))
+      when :array then args.none? { |arg| arg.type.to_s.end_with?('[]') }
+      when :host_call
+        function = node.value
+        function.volatility != :volatile && (!function.is_a?(InternalFunction) || function.builtin.nil? || discard_safe?(kernel_expression(function)))
       when :call
-        name = expression.value
-        return groups if Functions.aggregate?(name)
-        return false if expression.extra&.dig(:over) || name.start_with?('regexp_')
+        name = node.value
+        return false if node.extra&.dig(:over) || Functions.aggregate?(name) || name.start_with?('regexp_', 'array_') || DISCARD_UNSAFE_CALLS.include?(name) ||
+                        %w[lower upper].include?(name) && Types::RANGES.key?(args[0].type)
         entries = FunctionCatalog::VOLATILITY[name]
-        known = %w[coalesce nullif greatest least].include?(name) || entries && entries.none? { |_, volatility| volatility == 'volatile' }
-        known && args.all?(&safe)
+        DISCARD_SAFE_CALLS.include?(name) || !entries.nil? && entries.none? { |_, volatility| volatility == 'volatile' }
       else false
       end
     end
