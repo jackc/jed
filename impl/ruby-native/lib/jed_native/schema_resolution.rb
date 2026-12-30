@@ -111,8 +111,14 @@ module JedNative
 
     def create_table(statement)
       unless relation_exists?(statement[:name])
+        names, keyed = {}, false
         (statement[:columns] || []).each do |column|
-          validate_column_type(column.merge(type: Types.normalize(column[:type]))) if column[:default] && !Sequences::SERIAL_TYPES.key?(column[:type])
+          # A second column of one name, or a second key, is refused before its type is read.
+          raise Error.new('42701', 'duplicate column') if names.key?(column[:name])
+          raise Error.new('42P16', 'multiple primary keys') if keyed && column[:primary_key]
+          names[column[:name]] = true
+          keyed ||= column[:primary_key]
+          validate_column_type(column.merge(type: Types.normalize(column[:type]))) unless Sequences::SERIAL_TYPES.key?(column[:type])
           validate_column_default(column)
         end
       end

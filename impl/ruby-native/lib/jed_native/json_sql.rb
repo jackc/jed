@@ -29,11 +29,14 @@ module JedNative
       kind = node[:kind]
       type = Types.normalize(node[:returning] || (kind == :json_exists ? 'boolean' : kind == :json_query ? 'jsonb' : 'text'))
       wrapper = node[:wrapper] || :without
+      require_type(type)
+      # RETURNING takes a built-in or a host type.
+      raise Error.new('42704', "type #{type} does not exist") if !table_column && user_type_name?(type)
       if kind == :json_query && (!%w[json jsonb].include?(type) || node[:keep_quotes] == false)
         raise Error.new('0A000', 'JSON_QUERY scalar RETURNING and OMIT QUOTES are not supported')
       end
-      if table_column && (type.end_with?('[]') || @types.key?(type))
-        raise Error.new('0A000', 'JSON_TABLE container column types are not supported')
+      if table_column && (type.end_with?('[]') || @types.key?(type) || @enums.key?(type))
+        raise Error.new('0A000', 'JSON_TABLE enum and container column types are not supported')
       end
       spec = node.merge(type: type, wrapper: wrapper)
       %i[on_empty on_error].each do |clause|
@@ -229,6 +232,8 @@ module JedNative
     end
 
     def json_column_value(spec, value)
+      # A value takes its column's modifier as a stored one does (json-table.md §2).
+      value = assign(value, { type: spec[:type], type_mod: spec[:type_mod], nullable: true }) if spec[:type_mod] && !value.nil? && spec[:type] != 'decimal'
       domain_check(value, spec[:domain]) if spec[:domain]
       value
     end
@@ -238,7 +243,7 @@ module JedNative
       value = json_behavior_value(behavior, spec, row, group)
       json_column_value(spec, value)
     rescue Error => failure
-      raise if behavior[:kind] == :error || !spec[:domain] || !%w[23502 23514].include?(failure.sqlstate)
+      raise if behavior[:kind] == :error || !spec[:domain] || !%w[22001 23502 23514].include?(failure.sqlstate)
       raise behavior_type_error(failure)
     end
 

@@ -12,7 +12,8 @@ module JedNative
       end
       if name.include?('_to_record')
         raise Error.new('42601', 'record function requires a column definition list') unless source[:definitions]
-        columns = source[:definitions].map { |column| erase_domain_member(column) }
+        columns = source[:definitions].map { |column| erase_domain_member(column.merge(type: Types.normalize(column[:type]))) }
+        columns.each { |column| require_type(column[:type], column[:type_mod]) }
       elsif name.include?('_populate_record')
         arguments ||= source[:expr][:args].map { |arg| compile(arg, []) }
         columns = @types[arguments[0].type]
@@ -24,8 +25,8 @@ module JedNative
       else
         columns = [{ name: 'value', type: name.end_with?('_text') ? 'text' : type }]
       end
-      if columns.any? { |column| column[:type].end_with?('[]') || @types.key?(column[:type]) }
-        raise Error.new('0A000', 'JSON record array and composite fields are not supported')
+      if columns.any? { |column| column[:type].end_with?('[]') || @types.key?(column[:type]) || @enums.key?(column[:type]) }
+        raise Error.new('0A000', 'JSON record array, enum and composite fields are not supported')
       end
       raise Error.new('42701', 'duplicate record column') unless columns.map { |column| column[:name] }.uniq.length == columns.length
       raise Error.new('42P10', 'too many table function column aliases') if (source[:columns] || []).length > columns.length

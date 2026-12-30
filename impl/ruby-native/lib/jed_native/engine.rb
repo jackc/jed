@@ -129,10 +129,12 @@ module JedNative
         rel = select(stmt)
         Result.new(columns: rel.columns.map { |c| c[:name] }, column_types: rel.columns.map { |c| c[:type] }, rows: rel.rows)
       when :create_table
-        # The name comes before anything the definition says of its columns.
-        if !stmt[:query] && relation_exists?(stmt[:name])
-          return Result.new if stmt[:if_not_exists]
-          raise Error.new('42P07', "relation #{stmt[:name]} already exists")
+        # The name and ON COMMIT come before anything the definition says of its columns.
+        unless stmt[:query]
+          taken = relation_exists?(stmt[:name])
+          return Result.new if taken && stmt[:if_not_exists]
+          raise Error.new('42P16', 'ON COMMIT requires a temporary table') if stmt[:on_commit] && !stmt[:temporary]
+          raise Error.new('42P07', "relation #{stmt[:name]} already exists") if taken
         end
         create_table(stmt)
       when :drop_table then drop_table(stmt)
@@ -385,6 +387,17 @@ module JedNative
     rescue Error => error
       error.position ||= SourcePosition.of(column) if error.sqlstate == '42704'
       raise
+    end
+
+    # The type a statement writes, a domain included.
+    def require_type(type, modifier = nil)
+      validate_type(type, modifier) unless domain_type(type.delete_suffix('[]'))
+    end
+
+    # A cast's type is looked up before its operand resolves. Its modifier is read with the cast.
+    def require_cast_type(node)
+      type = Types.normalize(node[:type])
+      require_type(type) unless type.delete_suffix('[]') == 'record'
     end
 
     def validate_type(type, modifier = nil)

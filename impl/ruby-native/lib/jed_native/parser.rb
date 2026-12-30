@@ -873,7 +873,8 @@ module JedNative
     def cycle_mark
       syntax('CYCLE marks must be unsigned constants') if %w[- + ( cast].any? { |token| at?(token) }
       value = primary
-      syntax('CYCLE marks must be unsigned constants') if at?('::')
+      constant = value[:kind] == :literal || value[:kind] == :cast && value.dig(:expr, :kind) == :literal
+      syntax('CYCLE marks must be unsigned constants') if !constant || at?('::')
       value
     end
 
@@ -1279,7 +1280,7 @@ module JedNative
     def parenthesized_expressions
       expect('(')
       starts = []
-      values = at?(')') ? [] : separated do
+      values = separated do
         starts << @index
         expression
       end
@@ -1582,6 +1583,12 @@ module JedNative
 
     def create_statement
       expect('create')
+      # OR REPLACE and MATERIALIZED are words of the statements that take them, and names elsewhere.
+      if at?('or')
+        offset = at?('temp', 2) || at?('temporary', 2) ? 3 : 2
+        syntax('expected CREATE OR REPLACE FUNCTION, AGGREGATE or VIEW') unless at?('replace', 1) && %w[function aggregate view recursive].any? { |word| at?(word, offset) }
+      end
+      syntax('expected VIEW after MATERIALIZED') if at?('materialized') && !at?('view', 1)
       replace = false
       if accept('or')
         expect('replace')
@@ -1600,12 +1607,16 @@ module JedNative
         reject('0A000', at?('materialized') ? 'materialized views cannot be unlogged' : 'UNLOGGED tables are not supported')
       end
       unique = accept('unique')
+      syntax('expected VIEW after RECURSIVE') if at?('recursive') && !at?('view', 1)
       recursive = accept('recursive')
       if at?('materialized')
         syntax('expected TABLE, INDEX, SEQUENCE, TYPE or VIEW') if replace || temporary || unique || recursive
         advance
         return create_materialized_view
       end
+      # Each modifier belongs to the objects that take it (grammar.ebnf).
+      allowed = unique ? %w[index] : temporary ? %w[table view] : nil
+      syntax("expected #{allowed.map(&:upcase).join(' or ')}") if allowed && allowed.none? { |word| at?(word) }
       if accept('table')
         create_table(temporary)
       elsif accept('index')
@@ -1707,15 +1718,24 @@ module JedNative
       { kind: :refresh_matview, name: name, database: database, concurrently: concurrently, with_no_data: !with_data }
     end
 
+    # The renamed columns of CREATE TABLE ... AS: names only, before AS or ON COMMIT.
+    def table_names_ahead?
+      offset = 1
+      while identifier_token?(offset)
+        return at?('as', offset + 2) || at?('on', offset + 2) if at?(')', offset + 1)
+        return false unless at?(',', offset + 1)
+        offset += 2
+      end
+      false
+    end
+
     def create_table(temporary)
       skip = if_not_exists
       name, database = qualified_name
       result = { kind: :create_table, name: name, database: database, temporary: temporary,
                  if_not_exists: skip, columns: [], constraints: [] }
       if at?('(')
-        # A CTAS rename list contains names only. Column definitions always have
-        # a type after their first name, so this lookahead is unambiguous.
-        if identifier_token?(1) && (at?(',', 2) || at?(')', 2))
+        if table_names_ahead?
           result[:column_names] = name_list
         else
           expect('(')
@@ -1756,7 +1776,8 @@ module JedNative
     def table_constraint_start?
       (at?('constraint') && identifier_token?(1) && %w[primary unique check foreign exclude].any? { |word| at?(word, 2) }) || (at?('primary') && at?('key', 1)) ||
         (at?('foreign') && at?('key', 1)) ||
-        (at?('check') && at?('(', 1)) || (at?('unique') && at?('(', 1)) || at?('exclude')
+        (at?('check') && at?('(', 1)) || (at?('unique') && at?('(', 1)) ||
+        (at?('exclude') && (at?('using', 1) || at?('(', 1)))
     end
 
     def table_constraint
@@ -2060,8 +2081,12 @@ module JedNative
       options
     end
 
+    ALTER_OBJECTS = %w[table view sequence type domain function operator aggregate].freeze
+    DROP_OBJECTS = %w[table index view sequence type domain function operator aggregate cast].freeze
+
     def drop_statement
       expect('drop')
+      syntax('expected TABLE, INDEX, VIEW, SEQUENCE or TYPE') unless DROP_OBJECTS.any? { |word| at?(word) } || at?('materialized') && at?('view', 1)
       return drop_aggregate_statement if accept('aggregate')
       return drop_operator_statement if accept('operator')
       return cast_statement(true) if accept('cast')
@@ -2071,7 +2096,6 @@ module JedNative
         expect('view')
         object = 'matview'
       end
-      syntax('expected TABLE, INDEX, VIEW, SEQUENCE or TYPE') unless %w[table index view sequence type matview].include?(object)
       skip = if_exists
       targets = separated do
         name, database = qualified_name
@@ -2084,6 +2108,7 @@ module JedNative
     end
 
     def alter_statement
+      syntax('expected an object to ALTER') unless ALTER_OBJECTS.any? { |word| at?(word, 1) } || at?('materialized', 1) && at?('view', 2)
       expect('alter')
       reject('0A000', 'ALTER OPERATOR is not supported') if at?('operator')
       reject('0A000', 'ALTER AGGREGATE is not supported') if at?('aggregate')
@@ -2397,6 +2422,7 @@ module JedNative
       else
         if accept('returning')
           result[:returning], result[:type_mod] = type_name
+          syntax('RETURNING takes no array type') if result[:returning].end_with?('[]')
           json_format
         end
         result.merge!(json_wrapper) if name == 'json_query'

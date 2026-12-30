@@ -183,7 +183,6 @@ module JedNative
     def create_table(statement)
       name = statement[:name]
       return Result.new if statement[:if_not_exists] && relation_exists?(name)
-      raise Error.new('42P16', 'ON COMMIT requires a temporary table') if statement[:on_commit] && !statement[:temporary]
       domain = statement[:native_database]
       if domain
         forbidden = (statement[:constraints] || []).any? { |constraint| constraint[:kind] == :foreign_key }

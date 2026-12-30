@@ -4,6 +4,7 @@ module JedNative
   module CompositeExpressions
     def compile(node, columns)
       if node[:kind] == :cast
+        require_cast_type(node)
         target = Types.normalize(node[:type])
         child = node[:expr]
         source_type = if child[:kind] == :row

@@ -421,15 +421,27 @@ module JedNative
           [cast_value(node[:expr][:value], type), type, false]
         else raise Error.new('42601', 'CYCLE marks must be unsigned literal constants')
         end
+      rescue Error => error
+        raise place_value_error(error, node)
       end
       left, right = values
       left[1] = right[1] if left[2] && left[1] == 'text' && right[1] != 'unknown'
       right[1] = left[1] if right[2] && right[1] == 'text' && left[1] != 'unknown'
-      type = common_type(left[1], right[1])
+      begin
+        type = common_type(left[1], right[1])
+      rescue Error => error
+        error.position = SourcePosition.of(cycle)
+        raise
+      end
       type = 'text' if type == 'unknown'
       require_set_equality(type)
       # Each keeps its own type; a NULL takes the common one.
-      [type, *[left, right].map { |value, own, _| value.nil? ? [nil, type] : [cast_value(value, own), own] }]
+      values = [[left, cycle[:value]], [right, cycle[:default]]].map do |(value, own, _), node|
+        value.nil? ? [nil, type] : [cast_value(value, own), own]
+      rescue Error => error
+        raise place_value_error(error, node)
+      end
+      [type, *values]
     end
 
     def cte_generated_expressions(cte, columns, added)
