@@ -1,0 +1,179 @@
+# frozen_string_literal: true
+
+module JedNative
+  # Nested single-relation blocks run as one pull over their base table
+  # (cost.md §3 "Chains"). No block's rows are collected, and the pull stops
+  # with the first LIMIT of any of them that fills.
+  module PlanPipelines
+    # One producer. `left` is nil without a LIMIT; `outer` is the scope the
+    # block was planned in.
+    class PipelineStage
+      attr_reader :plan, :outer
+      attr_accessor :skip, :left
+
+      def initialize(plan, outer)
+        @plan, @outer = plan, outer
+        @skip = plan.offset || 0
+        @left = plan.limit
+      end
+
+      def full? = @left == 0
+
+      # Counts a row that passed the block's WHERE; false while OFFSET drops it.
+      def take?
+        if @skip.positive?
+          @skip -= 1
+          return false
+        end
+        @left -= 1 if @left
+        true
+      end
+    end
+
+    # `stages` run from the base's block outward; the consumer comes last.
+    Pipeline = Struct.new(:stages, :ranges)
+
+    def stream_pipeline(plan, output)
+      return if plan.aggregate || plan.limit.nil? || !plan.order.empty?
+      pipeline = open_pipeline(plan) or return
+      consumer = pipeline.stages.last
+      each_pipeline_row(pipeline) { |row| output.project(row) if consumer.take? } if pipeline.ranges
+      true
+    end
+
+    # The pipeline a block heads, with its scan paid for, or nil when some block
+    # below needs all of its input or could fail on a row never asked for.
+    def open_pipeline(plan)
+      return unless plan.relations.length == 1 && !plan.relations.first.base? && pipeline_block?(plan)
+      stages = [PipelineStage.new(plan, @outer)]
+      stages.first.skip, stages.first.left = 0, nil if plan.aggregate
+      loop do
+        relation = stages.last.plan.relations.first
+        break if relation.base?
+        body = producer_body(relation) or return
+        return if body.aggregate || !pipeline_block?(body)
+        stages << PipelineStage.new(body, within(stages.last.outer) { body_outer(relation, nil) })
+        return if !body.relations.first.base? && !body.order.empty?
+      end
+      base = stages.last.plan
+      return unless pipeline_base?(base)
+      access = base.physical.accesses.first || PlanAccess::FULL
+      return Pipeline.new(stages) if !plan.aggregate && plan.limit.zero?
+      stages.drop(1).each { |stage| within(stage.outer) { block_facts(stage.plan); run_block_sources(stage.plan) } }
+      stored = base.relations.first.stored
+      ranges = within(stages.last.outer) { primary_ranges(stored, access) }
+      ranges.each { |range| charge_primary_range(stored, range, touched_ordinals(base, 0)) }
+      Pipeline.new(stages.reverse, ranges)
+    end
+
+    # The plan a computed relation reads, if this block is its only reader.
+    def producer_body(relation)
+      return if relation.lateral
+      case relation.kind
+      when :derived then relation.body if relation.body.is_a?(QueryPlan::SelectPlan)
+      when :cte
+        table = relation.cte
+        return if table.recursive || table.modifying || table.references != 1 || @plan_run.common.key?(table)
+        body = relation.body || table.plan
+        body if table.mode == :inline && body.is_a?(QueryPlan::SelectPlan)
+      end
+    end
+
+    def pipeline_base?(plan)
+      plan.relations.first.base? && %i[full primary].include?((plan.physical.accesses.first || PlanAccess::FULL).kind) &&
+        (plan.order.empty? || !plan.physical.primary_order.nil?)
+    end
+
+    # A block whose rows may be asked for one at a time.
+    def pipeline_block?(plan)
+      return plan.pipelined unless plan.pipelined.nil?
+      plan.pipelined = pulls_rows?(plan)
+    end
+
+    def pulls_rows?(plan)
+      return false unless plan.relations.length == 1 && plan.windows.empty? && !plan.distinct && plan.distinct_on.nil? && !plan.contradiction?
+      return false if plan.physical.nearest || plan.relation_filter(0) || plan.filter && !discard_safe?(plan.filter)
+      return false if QueryPlanner.new(self, @params).calls_host_function?(plan)
+      return plan.projections.all? { |expression| discard_safe?(expression) } unless plan.aggregate
+      return false if plan.aggregates.empty? || plan.group_sets != [plan.group_keys] || !plan.groupings.empty?
+      plan.aggregates.all? { |call| lane_aggregate?(call) && call.args.none? { |argument| host_expression?(argument) } } &&
+        plan.group_keys.all? { |slot| lane_key_type?(input_slot_type(plan, slot)) } && plan.group_expressions.all? { |key| discard_safe?(key) }
+    end
+
+    def host_expression?(expression)
+      expression_nodes(expression).any? { |node| %i[host_call host_cast].include?(node.kind) }
+    end
+
+    # Yields the consumer's rows that pass its WHERE.
+    def each_pipeline_row(pipeline)
+      stages = pipeline.stages
+      base = stages.first.plan
+      return if stages.any?(&:full?)
+      stored = base.relations.first.stored
+      pipeline.ranges.each do |range|
+        each_primary_row(stored, range, base.physical.reverse?) do |row|
+          charge
+          row = pipeline_row(stages, row)
+          yield row if row
+          return if stages.any?(&:full?)
+        end
+      end
+    end
+
+    # The base row as the consumer reads it, or nil when a block drops it.
+    def pipeline_row(stages, row)
+      last = stages.length - 1
+      stages.each_with_index do |stage, position|
+        plan = stage.plan
+        row = within(stage.outer) do
+          filter = plan.residual_filter
+          next if filter && evaluate(filter, row) != true
+          next row if position == last
+          next unless stage.take?
+          charge
+          plan.projections.map { |expression| evaluate(expression, row) }
+        end
+        return unless row
+      end
+      row
+    end
+
+    # The groups an aggregating consumer folds its rows into.
+    def pipeline_groups(plan, pipeline)
+      whole = plan.group_keys.empty?
+      width = plan.input_width
+      owners = {} if @query_memory
+      groups, runs = {}, {}
+      open = lambda do |key|
+        open_fold_entry(key, owners) if owners
+        charge_state_entry unless whole
+        groups[key] = []
+        runs[key] = with_fold_owner(owners && owners[key]) { plan.aggregates.map { |call| aggregate_run(call, groups[key]) } }
+      end
+      open.call([]) if whole
+      each_pipeline_row(pipeline) do |row|
+        guard
+        key = []
+        unless whole
+          key = plan.group_keys.map { |slot| slot < width ? row[slot] : evaluate(plan.group_expressions[slot - width], row) }
+          charge_hash_keys(key)
+          key = grouping_key(key)
+        end
+        takes = runs[key] || open.call(key)
+        with_fold_owner(owners && owners[key]) { takes.each { |run| run.take.call(row) } }
+      end
+      folded_groups(plan, groups, runs, owners)
+    end
+
+    # The grouped rows of a finished fold, whose groups stay reserved until the
+    # last is reduced.
+    def folded_groups(plan, groups, runs, owners)
+      output = RowBuffer.new(self)
+      folded = []
+      finish_plan_groups(plan, plan.group_keys, groups, runs, owners, output, held: folded)
+      release_folded(folded, output)
+      output
+    end
+  end
+  Engine.include(PlanPipelines)
+end

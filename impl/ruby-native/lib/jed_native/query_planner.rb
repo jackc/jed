@@ -65,12 +65,14 @@ module JedNative
     def planning_ctes = @ctes
     def planning_outer = @outer
 
-    def planning_scope(ctes: @ctes, outer: @outer)
-      saved_ctes, saved_outer = @ctes, @outer
+    # `nested` names the bindings of a WITH that is not the statement's own.
+    def planning_scope(ctes: @ctes, outer: @outer, nested: [])
+      saved_ctes, saved_outer, saved_nested = @ctes, @outer, @native_nested_with
       @ctes, @outer = ctes, outer
+      @native_nested_with = Array(saved_nested) | nested unless nested.empty?
       yield
     ensure
-      @ctes, @outer = saved_ctes, saved_outer
+      @ctes, @outer, @native_nested_with = saved_ctes, saved_outer, saved_nested
     end
 
     # Expressions compile with their subqueries planned, not run, and charge
@@ -86,6 +88,11 @@ module JedNative
 
     def plan_subquery_body(site, query, columns, correlated)
       @query_planner ? @query_planner.plan_subquery(query, columns) : super
+    end
+
+    # A subquery also depends on the rows its inlined common tables read.
+    def reads_enclosing_row?(body, metadata)
+      metadata[:correlated] || !@query_planner.nil? && @query_planner.reads_enclosing_row?(body, @outer.length + 1)
     end
   end
   Engine.prepend(PlanningScope)

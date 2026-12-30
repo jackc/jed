@@ -72,7 +72,7 @@ module JedNative
       attr_accessor :statement, :relations, :joins, :filter, :aggregate, :group_keys, :group_expressions,
                     :group_sets, :groupings, :aggregates, :windows, :window_keys, :having, :order,
                     :order_expressions, :projections, :columns, :distinct, :distinct_on, :limit, :offset,
-                    :touched, :pushdown, :physical, :join_group, :group_columns, :group_before_join
+                    :touched, :pushdown, :physical, :join_group, :group_columns, :group_before_join, :execution, :streams, :columnar, :pipelined
 
       def input_width = relations.sum(&:width)
       def grouped_width = group_keys.length + aggregates.length + groupings.length
@@ -119,11 +119,9 @@ module JedNative
     end
 
     # `mode` is :inline or :materialize. An inline CTE's plan hangs from its
-    # reference (`expanded`); `recursive` is the plan of its recursive term. The
-    # one reader of a `demanded` MATERIALIZED body may pull its rows as it needs
-    # them (cte.md §3).
+    # reference (`expanded`); `recursive` is the plan of its recursive term.
     CommonTable = Struct.new(:name, :query, :columns, :binding, :plan, :mode, :recursive, :modifying, :at_reference,
-                             :expanded, :hint, :references, :rows, :demanded, keyword_init: true)
+                             :expanded, :hint, :references, :rows, keyword_init: true)
 
     WithPlan = Struct.new(:statement, :tables, :body, keyword_init: true) do
       def output_types = body.output_types

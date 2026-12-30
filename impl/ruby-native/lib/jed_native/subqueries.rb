@@ -64,7 +64,12 @@ module JedNative
         value
       when :query_value
         charge
-        relation = correlated(expression.extra[:scope], row) { nested_execution { select(expression.value) } }
+        probe = @plan_run&.existence&.[](expression)
+        if probe
+          found = probe.found?(row)
+          return expression.extra[:negated] ? !found : found
+        end
+        relation = correlated(expression.extra[:scope], row) { nested_execution { correlated_query(expression) } }
         begin
           query_expression_value(expression.extra[:query_kind], relation, expression.type, expression.extra[:row_value], expression.extra[:negated])
         ensure
@@ -95,15 +100,10 @@ module JedNative
         charge
         data = expression.extra
         # An uncorrelated source runs on first use, before its left operand.
-        choices = if data[:correlated]
-                    nil
-                  elsif data[:native_unfolded]
-                    hoisted_query(expression.value).rows
-                  else data[:rows]
-                  end
+        choices = data[:rows] || hoisted_query(expression.value, data[:native_subplan]).rows unless data[:correlated]
         left = evaluate(expression.args.first, row, group)
         if data[:correlated]
-          query_relation = correlated(data[:scope], row) { nested_execution { select(expression.value) } }
+          query_relation = correlated(data[:scope], row) { nested_execution { correlated_query(expression) } }
           choices = query_relation.rows
         end
         all = data[:quantifier] == 'all'
@@ -181,7 +181,7 @@ module JedNative
       return entries[scope] if entries&.key?(scope)
       data = expression.extra
       before = @cost
-      relation = hoisted_query(query)
+      relation = hoisted_query(query, data[:native_subplan])
       @native_initplan_spent = (@native_initplan_spent || 0) + (@cost - before)
       value = query_expression_value(data[:query_kind], relation, expression.type, data[:row_value], data[:negated])
       entries[scope] = value if entries
@@ -196,8 +196,10 @@ module JedNative
         expression = pending.pop
         if expression.kind == :binary && (expression.value == 'and' || expression.value == 'or')
           pending.concat(expression.args.reverse)
-        elsif expression.kind == :query_membership && expression.extra[:native_unfolded] && key_bound_source?(expression)
-          expression.extra = expression.extra.merge(rows: hoisted_query(expression.value).rows, native_unfolded: false)
+        elsif expression.kind == :query_membership && expression.extra[:rows].nil? && key_bound_source?(expression)
+          rows = hoisted_query(expression.value, expression.extra[:native_subplan]).rows
+          # A plan outlives the run whose rows these are.
+          expression.extra = expression.extra.merge(rows: rows, native_unfolded: false) unless @plan_run
         end
       end
     end
@@ -256,7 +258,9 @@ module JedNative
       %w[f32 f64].include?(operand.type) || !float_crossing?(operand.type, type) ? operand : widen_float(operand)
     end
 
-    def hoisted_query(query)
+    def correlated_query(expression) = select(expression.value)
+
+    def hoisted_query(query, _body = nil)
       return nested_execution { select(query) } unless @subquery_hoists
       entries = (@subquery_hoists[query] ||= {})
       scope = subquery_cte_scope(query)

@@ -1,0 +1,302 @@
+# frozen_string_literal: true
+
+module JedNative
+  # Reads a block's relations and joins them (cost.md §3 "JOIN"). A joined row
+  # has the input row's layout, with NULL where no relation has been read yet.
+  module PlanRelations
+    # The joined rows of a block, before the conjuncts of WHERE left over.
+    def joined_rows(plan)
+      return input_buffer(plan) if plan.contradiction?
+      return input_buffer(plan).push([]) if plan.relations.empty?
+      order = plan.physical.relation_order || plan.relations.each_index.to_a
+      inputs = plan.relations.each_index.map { |index| relation_rows(plan, index) unless read_per_row?(plan, index) }
+      return inputs.first if plan.relations.length == 1
+      rows = placed_rows(plan, order.first, inputs[order.first])
+      order.drop(1).each_with_index { |index, step| rows = join_step(plan, step, index, rows, inputs[index]) }
+      inputs.each { |input| input&.close }
+      rows
+    end
+
+    # Read once for each row joined before it: through an index, or because it
+    # depends on that row.
+    def read_per_row?(plan, index)
+      plan.relations[index].lateral || !plan.physical.probes[index].nil?
+    end
+
+    # Rows of the relation read first, in the input row's layout.
+    def placed_rows(plan, index, input)
+      relation = plan.relations[index]
+      # A FROM-order loop starts from the relation's own buffer.
+      return input if relation.offset.zero? && plan.physical.relation_order.nil?
+      if plan.relations.length == 2
+        placed = input.map { |row| place_row(Array.new(plan.input_width), relation.offset, row) }
+        return RowBuffer.adopt(self, placed, input.owner)
+      end
+      rows = input_buffer(plan)
+      input.each { |row| rows << place_row(Array.new(plan.input_width), relation.offset, row) }
+      rows
+    end
+
+    def place_row(joined, offset, row)
+      row.length.times { |column| joined[offset + column] = row[column] }
+      joined
+    end
+
+    JoinShape = Struct.new(:kind, :predicates, :hash_keys)
+
+    # What step `step` of the join order evaluates.
+    def join_shape(plan, step, index)
+      if plan.physical.relation_order && plan.relations.length > 2
+        planned = plan.physical.steps[step]
+        kinds = planned.on.map { |on| plan.joins[on].kind }
+        outer = kinds.reverse.find { |kind| %i[left right full].include?(kind) }
+        JoinShape.new(outer || (kinds.empty? ? :cross : :inner), planned.on.filter_map { |on| plan.join_on(on) }, planned.hash_keys)
+      else
+        JoinShape.new(plan.joins[step].kind, [plan.join_on(step)].compact, step.zero? ? plan.physical.hash_keys : nil)
+      end
+    end
+
+    def join_step(plan, step, index, left_rows, input)
+      relation = plan.relations[index]
+      shape = join_shape(plan, step, index)
+      output = input_buffer(plan)
+      table = join_table(shape, relation, input)
+      emit_left = %i[left full].include?(shape.kind)
+      matched = Array.new(input.length, false) if %i[right full].include?(shape.kind) && input
+      left_rows.each do |left|
+        found = false
+        each_match(plan, index, shape, left, input, table) do |joined, position|
+          output << joined
+          found = true
+          matched[position] = true if matched
+        end
+        output << join_rows(plan, left, 0, []) if emit_left && !found
+      end
+      input.rows.each_with_index { |right, position| output << place_row(Array.new(plan.input_width), relation.offset, right) unless matched[position] } if matched
+      left_rows.close
+      table&.close
+      output
+    end
+
+    # The hash table of a step whose right side is read once.
+    def join_table(shape, relation, input)
+      JoinTable.new(self, shape.hash_keys, relation.offset, input.rows) if shape.hash_keys && input
+    end
+
+    # Yields each joined row that relation `index` gives `left`, and the
+    # position of its own row among the candidates.
+    def each_match(plan, index, shape, left, input, table)
+      relation = plan.relations[index]
+      fetched = relation_rows(plan, index, left: left) unless input
+      candidates = fetched ? fetched.rows : table ? table.probe(left) : input.rows
+      ordinary = table.nil? && plan.physical.probes[index].nil?
+      candidates.each_with_index do |right, position|
+        if ordinary
+          guard
+          debit(CostSchedule::NESTED_PAIR)
+        else
+          guard
+        end
+        joined = join_rows(plan, left, relation.offset, right)
+        yield joined, position if shape.predicates.all? { |predicate| evaluate(predicate, joined) == true }
+      end
+    ensure
+      fetched&.close
+    end
+
+    def join_rows(plan, left, offset, right)
+      joined = Array.new(plan.input_width)
+      left.length.times { |slot| joined[slot] = left[slot] }
+      place_row(joined, offset, right)
+    end
+
+    def join_key_body(codec, type, value) = codec.key_body(type, statistics_value(type, value))
+
+    # The build side of a hash join. Its buckets keep input order, and the
+    # canonical bytes of a key price both sides (cost.md §3 "hash JOIN").
+    class JoinTable
+      def initialize(engine, keys, offset, rows)
+        @engine, @keys, @codec = engine, keys, engine.statistics_codec
+        @buckets = {}
+        @owner = engine.query_memory_owner if engine.accounts_memory?
+        rows.each do |row|
+          key = row_key(row, CostSchedule::HASH_BUILD) { |pair| pair.right - offset }
+          next unless key
+          reserve(row, offset) if @owner
+          (@buckets[key] ||= []) << row
+        end
+      end
+
+      # The rows whose key equals the left row's, in the order they were built.
+      def probe(left)
+        key = row_key(left, CostSchedule::HASH_PROBE, &:left)
+        rows = key && @buckets[key] or return []
+        work = CostSchedule::HASH_PROBE * @engine.hash_key_blocks(key.bytesize)
+        rows.each { @engine.charge(work) }
+        rows
+      end
+
+      def close
+        @engine.query_memory_release(@owner) if @owner
+      end
+
+      private
+
+      def reserve(row, offset)
+        bytes = @keys.sum(MemorySchedule::ENTRY) { |pair| LogicalMemory.value_bytes(row[pair.right - offset], pair.type) }
+        @engine.query_memory_add(@owner, bytes)
+      end
+
+      # nil when a part is NULL, which joins nothing.
+      def row_key(row, unit)
+        parts = +''.b
+        present = true
+        @keys.each do |pair|
+          value = row[yield(pair)]
+          if value.nil?
+            @engine.charge(unit)
+            present = false
+          else
+            body = @engine.join_key_body(@codec, pair.type, value)
+            @engine.charge(unit * @engine.hash_key_blocks(body.bytesize))
+            parts << [body.bytesize].pack('N') << body
+          end
+        end
+        parts if present
+      end
+    end
+
+    # Ordered joins ---------------------------------------------------------
+
+    # An inner join in its driver's key order makes the result a row at a time,
+    # and stops with it (cost.md §3).
+    def stream_join(plan, output)
+      order = plan.physical.relation_order || plan.relations.each_index.to_a
+      driver, last = order.first, order.last
+      probe = QueryPlanner.new(self, @params).pulls_driver?(plan)
+      inputs = plan.relations.each_index.map { |index| relation_rows(plan, index) unless read_per_row?(plan, index) || probe && index == driver }
+      shape = join_shape(plan, order.length - 2, last)
+      if probe
+        left_rows = pulled_driver(plan, driver)
+      else
+        left_rows = placed_rows(plan, driver, inputs[driver])
+        order[1...-1].each_with_index { |index, step| left_rows = join_step(plan, step, index, left_rows, inputs[index]) }
+      end
+      none = plan.limit&.zero?
+      table = join_table(shape, plan.relations[last], inputs[last]) unless none && order.length == 2
+      stream_matches(plan, last, shape, left_rows, inputs[last], table, output) unless none
+      table&.close
+      [left_rows, *inputs].each { |rows| rows.close if rows.is_a?(RowBuffer) }
+      true
+    end
+
+    def stream_matches(plan, index, shape, left_rows, input, table, output)
+      filter = plan.residual_filter
+      skip, taken = plan.offset || 0, 0
+      left_rows.each do |left|
+        each_match(plan, index, shape, left, input, table) do |joined, _|
+          next if filter && evaluate(filter, joined) != true
+          if skip.positive?
+            skip -= 1
+            next
+          end
+          output.project(joined)
+          taken += 1
+          return if taken == plan.limit
+        end
+      end
+    end
+
+    # The driver of a join that finds each inner row by its whole primary key.
+    def pulled_driver(plan, index)
+      relation = plan.relations[index]
+      range = ScanBounds::KeyBound.new
+      charge_primary_range(relation.stored, range, touched_ordinals(plan, index))
+      Enumerator.new do |rows|
+        each_primary_row(relation.stored, range, false) do |row|
+          charge
+          rows << place_row(Array.new(plan.input_width), relation.offset, row)
+        end
+      end
+    end
+
+    # Relations -----------------------------------------------------------
+
+    # The rows of one relation, filtered by the conjuncts moved to it. `left` is
+    # the joined row a relation read per row depends on.
+    def relation_rows(plan, index, left: nil)
+      relation = plan.relations[index]
+      filter = block_facts(plan).filters[index]
+      return base_rows(plan, index, left, filter) if relation.base?
+      rows = computed_rows(plan, index, left)
+      rows.keep { |row| evaluate(filter, row) == true } if filter
+      rows
+    end
+
+    def base_rows(plan, index, left, filter)
+      rows = RowBuffer.new(self, mask: plan.touched[index])
+      probe = plan.physical.probes[index]
+      reverse = plan.relations.length == 1 && plan.physical.reverse? && plan.windows.empty?
+      each_base_row(plan, index, left: probe && left, filtered: !filter.nil?, eager: true, reverse: reverse) do |row|
+        rows << row if filter.nil? || evaluate(filter, row) == true
+      end
+      rows
+    end
+
+    def computed_rows(plan, index, left)
+      relation = plan.relations[index]
+      mask = plan.touched[index]
+      case relation.kind
+      when :derived then body_rows(relation, relation.body, left, mask)
+      when :cte
+        shared = @plan_run.common[relation.cte]
+        return body_rows(relation, relation.body || relation.cte.plan, nil, mask) unless shared
+        rows = RowBuffer.new(self, mask: mask)
+        shared.rows.each do |row|
+          charge(CostSchedule::CTE_SCAN_ROW)
+          rows << row
+        end
+        rows
+      else function_rows(plan, index, left, mask)
+      end
+    end
+
+    # A body runs in the scope it was planned in, and its result is measured
+    # again for the columns the reader touches.
+    def body_rows(relation, body, left, mask)
+      result = within(body_outer(relation, left)) { nested_execution { execute_plan(body) } }
+      rows = RowBuffer.adopt(self, result.rows, result.instance_variable_get(:@native_memory_owner), mask: mask)
+      rows.remeasure if @query_memory
+      rows
+    end
+
+    # The enclosing rows of a relation's body. A common table's are those of its
+    # WITH, unless its body was planned where it is read.
+    def body_outer(relation, left)
+      return @plan_run.frames.fetch(relation.cte) unless relation.scope
+      levels = relation.scope[:outer]
+      return @outer.first(levels.length) unless relation.lateral && left
+      @outer.first(levels.length - 1) + [[levels.last[0], left]]
+    end
+
+    def within(outer)
+      enclosing = @outer
+      @outer = outer
+      yield
+    ensure
+      @outer = enclosing
+    end
+
+    # Functions and catalog relations still read their arguments from syntax.
+    def function_rows(plan, index, left, mask)
+      relation = plan.relations[index]
+      scope = plan.relations.first(index).flat_map(&:columns)
+      result = relation.lateral ? correlated(scope, left) { source_relation(relation.source) } : source_relation(relation.source)
+      owner = result.instance_variable_get(:@native_memory_owner)
+      rows = RowBuffer.adopt(self, result.rows, owner, mask: mask)
+      rows.remeasure if @query_memory
+      rows
+    end
+  end
+  Engine.include(PlanRelations)
+end

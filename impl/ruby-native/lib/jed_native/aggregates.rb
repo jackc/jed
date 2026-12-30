@@ -678,7 +678,7 @@ module JedNative
       end
       rows.sort! { |left, right| compare_ordered_inputs(left, right, orders) }
       name = expression.value
-      direct = expression.args.map { |arg| direct_argument(arg, group.first || []) }
+      direct = direct_arguments(expression, expression.args, group)
       if HYPOTHETICAL.include?(name)
         before = []
         equal = 0
@@ -712,6 +712,13 @@ module JedNative
         return ArrayValue.new(items, element_type: expression.type.delete_suffix('[]'), dimensions: fraction.respond_to?(:dimensions) ? fraction.dimensions : nil, lower_bounds: fraction.respond_to?(:lower_bounds) ? fraction.lower_bounds : nil)
       end
       aggregate_percentile(name, fraction, values)
+    end
+
+    # Direct arguments read the grouped row, where a plan provides one.
+    def direct_arguments(expression, arguments, group)
+      grouped = expression.extra[:native_group_arguments] if @native_group_row
+      return grouped.map { |argument| direct_argument(argument, @native_group_row) } if grouped
+      arguments.map { |argument| direct_argument(argument, group.first || [], group) }
     end
 
     # An ordered-set aggregate's direct argument is evaluated once per group

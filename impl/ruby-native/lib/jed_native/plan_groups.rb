@@ -1,0 +1,209 @@
+# frozen_string_literal: true
+
+module JedNative
+  # Grouping and the window stage of a plan. A grouped row holds the grouping
+  # keys, the aggregate results and the GROUPING masks; a window appends its
+  # keys and then its results to the row it reads.
+  module PlanGroups
+    def grouped_rows(plan, input, columnar: false)
+      input.extend_rows { |row| plan.group_expressions.map { |expression| evaluate(expression, row) } } unless plan.group_expressions.empty?
+      output = RowBuffer.new(self)
+      folded = []
+      plan.group_sets.each do |set|
+        owners = {} if @query_memory
+        groups, runs = fold_groups(input.rows, group_key_reader(set), plan.aggregates, whole: set.empty?, owners: owners)
+        finish_plan_groups(plan, set, groups, runs, owners, output, held: (folded if columnar))
+      end
+      release_folded(folded, output)
+      input.close
+      output
+    end
+
+    def group_key_reader(set)
+      set.empty? ? AggregateExecution::EMPTY_GROUP_KEYS : ->(row, _) { set.map { |slot| row[slot] } }
+    end
+
+    # Reduces each group to its row, in creation order. A columnar fold keeps
+    # its groups reserved until the last one is finished.
+    def finish_plan_groups(plan, set, groups, runs, owners, output, held: nil)
+      positions = plan.group_keys.map { |slot| set.index(slot) }
+      masks = plan.groupings.map do |keys|
+        keys.reduce(0) { |mask, key| (mask << 1) | (positions[key] ? 0 : 1) }
+      end
+      groups.each do |values, group|
+        keys = positions.map { |position| position && values[position] }
+        results = with_group_row(keys) do
+          with_fold_owner(owners && owners[values]) do
+            runs ? runs.fetch(values).map { |run| run.finish.call } : plan.aggregates.map { |call| compute_aggregate(call, group) }
+          end
+        end
+        row = keys + results + masks
+        if held
+          held << [owners && owners[values], row]
+        else
+          query_memory_release(owners[values]) if owners
+          output << row
+        end
+      end
+    end
+
+    def release_folded(folded, output)
+      folded.each { |owner, _| query_memory_release(owner) if owner }
+      folded.each { |_, row| output << row }
+    end
+
+    # The grouped row an ordered-set aggregate's direct arguments read.
+    def with_group_row(row)
+      enclosing, @native_group_row = @native_group_row, row
+      yield
+    ensure
+      @native_group_row = enclosing
+    end
+
+    # Subqueries of a grouped row's expressions still name input columns.
+    def map_grouped_subqueries(plan)
+      return unless plan.aggregate
+      mapping = Array.new(plan.input_width) { |slot| plan.group_keys.index(slot) }
+      expressions = [*plan.projections, plan.having, *plan.order_expressions, *plan.window_keys,
+                     *plan.windows.flat_map { |window| [*window.arguments, window.filter] }].compact
+      expressions.each do |expression|
+        expression_nodes(expression).each do |node|
+          next unless node.extra.is_a?(Hash) && node.extra[:scope] && node.extra[:native_subplan]
+          scope = node.extra[:scope].dup
+          scope.instance_variable_set(:@spill_outer_mapping, mapping)
+          node.extra = node.extra.merge(scope: scope)
+        end
+      end
+    end
+
+    # Columnar folds ------------------------------------------------------
+
+    # Whether the aggregates fold straight from a scan, whose rows are then
+    # never reserved (cost.md §6.1, memory.md §5.4).
+    def columnar_fold?(plan)
+      return plan.columnar unless plan.columnar.nil?
+      plan.columnar = plan_folds_columns?(plan)
+    end
+
+    def plan_folds_columns?(plan)
+      return false unless plan.aggregate && plan.relations.length == 1 && plan.relations.first.base? && plan.windows.empty?
+      return false if plan.distinct || plan.distinct_on || plan.aggregates.empty? || plan.group_sets.length != 1 || !plan.groupings.empty?
+      return false unless plan.group_sets.first == plan.group_keys && plan.aggregates.all? { |call| lane_aggregate?(call) }
+      return false unless %i[full primary].include?((plan.physical.accesses.first || PlanAccess::FULL).kind)
+      types = plan.relations.first.columns.map { |column| column[:type] } + plan.group_expressions.map(&:type)
+      plan.group_keys.all? { |slot| lane_key_type?(types[slot]) } && plan.group_expressions.all? { |key| discard_safe?(key) } && discardable_fold?(plan)
+    end
+
+    # A run that evaluates an expression, or runs under a ceiling, may be
+    # discarded, so everything it evaluates must be safe to run again.
+    def discardable_fold?(plan)
+      return true unless cost_limited? || !plan.group_expressions.empty? || plan.aggregates.any? { |call| !%i[column star].include?(call.args.first.kind) }
+      (plan.filter.nil? || discard_safe?(plan.filter)) && (plan.having.nil? || discard_safe?(plan.having, groups: true)) &&
+        plan.order_expressions.all? { |expression| discard_safe?(expression, groups: true) }
+    end
+
+    # The grouped rows of a columnar fold, or nil when an error discarded the
+    # attempt and the ordinary stages decide which error is reported.
+    def columnar_groups(plan)
+      whole = plan.group_keys.empty?
+      if whole && @query_memory
+        # The one group is open before the scan reads a row.
+        group = query_memory_owner
+        query_memory_add(group, MemorySchedule::ENTRY)
+        query_memory_release(group)
+      end
+      limited = limited_columnar_groups(plan, whole) if cost_limited?
+      return limited if limited
+      rows = []
+      filter = plan.residual_filter
+      each_base_row(plan, 0, filtered: !filter.nil?, eager: true) { |row| rows << row if filter.nil? || evaluate(filter, row) == true }
+      grouped_rows(plan, RowBuffer.adopt(self, rows, nil), columnar: true)
+    end
+
+    def limited_columnar_groups(plan, whole)
+      filter = plan.residual_filter
+      return if [filter, *plan.group_expressions, *fold_inputs(plan.aggregates)].compact.all? { |expression| trap_free?(expression) }
+      attempt = meter_mark
+      stored = plan.relations.first.stored
+      width = plan.input_width
+      keys = whole ? AggregateExecution::EMPTY_GROUP_KEYS : lambda do |row, _|
+        plan.group_keys.map { |slot| slot < width ? row[slot] : evaluate(plan.group_expressions[slot - width], row) }
+      end
+      ranges = primary_ranges(stored, plan.physical.accesses.first || PlanAccess::FULL)
+      units = ranges.sum { |range| primary_range_units(stored, range, touched_ordinals(plan, 0)) }
+      rows = Enumerator.new { |output| ranges.each { |range| each_primary_row(stored, range, false) { |row| output << row } } }
+      owners = {} if @query_memory
+      groups, runs = fold_lane(rows, filter, keys, plan.aggregates, scan_units: units, whole: whole, owners: owners)
+      return unless groups
+      folded_groups(plan, groups, runs, owners)
+    rescue Error => error
+      raise if FoldLane::ENDING_STATES.include?(error.sqlstate)
+      meter_rewind(attempt)
+      nil
+    end
+
+    # Windows -------------------------------------------------------------
+
+    # Computes the window calls over every row and appends their results.
+    def append_windows(plan, rows)
+      return if rows.empty?
+      facts = block_facts(plan)
+      facts.windows ||= plan.windows.map { |window| resolved_plan_window(plan, window) }
+      rows.extend_rows { |row| plan.window_keys.map { |expression| evaluate(expression, row) } }
+      enclosing = [@window_values, @query_memory_window_partition_owner]
+      @window_values = {}
+      @query_memory_window_partition_owner = query_memory_owner if @query_memory
+      contexts = rows.map { |row| [row, nil] }
+      shared = {}
+      # Equal definitions partition and sort once, before any call is computed.
+      facts.windows.each { |window| shared[window.definition] ||= window_partitions(contexts, window.partition, window.order, window.spec[:order_by]) }
+      results = plan.windows.each_with_index.map do |window, index|
+        resolved = facts.windows[index]
+        shared[resolved.definition].each { |partition| evaluate_window_partition(window, resolved.call, resolved.spec, resolved.frame, partition) }
+        contexts.map { |row, _| @window_values.delete([window.object_id, row.object_id, nil]) }.tap do |values|
+          values.each { |value| query_memory_add(rows.owner, LogicalMemory.value_bytes(value, resolved.call.type)) } if @query_memory
+        end
+      end
+      position = -1
+      rows.arrange(rows.map { |row| position += 1; row + results.map { |values| values[position] } })
+    ensure
+      if enclosing
+        query_memory_release(@query_memory_window_partition_owner) if @query_memory && @query_memory_window_partition_owner
+        @window_values, @query_memory_window_partition_owner = enclosing
+      end
+    end
+
+    ResolvedPlanWindow = Struct.new(:definition, :call, :spec, :partition, :order, :frame)
+
+    def resolved_plan_window(plan, window)
+      call = window.call.dup
+      copy_metadata(window.call, call)
+      call.args = window.arguments unless window.arguments.empty?
+      call.extra = call.extra.merge(filter_expr: window.filter) if window.filter
+      order = window.order.map do |slot|
+        key = Expression.new(kind: :column, type: window_slot_type(plan, slot.slot), value: slot.slot)
+        key.instance_variable_set(:@native_collation, slot_label(slot)) if labeled_collations? && collatable_type?(key.type)
+        key
+      end
+      partition = window.partition.map { |slot| Expression.new(kind: :column, type: window_slot_type(plan, slot), value: slot) }
+      spec = { partition_by: window.partition, order_by: window.order.map { |slot| order_hash(slot) }, frame: window.frame }
+      ResolvedPlanWindow.new([window.partition, window.order], call, spec, partition, order, prepare_window_frame(spec, [], order))
+    end
+
+    # The type of a slot of the row windows read.
+    def window_slot_type(plan, slot)
+      return plan.window_keys[slot - plan.window_base].type if slot >= plan.window_base
+      return input_slot_type(plan, slot) unless plan.aggregate
+      return input_slot_type(plan, plan.group_keys[slot]) if slot < plan.group_keys.length
+      plan.aggregates[slot - plan.group_keys.length]&.type || 'i32'
+    end
+
+    # The type of an input slot, or of a grouping expression after them.
+    def input_slot_type(plan, slot)
+      return plan.group_expressions[slot - plan.input_width].type if slot >= plan.input_width
+      relation = plan.relations[plan.relation_of(slot)]
+      relation.columns[slot - relation.offset][:type]
+    end
+  end
+  Engine.include(PlanGroups)
+end

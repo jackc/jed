@@ -65,8 +65,8 @@ module JedNative
     end
 
     def select_set(stmt)
-      left = nested_execution(whole: true) { select(stmt[:left]) }
-      right = nested_execution(whole: true) { select(stmt[:right]) }
+      left = nested_execution(whole: true) { select_arm(stmt, :left) }
+      right = nested_execution(whole: true) { select_arm(stmt, :right) }
       columns, literal_sides = set_operation_columns(stmt, left.columns, right.columns)
       operation = stmt[:op].to_s
       lrows, rrows = [[left, :left], [right, :right]].map do |relation, side|
@@ -150,6 +150,8 @@ module JedNative
       query_memory_attach(relation, memory_owner) if @query_memory
       apply_query_tail(stmt, relation, set_operation: true)
     end
+
+    def select_arm(stmt, side) = select(stmt[side])
 
     # The output columns of a set operation over arms of these columns, and the
     # side whose bare literal reads as each literal column's type.

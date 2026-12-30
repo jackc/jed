@@ -13,27 +13,32 @@ module JedNative
     end
 
     def execute_auxiliary_scan(stored, bound)
-      name, kind, arms = bound.values_at(:name, :kind, :arms)
-      kind = kind.to_s
-      if kind == 'gist'
-        metadata = stored[:native_auxiliary_indexes][name]
-        values, strategies = Array.new(metadata[:columns].length), Array.new(metadata[:columns].length)
-        # Every component's operand is evaluated, in key order, before any
-        # degenerate case is decided (gist.md §5.2): a NULL or empty `&&`
-        # query gathers nothing; an empty `@>` leaves its column unconstrained.
-        evaluated = arms.map { |position, operator, source| [position, operator, scan_constant_value(source)] }
-        return [] if evaluated.any? { |_, operator, value| value.nil? || operator == '&&' && value.is_a?(RangeValue) && value.empty }
-        evaluated.each do |position, operator, value|
-          next if operator == '@>' && value.is_a?(RangeValue) && value.empty
-          values[position], strategies[position] = value, operator
-        end
-        return nil if values.compact.empty?
-        candidates = gist_candidates(stored, name, values, strategies)
-        return nil unless candidates
-        return scan_storage_keys(stored, candidates[:keys])
-      end
-      keys = gin_candidate_keys(stored, bound)
+      keys = opclass_keys(stored, bound)
       keys && scan_storage_keys(stored, keys)
+    end
+
+    # The candidate storage keys of a GIN or GiST bound, ascending, or nil when
+    # its operand asks for every row.
+    def opclass_keys(stored, bound)
+      bound[:kind].to_s == 'gist' ? gist_candidate_keys(stored, bound) : gin_candidate_keys(stored, bound)
+    end
+
+    def gist_candidate_keys(stored, bound)
+      name, arms = bound.values_at(:name, :arms)
+      metadata = stored[:native_auxiliary_indexes][name]
+      values, strategies = Array.new(metadata[:columns].length), Array.new(metadata[:columns].length)
+      # Every component's operand is evaluated, in key order, before any
+      # degenerate case is decided (gist.md §5.2): a NULL or empty `&&`
+      # query gathers nothing; an empty `@>` leaves its column unconstrained.
+      evaluated = arms.map { |position, operator, source| [position, operator, scan_constant_value(source)] }
+      return [] if evaluated.any? { |_, operator, value| value.nil? || operator == '&&' && value.is_a?(RangeValue) && value.empty }
+      evaluated.each do |position, operator, value|
+        next if operator == '@>' && value.is_a?(RangeValue) && value.empty
+        values[position], strategies[position] = value, operator
+      end
+      return nil if values.compact.empty?
+      candidates = gist_candidates(stored, name, values, strategies)
+      candidates && candidates[:keys]
     end
 
     # The storage keys of a GIN bound's candidates, ascending, or nil when its operand needs the full
@@ -112,13 +117,13 @@ module JedNative
 
     # The primary keys of a covered GIN scan as rows that hold nothing else, or nil when the operand
     # needs the full scan.
-    def covered_gin_rows(stored, bound)
+    def covered_gin_rows(stored, bound, reverse: @native_reverse_scan)
       keys = gin_candidate_keys(stored, bound) or return nil
       codec = stored[:native_auxiliary_codec]
       primary = primary_ordinals(stored).first
       width = Types::INTEGER_BITS[stored[:columns][primary][:type]] / 8
       Enumerator.new do |output|
-        (@native_reverse_scan ? keys.reverse_each : keys.each).each do |key|
+        (reverse ? keys.reverse_each : keys.each).each do |key|
           raise codec.gin_corrupt unless key.bytesize == width
           row = Array.new(stored[:columns].length)
           row[primary] = codec.decode_int(width, key)
@@ -440,9 +445,10 @@ module JedNative
         mode = :any if operator == '<@'
         # A boolean FALSE element is a term like any other (filter_map would drop it).
         converted = []
+        carrier = codec_array_element(stored[:native_auxiliary_codec], type)
         value.each do |item|
           next if item.nil?
-          normalized = exact_gin_element(item, element)
+          normalized = exact_gin_element(item, element) if host_class_holds?(carrier, item)
           return [[], :all] if normalized.nil? && mode == :all
           converted << normalized unless normalized.nil?
         end
@@ -484,6 +490,23 @@ module JedNative
       when 'f32', 'f64' then value.is_a?(Float)
       when 'bytea' then value.is_a?(Bytea)
       else true
+      end
+    end
+
+    def codec_array_element(codec, type) = codec.host_codec_type(type.end_with?('[]') ? codec.array_elem(type) : type)
+
+    # Whether the class a class rule stores an element in holds a value of the
+    # element's type; one it does not equals no stored element
+    # (layout-classes.md §13.7 7i item 6).
+    def host_class_holds?(carrier, value)
+      return true unless carrier.is_a?(HostStandIn) && value.is_a?(HostValue)
+      lane = value.lane
+      if (bits = Types::INTEGER_BITS[carrier.to_s]) && lane.is_a?(Integer)
+        lane.between?(-(1 << (bits - 1)), (1 << (bits - 1)) - 1)
+      elsif lane.is_a?(String) && !%w[bytea jsonb decimal interval].include?(carrier.to_s)
+        lane.bytesize == carrier.host[:width]
+      else
+        true
       end
     end
 

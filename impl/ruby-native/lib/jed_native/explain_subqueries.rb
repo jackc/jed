@@ -53,13 +53,14 @@ module JedNative
       end
       type = row_fields ? 'record' : kind == :exists ? 'boolean' : metadata[:columns].first[:type]
       type = 'text' if type == 'unknown'
-      type += '[]' if kind == :array_query
+      type += '[]' if kind == :array_query && !type.end_with?('[]')
       body = plan_subquery_body(node, query, columns, metadata[:correlated])
+      correlated = reads_enclosing_row?(body, metadata)
       # An uncorrelated one is an initplan, marked but never run by EXPLAIN.
-      initplan = !metadata[:correlated] && !nested_with_subquery?(query)
+      initplan = !correlated && !nested_with_subquery?(query)
       Expression.new(kind: initplan ? :initplan : :query_value, type: type, value: query,
                      extra: { scope: columns, query_kind: kind, row_value: !!row_fields, field_types: metadata[:columns].map { |col| col[:type] },
-                              negated: node[:negated], correlated: metadata[:correlated],
+                              negated: node[:negated], correlated: correlated,
                               native_subplan: body, subquery_origin: true })
     end
 
@@ -81,9 +82,9 @@ module JedNative
       body = plan_subquery_body(node, query, columns, metadata[:correlated])
       left = membership_operand(left, metadata[:columns].first[:type]) unless row_value
       Expression.new(kind: :query_membership, type: 'boolean', value: query, args: [left],
-                     extra: { scope: columns, correlated: metadata[:correlated], rows: nil, row_value: row_value, field_types: metadata[:columns].map { |col| col[:type] },
+                     extra: { scope: columns, correlated: reads_enclosing_row?(body, metadata), rows: nil, row_value: row_value, field_types: metadata[:columns].map { |col| col[:type] },
                               quantified: quantified, quantifier: quantified ? node[:quantifier] : 'any',
-                              op: quantified ? node[:op] : '=', negated: node[:negated],
+                              op: quantified ? node[:op] : '=', negated: node[:negated], element_type: metadata[:columns].first[:type],
                               native_subplan: body, subquery_origin: true })
     end
 
@@ -147,7 +148,7 @@ module JedNative
       super
     end
 
-    def hoisted_query(query)
+    def hoisted_query(query, _body = nil)
       frame = @explain_profile_frames&.last
       before = @cost
       result = super

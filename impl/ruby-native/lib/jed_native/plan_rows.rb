@@ -1,0 +1,131 @@
+# frozen_string_literal: true
+
+module JedNative
+  # The rows one stage of a plan hands to the next (memory.md §5). A resident
+  # buffer accounts for its rows under the columns the plan reads; when the
+  # statement may spill, a spool takes its place.
+  class RowBuffer
+    include Enumerable
+
+    attr_reader :rows, :owner
+
+    # `mask` marks the columns whose payload counts; slots past it always do.
+    def initialize(engine, columns: nil, mask: nil, rows: [], owner: engine.accounts_memory? ? engine.query_memory_owner : nil)
+      @engine, @columns, @mask, @rows, @owner = engine, columns, mask, rows, owner
+    end
+
+    # Takes over rows whose reservation `owner` already holds, or rows that
+    # hold none.
+    def self.adopt(engine, rows, owner, columns: nil, mask: nil)
+      new(engine, columns: columns, mask: mask, rows: rows, owner: owner)
+    end
+
+    def push(row)
+      @engine.query_memory_add_row(@owner, row, @columns, @mask) if @owner
+      @rows << row
+      self
+    end
+    alias << push
+
+    def length = @rows.length
+    def empty? = @rows.empty?
+    def each(&) = @rows.each(&)
+
+    # The rows the block accepts; the others give up their reservation.
+    def keep
+      @rows = @rows.select do |row|
+        accepted = yield row
+        drop(row) unless accepted
+        accepted
+      end
+      self
+    end
+
+    # Appends each row's values to it, on the row's reservation.
+    def extend_rows
+      @rows = @rows.map do |row|
+        values = yield row
+        @engine.query_memory_add(@owner, values.sum { |value| LogicalMemory.value_bytes(value) }) if @owner
+        row + values
+      end
+      self
+    end
+
+    # Replaces the rows with a selection of them.
+    def replace(rows)
+      if @owner
+        @engine.query_memory_release(@owner)
+        rows.each { |row| @engine.query_memory_add_row(@owner, row, @columns, @mask) }
+      end
+      @rows = rows
+      self
+    end
+
+    # Rearranges or thins the rows without releasing what is dropped first.
+    def arrange(rows)
+      @rows = rows
+      self
+    end
+
+    # Reserves the rows again under this buffer's own columns.
+    def remeasure = replace(@rows)
+
+    def drop(row)
+      @engine.query_memory_release(@owner, @engine.query_memory_row_bytes(row, @columns, @mask)) if @owner
+    end
+
+    def close
+      @engine.query_memory_release(@owner) if @owner
+    end
+  end
+
+  # A stage's rows in a file database: within work_mem they stay resident, and
+  # past it, or past the statement's memory limit, they move to scratch.
+  class SpooledRows
+    include Enumerable
+
+    def initialize(engine, mask: nil)
+      @engine, @mask = engine, mask
+      @spool = RowSpool.new(engine)
+    end
+
+    def push(row)
+      @spool.push(pruned(row))
+      self
+    end
+    alias << push
+
+    def length = @spool.length
+    def empty? = @spool.empty?
+    def each(&) = @spool.each(&)
+
+    def keep
+      transform { |row, output| output.push(row) if yield row }
+    end
+
+    def extend_rows
+      transform { |row, output| output.push(row + yield(row)) }
+    end
+
+    def close = @spool.close
+
+    private
+
+    def transform
+      output = RowSpool.new(@engine)
+      @spool.each { |row| yield row, output }
+      @spool.close
+      @spool = output
+      self
+    rescue StandardError
+      output&.close
+      raise
+    end
+
+    # A slot the plan never reads holds nothing.
+    def pruned(row)
+      return row.to_a unless @mask
+      Array.new(row.length) { |index| row[index] if index >= @mask.length || @mask[index] }
+    end
+  end
+end

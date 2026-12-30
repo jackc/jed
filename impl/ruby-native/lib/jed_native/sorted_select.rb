@@ -224,6 +224,8 @@ module JedNative
       !contains_window?([statement[:columns], statement[:order_by]]) && !local_aggregate?(statement[:columns])
     end
 
+    public
+
     def sort_heap_up(rows, index, compare)
       while index.positive?
         parent = (index - 1) / 2

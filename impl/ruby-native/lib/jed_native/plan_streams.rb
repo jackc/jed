@@ -1,0 +1,285 @@
+# frozen_string_literal: true
+
+module JedNative
+  # Lanes over one base table that never hold its rows: a scan that stops with
+  # the result, a walk in index order, and a sort that keeps what it returns.
+  module PlanStreams
+    def streaming_block?(plan)
+      return plan.streams unless plan.streams.nil?
+      planner = QueryPlanner.new(self, @params)
+      plan.streams = planner.streaming_scan?(plan) || !plan.physical.index_order.nil?
+    end
+
+    # Rows arrive in the order the block returns them, so OFFSET, LIMIT,
+    # DISTINCT and DISTINCT ON act on one row at a time.
+    def stream_block(plan, output)
+      filter = plan.residual_filter
+      covered = covered_gin_rows?(plan)
+      filter = nil if covered
+      if plan.limit&.zero?
+        open_stream(plan)
+        return true
+      end
+      source = Enumerator.new { |rows| each_stream_row(plan, filtered: !filter.nil?, covered: covered) { |row| rows << row } }
+      seen = StreamedDistinct.new(self, plan) if plan.distinct
+      run = PlanExecution::DistinctRun.new(self, plan) if plan.distinct_on
+      skip = plan.offset || 0
+      taken = 0
+      limit = plan.limit
+      remaining = limit && -> { skip + limit - taken }
+      host_batch_rows(source, [filter, *plan.projections], pulled: true, remaining: remaining).each do |row|
+        next if filter && evaluate(filter, row) != true
+        next if run && !run.first?(row)
+        values = nil
+        next if seen && !(values = seen.admit(row))
+        if skip.positive?
+          skip -= 1
+          next
+        end
+        if seen
+          charge
+          output.emit(values)
+        else
+          output.project(row)
+        end
+        taken += 1
+        break if taken == limit
+      end
+      true
+    ensure
+      seen&.close
+    end
+
+    def each_stream_row(plan, filtered:, covered:, &block)
+      order = plan.physical.index_order
+      access = plan.physical.accesses.first
+      if covered
+        covered_gin_rows(plan.relations.first.stored, access.bound, reverse: plan.physical.reverse?).each { |row| charge; block.call(row) }
+      elsif order && !(access&.index? && access.name == order.name)
+        each_ordered_index_row(plan, order, filtered: filtered, &block)
+      else
+        each_base_row(plan, 0, filtered: filtered, reverse: plan.physical.reverse?, &block)
+      end
+    end
+
+    # LIMIT 0 opens one interval and reads nothing from it; an interval set
+    # opens none (cost.md §3).
+    def open_stream(plan)
+      stored = plan.relations.first.stored
+      order = plan.physical.index_order
+      access = plan.physical.accesses.first || PlanAccess::FULL
+      if order && !(access.index? && access.name == order.name)
+        debit(secondary_page_count(stored, order.name, nil, nil))
+      elsif access.interval_set? then return
+      elsif access.index?
+        index_ranges(stored, access).each { |range| debit(secondary_page_count(stored, access.name, range.lower, range.upper)) }
+      elsif %i[gin gist].include?(access.kind)
+        opclass_keys(stored, access.bound) || charge_primary_range(stored, ScanBounds::KeyBound.new, touched_ordinals(plan, 0))
+      else
+        primary_ranges(stored, access).each { |range| charge_primary_range(stored, range, touched_ordinals(plan, 0)) }
+      end
+    end
+
+    # Whether the block only narrows the rows of one scan, whose read columns
+    # are then gathered instead of whole rows (memory.md §6.5).
+    def projects_columns?(plan)
+      return false if plan.aggregate || plan.sorted? || plan.distinct || plan.limit || plan.offset || !plan.windows.empty?
+      return false unless plan.relations.length == 1 && plan.relations.first.base? && plan.projections.all? { |expression| expression.kind == :column }
+      return false unless %i[full primary].include?((plan.physical.accesses.first || PlanAccess::FULL).kind)
+      !cost_limited? || plan.filter.nil? || discard_safe?(plan.filter)
+    end
+
+    def project_columns(plan, output)
+      filter = plan.residual_filter
+      rows = []
+      each_base_row(plan, 0, filtered: !filter.nil?, eager: true) { |row| rows << row if filter.nil? || evaluate(filter, row) == true }
+      if @query_memory
+        gathered = query_memory_owner
+        columns = plan.projections.map(&:value).uniq
+        query_memory_add(gathered, rows.sum { |row| query_memory_key_bytes(row.values_at(*columns)) })
+      end
+      rows.each { |row| output.project(row) }
+      query_memory_release(gathered) if gathered
+      true
+    end
+
+    def covered_gin_rows?(plan)
+      access = plan.physical.accesses.first
+      access&.kind == :gin && !plan.filter.nil? && QueryPlanner.new(self, @params).gin_covers?(plan, access)
+    end
+
+    # DISTINCT over a stream: projects every row, and answers the values of a
+    # first occurrence.
+    class StreamedDistinct
+      def initialize(engine, plan)
+        @engine, @plan = engine, plan
+        @seen = engine.spill_available? ? SpillStateMap.new(engine) : {}
+        @owner = engine.query_memory_owner if engine.accounts_memory? && @seen.is_a?(Hash)
+      end
+
+      def admit(row)
+        values = @plan.projections.map { |expression| @engine.evaluate(expression, row) }
+        @engine.charge_hash_keys(values)
+        key = @engine.grouping_key(values)
+        if @seen.is_a?(Hash)
+          return if @seen.key?(key)
+          @engine.query_memory_add(@owner, MemorySchedule::ENTRY + @engine.query_memory_key_bytes(values)) if @owner
+          @seen[key] = true
+        else
+          return unless @seen.insert(key)
+        end
+        values
+      end
+
+      def close
+        @seen.close unless @seen.is_a?(Hash)
+        @engine.query_memory_release(@owner) if @owner
+      end
+    end
+
+    # Windows computed from the rows before each row need only the first rows of
+    # the scan (window.md §5.2).
+    def streaming_windows?(plan)
+      !plan.windows.empty? && QueryPlanner.new(self, @params).streaming_windows?(plan)
+    end
+
+    def stream_windows(plan, output)
+      stored = plan.relations.first.stored
+      filter = plan.residual_filter
+      ranges = primary_ranges(stored, plan.physical.accesses.first || PlanAccess::FULL)
+      ranges.each { |range| charge_primary_range(stored, range, touched_ordinals(plan, 0)) }
+      rows = input_buffer(plan)
+      last = (plan.offset || 0) + plan.limit
+      unless plan.limit.zero?
+        catch(rows) do
+          ranges.each do |range|
+            each_primary_row(stored, range, plan.physical.reverse?) do |row|
+              filter ? charge_checked : charge
+              next if filter && evaluate(filter, row) != true
+              rows << row
+              throw(rows) if rows.length == last
+            end
+          end
+        end
+      end
+      append_windows(plan, rows)
+      emit_rows(plan, rows.rows, output)
+      true
+    end
+
+    # A sort over a scan reads row by row into a heap of the rows it returns,
+    # or into a buffer when it returns them all (spill.md §4.1).
+    def streaming_sort?(plan)
+      return false unless plan.sorted? && plan.order_expressions.empty? && plan.relations.length == 1 && plan.relations.first.base?
+      return false if plan.aggregate || !plan.windows.empty? || plan.distinct || plan.distinct_on
+      %i[full primary].include?((plan.physical.accesses.first || PlanAccess::FULL).kind)
+    end
+
+    def stream_sort(plan, output)
+      stored = plan.relations.first.stored
+      filter = plan.residual_filter
+      facts = block_facts(plan)
+      keep = plan.physical.top_k
+      labels = plan.order.any?(&:collation)
+      # Such a scan ends when the ceiling does: large values pay as they come.
+      counted = !labels && filter.nil? && !keep.nil? && keep.positive?
+      columns = touched_ordinals(plan, 0)
+      units = order_units(keep) * CostSchedule::ORDER_WORK
+      sorter = StreamedSort.new(self, facts, labels ? nil : keep)
+      primary_ranges(stored, plan.physical.accesses.first || PlanAccess::FULL).each do |range|
+        charge_primary_range(stored, range, counted ? [] : columns)
+        each_primary_row(stored, range, false) do |row|
+          filter ? charge_checked : charge
+          debit(primary_scan_units(stored, [row], columns).sum) if counted
+          next if filter && evaluate(filter, row) != true
+          debit(units)
+          keys = sort_keys(plan, facts, row)
+          charge_sort_keys(keys)
+          sorter.push(row, keys)
+        end
+      end
+      rows = labels ? sorter.labeled_rows(keep) : sorter.rows
+      rows = rows.drop(plan.offset) if plan.offset&.positive?
+      rows = rows.first(plan.limit) if plan.limit
+      host_batch_rows(rows, plan.projections, pulled: true).each { |row| output.project(row) }
+      sorter.close
+      true
+    end
+
+    # Entries are [row, keys, arrival].
+    class StreamedSort
+      def initialize(engine, facts, keep)
+        @engine, @orders, @mask, @keep = engine, facts.orders, facts.mask, keep
+        @entries = []
+        @arrival = 0
+        @owner = engine.query_memory_owner if engine.accounts_memory?
+        @compare = lambda do |left, right|
+          comparison = engine.compare_order_keys(left[1], right[1], @orders)
+          comparison.zero? ? left[2] <=> right[2] : comparison
+        end
+      end
+
+      def push(row, keys)
+        entry = [row, keys, @arrival]
+        @arrival += 1
+        return if @keep&.zero?
+        if @keep.nil? || @entries.length < @keep
+          reserve(row)
+          @entries << entry
+          @engine.sort_heap_up(@entries, @entries.length - 1, @compare) if @keep
+        elsif @compare.call(entry, @entries.first).negative?
+          reserve(row)
+          @engine.query_memory_release(@owner, @engine.query_memory_row_bytes(@entries.first[0], nil, @mask)) if @owner
+          @entries[0] = entry
+          @engine.sort_heap_down(@entries, 0, @compare)
+        end
+      end
+
+      def rows = @entries.sort(&@compare).map(&:first)
+
+      # Collated keys are decorated while they sort; a LIMIT selects first.
+      def labeled_rows(keep)
+        decorations = @engine.query_memory_owner if @owner
+        if keep
+          @engine.query_memory_release(@owner) if @owner
+          heap = []
+          @entries.each { |entry| select_labeled(heap, entry, keep, decorations) }
+          @engine.query_memory_release(decorations) if @owner
+          heap.each { |entry| reserve(entry[0]) }
+          @entries = heap
+        elsif @owner
+          @entries.each { |entry| @engine.query_memory_add(decorations, @engine.query_memory_collation_bytes(entry[1], decorations)) }
+        end
+        rows
+      end
+
+      def close
+        @engine.query_memory_release(@owner) if @owner
+      end
+
+      private
+
+      def reserve(row)
+        @engine.query_memory_add_row(@owner, row, nil, @mask) if @owner
+      end
+
+      def select_labeled(heap, entry, keep, decorations)
+        full = heap.length >= keep
+        return if full && !(keep.positive? && @compare.call(entry, heap.first).negative?)
+        if decorations
+          entry[3] = @engine.query_memory_collation_bytes(entry[1], decorations)
+          @engine.query_memory_add(decorations, entry[3])
+          @engine.query_memory_release(decorations, heap.first[3]) if full
+        end
+        if full
+          heap[0] = entry
+          @engine.sort_heap_down(heap, 0, @compare)
+        else
+          heap << entry
+          @engine.sort_heap_up(heap, heap.length - 1, @compare)
+        end
+      end
+    end
+  end
+  Engine.include(PlanStreams)
+end

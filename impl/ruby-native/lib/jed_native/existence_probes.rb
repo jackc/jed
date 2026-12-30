@@ -1,0 +1,129 @@
+# frozen_string_literal: true
+
+module JedNative
+  # Runs the EXISTS subqueries a plan answers without executing their bodies
+  # (planner.md §3.3.2): from a set of the inner keys built at the first probe,
+  # or by one index descent per outer row.
+  module ExistenceProbes
+    def with_existence_probes(plan)
+      return yield if plan.physical.existence.empty?
+      probes = plan.physical.existence.to_h { |join| [join.node, (join.index ? IndexProbe : HashProbe).new(self, join)] }
+      previous = probes.to_h { |node, _| [node.object_id, @plan_run.existence[node]] }
+      probes.each { |node, probe| @plan_run.existence[node] = probe }
+      yield
+    ensure
+      probes&.each do |node, probe|
+        probe.close
+        previous[node.object_id] ? @plan_run.existence[node] = previous[node.object_id] : @plan_run.existence.delete(node)
+      end
+    end
+
+    # A point read of one row by its storage key, or nil.
+    def existence_row(stored, key, columns, fetches)
+      debit((stored.dig(:native_primary_metadata, :height) || 1) + fetches * CostSchedule::INDEX_FETCH)
+      row = stored_point(stored, key) or return
+      debit(1 + primary_scan_units(stored, [row], columns).sum)
+      row
+    end
+
+    # The body's local conjuncts read no enclosing row.
+    def locally
+      enclosing, @outer = @outer, []
+      yield
+    ensure
+      @outer = enclosing
+    end
+
+    class HashProbe
+      def initialize(engine, join)
+        @engine, @join, @codec = engine, join, engine.statistics_codec
+      end
+
+      def found?(row)
+        build unless @keys
+        key = key_of(row, @join.outer, CostSchedule::HASH_PROBE)
+        !key.nil? && @keys.get(key).first
+      end
+
+      def close = @keys&.close
+
+      private
+
+      def build
+        @keys = SpillStateMap.new(@engine)
+        body = @join.body
+        stored = body.relations.first.stored
+        columns = @engine.touched_ordinals(body, 0)
+        range = ScanBounds::KeyBound.new
+        @engine.locally do
+          @engine.charge_primary_range(stored, range, columns)
+          @engine.each_primary_row(stored, range, false) do |row|
+            @engine.charge
+            next if @join.local && @engine.evaluate(@join.local, row) != true
+            key = key_of(row, @join.inner, CostSchedule::HASH_BUILD)
+            @keys.insert(key) if key
+          end
+        end
+      end
+
+      # The key's values, or nil when one is NULL and so equals nothing.
+      def key_of(row, slots, unit)
+        present = true
+        key = slots.each_with_index.map do |slot, index|
+          value = row[slot]
+          if value.nil?
+            @engine.charge(unit)
+            present = false
+          else
+            body = @engine.join_key_body(@codec, @join.types[index], value)
+            @engine.charge(unit * @engine.hash_key_blocks(body.bytesize))
+            body
+          end
+        end
+        key if present
+      end
+    end
+
+    class IndexProbe
+      def initialize(engine, join)
+        @engine, @join = engine, join
+        @body = join.body
+        @stored = @body.relations.first.stored
+        @columns = engine.touched_ordinals(@body, 0)
+        @predicate = @body.join_on(0) if join.target
+      end
+
+      def found?(row)
+        range = @engine.correlated(@join.node.extra[:scope], row) { @engine.index_ranges(@stored, @join.index).first } or return false
+        name = @join.index.name
+        @engine.debit(@stored[:native_secondary_metadata][name][:height] * CostSchedule::PAGE_READ)
+        @engine.locally do
+          @engine.send(:secondary_walk_entries, @stored, name, range.lower, range.upper, reverse: false).each do |_, candidate|
+            @engine.charge
+            return true if @join.index_only?
+            @engine.debit(@engine.point_fetch_units(@stored, candidate, @columns) + 1)
+            candidate = joined_target(candidate) if @join.target
+            return true if candidate && (@join.local.nil? || @engine.evaluate(@join.local, candidate) == true)
+          end
+        end
+        false
+      end
+
+      def close = nil
+
+      private
+
+      # The candidate with the one target row its key names, if ON accepts it.
+      def joined_target(candidate)
+        relation = @body.relations[1]
+        stored = relation.stored
+        range = @engine.primary_ranges(stored, @join.target, candidate).first or return
+        fetches = stored[:native_primary_metadata][:height] < 2 ? 0 : 1
+        other = @engine.existence_row(stored, range.low, @engine.touched_ordinals(@body, 1), fetches) or return
+        joined = @engine.join_rows(@body, candidate, relation.offset, other)
+        joined if @engine.evaluate(@predicate, joined) == true
+      end
+    end
+  end
+  Engine.include(ExistenceProbes)
+end

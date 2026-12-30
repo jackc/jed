@@ -225,7 +225,8 @@ module JedNative
       return nil unless pushdown_safe?(part)
 
       relation = plan.relations[owner]
-      if relation.kind == :derived || relation.body
+      # MATERIALIZED keeps the reader's conjuncts out of the body.
+      if (relation.kind == :derived || relation.body) && relation.cte&.hint != true
         body = relation.body
         if body_pushable?(body) && (!lossy?(part) || keeps_every_row?(body)) && body_reads_pushable?(part, relation.offset, body)
           return PushedConjunct.new(rebase(part, relation.offset), owner, true, false)

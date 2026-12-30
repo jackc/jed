@@ -35,6 +35,10 @@ module JedNative
         left, right = view_query_columns(body[:left], ctes, outer), view_query_columns(body[:right], ctes, outer)
         columns.each_with_index.map do |column, index|
           inputs = [left[index], right[index]]
+          # A bare literal arm facing bpchar reads as bpchar (bpchar.md §5).
+          if (typed = inputs.index { |input| input&.dig(:type) == 'bpchar' }) && set_arm_bare_literal?(body[typed.zero? ? :right : :left], index)
+            column = column.merge(type: 'bpchar')
+          end
           column.merge(type_mod: common_query_modifier(inputs.map { |c| c&.dig(:type_mod) }),
                        domain: common_query_modifier(inputs.map { |c| c&.dig(:domain) }))
         end
@@ -170,7 +174,9 @@ module JedNative
                 else analyzer.relation_columns(source, outer)
                 end
       label = source[:alias] || source[:name]
-      columns = columns.reject { |column| column[:qualified_only] } if source[:kind] == :join_group && label
+      if source[:kind] == :join_group && label
+        columns = columns.reject { |column| column[:qualified_only] }.map { |column| column.except(:function_label) }
+      end
       raise Error.new('42P10', 'too many relation column aliases') if source[:columns] && source[:columns].length > columns.length
       columns = columns.each_with_index.map { |column, index| column.merge(table: label || column[:table], name: source[:columns]&.[](index) || column[:name]) }
       WholeRowColumns.decorate(source, columns, self, ctes)

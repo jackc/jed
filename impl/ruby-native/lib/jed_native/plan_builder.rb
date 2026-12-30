@@ -9,6 +9,7 @@ module JedNative
     Relation = QueryPlan::Relation
 
     ORDER_EXPRESSION = 1 << 40
+    LIFT_STACK_SLICE = 256
 
     def plan_query(statement, pushed = [])
       return plan_with(statement) unless statement[:with].to_a.empty?
@@ -63,6 +64,11 @@ module JedNative
     def query_columns(statement) = @engine.send(:query_metadata, statement, outer_columns)[:columns]
 
     def plan_values(statement)
+      if statement[:rows].any? { |row| row.any? { |node| node[:kind] == :default } }
+        raise Error.new('42601', 'DEFAULT is only allowed in an INSERT VALUES slot')
+      end
+      raise Error.new('42803', 'aggregate functions are not allowed in VALUES') if @engine.send(:local_aggregate?, statement[:rows])
+
       columns = query_columns(statement)
       rows = statement[:rows].map do |row|
         row.each_with_index.map do |expression, index|
@@ -138,9 +144,15 @@ module JedNative
     def plan_from(plan, statement)
       chain = from_chain(statement)
       scope, star, segment_star, segment = [], [], [], 0
+      labels = []
       chain.each_with_index do |(source, kind, join), index|
         sources = chain.first(index)
         relation = plan_relation(source, scope, right_side: %i[right full].include?(kind), first: index.zero?)
+        # An unaliased parenthesized join has no label; its members keep theirs.
+        named = source[:kind] == :join_group && !source[:alias] ? relation.columns.map { |column| column[:table] }.uniq : [relation.label]
+        repeated = labels & named.compact
+        raise Error.new('42712', "table name #{repeated.first} specified more than once") unless repeated.empty?
+        labels.concat(named.compact)
         relation.offset = scope.length
         relation.nullable = %i[left full].include?(kind) || chain.drop(index + 1).any? { |_, later, _| %i[right full].include?(later) }
         relation.columns = null_extended(relation.columns) if %i[left full].include?(kind)
@@ -191,6 +203,9 @@ module JedNative
         rights = right_star.select { |slot| scope[slot][:name] == name }
         raise Error.new('42702', "ambiguous USING column #{name}") if lefts.length > 1 || rights.length > 1
         raise Error.new('42703', "unknown USING column #{name}") if lefts.empty? || rights.empty?
+        if [lefts.first, rights.first].any? { |slot| scope[slot][:virtual] }
+          raise Error.new('0A000', "a USING or NATURAL join on virtual generated column \"#{name}\" is not supported yet")
+        end
         [lefts.first, rights.first]
       end
       condition = pairs.map { |left, right| { kind: :binary, op: '=', left: slot_node(left), right: slot_node(right) } }
@@ -208,6 +223,9 @@ module JedNative
       common = source[:kind] == :table && !source[:database] ? @engine.planning_ctes[source[:name]] : nil
       joined = source[:kind] == :join_group && !source[:alias]
       columns = joined ? [] : relation_columns(source, scope)
+      if right_side && @engine.send(:lateral_source_dependency?, source, scope)
+        raise @engine.send(:lateral_join_error)
+      end
       name = source[:name]
       base = { source: source, name: name, label: source[:alias] || name, columns: columns, offset: 0, lateral: false }
       case source[:kind]
@@ -314,7 +332,8 @@ module JedNative
     def plan_with(statement, top_level: false)
       engine = @engine
       main = statement.reject { |key, _| %i[with recursive].include?(key) }
-      engine.planning_scope(ctes: engine.planning_ctes.dup) do
+      nested = top_level ? [] : statement[:with].map { |item| item[:name] }
+      engine.planning_scope(ctes: engine.planning_ctes.dup, nested: nested) do
         tables = plan_common_tables(statement, main, top_level)
         body = plan_statement(main)
         settle_common_modes(tables)
@@ -357,9 +376,9 @@ module JedNative
         metadata = @engine.send(:query_metadata, table.query, outer_columns)
         candidate = table.references == 1 && table.hint != true && !metadata[:correlated]
         table.plan = candidate ? without_expansion { plan_query(table.query) } : plan_query(table.query)
-        table.at_reference = candidate
-        table.demanded = top_level && !@planning_shape && !statement[:recursive] && count == 1 && table.hint == true &&
-                         !metadata[:correlated] && single_reader_limit?(main, table)
+        demanded = top_level && !@planning_shape && !statement[:recursive] && count == 1 && table.hint == true &&
+                   !metadata[:correlated] && single_reader_limit?(main, table)
+        table.at_reference = candidate || demanded
         table.columns = common_columns(table, item, metadata[:columns])
       end
       table.binding ||= CTEs::CTEBinding.new(columns: table.columns, rows: [], query: table.query, ctes: visible, outer: @engine.planning_outer)
@@ -375,6 +394,8 @@ module JedNative
     end
 
     def common_columns(table, item, columns)
+      raise Error.new('42P10', 'too many CTE column names') if (item[:columns] || []).length > columns.length
+
       columns.each_with_index.map { |column, index| column.merge(table: table.name, name: item[:columns]&.[](index) || column[:name]) }
     end
 
@@ -399,7 +420,7 @@ module JedNative
     # needs of a body that streams.
     def single_reader_limit?(main, table)
       body = table.plan
-      return false unless body.is_a?(SelectPlan) && !body.aggregate && body.relations.length == 1 && streaming_scan?(body)
+      return false unless body.is_a?(SelectPlan) && !body.aggregate && body.relations.length == 1 && @engine.pipeline_block?(body) && @engine.pipeline_base?(body)
       return false unless main[:kind] == :select && main[:limit] && !main[:distinct] && main[:having].nil?
       return false unless %i[order_by joins group_by].all? { |clause| (main[clause] || []).empty? } && main[:from]&.length == 1
 
@@ -467,7 +488,9 @@ module JedNative
 
     def plan_grouping(plan, frame)
       statement, scope = frame[:statement], frame[:scope]
-      plan.aggregate = !(statement[:group_by] || []).empty? || !!statement[:having] || @engine.send(:local_aggregate?, [statement[:columns], statement[:windows]])
+      plan.aggregate = !(statement[:group_by] || []).empty? || !!statement[:having] || @engine.send(:local_aggregate?, [statement[:columns], statement[:windows], statement[:distinct_on]])
+      # A call no aggregate matches is reported before the columns it reads.
+      frame[:aliases].each { |item| compile(item[:expr], scope) if within_group?(item[:expr]) }
       @engine.send(:validate_aggregate_scope, statement, scope, plan.aggregate)
       plan.group_keys, plan.group_expressions, plan.group_sets = [], [], []
       plan.aggregates, plan.groupings = [], []
@@ -498,6 +521,14 @@ module JedNative
       frame[:explicit_keys] = explicit.any? { |node| %i[rollup cube grouping_sets].include?(node[:kind]) } ? frame[:keys].length : explicit.map { |node| compile(node, scope) }.uniq { |key| @engine.send(:aggregate_expression_key, key) }.length
     end
 
+    def within_group?(node)
+      case node
+      when Hash then node[:within_group] ? true : node.any? { |key, value| key != :query && within_group?(value) }
+      when Array then node.any? { |value| within_group?(value) }
+      else false
+      end
+    end
+
     # A column a grouped primary key implies is grouped as its slot. A virtual
     # column's slot holds nothing: its readers expand it over the other slots.
     def implied_group_slot(node, scope)
@@ -515,7 +546,7 @@ module JedNative
       ensure_comparable(compiled) if statement[:distinct] && !statement[:distinct_on]
       plan.projections = compiled.map { |expression| lift(expression, plan, frame) }
       plan.columns = frame[:aliases].each_with_index.map { |item, index| { name: item[:name], type: compiled[index].type } }
-      plan.having = statement[:having] && order_conjuncts(lift(compile(statement[:having], scope), plan, frame))
+      plan.having = statement[:having] && order_conjuncts(lift(compile_filter(statement[:having], scope), plan, frame))
     end
 
     # An expression of the select list as its own row holds it: grouping keys,
@@ -525,7 +556,16 @@ module JedNative
       return expression unless expression.is_a?(Expression)
       return frame[:rewritten][expression] if frame[:rewritten].key?(expression)
 
+      depth = @lift_depth || 0
+      # An expanded IN list is one deep chain.
+      if depth >= LIFT_STACK_SLICE
+        @lift_depth = 0
+        return HostRegistry.on_new_stack { lift(expression, plan, frame) }
+      end
+      @lift_depth = depth + 1
       frame[:rewritten][expression] = lift_node(expression, plan, frame)
+    ensure
+      @lift_depth = depth if depth
     end
 
     def lift_node(expression, plan, frame)
@@ -595,6 +635,8 @@ module JedNative
     end
 
     def window_slot(expression, plan)
+      # The slot of an order key names its collation.
+      expression = expression.args.first while expression.kind == :collate
       return expression.value if expression.kind == :column
 
       plan.window_keys << expression
@@ -675,6 +717,9 @@ module JedNative
       items.each do |(node, collation), item|
         expression = compile(node, frame[:scope])
         ensure_comparable([expression])
+        if collation && !@engine.send(:collatable_type?, expression.type) && !%w[null unknown].include?(expression.type)
+          raise Error.new('42804', "collations are not supported by type #{expression.type}")
+        end
         lifted = lift(expression, plan, frame)
         name = collation || order_collation(expression, node, frame[:scope])
         slot = if expression.kind == :column
@@ -789,6 +834,21 @@ module JedNative
     def reads_outer?(plan, depth = 0, exact: false)
       plan_expressions(plan).any? { |expression, levels| expression_reads_outer?(expression, depth + levels, exact) } ||
         child_plans(plan).any? { |child, levels| reads_outer?(child, depth + levels, exact: exact) }
+    end
+
+    # A subquery's plan reads one of the `levels` rows around it, itself or
+    # through a common table read where it stands.
+    def reads_enclosing_row?(body, levels)
+      return true if reads_outer?(body)
+
+      common_tables_read(body).any? do |table|
+        table.hint != true && table.binding && reads_outer?(table.plan, [table.binding.outer.length - levels, 0].max)
+      end
+    end
+
+    def common_tables_read(plan)
+      own = plan.is_a?(SelectPlan) ? plan.relations.filter_map { |relation| relation.cte unless relation.scope } : []
+      own.flat_map { |table| [table, *common_tables_read(table.plan)] } + child_plans(plan).flat_map { |child, _| common_tables_read(child) }
     end
 
     def expression_reads_outer?(expression, depth, exact)

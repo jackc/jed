@@ -246,9 +246,9 @@ module JedNative
 
           entries = [input, EstimateMath.mul(groups, EstimatorData::DEFAULT_DISTINCT_VALUES)].min
           argument = call.args.first if call.args.length == 1
-          if argument && shape(argument).kind == :column
-            entries = key_buckets(plan, keys + [argument.value], input, argument.value)
-            add.call(PlanUnits::HASH_KEY, payload(plan, argument.value, input, PlanUnits::HASH_KEY))
+          if argument && (column = shape(argument)).kind == :column
+            entries = key_buckets(plan, keys + [column.value], input, column.value)
+            add.call(PlanUnits::HASH_KEY, payload(plan, column.value, input, PlanUnits::HASH_KEY))
           end
           add.call(PlanUnits::STATE_ENTRY, entries)
         end

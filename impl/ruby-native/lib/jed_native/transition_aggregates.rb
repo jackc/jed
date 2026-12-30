@@ -261,7 +261,7 @@ module JedNative
         return expression.args.first.instance_variable_get(:@native_collation)&.name || 'C'
       end
       return host_bind_lane(agg.result, state) unless agg.final
-      direct = Array(expression.extra[:direct_args]).map { |arg| direct_argument(arg, group.first || [], group) }
+      direct = direct_arguments(expression, Array(expression.extra[:direct_args]), group)
       inputs = [state, *direct]
       inputs.concat(Array.new(agg.args.size - direct.length)) if agg.extra?
       return nil if agg.final.strict && inputs.any?(&:nil?)

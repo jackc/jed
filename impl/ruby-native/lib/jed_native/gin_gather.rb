@@ -180,5 +180,20 @@ module JedNative
       end
       child_range(node, lower, upper).each { |slot| each_key(node[:children][slot], lower, upper, &block) }
     end
+
+    def each_key_back(node, lower, upper, &block)
+      return enum_for(:each_key_back, node, lower, upper) unless block
+      return unless node
+      if node[:children].empty?
+        keys = node[:keys]
+        slot = (upper ? keys.bsearch_index { |key| key >= upper } || keys.length : keys.length) - 1
+        while slot >= 0 && (lower.nil? || keys[slot] >= lower)
+          yield keys[slot]
+          slot -= 1
+        end
+        return
+      end
+      child_range(node, lower, upper).to_a.reverse_each { |slot| each_key_back(node[:children][slot], lower, upper, &block) }
+    end
   end
 end
