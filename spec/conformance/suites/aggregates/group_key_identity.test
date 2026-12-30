@@ -1,0 +1,149 @@
+# What makes two expressions one key (spec/design/aggregates.md §15). A key's constants, quantifiers, subscripts,
+# modifiers and predicates' options are part of it, and parentheses are not. A grouped output
+# column that differs from every key in one of them is an ungrouped column (42803).
+# requires: ddl.create_table, ddl.primary_key, dml.insert, query.select, query.aggregates, query.group_by, query.group_by_expr, query.order_by, query.distinct_on, expr.in_list, expr.is_json, func.array_quantified, cast.explicit, types.i32, types.text, types.decimal, types.array, types.jsonb
+
+statement ok
+CREATE TABLE gk (id int PRIMARY KEY, n int, d numeric, tx text, a int[], j jsonb)
+
+statement ok
+INSERT INTO gk VALUES (1, 1, 1.5, 'ab', '{1,2,3}', '{"a": 1}'), (2, 1, 2.5, 'b', '{1,5,3}', '{"a": 2}'), (3, 2, 1.5, '12', '{2,2,4}', '{"a": 1}')
+
+# --- keys that differ in one part are two keys ----------------------------------------------------
+
+query TTI rowsort
+SELECT a[1:2], a[1:], count(*) FROM gk GROUP BY a[1:2], a[1:]
+----
+{1,2}
+{1,2,3}
+1
+{1,5}
+{1,5,3}
+1
+{2,2}
+{2,2,4}
+1
+
+statement error 42803
+SELECT a[1:3] FROM gk GROUP BY a[1:2]
+
+statement error 42803
+SELECT a[1:] FROM gk GROUP BY a[:1]
+
+query BBI rowsort
+SELECT n = ANY (a), n = ALL (a), count(*) FROM gk GROUP BY n = ANY (a), n = ALL (a)
+----
+true
+false
+3
+
+statement error 42803
+SELECT n = ALL (a) FROM gk GROUP BY n = ANY (a)
+
+query DDI rowsort
+SELECT d + 1.0, d + 1.00, count(*) FROM gk GROUP BY d + 1.0, d + 1.00
+----
+2.5
+2.50
+2
+3.5
+3.50
+1
+
+statement error 42803
+SELECT d + 1.00 FROM gk GROUP BY d + 1.0
+
+query BBI rowsort
+SELECT n IN (1, 3), n NOT IN (1, 3), count(*) FROM gk GROUP BY n IN (1, 3), n NOT IN (1, 3)
+----
+false
+true
+1
+true
+false
+2
+
+statement error 42803
+SELECT n NOT IN (1, 3) FROM gk GROUP BY n IN (1, 3)
+
+query BBI rowsort
+SELECT tx IS JSON, tx IS JSON SCALAR, count(*) FROM gk GROUP BY tx IS JSON, tx IS JSON SCALAR
+----
+false
+false
+2
+true
+true
+1
+
+statement error 42803
+SELECT tx IS JSON OBJECT FROM gk GROUP BY tx IS JSON
+
+query DDI rowsort
+SELECT d::numeric(4,1), d::numeric(4,0), count(*) FROM gk GROUP BY d::numeric(4,1), d::numeric(4,0)
+----
+1.5
+2
+2
+2.5
+3
+1
+
+statement error 42803
+SELECT d::numeric(4,0) FROM gk GROUP BY d::numeric(4,1)
+
+# --- a key written again is the same key ----------------------------------------------------------
+
+query TI rowsort
+SELECT a[1:2], count(*) FROM gk GROUP BY a[1:2]
+----
+{1,2}
+1
+{1,5}
+1
+{2,2}
+1
+
+query BI rowsort
+SELECT n = ANY (a), count(*) FROM gk GROUP BY n = ANY (a)
+----
+true
+3
+
+query TI rowsort
+SELECT jsonb_path_query_first(j, '$.a'), count(*) FROM gk GROUP BY jsonb_path_query_first(j, '$.a')
+----
+1
+2
+2
+1
+
+query TI rowsort
+SELECT ROW(n, d), count(*) FROM gk GROUP BY (ROW(n, d))
+----
+(1,1.5)
+1
+(1,2.5)
+1
+(2,1.5)
+1
+
+query II rowsort
+SELECT ((n) + (1)), count(*) FROM gk GROUP BY n + 1
+----
+2
+2
+3
+1
+
+query D rowsort
+SELECT DISTINCT ON ((d + 1.0)) d FROM gk ORDER BY d + 1.0
+----
+1.5
+2.5
+
+statement error 42P10
+SELECT DISTINCT ON (d + 1.0) d FROM gk ORDER BY d + 1.00
+
+statement ok
+DROP TABLE gk

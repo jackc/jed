@@ -552,7 +552,7 @@ module JedNative
           key = implied_group_slot(node, scope) if implied.any? { |other| other.equal?(node) }
           identity = key ? @engine.send(:aggregate_expression_key, key) : written_key(node, scope)
           key ||= compile(node, scope)
-          position = frame[:keys].index.with_index { |prior, index| identities[index] == identity && same?(prior, key) }
+          position = frame[:keys].index.with_index { |prior, index| identities[index] == identity && same_written?(prior, key) }
           unless position
             position = frame[:keys].length
             frame[:keys] << key
@@ -646,7 +646,7 @@ module JedNative
         return slot_expression(expression, ORDER_EXPRESSION + plan.windows.length - 1)
       end
       if plan.aggregate
-        position = frame[:keys].index { |key| same?(key, expression) } unless expression.kind == :literal
+        position = frame[:keys].index { |key| same_written?(key, expression) } unless expression.kind == :literal
         return slot_expression(expression, position) if position
         if expression.kind == :call && Functions.aggregate?(expression.value) || extra[:host_aggregate]
           plan.aggregates << expression
@@ -660,7 +660,7 @@ module JedNative
         end
         if expression.kind == :grouping
           plan.groupings << expression.args.map do |argument|
-            frame[:identities].index(@engine.send(:aggregate_expression_key, argument)) || frame[:keys].index { |key| same?(key, argument) }
+            frame[:identities].index(@engine.send(:aggregate_expression_key, argument)) || frame[:keys].index { |key| same_written?(key, argument) }
           end
           return slot_expression(expression, 2 * ORDER_EXPRESSION + plan.groupings.length - 1)
         end
@@ -791,8 +791,11 @@ module JedNative
     end
 
     # A key that names an output is that expression written again (cost.md §3): its
-    # subqueries are other subqueries, which run and are charged by themselves.
-    def output_occurrence(node) = @engine.send(:host_subquery?, node) ? Marshal.load(Marshal.dump(node)) : node
+    # subqueries and its patterns are others, which run or compile and are charged by themselves.
+    def output_occurrence(node)
+      own = @engine.send(:host_subquery?, node) || @engine.send(:regex_node?, node)
+      own ? Marshal.load(Marshal.dump(node)) : node
+    end
 
     # What keys are matched by: the expression as written, before it folds.
     def written_key(node, scope) = @engine.send(:aggregate_expression_key, resolve(node, scope))

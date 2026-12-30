@@ -325,7 +325,7 @@ module JedNative
       return cache[name] if cache.key?(name)
       raise Error.new('42P17', 'recursive view definition') if active.include?(name)
       query = bound_view(name)[:query]
-      depth, count = [query[:native_depth] || 1, 1].max, 1
+      depth, count = [query[:native_depth]&.value || 1, 1].max, 1
       base = query[:native_query_base]&.value || 0
       view_references(query).each do |source|
         child_depth, child_count = view_expansion_metrics(source[:name], cache, active + [name])

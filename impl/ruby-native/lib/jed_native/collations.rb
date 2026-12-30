@@ -160,6 +160,10 @@ module JedNative
         return expression
       end
       expression = super
+      if node[:collations]
+        expression.instance_variable_set(:@native_collation, node[:collations].map { |name| collation_label(name, explicit: true) }.last)
+        return expression
+      end
       # A cast to the operand's own type is the operand, which keeps its label.
       return expression if node[:kind] == :cast && expression.kind != :cast && expression.instance_variable_get(:@native_collation)
       if expression.kind == :binary && expression.value.include?('like') && !expression.args.all? { |arg| %w[text bpchar null unknown].include?(arg.type) }

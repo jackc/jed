@@ -118,6 +118,7 @@ module JedNative
       return nil unless node
       case node[:kind]
       when :literal
+        return collation_label(node[:collations].last, explicit: true).at(SourcePosition.of(node)) if node[:collations]
         collation_label(default_collation, default: true) if node[:value].is_a?(String)
       when :column
         column = scope.find { |entry| entry[:name] == node[:name] && (node[:table] ? entry[:table] == node[:table] : !entry[:qualified_only]) }

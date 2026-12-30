@@ -191,21 +191,6 @@ module JedNative
       type == 'decimal' && value.is_a?(Integer) ? Decimal.new(value) : value
     end
 
-    def same_key_expression?(left, right)
-      return false unless left.is_a?(Expression) && right.is_a?(Expression)
-      if left.kind == :column && right.kind == :column && left.value == right.value &&
-         Types::INTEGER_BITS.key?(left.type) && Types::INTEGER_BITS.key?(right.type) &&
-         (left.extra&.dig(:native_body_type) || right.extra&.dig(:native_body_type))
-        return true
-      end
-      return false unless [left.kind, left.type, left.value] == [right.kind, right.type, right.value]
-      return false if left.kind == :cast && left.extra&.dig(:type_mod) != right.extra&.dig(:type_mod)
-      return false if left.kind == :host_call && left.extra&.dig(:operator) != right.extra&.dig(:operator)
-      a, b = left.args || [], right.args || []
-      return false unless a.length == b.length
-      a.zip(b).all? { |x, y| x.is_a?(Expression) ? same_key_expression?(x, y) : x == y }
-    end
-
     def prefix_successor(prefix)
       bytes = prefix.bytes
       bytes.pop while bytes.last == 255

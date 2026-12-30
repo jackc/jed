@@ -91,12 +91,6 @@ module JedNative
     end
 
     def evaluate(expression, row, group = nil)
-      # A grouping expression of any kind reads its stored key, which ROLLUP and
-      # CUBE can replace by NULL. Evaluating it again would also charge twice.
-      if group && (state = @aggregate_group_states&.[](group.object_id))
-        signature = aggregate_expression_key(expression)
-        return state[:keys][signature] if state[:keys].key?(signature)
-      end
       return super unless @native_evaluation_depth || expression.instance_variable_get(:@native_deep_evaluation)
       depth = @native_evaluation_depth
       if depth && depth >= STACK_SLICE

@@ -76,53 +76,10 @@ module JedNative
       end
     end
 
-    def same_key_expression?(left, right)
-      return super if @native_expression_walks_disabled
-      return false unless left.is_a?(Expression) && right.is_a?(Expression)
-      return super unless left.instance_of?(Expression) && right.instance_of?(Expression)
-      if left.kind == :column && right.kind == :column && left.value == right.value &&
-         Types::INTEGER_BITS.key?(left.type) && Types::INTEGER_BITS.key?(right.type) &&
-         (left.extra&.dig(:native_body_type) || right.extra&.dig(:native_body_type))
-        return true
-      end
-
-      # Array#== compares these fields by identity or ==. In particular, a
-      # shared NaN value is equal here even though NaN == NaN is false.
-      left_kind = left.kind
-      left_type = left.type
-      left_value = left.value
-      right_kind = right.kind
-      right_type = right.type
-      right_value = right.value
-      return false unless (left_kind.equal?(right_kind) || left_kind == right_kind) &&
-        (left_type.equal?(right_type) || left_type == right_type) &&
-        (left_value.equal?(right_value) || left_value == right_value)
-      return false if left_kind == :cast && left.extra&.dig(:type_mod) != right.extra&.dig(:type_mod)
-      return false if left_kind == :host_call && left.extra&.dig(:operator) != right.extra&.dig(:operator)
-
-      a = left.args || EMPTY_ARGS
-      b = right.args || EMPTY_ARGS
-      length = a.length
-      return false unless length == b.length
-      unless a.instance_of?(Array) && b.instance_of?(Array)
-        return a.zip(b).all? { |x, y| x.is_a?(Expression) ? same_key_expression?(x, y) : x == y }
-      end
-      index = 0
-      while index < length
-        x = a[index]
-        y = b[index]
-        # CASE branch arrays retain ordinary Array/Struct equality. Only a
-        # directly held Expression takes this helper's narrower comparison.
-        return false unless x.is_a?(Expression) ? same_key_expression?(x, y) : x == y
-        index += 1
-      end
-      true
-    end
-
     # Structural equality for the implication prover, conflict inference and the
     # estimator, which recognize fewer shapes than an access path's key match
     # (indexes.md §5.1). An unrecognized shape equals nothing, itself included.
-    def same_expression?(left, right) = same_key_expression?(left, right) && comparable_shape?(left)
+    def same_expression?(left, right) = same_resolved_expression?(left, right) && comparable_shape?(left)
 
     COMPARED_ARITHMETIC = %w[+ - * / % & | # << >> ||].freeze
     COMPARED_TESTS = ['not', 'is null', 'is not null', '-', '~', *PlanShape::BOOLEAN_TESTS].freeze
@@ -131,17 +88,17 @@ module JedNative
     UNCOMPARED_CALLS = [*Types::RANGES.keys, 'int4range', 'int8range', 'range_merge', 'isempty', 'lower_inc', 'upper_inc', 'lower_inf', 'upper_inf',
                         'cardinality', 'string_to_array', 'date_trunc', 'extract', 'timezone', 'num_nulls', 'num_nonnulls', 'pi'].freeze
 
-    def comparable_shape?(expression)
+    def comparable_shape?(expression, index_key: false)
       pending = [expression]
       until pending.empty?
         node = pending.pop
-        return false unless node.is_a?(Expression) && comparable_node?(node)
+        return false unless node.is_a?(Expression) && comparable_node?(node, index_key)
         pending.concat(node.args) if node.args
       end
       true
     end
 
-    def comparable_node?(node)
+    def comparable_node?(node, index_key)
       case node.kind
       when :column, :collate, :numeric_context, :host_conversion, :aggregate_lane, :datetime_format, :number_format then true
       when :literal
@@ -152,12 +109,17 @@ module JedNative
         %w[and or].include?(node.value) || PlanShape::COMPARISONS.key?(node.value) ||
           COMPARED_ARITHMETIC.include?(node.value) && node.args.none? { |arg| container_type?(arg.type) }
       when :call
+        return true if index_key && (Types::RANGES.key?(node.value) || %w[int4range int8range].include?(node.value))
+
         !UNCOMPARED_CALLS.include?(node.value) && !node.value.start_with?('array_') &&
           !(%w[lower upper].include?(node.value) && Types::RANGES.key?(node.args[0].type))
       when :host_call
+        return true if index_key
+
         # A function over an engine kernel is the built-in node that runs it.
         function = node.value
         function.engine_kernel? && (function.builtin.nil? || comparable_shape?(kernel_expression(function)))
+      when :host_cast then index_key
       when :cast then node.extra&.dig(:type_mod).nil? && comparable_cast?(node.args[0].type, node.type)
       else false
       end

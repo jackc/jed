@@ -10,15 +10,10 @@ module NativeExpressionWalkTests
   APIS = %i[query_prepared execute_prepared query execute].freeze
 
   class ObservedArray < Array
-    attr_reader :flat_maps, :zips
+    attr_reader :flat_maps
 
     def flat_map(&block)
       @flat_maps = (@flat_maps || 0) + 1
-      super
-    end
-
-    def zip(*others)
-      @zips = (@zips || 0) + 1
       super
     end
   end
@@ -26,7 +21,7 @@ module NativeExpressionWalkTests
   class OtherExpression < JedNative::Expression; end
 
   class ArgumentList
-    attr_reader :values, :flat_maps, :zips
+    attr_reader :values, :flat_maps
 
     def initialize(values) = (@values = values)
     def length = @values.length
@@ -34,11 +29,6 @@ module NativeExpressionWalkTests
     def flat_map(&block)
       @flat_maps = (@flat_maps || 0) + 1
       @values.flat_map(&block)
-    end
-
-    def zip(other)
-      @zips = (@zips || 0) + 1
-      @values.zip(other.is_a?(ArgumentList) ? other.values : other)
     end
   end
 
@@ -136,10 +126,6 @@ module NativeExpressionWalkTests
       'non-Array arguments lost original flat_map behavior')
 
     [ObservedArray.new([a, b]), ArgumentList.new([a, b])].each do |args|
-      left, right = expression(args: args), expression(args: [a, b])
-      assert(enabled.send(:same_key_expression?, left, right) && args.zips.to_i.positive?,
-        'unusual key arguments did not retain original zip fallback')
-      assert(disabled.send(:same_key_expression?, left, right), 'key fallback fixture changed')
       conjunction = expression(:binary, type: 'boolean', value: 'and', args: args)
       before = args.flat_maps.to_i
       actual = enabled.send(:conjunctions, conjunction)
@@ -152,95 +138,84 @@ module NativeExpressionWalkTests
       'Expression subclass conjunction fallback changed')
   end
 
-  def check_key(enabled, disabled, left, right, expected = nil)
-    actual = enabled.send(:same_key_expression?, left, right)
-    original = disabled.send(:same_key_expression?, left, right)
-    assert(actual == original, "key matcher disagreed: #{left.inspect} / #{right.inspect}")
-    assert(actual == expected, 'key matcher violated the explicit equality contract') unless expected.nil?
-    actual
+  # Structural equality, its hash key, and the rule for a query's own keys agree in both directions.
+  def check_key(left, right, expected, written: expected)
+    engine = JedNative::Engine.new
+    [[left, right], [right, left]].each do |pair|
+      assert(engine.send(:same_resolved_expression?, *pair) == expected, "expression equality is not #{expected}: #{pair.inspect}")
+      assert(engine.send(:same_written_expression?, *pair) == written, "written equality is not #{written}: #{pair.inspect}")
+    end
+    return unless [left, right].all?(JedNative::Expression) && left.kind != :column
+
+    keys = [left, right].map { |side| engine.send(:aggregate_expression_key, side) }
+    assert((keys[0].eql?(keys[1]) && keys[0].hash == keys[1].hash) == written, "expression hash key is not #{written}: #{left.inspect}")
   end
 
   def key_equality
-    enabled, disabled = engines
     a = expression(:column, value: 0)
     b = expression(:column, value: 0)
-    check_key(enabled, disabled, a, b, true)
-    [nil, false, 1, [], {}].each do |other|
-      check_key(enabled, disabled, a, other, false)
-      check_key(enabled, disabled, other, a, false)
+    check_key(a, b, true)
+    [nil, false, 1, [], {}].each { |other| check_key(a, other, false) }
+    { kind: :param, type: 'i64', value: 1 }.each do |field, value|
+      right = b.dup
+      right[field] = value
+      check_key(a, right, false)
     end
-    %i[kind type value].each do |field|
-      left, right = a.dup, b.dup
-      right[field] = { kind: :param, type: 'i64', value: 1 }.fetch(field)
-      check_key(enabled, disabled, left, right, false)
-      nan = Float::NAN
-      left[field] = right[field] = nan
-      check_key(enabled, disabled, left, right, true)
-    end
-    check_key(enabled, disabled, expression(args: nil), expression(args: []), true)
-    check_key(enabled, disabled, expression(args: false), expression(args: []), true)
-    check_key(enabled, disabled, expression(args: [a]), expression(args: []), false)
-    check_key(enabled, disabled, expression(args: [a]), expression(args: [nil]), false)
-    check_key(enabled, disabled, expression(args: [nil]), expression(args: [a]), false)
-    nan = Float::NAN
-    check_key(enabled, disabled, expression(args: [nan]), expression(args: [nan]), false)
-    check_key(enabled, disabled, expression(args: [[nan]]), expression(args: [[nan]]), true)
-    # Recursive same-key matching ignores ordinary extra fields. A nested raw
-    # Array retains Array/Struct equality, which does compare those fields.
-    a.extra, b.extra = { ignored: 1 }, { ignored: 2 }
-    check_key(enabled, disabled, expression(args: [a]), expression(args: [b]), true)
-    check_key(enabled, disabled, expression(args: [[a]]), expression(args: [[b]]), false)
-    a.instance_variable_set(:@native_collation, Object.new)
-    b.instance_variable_set(:@native_collation, Object.new)
-    check_key(enabled, disabled, a, b, true)
-    check_key(enabled, disabled, expression(:collate, type: 'text', value: 'C', args: [a]),
+    call = ->(*args) { expression(:call, value: 'f', args: args) }
+    check_key(expression(args: nil), expression(args: []), true)
+    check_key(call.(a), call.(b), true)
+    check_key(call.(a), call.(), false)
+    check_key(call.(a), call.(nil), false)
+    check_key(call.([a, nil]), call.([b, nil]), true)
+    check_key(call.([a]), call.([a, a]), false)
+
+    # A constant is itself only with the same content.
+    decimal = ->(text) { JedNative::Decimal.parse(text) }
+    constant = ->(type, value) { expression(type: type, value: value) }
+    check_key(constant.('f64', Float::NAN), constant.('f64', -Float::NAN), true)
+    check_key(constant.('f64', 0.0), constant.('f64', -0.0), false)
+    check_key(constant.('decimal', decimal.('1.0')), constant.('decimal', decimal.('1.0')), true)
+    check_key(constant.('decimal', decimal.('1.0')), constant.('decimal', decimal.('1.00')), false)
+
+    # What does not change the expression is ignored, and what does is compared, at any depth.
+    noted, other = a.dup, b.dup
+    noted.extra, other.extra = { ignored: 1 }, { ignored: 2 }
+    check_key(call.([noted]), call.([other]), true)
+    check_key(expression(:collate, type: 'text', value: 'C', args: [a]),
       expression(:collate, type: 'text', value: 'unicode', args: [b]), false)
+    cast = ->(extra) { expression(:cast, type: 'decimal', value: nil, args: [a], extra: extra) }
+    check_key(cast.({ type_mod: [8, 2] }), cast.({ type_mod: [8, 2], ignored: true }), true)
+    check_key(cast.({ type_mod: [8, 2] }), cast.({ type_mod: [8, 3] }), false)
+    check_key(cast.(nil), cast.({}), true)
+    check_key(cast.({ type: 'numeric' }), cast.({ type: 'decimal' }), true, written: false)
+    quantified = ->(quantifier) { expression(:quantified, type: 'boolean', value: nil, args: [a, b], extra: { op: '=', quantifier: quantifier }) }
+    check_key(quantified.(:any), quantified.(:any), true)
+    check_key(quantified.(:any), quantified.(:all), false)
+    subscript = ->(low, high) { expression(:subscript, value: nil, args: [a, b], extra: { specs: [{ slice: true, low: low, high: high }] }) }
+    check_key(subscript.(b, nil), subscript.(b.dup, nil), true)
+    check_key(subscript.(b, nil), subscript.(nil, b), false)
 
-    left = expression(:cast, type: 'decimal', value: nil, args: [a], extra: { type_mod: [8, 2] })
-    right = expression(:cast, type: 'decimal', value: nil, args: [b], extra: { type_mod: [8, 2], ignored: true })
-    check_key(enabled, disabled, left, right, true)
-    right.extra[:type_mod] = [8, 3]
-    check_key(enabled, disabled, left, right, false)
-    left.extra = Hash.new([8, 3])
-    check_key(enabled, disabled, left, right, true)
-    left.extra = Hash.new { |_hash, key| key == :type_mod ? [8, 3] : nil }
-    check_key(enabled, disabled, left, right, true)
-    left.extra = right.extra = { type_mod: nan }
-    check_key(enabled, disabled, left, right, false)
-    left.kind = right.kind = :call
-    check_key(enabled, disabled, left, right, true)
-
+    # A column pushed into a body keeps its slot at the width of the body's own column.
     wide = expression(:column, type: 'i64', value: 0)
     narrow = expression(:column, type: 'i16', value: 0)
-    check_key(enabled, disabled, wide, narrow, false)
-    [true, 'i64', 0].each do |marker|
-      narrow.extra = { native_body_type: marker }
-      check_key(enabled, disabled, wide, narrow, true)
-      check_key(enabled, disabled, narrow, wide, true)
-    end
-    [nil, false].each do |marker|
-      narrow.extra = { native_body_type: marker }
-      check_key(enabled, disabled, wide, narrow, false)
-    end
+    check_key(wide, narrow, false)
     narrow.extra = { native_body_type: 'i64' }
-    narrow.args, wide.args = [a], []
-    check_key(enabled, disabled, wide, narrow, true)
-    narrow.type = 'decimal'
-    check_key(enabled, disabled, wide, narrow, false)
-    narrow.type, narrow.value = 'i16', 1
-    check_key(enabled, disabled, wide, narrow, false)
+    check_key(wide, narrow, true)
+    check_key(expression(:column, type: 'decimal', value: 0), narrow, false)
+    narrow.value = 1
+    check_key(wide, narrow, false)
 
-    mutable = expression(:binary, value: '+', args: [expression(value: 1), expression(value: 2)])
-    copy = Marshal.load(Marshal.dump(mutable))
-    check_key(enabled, disabled, mutable, copy, true)
+    # An access path matches only the shapes an index key may have.
+    engine = JedNative::Engine.new
+    sum = ->(right) { expression(:binary, value: '+', args: [expression(:column, value: 0), right]) }
+    assert(engine.send(:same_key_expression?, sum.(expression(value: 1)), sum.(expression(value: 1))), 'an access path missed its key')
+    query = expression(:query_value, value: nil, args: [], extra: { query_kind: :scalar })
+    assert(!engine.send(:same_key_expression?, query, query), 'an access path matched a subquery')
+    mutable, copy = sum.(expression(value: 2)), sum.(expression(value: 2))
+    check_key(mutable, copy, true)
     mutable.args.last.value = 3
-    check_key(enabled, disabled, mutable, copy, false)
-    mutable.args = copy.args.dup
-    check_key(enabled, disabled, mutable, copy, true)
-    _, new_calls = ordinary_calls(JedNative::IndexScans, :same_key_expression?) { enabled.send(:same_key_expression?, mutable, copy) }
-    _, old_calls = ordinary_calls(JedNative::IndexScans, :same_key_expression?) { disabled.send(:same_key_expression?, mutable, copy) }
-    assert(new_calls.zero? && old_calls.positive?, 'key control did not restore the original comparison')
-    assert(!enabled.respond_to?(:same_key_expression?), 'key matcher changed its private visibility')
+    check_key(mutable, copy, false)
+    assert(!engine.respond_to?(:same_key_expression?), 'key matcher changed its private visibility')
   end
 
   def conjunctions

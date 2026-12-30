@@ -101,6 +101,13 @@ module JedNative
       name.value
     end
 
+    # COLLATE leaves a bare NULL without a type.
+    def collated(value, at)
+      name = collation_name
+      return value.merge(collations: [*value[:collations], name]) if value[:kind] == :literal && value[:value].nil?
+      placed({ kind: :collate, expr: value, name: name }, at)
+    end
+
     # Useful for stored expressions whose grammar is independent of a statement.
     def parse_expression
       value = expression
@@ -460,7 +467,7 @@ module JedNative
         result[:order_by] = terms
       end
       result.update(limits)
-      result.merge(native_query_base: ParseDepth.new(query_base), native_depth: @depth_peak - query_base)
+      result.merge(native_query_base: ParseDepth.new(query_base), native_depth: ParseDepth.new(@depth_peak - query_base))
     ensure
       @depth_peak = [previous_peak || 0, @depth_peak || 0].max
     end
@@ -754,7 +761,7 @@ module JedNative
         return []
       end
       value = expression
-      value[:kind] == :row && value[:group_row] ? value[:args] : [value]
+      SourcePosition.bare_row?(value) ? value[:args] : [value]
     end
 
     def order_term
@@ -1046,7 +1053,7 @@ module JedNative
           type, modifier = cast_type
           value = placed({ kind: :cast, expr: value, type: type, type_mod: modifier }, at, type: at + 1)
         elsif accept('collate')
-          value = placed({ kind: :collate, expr: value, name: collation_name }, at)
+          value = collated(value, at)
         elsif accept('[')
           specs = []
           loop do
@@ -1059,7 +1066,7 @@ module JedNative
           end
           value = { kind: :subscript, expr: value, specs: specs }
         elsif at?('.')
-          syntax('a row field base needs an enclosing pair of parentheses') if value[:kind] == :row && value[:bare_row]
+          syntax('a row field base needs an enclosing pair of parentheses') if SourcePosition.unenclosed_row?(value)
           advance
           if accept('*')
             value = spanned({ kind: :field_star, expr: value }, start)
@@ -1100,11 +1107,9 @@ module JedNative
         else
           value = expression
           if accept(',')
-            # group_row survives further parentheses: a GROUP BY term that is a
-            # bare row, however parenthesized, is a column group.
-            value = { kind: :row, args: [value] + separated { expression }, bare_row: true, group_row: true }
+            value = SourcePosition.bare_row({ kind: :row, args: [value] + separated { expression } })
           elsif value[:kind] == :row
-            value = value.merge(bare_row: false)
+            SourcePosition.enclosed_row(value)
           end
         end
         expect(')')
@@ -1826,11 +1831,11 @@ module JedNative
                  method = accept('using') ? identifier : 'btree'
                  expect('(')
                  elements = separated do
-                   expr = expression
+                   start = @index
+                   column = placed({ kind: :column, name: identifier }, start)
                    opclass = identifier if identifier_token? && !at?('with')
                    expect('with')
-                   op = advance.value
-                   { expr: expr, op: op, opclass: opclass }
+                   { expr: column, op: advance.value, opclass: opclass }
                  end
                  expect(')')
                  predicate = nil

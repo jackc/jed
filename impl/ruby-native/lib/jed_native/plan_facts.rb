@@ -88,6 +88,9 @@ module JedNative
 
     def same?(left, right) = @engine.send(:same_key_expression?, left, right)
 
+    # The match of a query's own keys: grouping, DISTINCT ON and ORDER BY.
+    def same_written?(left, right) = @engine.send(:same_written_expression?, left, right)
+
     # The narrower equality of the estimator (indexes.md §5.1).
     def same_operand?(left, right) = @engine.send(:same_expression?, left, right)
 

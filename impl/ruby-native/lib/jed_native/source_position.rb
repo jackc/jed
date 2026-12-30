@@ -35,6 +35,21 @@ module JedNative
 
     def expression?(node) = node.instance_variable_defined?(:@source_expression)
 
+    # A row written without ROW. It stays one in further parentheses, where a GROUP BY term is still a
+    # column group (aggregates.md §15), but only there may a field be read from it.
+    def bare_row(node)
+      node.instance_variable_set(:@source_row, :bare)
+      node
+    end
+
+    def enclosed_row(node)
+      node.instance_variable_set(:@source_row, :enclosed) if bare_row?(node)
+      node
+    end
+
+    def bare_row?(node) = !node.instance_variable_get(:@source_row).nil?
+    def unenclosed_row?(node) = node.instance_variable_get(:@source_row) == :bare
+
     # The node with each value replaced by what the block makes of it, at the same place.
     def rebuild(node, &) = keep(node, node.transform_values(&))
 

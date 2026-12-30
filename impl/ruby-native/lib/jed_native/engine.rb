@@ -354,7 +354,7 @@ module JedNative
       scope = table_columns(t)
       (stmt[:elements] || []).each { |element| validate_index_expression(element[:expr], scope) }
       if stmt[:where]
-        validate_index_expression(stmt[:where], scope)
+        validate_index_predicate(stmt[:where], scope)
         compile_filter(stmt[:where], scope)
       end
       scan_index_build(t, stmt)
@@ -732,7 +732,7 @@ module JedNative
     # elements are resolved already names the one that was written.
     def constructor_facts(node, args)
       node = node[:written] || node
-      return { parenthesized: true } if node[:group_row]
+      return { parenthesized: true } if SourcePosition.bare_row?(node)
       return {} if SourcePosition.expression?(node)
       literal = constructor_elements(node).zip(args).all? do |element, arg|
         next false if SourcePosition.expression?(element)
@@ -872,7 +872,6 @@ module JedNative
           raise Error.new('42804', 'boolean operands required')
         end
         contextual_binary(op, left, right) if respond_to?(:contextual_binary)
-        left, right = assign_range_element(op, left, right)
         comparison = %w[= <> != < <= > >= and or like ilike not\ like not\ ilike ~ ~* !~ !~* is\ distinct\ from is\ not\ distinct\ from @> <@ && ? ?| ?&].include?(op)
         type = respond_to?(:binary_type) ? binary_type(op, left.type, right.type) : (comparison ? 'boolean' : common_type(left.type, right.type))
         Expression.new(kind: kind, type: type, value: op, args: [left, right])
@@ -914,7 +913,8 @@ module JedNative
           [compile(condition, columns), compile(value, columns)]
         end
         fallback = node[:else] ? compile(node[:else], columns) : Expression.new(kind: :literal, type: 'unknown', value: nil)
-        type = site_common_type(branches.map { |_, e| e } + [fallback])
+        # CASE considers its ELSE result first (bpchar.md §5).
+        type = site_common_type([fallback] + branches.map(&:last))
         # Results that are all untyped are text, as PostgreSQL's select_common_type decides.
         type = 'text' if type == 'unknown'
         Expression.new(kind: kind, type: type, args: [operand, branches, fallback])
