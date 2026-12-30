@@ -139,13 +139,7 @@ func (p *inlinePipeline) runBatches(accs []*acc, groups *pipelineGroups, dest *t
 			}
 		}()
 	}
-	var reuse aggregateReuse
-	if accs != nil {
-		reuse = sharedAggregates(r.plan.aggSpecs, r.roots, m, false)
-		if !m.canBatchCosts() {
-			r.stagePipelineTotals(accs)
-		}
-	}
+	fold := newAggregateWindow(r, groups, accs, m)
 	cur := c.scan.cur
 	for c.limit == nil || c.produced < *c.limit {
 		demand := p.demand(typedBatchRows)
@@ -224,50 +218,19 @@ func (p *inlinePipeline) runBatches(accs []*acc, groups *pipelineGroups, dest *t
 				}
 				count = link.produced
 			}
-			if count > 0 && groups != nil && !groups.evaluateKeys(r, &active) {
-				return nil
-			}
-			if dest == nil && count > 0 {
-				// If a later probe declines this window, the ordered reader
-				// inherits the answers without repeating the callbacks.
-				if r.hasCallbacks() {
-					p.pending = r.consumer
-				}
-				if !r.evaluateAggregates(&active, m, left-charge) {
-					tools.typed.replayed++
-					return nil
-				}
-			}
 		}
-		// The consumer settles its own charges. Include them in the proof
-		// before publishing any groups, owned slots or window positions.
 		kept := selectedCount(&active)
-		left -= charge
-		if kept != 0 && dest == nil {
-			left -= r.expressionCost(kept)
-			if left <= 0 {
-				tools.typed.replayed++
-				return nil
-			}
-		}
 		if kept != 0 {
-			switch {
-			case dest != nil:
+			if dest != nil {
 				if m.queryMemoryActive() && !r.reserveOutput(dest, &active, kept, m.query) {
 					tools.typed.declinedBudget++
 					return nil
 				}
-			case groups != nil:
-				if !groups.prepare(r, active, kept, left) {
-					tools.typed.declinedBudget++
-					return nil
-				}
-			case r.extrema != nil && !r.extrema.probe(active, accs, nil, left):
-				tools.typed.replayed++
+			} else if !fold.prepare(&active, kept, m, left-charge) {
+				p.pending = fold.pending
 				return nil
 			}
 		}
-		p.pending = nil
 		if err := m.pollBatch(n); err != nil {
 			return err
 		}
@@ -317,15 +280,9 @@ func (p *inlinePipeline) runBatches(accs []*acc, groups *pipelineGroups, dest *t
 		}
 		tools.pipelineBatches++
 		if kept != 0 {
-			switch {
-			case dest != nil:
+			if dest != nil {
 				r.appendSelection(dest, &active)
-			case groups != nil:
-				err = groups.accumulate(r, kept)
-			default:
-				err = r.reduceBatch(accs, &active, kept, m, reuse)
-			}
-			if err != nil {
+			} else if err := fold.accumulate(&active, kept, m); err != nil {
 				return err
 			}
 		}

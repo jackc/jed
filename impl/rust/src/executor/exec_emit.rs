@@ -825,6 +825,13 @@ impl Engine {
             .map(Some);
         }
         if fast
+            && plan.is_agg
+            && let [Some(ScanBound::Index(ib))] = plan.phys.rel_bounds.as_slice()
+            && let Some(em) = outline(|| pipeline::indexed(plan, ib, env, meter))?
+        {
+            return Ok(Some(em));
+        }
+        if fast
             && plan.has_window
             && let Some(em) = outline(|| pipeline::window_positions(plan, env, meter))?
         {

@@ -33,9 +33,9 @@ import {
 import { HostContext } from "./host_context.ts";
 import { HostLaneScratch, laneResultValue, PackedInput } from "./host_lane.ts";
 import type { HostSig } from "./host_type.ts";
-import { integerColumn, numberOp, NULL_INTEGER } from "./integer_pipeline.ts";
+import { integerColumn, NULL_INTEGER } from "./integer_pipeline.ts";
 import { decodeWindow } from "./integer_selection.ts";
-import type { ProjectedColumns } from "./integer_window.ts";
+import { checkedOperation, type ProjectedColumns } from "./integer_window.ts";
 import { floatProjection, type FloatBind, type FloatRead } from "./pipeline_float.ts";
 import type { PackedLeaf } from "./pmap.ts";
 import type { AggregateFilters, FoldSelection } from "./span_filter.ts";
@@ -97,7 +97,10 @@ export type FoldLane = NonNullable<HostLaneScratch["numeric"]>;
 // Exact integers (including SQL NULL). Once an operand consumes a call
 // we may no longer decline and retry a calculation in another representation.
 type IntegerRead = (m: Meter, at: ColumnAt, leaf?: PackedLeaf) => bigint | null;
-type WindowRead = ((offset: number) => bigint | number | null) & { scale?: number };
+type WindowRead = ((offset: number) => bigint | number | null) & {
+  scale?: number;
+  payload?: (offset: number) => Value;
+};
 // Direct results need no expression reader. Only a proven identical
 // immutable result can share its lane and compact positions.
 export type OrderedInput = WindowRead | { lane: FoldLane; member: number[]; price: number };
@@ -411,20 +414,11 @@ export function bindOrderedFold(
         const left = bind(e.lhs);
         const right = bind(e.rhs);
         if (!left || !right) return;
-        const { apply, cost } = numberOp(e);
+        const { read, cost } = checkedOperation(e, left, right);
         const units = price(cost);
         return (offset) => {
           charges.pending += units;
-          const x = left(offset);
-          const y = right(offset);
-          if (x === null || y === null) return null;
-          if (typeof x === "number" && typeof y === "number") {
-            const n = apply(x, y);
-            if (!Number.isNaN(n)) return n;
-          }
-          // Use the original operands for wide arithmetic and the
-          // declared result type's overflow and division errors.
-          return checkedIntegerArith(e, BigInt(x), BigInt(y));
+          return read(offset);
         };
       }
       case "neg": {
@@ -517,6 +511,20 @@ export function bindOrderedFold(
           : (offset) => (leaf.isNull(first + offset, c) ? null : 1),
       );
       continue;
+    }
+    if (
+      projected &&
+      spec.operand.kind === "column" &&
+      (spec.plan === "min" || spec.plan === "max")
+    ) {
+      const c = spec.operand.index;
+      if (projected.payload[c]) {
+        if (spec.collation || types[c]?.kind !== "scalar" || types[c].host) return;
+        const read: WindowRead = projected.bindCount(c);
+        read.payload = projected.payload[c];
+        reads.push(read);
+        continue;
+      }
     }
     if (spec.plan === "sumDecimal" || spec.plan === "avg") bound += 9n * COSTS.decimalWork;
     if (
@@ -642,6 +650,13 @@ function triviallyEvaluable(e: RExpr): boolean {
     default:
       return false;
   }
+}
+
+// A packed gather accepts only ready arguments. Bind the other calls
+// through the projected consumer, which prepares selected operands.
+export function needsArgumentColumns(spec: AggSpec): boolean {
+  const e = spec.operand;
+  return e?.kind === "hostFunc" && !e.args.every(triviallyEvaluable);
 }
 
 // Whether a column argument's stored value is still unfetched (a deferred large value,

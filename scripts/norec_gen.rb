@@ -9487,7 +9487,7 @@ def gen_host_fold(seed)
            types.f32 types.f64 cast.string_literal cast.explicit
            null.three_valued resource.cost_limit resource.query_memory]
   req += %w[query.derived_table query.table_alias query.cte query.order_by_pk_scan query.order_by_keys query.limit query.offset types.i16]
-  req += %w[host.type_codecs]
+  req += %w[host.type_codecs types.text ddl.secondary_index maintenance.analyze]
   out = header(seed, req, "host kernels over direct and projected inputs")
   out.insert(-2, "# load-extension: layouts")
   stmt(out, "CREATE TABLE t(id i32 PRIMARY KEY, k i32, v i64, f flag, keep bool)")
@@ -9875,6 +9875,60 @@ def gen_host_fold(seed)
    "FROM packets WHERE id>=#{start}"].each do |sql|
     out << "# max_cost: 80000" << "# max_query_memory_bytes: 1048576"
     q(out, "IIIIITD", "#{sql} GROUP BY b,s,d ORDER BY b,s,d", expected)
+  end
+
+  # A selected argument, an unfiltered count and a decimal extremum
+  # share a computed key. Move the argument across a CTE boundary.
+  buckets = rng.rand(2..11)
+  expected = packets.group_by { |row| row.first % buckets }.sort.flat_map do |key, members|
+    amounts = members.map(&:last).compact
+    selected = members.filter_map { |id, v, _, _, _, d| (v * 2 + id) * 3 if d && d >= 0 }
+    [key, selected.empty? ? "NULL" : selected.sum, members.count { |r| r[2] },
+     members.count { |r| r[4] }, cents.call(amounts.max)]
+  end.map(&:to_s)
+  ["SELECT id%#{buckets},sum(lane_scale(v*2+id,3)) FILTER (WHERE d>=0),count(t),count(s),max(d) FROM packets",
+   "WITH p AS MATERIALIZED (SELECT v*2+id AS u,id,s,d,t FROM packets) " \
+   "SELECT id%#{buckets},sum(lane_scale(u,3)) FILTER (WHERE d>=0),count(t),count(s),max(d) FROM p",
+   "SELECT id%#{buckets},sum(CASE WHEN d>=0 THEN (v*2+id)*3 END),count(t)#{ROW_FOLD_FILTER},count(s),max(d) FROM packets"].each do |sql|
+    out << "# max_cost: 80000" << "# max_query_memory_bytes: 1048576"
+    q(out, "ITIID", "#{sql} GROUP BY id%#{buckets} ORDER BY id%#{buckets}", expected)
+  end
+
+  # Cross the same computed callback, grouping key and independent
+  # selections with two index layouts and the unindexed table. Vary
+  # NULLs, the range boundary, residual predicate and fetch order.
+  # The wider ranges cross a 256-position gather boundary.
+  stmt(out, "CREATE TABLE hits(id i32 PRIMARY KEY,k i32,v i64)")
+  input = Array.new(4099) do |i|
+    [i, i % 101 == 0 ? nil : i * 37 % 257, rng.rand(9).zero? ? nil : rng.rand(-400..400)]
+  end
+  input.each_slice(128) do |chunk|
+    stmt(out, "INSERT INTO hits VALUES " + chunk.map { |i, k, v| "(#{i},#{k || 'NULL'},#{v || 'NULL'})" }.join(","))
+  end
+  cutoff = rng.rand(234..253)
+  lower = rng.rand(-396..-310)
+  step = rng.rand(2..6)
+  kept = input.select { |_, k, v| k && k >= cutoff && v && v > lower }
+  expected = kept.group_by { |_, k, _| k % step }.sort.flat_map do |key, rows|
+    parts = rows.filter_map { |_, k, v| (v * 2 + k) * 3 if v > 0 }
+    [key, parts.empty? ? "NULL" : parts.sum, rows.count { |_, _, v| v < 0 }, rows.size]
+  end.map(&:to_s)
+  fold = "SELECT k%#{step},sum(lane_scale(v*2+k,3)) FILTER (WHERE v>0)," \
+         "count(v) FILTER (WHERE v<0),count(*)"
+  selection = "FROM hits WHERE k>=#{cutoff} AND v>#{lower}"
+  [nil, "k", "k,v"].each do |index|
+    if index
+      stmt(out, "CREATE INDEX #{index == 'k' ? 'hit_k' : 'hit_kv'} ON hits(#{index})")
+      stmt(out, "ANALYZE hits")
+    end
+    ref = "SELECT k%#{step},sum(CASE WHEN v>0 THEN (v*2+k)*3 END),count(CASE WHEN v<0 THEN v END)," \
+          "count(*)#{ROW_FOLD_FILTER} FROM hits WHERE k+0>=#{cutoff} AND v>#{lower}"
+    queries = ["#{fold} #{selection}", ref]
+    queries << "WITH p AS MATERIALIZED (SELECT v,k #{selection}) #{fold} FROM p" unless index
+    queries.each do |text|
+      out << "# max_cost: 80000" << "# max_query_memory_bytes: 1048576"
+      q(out, "ITII", "#{text} GROUP BY k%#{step} ORDER BY k%#{step}", expected)
+    end
   end
   out.join("\n") + "\n"
 end

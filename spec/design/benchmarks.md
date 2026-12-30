@@ -229,6 +229,43 @@ batch input, profile and result checks. Reject row or column projections of the
 owned inputs, allowing the final scalar results. Scalar subplans
 are absent from the outer tree, so check their combined input counts.
 
+#### Expression and source combinations
+
+Define each aggregate list once. Cross it with the applicable sources
+in `scripts/lib/bench_aggregate_inputs.rb` before extending a producer
+or a consumer. A new producer must supply columns to existing expressions
+and transitions. A new expression must work on the existing sources
+that can supply its inputs. Keep the original 440 cases and add these
+260 cases for a total of 700 per core.
+
+- Direct, derived, inline CTE and materialized inputs carry an integer,
+  nullable value, host label, text and decimal. Compare SQL multiplication
+  and a scalar lane callback over an increment and a compound expression.
+  Move each argument to an alias in each of the three projections. Also
+  compare the product alongside presence counts, an exact sum, text and
+  decimal extrema, a decimal FILTER and a decimal WHERE. Place WHERE on
+  both sides of a materialization boundary. Run each list grouped and
+  ungrouped (128). Group the product by a computed integer key (8).
+- Use those same four sources plus covering and fetched secondary ranges.
+  Select 64 of 4,096 positions. Compare a plain sum, the product, the
+  compound argument, independent aggregate filters, and a residual
+  predicate keeping 32 hits. Run grouped and ungrouped (108). Combine
+  a computed key and a computed argument (12). Compare a 256-hit covered
+  grouped product with its full-scan control in both spellings (4).
+
+Check each answer across sources and cores. Compare logical profiles
+across cores and equal-cost spellings on the same source. Check each
+producer's materialized cardinality, the aggregate's logical input and
+output, and the complete physical fold. Only the exact ungrouped index
+shortcut may omit the fold event. Verify the selected index access,
+its visited positions and zero reconstructed rows. Reject a row scan,
+projection or filter that discards batch execution before a typed fold.
+In host tests, count the positions received by a lane callback over a
+computed argument. Check that at least one call spans multiple rows and
+that the calls together receive just the selected positions. Path labels
+alone cannot establish callback batch size. Exercise errors, limits and
+spill separately in the conformance suite.
+
 ### Registered engine kernels and host callbacks
 
 `mise run bench:kernel_pairs` compares expressions using the same engine

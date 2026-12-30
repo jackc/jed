@@ -29,6 +29,40 @@ func twiceLane(calls *hostCalls, failAt int64) *HostFunction {
 		}).WithVolatility(VolatilityImmutable).WithCost(5)
 }
 
+// The path counters cannot tell if a typed fold called the lane once
+// per row. Only the positive half of the 64 hits reaches the callback.
+func TestComputedLaneInputs(t *testing.T) {
+	t.Parallel()
+	calls := &hostCalls{}
+	s := dbExt(t, envWith(t, twiceLane(calls, -1)),
+		"CREATE TABLE t(id i32 PRIMARY KEY,k i32 NOT NULL,a i64 NOT NULL)",
+		"INSERT INTO t SELECT g,g%256,(g-2048)::i64 FROM generate_series(1,4096) g")
+	s.setMaxCostRaw(1_000_000)
+	s.setLifetimeMaxCostRaw(2_000_000)
+	const fold = "SELECT k%2,sum(host_twice(a*2+k)) FILTER (WHERE a>0),count(*) FROM "
+	check := func(sql string) {
+		t.Helper()
+		start := len(calls.get())
+		rows := hostRows(t, s, sql)
+		sizes := calls.get()[start:]
+		total := 0
+		for _, n := range sizes {
+			total += n
+		}
+		if len(rows) != 2 || total != 32 || largest(sizes) <= 1 {
+			t.Fatalf("%s: %d groups, callback sizes %v", sql, len(rows), sizes)
+		}
+	}
+	const direct = fold + "t WHERE k>=252 GROUP BY k%2"
+	check(direct)
+	check("WITH p AS MATERIALIZED (SELECT a,k FROM t WHERE k>=252) " + fold + "p GROUP BY k%2")
+	for _, ddl := range []string{"CREATE INDEX by_k ON t(k)", "CREATE INDEX by_ka ON t(k,a)"} {
+		mustExec(t, s, ddl)
+		mustExec(t, s, "ANALYZE t")
+		check(direct)
+	}
+}
+
 // laneSiteQueries put host_twice at the in-hand sites (the buffered projection, aggregate operands,
 // the WHERE over rows in hand, the mutation sites) and the pulled ones (the streaming key scan's
 // projection and WHERE, the streaming sort), each with a follow-up reading the table.

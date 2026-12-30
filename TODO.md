@@ -653,11 +653,17 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     Exercise independent selections, aliases, mixed grouping keys, counts,
     exact sums and extrema. The [440-case matrix](spec/design/benchmarks.md#aggregate-combinations)
     passes on all three cores with both cost ceilings enabled.
-  - [ ] _follow-on:_ batch index-driven streaming scans, streaming joins and join conditions,
+  - [x] Carry [computed values and selected positions](spec/design/layout-classes.md#common-aggregate-consumer)
+    through the same consumer from scans, projections, owned CTEs and
+    covering and fetched index ranges. Bind keys, predicates and mixed
+    transitions independently. The [700-case matrix](spec/design/benchmarks.md#expression-and-source-combinations) passes
+    on all three cores with both cost ceilings enabled, including full
+    input counts and zero row reconstruction on the new paths.
+  - [ ] _follow-on:_ remaining index-driven streaming scans, streaming joins and join conditions,
     filters evaluated inside tree walks, filtered operands without a ready selection,
     spilled aggregate operands, remaining
-    `MERGE` assignments, `INSERT … VALUES` and index builds and maintenance. Support arguments
-    beyond columns, constants and parameters (§4.2.1). _(size: M)_
+    `MERGE` assignments, `INSERT … VALUES` and index builds and maintenance. Extend computed arguments
+    beyond the common fold (§4.2.1). _(size: M)_
   - [ ] _follow-on:_ fixed composite, enum and domain slots, and runtime enforcement of `cross_core`.
   - [ ] _follow-on:_ lane forms for `interval`, `decimal` and `jsonb`, and
     consistent UTF-8 validation of row, batch and lane text results.

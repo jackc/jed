@@ -398,6 +398,16 @@ SELECT count(*),sum(id) FROM bodies GROUP BY lane_tag(t,true) ORDER BY sum(id)
 statement error 54P01
 SELECT sum(sized_len(v)) FROM bodies
 
+# The winning text value needs an overflow read. A typed consumer
+# cannot interpret a deferred value as a NULL when it changes paths.
+# max_cost: 200000
+query TII nosort
+SELECT sum(lane_scale(id::i64+1,3)),count(t),octet_length(max(v)) FROM bodies
+----
+42
+3
+24576
+
 # Strict argument positions are compacted together. Keep exact wide
 # integers, empty variable-width bodies and distinct NULL masks across
 # windows. The two error rows must be invisible under the filter.
@@ -1207,3 +1217,79 @@ FROM (SELECT s AS t,d,b,l FROM p WHERE id>1) q
 漢
 -12.50
 12.50
+
+# Selection precedes argument evaluation. A sibling's COUNT sees
+# the rejected overflow and every other row.
+# max_cost: 60000
+query TI nosort
+WITH p AS MATERIALIZED (SELECT k,v FROM measures)
+SELECT sum(lane_scale(v+1,3)) FILTER (WHERE k<2),count(*) FROM p
+----
+7704
+1027
+
+# max_cost: 60000
+statement error 22003
+SELECT sum(lane_scale(v+1,3)) FROM (SELECT v,k FROM measures) p
+
+# An earlier callback error precedes a later input overflow.
+statement ok
+CREATE TABLE priority(id i32 PRIMARY KEY,v i64)
+
+statement ok
+INSERT INTO priority VALUES (1,4000000000000000000),(2,9223372036854775807)
+
+# max_cost: 60000
+statement error 22003 lane_scale out of range
+WITH p AS MATERIALIZED (SELECT v FROM priority) SELECT sum(lane_scale(v+1,3)) FROM p
+
+# A strict NULL in the first argument cannot mask an error in the
+# second. An aggregate FILTER can exclude that entire invocation.
+# max_cost: 500
+statement error 22012 division by zero
+SELECT sum(lane_scale(v,1/(2-k))) FROM branches
+
+# max_cost: 500
+query TI nosort
+WITH p AS MATERIALIZED (SELECT v,k FROM branches)
+SELECT sum(lane_scale(v,1/(2-k))) FILTER (WHERE k<>2),count(*) FROM p
+----
+1
+2
+
+# Mix computed keys, selected arguments, nullable host bodies and
+# comparisons with an independent count over the same positions.
+# max_cost: 8000
+query IITDTI nosort
+WITH p AS MATERIALIZED (SELECT v,d,l,s,id FROM lines)
+SELECT id%2,count(l),'['||min(s)||']',max(d),
+       sum(lane_scale(v*2+id,3)) FILTER (WHERE d>0),count(*)
+FROM p GROUP BY id%2 ORDER BY id%2
+----
+0
+3
+[]
+12.50
+18
+3
+1
+2
+[漢]
+12.50
+9
+3
+
+# A spill between windows still owes the checked argument for
+# every selected position, including the strict NULL.
+# work_mem: 1
+# max_cost: 60000
+# cost: 6201
+query ITI nosort
+SELECT k,sum(lane_scale(v+1,3)),count(*) FROM measures WHERE k<2 GROUP BY k ORDER BY k
+----
+0
+3072
+512
+1
+4632
+514

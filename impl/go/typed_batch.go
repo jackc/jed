@@ -37,6 +37,14 @@ func initTypedColumns(cols []batchColumn, schema []colType) bool {
 
 func initBlockColumns(cols []batchColumn, schema []colType, retained bool, storage *ctePayloads) bool {
 	for j := range schema {
+		if retained && schema[j].Scalar == scalarNone && schema[j].Host == nil {
+			// Untouched slots keep their original ordinals but own no
+			// payload. A spill sees the same NULLs as a masked row.
+			for i := range cols[j].nulls {
+				cols[j].nulls[i] = 0xff
+			}
+			continue
+		}
 		if retained && retainedBinary(&schema[j]) && !typedHostSpan(&schema[j]) {
 			// Retain the original carrier, including the host type. A join
 			// uses its own SQL key encoder, never a text comparison.

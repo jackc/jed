@@ -268,7 +268,7 @@ import {
   typeHasComposite,
 } from "./domain.ts";
 import { executionStopped, Meter, type QueryAccount, queryMemoryPeak, StateCharge } from "./cost.ts";
-import { bindOrderedFold, type FoldCharges, type FoldLane, type OrderedInput, HostBatch, HostRowWindow, ReadAhead, readAheadCap } from "./host_batch.ts";
+import { bindOrderedFold, needsArgumentColumns, type FoldCharges, type FoldLane, type OrderedInput, HostBatch, HostRowWindow, ReadAhead, readAheadCap } from "./host_batch.ts";
 import { bindCompactGroups } from "./compact_groups.ts";
 import {
   classInteger,
@@ -322,7 +322,7 @@ import { residentSteps } from "./resident.ts";
 import { ownedWindow, unionPositions } from "./typed_positions.ts";
 import { type CteBuffer, cteBytes, foldIntegerBlocksSteps, integerBlocksSteps, integerListSteps, integerRowsSteps } from "./integer_cte.ts";
 import { groupWindow, groupRow, type GroupOutput, finalizeLaneGroups, groupBytes } from "./group_output.ts";
-import { chainCosts, type ChainCosts, bindTerminal, hasTypedReduction, typedChainSteps, type ChainSource } from "./typed_chain.ts";
+import { chainCosts, type ChainCosts, type IndexInput, bindTerminal, hasTypedReduction, typedChainSteps, type ChainSource } from "./typed_chain.ts";
 import {
   completeRows, unknownRows, scanRows, orderedJoinRows, sortOutputRows,
   type RowCounts, type Observation, type Checkpoint,
@@ -25820,9 +25820,10 @@ export class Engine {
         && plan.projections.some(e => e.kind !== "column")) {
       if (scan.phys.pkReverse) return null;
       const writer = bindTerminal([plan], store, meter, costs);
-      if (!writer) return null;
-      const data = yield* writer.materialize(bound);
-      return data && { data, cost: meter.accrued, record };
+      if (writer) {
+        const data = yield* writer.materialize(bound);
+        return data && { data, cost: meter.accrued, record };
+      }
     }
     const data = yield* integerBlocksSteps(scan, store, bound, gather, meter, sink, costs);
     return data && { data, cost: meter.accrued, record };
@@ -36447,7 +36448,7 @@ export class Engine {
   // table SUM/COUNT/MIN/MAX/AVG with no DISTINCT / window (a HAVING and an ORDER BY are
   // allowed), over a full or primary-key-bounded scan, that is EITHER whole-table (no GROUP BY) OR
   // grouped by eligible columns and expressions (memory.md §5.4).
-  private vectorizedAggEligible(plan: SelectPlan): boolean {
+  private vectorizedAggEligible(plan: SelectPlan, positions = false): boolean {
     if (!plan.isAgg) return false;
     // One base table, no join.
     if (plan.rels.length !== 1 || plan.joins.length !== 0) return false;
@@ -36460,9 +36461,9 @@ export class Engine {
     ) {
       return false;
     }
-    // Full scan or a primary-key bound only — an index / GIN / GiST / point-set bound changes the scan
-    // mechanics and residual filter (needsEagerScan), so it keeps the scalar path.
-    if (needsEagerScan(plan.phys.relBounds[0])) return false;
+    // The ordinary lane supplies full and primary-key scans. A position
+    // adapter checks its own access, order and residual preconditions.
+    if (!positions && needsEagerScan(plan.phys.relBounds[0])) return false;
     // One grouping set, in synthetic row order, with no GROUPING() calls.
     if (plan.groupSets.length !== 1 || plan.groupingSpecs.length !== 0) return false;
     const gset = plan.groupSets[0]!;
@@ -36471,7 +36472,7 @@ export class Engine {
     const filtered = plan.aggSpecs.some((s) => s.filter);
     if (gset.keyCols.length > 0 || filtered) {
       const store = this.lkpStoreScoped(rel.db, rel.tableName);
-      if (filtered && !store.isFileBacked()) return false;
+      if (!positions && filtered && !store.isFileBacked()) return false;
       for (let i = 0; i < gset.keyCols.length; i++) {
         const col = gset.keyCols[i]!;
         if (plan.groupKeys[i] !== col || gset.slotSrc[i] !== i) return false;
@@ -36699,11 +36700,15 @@ export class Engine {
       ? new AggregateFilters(plan.aggSpecs, store.columnTypes(), params) : undefined;
     // Fused reductions have neither per-aggregate masks nor callback
     // dispatch. Bind those inputs directly to the ordered consumer below.
-    if (!filters && doScan && plan.aggSpecs.every(fusedSpecEligible) &&
-        (grouped || hasTypedReduction(plan, store)) &&
-        (!plan.filter || !callsHostKernel(plan.filter))) {
+    const fused = !filters && plan.aggSpecs.every(fusedSpecEligible) &&
+      (grouped || hasTypedReduction(plan, store));
+    const projected = spillable || plan.groupExprs.length || !store.isFileBacked() ||
+      (plan.filter && !bindFoldSelection(plan.filter, store.columnTypes(), params)) ||
+      filters?.masks.some(m => m === null) ||
+      plan.aggSpecs.some(needsArgumentColumns);
+    if (doScan && (fused || projected) && (!plan.filter || !callsHostKernel(plan.filter))) {
       const work = grouped && this.boundedBlockingEligible(plan) ? this.session.workMem : 0;
-      const groups = yield* this.tryTypedGroupsSteps(plan, [], { store, bound: b }, work, meter, env);
+      const groups = yield* this.tryTypedGroupsSteps(plan, [], { store, bound: b }, work, meter, env, !fused);
       if (groups) return { kind: "columns", groups, work };
     }
     if (!store.isFileBacked()) return null;
@@ -39252,6 +39257,111 @@ export class Engine {
     return rows;
   }
 
+  // Feed one bounded window in index order. A covering slot decodes
+  // directly from the key. A fetched position reads only the requested
+  // columns from the snapshot's table leaf. Neither allocates a row.
+  private *indexedAggregateSteps(
+    plan: SelectPlan,
+    ib: IndexBound,
+    env: EvalEnv,
+    meter: Meter,
+  ): Steps<Emitter | null> {
+    // MIN/MAX endpoints stop after the first qualifying key.
+    if (
+      ib.endpoint ||
+      plan.phys.indexOrder ||
+      pushedFilter(plan, 0).local ||
+      !this.vectorizedAggEligible(plan, true)
+    )
+      return null;
+    const built = buildIndexBound(ib, env.params, env.outer, []);
+    if (!built) return null;
+    const rel = plan.rels[0]!;
+    const snap = this.relationSnap(rel.db, rel.tableName);
+    const store = snap.store(rel.tableName);
+    const index = snap.indexStore(ib.nameKey);
+    const mask = plan.relMasks[0]!;
+    const types = store.columnTypes();
+    const columns = mask.flatMap((used, c) => (used ? [c] : []));
+    if (columns.some((c) => !integerColumn(types[c]))) return null;
+    const cover = integerCover(snap.table(rel.tableName)!, ib.nameKey, mask);
+    const reads = cover && columns.map((c) => bindCoveredInteger(cover, { ...ib, foldColumn: c }));
+    const width = store.leafKeyLen();
+    const minimum = built.prefixLen + ib.suffix.length + width;
+    const range: IndexInput = {
+      pageCost: BigInt(index.overlapNodeCount(built.bound)) * COSTS.pageRead,
+      unit:
+        COSTS.storageRowRead +
+        (cover ? COSTS.indexCover : BigInt(store.height()) * COSTS.pageRead + COSTS.indexFetch),
+      *scan(input, consume) {
+        const locate = cover ? null : store.indexSlots();
+        const hints = cover ? undefined : store.integerIndexHints(width);
+        const key = keyChunker(false);
+        const slots = columns.map((c) => input.columns[c]!);
+        let size = 0;
+        const decline = {};
+        try {
+          const { rowCount } = yield* index.foldLeavesMaskedSteps(
+            built.bound,
+            function* (leaf, first, last) {
+              for (let i = first; i <= last; i++) {
+                if (shouldCooperate()) yield COOPERATE;
+                if (size === INTEGER_BATCH) {
+                  if (!consume(size, false)) throw decline;
+                  size = 0;
+                }
+                if (reads) {
+                  for (let j = 0; j < reads.length; j++)
+                    input.write(slots[j]!, size, reads[j]!(leaf, i));
+                } else {
+                  const pk =
+                    leaf.packed?.indexSuffix?.(i, width, minimum) ??
+                    gatherKey(key(leaf, i), built.prefixLen, ib.suffix, width);
+                  if (!pk) throw engineError("data_corrupted", "invalid index entry");
+                  let hit = hints?.lookup(pk);
+                  if (!hit) {
+                    hit = yield* locate!(pk);
+                    hints?.remember(pk, hit.leaf, hit.index);
+                  }
+                  for (let j = 0; j < columns.length; j++) {
+                    const c = columns[j]!;
+                    const n = colNumSlot(hit.leaf, hit.index, c);
+                    if (!Number.isNaN(n)) slots[j]![size] = n;
+                    else {
+                      const v = colAt(hit.leaf, hit.index, c);
+                      if (v.kind === "null") input.write(slots[j]!, size, null);
+                      else if (v.kind === "int" || (v.kind === "host" && v.int !== undefined))
+                        input.write(slots[j]!, size, v.int!);
+                      else throw engineError("data_corrupted", "invalid integer slot");
+                    }
+                  }
+                }
+                size++;
+              }
+            },
+          );
+          if (!consume(size, true)) return false;
+          meter.paths?.record(cover ? "scan/covering" : "scan/index", rowCount, 0);
+          return true;
+        } catch (error) {
+          if (error === decline) return false;
+          throw error;
+        }
+      },
+    };
+    const work = this.boundedBlockingEligible(plan) ? this.session.workMem : 0;
+    const groups = yield* this.tryTypedGroupsSteps(
+      plan,
+      [],
+      { store, range },
+      work,
+      meter,
+      env,
+      true,
+    );
+    return groups && (yield* this.emitGroupColumnsSteps(plan, groups, work, env, meter));
+  }
+
   private *typedChainAggregateSteps(
     plan: SelectPlan, chain: PipelineChain | null, env: EvalEnv, meter: Meter,
   ): Steps<Emitter | null> {
@@ -39306,16 +39416,34 @@ export class Engine {
     work: number,
     meter: Meter,
     env: EvalEnv,
+    viewsOnly = false,
   ): Steps<GroupOutput | null> {
     let entry = MEMORY_ENTRY + plan.groupKeys.length * MEMORY_VALUE;
-    if (work) entry += packedStateBytes(plan.aggSpecs.map(s => newAccFromSpec(s, this.session.timeZone)));
+    if (work)
+      entry += packedStateBytes(plan.aggSpecs.map((s) => newAccFromSpec(s, this.session.timeZone)));
     const mark = meter.mark();
-    const costs = this.explainActualProfile ? chainCosts(producers.length + 1) : undefined;
-    const groups = yield* typedChainSteps(
-      plan, producers, source, entry, work, meter, env, costs,
-    );
+    let costs = this.explainActualProfile ? chainCosts(producers.length + 1) : undefined;
+    let groups = viewsOnly
+      ? null
+      : yield* typedChainSteps(plan, producers, source, entry, work, meter, env, costs);
     if (!groups) {
-      meter.paths?.record(plan.groupKeys.length ? "fallback/group" : "fallback/aggregate");
+      if (!viewsOnly) meter.rewind(mark);
+      if (costs) costs = chainCosts(producers.length + 1);
+      groups = yield* typedChainSteps(
+        plan,
+        producers,
+        source,
+        entry,
+        work,
+        meter,
+        env,
+        costs,
+        true,
+      );
+    }
+    if (!groups) {
+      if (!viewsOnly)
+        meter.paths?.record(plan.groupKeys.length ? "fallback/group" : "fallback/aggregate");
       meter.rewind(mark);
     } else if (costs) this.recordChain(plan, producers, costs);
     return groups;
@@ -39527,6 +39655,17 @@ export class Engine {
       );
       meter.admitRow(row);
       return yield* this.orderAggregateRowsSteps(plan, [row], env, meter);
+    }
+    if (fast && plan.isAgg && sb?.kind === "index") {
+      const typed = yield* this.indexedAggregateSteps(plan,sb.index,env,meter);
+      if (typed) return typed;
+    }
+    if (fast && !sb && plan.isAgg && plan.aggSpecs.some(s => s.filter) &&
+        this.vectorizedAggEligible(plan,true) && !this.lkpStoreScoped(plan.rels[0]!.db, plan.rels[0]!.tableName).isFileBacked()) {
+      const rel = plan.rels[0]!;
+      const store = this.lkpStoreScoped(rel.db,rel.tableName);
+      const groups = yield* this.tryTypedGroupsSteps(plan, [], {store,bound:unboundedBound()},0,meter,env,true);
+      if (groups) return yield* this.emitGroupColumnsSteps(plan,groups,0,env,meter);
     }
     if (fast && plan.hasWindow && plan.rels.length === 1 && plan.rels[0]!.cte !== undefined &&
         !plan.projections.some(exprCallsHostFunction)) {
@@ -59083,6 +59222,17 @@ export function bindOrderedTransitions(
       const pos = input.member[j]!;
       return pos < 0 ? null : input.lane.values![pos]!;
     };
+    // An extremum needs the winning payload, not its ordinal. Claim
+    // exactly the change in retained bytes before the next transition.
+    if (typeof input === "function" && input.payload) {
+      const value = input.payload;
+      return (accs, j) => {
+        const a = accs[s]!;
+        const before = grow ? accVariableBytes(a) : 0;
+        foldAcc(a, value(j), meter);
+        if (grow) grow(a, before);
+      };
+    }
     // Preserve a stored coefficient's display scale on both the compact
     // and wide transition. Integer operands have scale zero.
     const scale = typeof input === "function" ? input.scale ?? 0 : 0;
@@ -59107,7 +59257,7 @@ export function bindOrderedTransitions(
     const step = steps[s]!;
     const units = Number(mask.cost);
     steps[s] = (accs, j) => {
-      debit.pending += units;
+      debit.pending += mask.prices?.[j] ?? units;
       if (mask.keep[j]) step(accs, j);
       else filters.rejected++;
     };
@@ -65583,7 +65733,7 @@ export function decimalSumBytes(a: Acc): number {
 // accVariableBytes is the part of an accumulator's packed size that changes as it folds: a decimal
 // sum's digit groups, a MIN/MAX's held value. Every other accumulator the columnar lane folds packs
 // to a fixed size (memory.md §6.6.1).
-function accVariableBytes(a: Acc): number {
+export function accVariableBytes(a: Acc): number {
   switch (a.plan) {
     case "sumDecimal":
     case "avg":

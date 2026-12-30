@@ -5927,9 +5927,11 @@ const hostInlineArgs = 4
 
 // A prefetched outcome, boxed or typed, settles the size and preparation
 // charges at the point the one-row call would have entered its kernel.
-func (e *rExpr) settleHostCall(hf *hostFuncEntry, size int64, m *costMeter) error {
+func (e *rExpr) settleHostCall(hf *hostFuncEntry, argCost int64, m *costMeter) error {
+	if argCost != 0 {
+		m.Charge(argCost)
+	}
 	if hf.perByte > 0 {
-		m.Charge(size)
 		if err := m.Guard(); err != nil {
 			return err
 		}
@@ -5954,9 +5956,8 @@ func (e *rExpr) evalHostFunc(row storedRow, env *evalEnv, m *costMeter) (Value, 
 	}
 	// The kernel's outcome for this row: prefetched by the site's batch (§4.2.1 — speculative
 	// batch, scalar replay), or a batch-of-one call when it has none. A prefetched outcome proves
-	// every argument is trivially evaluable (free, cannot raise) and non-NULL on this row, so
-	// evaluating them again here would charge nothing, raise nothing, and not short-circuit — the
-	// replay skips it.
+	// every argument succeeded and any STRICT condition passed. An
+	// ordered handover settles the argument work with that outcome.
 	var out Value
 	var err error
 	var size int64

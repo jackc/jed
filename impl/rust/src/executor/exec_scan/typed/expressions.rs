@@ -24,13 +24,13 @@ struct Output {
     otherwise: Option<(Option<i64>, i64)>,
 }
 
-pub(in crate::executor::exec_scan) struct Program {
+pub(in crate::executor) struct Program {
     ops: Vec<Op>,
     slots: Vec<Vec<Option<i64>>>,
     outputs: Vec<Output>,
     group_units: Option<i64>,
     pub(super) selected: usize,
-    pub(in crate::executor::exec_scan) bound: i64,
+    pub(in crate::executor) bound: i64,
 }
 
 struct Binder<'a> {
@@ -215,6 +215,44 @@ impl Program {
             }
             outputs.push(output);
         }
+        Self::finish(b, outputs, group_units, bound)
+    }
+
+    // A computed input slot is independent of any particular aggregate.
+    // It must have a fixed price, even for a strict NULL argument.
+    pub(in crate::executor) fn computed(
+        expr: &RExpr,
+        types: &[ColType],
+        params: &[Value],
+    ) -> Option<Self> {
+        let mut b = Binder {
+            types,
+            params,
+            remaining: SLOTS,
+            units: 0,
+            ops: Vec::new(),
+            calls: None,
+        };
+        let slot = b.bind(expr)?;
+        let units = b.units;
+        Self::finish(
+            b,
+            vec![Output {
+                slot,
+                units,
+                otherwise: None,
+            }],
+            None,
+            units,
+        )
+    }
+
+    fn finish(
+        b: Binder,
+        outputs: Vec<Output>,
+        group_units: Option<i64>,
+        bound: i64,
+    ) -> Option<Self> {
         if b.ops.len() > SLOTS {
             return None;
         }
@@ -269,7 +307,7 @@ impl Program {
         })
     }
 
-    pub(super) fn prepare_projected(
+    pub(in crate::executor) fn prepare_projected(
         &mut self,
         input: pipeline::BoundColumns<'_>,
         keep: Option<&[bool]>,
@@ -395,7 +433,7 @@ impl Program {
     }
 
     #[inline]
-    pub(super) fn read(&self, si: usize, j: usize, work: &mut i64) -> Option<i64> {
+    pub(in crate::executor) fn read(&self, si: usize, j: usize, work: &mut i64) -> Option<i64> {
         let o = &self.outputs[si];
         *work += o.units;
         self.slots[o.slot][j].or_else(|| {

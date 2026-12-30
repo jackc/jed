@@ -545,24 +545,103 @@ func (o *coveredOperand) read(leaf *pnode, i int) (int64, bool, error) {
 }
 
 func decodeCoveredRow(key []byte, parts []integerKeyPart, touched []bool, row storedRow) storedRow {
+	if !decodeCovered(key, parts, touched, row, nil, 0) {
+		return nil
+	}
+	return row
+}
+
+// Split each component once, writing either into a row or directly
+// into the selected position of its destination column.
+func decodeCovered(key []byte, parts []integerKeyPart, touched []bool, row storedRow, cols []batchColumn, at int) bool {
 	for _, p := range parts {
 		body, rest, valid := p.split(key)
 		if !valid {
-			return nil
+			return false
 		}
 		if touched[p.column] {
-			if body == nil {
-				row[p.column] = NullValue()
+			v := NullValue()
+			if body != nil {
+				v = IntValue(p.integer(body))
+			}
+			if cols != nil {
+				cols[p.column].put(at, v)
 			} else {
-				row[p.column] = IntValue(p.integer(body))
+				row[p.column] = v
 			}
 		}
 		key = rest
 	}
-	if len(key) != 0 {
+	return len(key) == 0
+}
+
+// Endpoints and the dedicated exact reduction keep their own readers.
+func (p *selectPlan) aggregateRange() *indexBoundPlan {
+	if !p.isAgg || len(p.rels) != 1 || len(p.phys.relBounds) != 1 || p.whereContradiction() ||
+		len(p.phys.relINLBounds) != 0 && p.phys.relINLBounds[0] != nil {
 		return nil
 	}
-	return row
+	sb := p.phys.relBounds[0]
+	if sb == nil || sb.index == nil || sb.index.endpoint != nil {
+		return nil
+	}
+	return sb.index
+}
+
+type indexColumns struct {
+	spool *rowSpool
+	eager *stateCharge
+	width int64
+}
+
+// Index hits form a sealed input in index order. Keep the eager scan's
+// row debit until the last hit, even if the physical spool spills early.
+// A resident spool then takes ownership of that same charge.
+func (db *engine) typedIndexRange(p *selectPlan, ib *indexBoundPlan, env *evalEnv, m *costMeter) (*rowSpool, error) {
+	rel := &p.rels[0]
+	if rel.srf != nil || rel.lateral || rel.derived != nil || rel.cte != nil || p.hasWindow || p.distinct ||
+		db.laneTools().relationsOff || !typedConsumerShape(p, env, m) || !m.canBatchCosts() && !db.meteredRelationReader(p, env) {
+		return nil, nil
+	}
+	if _, pushed := p.pushedFilter(0); pushed != nil {
+		return nil, nil
+	}
+	t := db.lkpStoreScoped(rel.db, rel.tableName)
+	mask := p.relMasks[0]
+	if t == nil || len(t.colTypes) > maxTypedSlots || len(t.colTypes) != len(mask) {
+		return nil, nil
+	}
+	types := make([]colType, len(t.colTypes))
+	for j, want := range mask {
+		if !want {
+			types[j].Scalar = scalarNone
+			continue
+		}
+		if !leafIntegerLayout(&t.colTypes[j]) {
+			return nil, nil
+		}
+		types[j] = t.colTypes[j]
+	}
+	r := bindTypedReader(p, env, types)
+	if r == nil || r.needsOrderedFilter(p.postJoinFilter()) {
+		return nil, nil
+	}
+	out := newRowSpool(db)
+	out.startTyped(r, types)
+	dst := &indexColumns{spool: out, eager: out.charge, width: r.source.rowBytes()}
+	out.charge = nil // the eager owner covers the entire scan
+	emit := func(row storedRow) error { return out.push(topKPruneUntouched(row, mask)) }
+	err := db.gatherIndex(p, 0, ib, nil, env, m, nil, emit, dst)
+	out.charge = dst.eager
+	if err != nil {
+		out.close()
+		return nil, err
+	}
+	if out.file != nil {
+		out.charge.releaseAll()
+	}
+	db.explainActual.scan(0, out.count, out.count)
+	return out, nil
 }
 
 // Share the slot lookup and logical descent charge between gathers and
@@ -600,6 +679,10 @@ func (l *indexTableLookup) hit(key []byte) (*pnode, int, int64, error) {
 // Consume borrowed entry keys while the leaf is pinned. Only the seek sees
 // the sibling row. The pushed predicate reads relation-local column offsets.
 func (db *engine) gatherIndexRows(plan *selectPlan, ri int, ib *indexBoundPlan, left storedRow, env *evalEnv, m *costMeter, buffer []bool, emit func(storedRow) error) error {
+	return db.gatherIndex(plan, ri, ib, left, env, m, buffer, emit, nil)
+}
+
+func (db *engine) gatherIndex(plan *selectPlan, ri int, ib *indexBoundPlan, left storedRow, env *evalEnv, m *costMeter, buffer []bool, emit func(storedRow) error, dst *indexColumns) error {
 	b, prefix, empty := db.buildIndexBound(ib, env.params, env.outer, left)
 	if empty {
 		return nil
@@ -623,19 +706,31 @@ func (db *engine) gatherIndexRows(plan *selectPlan, ri int, ib *indexBoundPlan, 
 			return false, err
 		}
 		read := costs.IndexCover
-		if (parts != nil || direct) && scratch == nil {
+		var cols []batchColumn
+		var at int
+		if dst != nil && dst.spool.native != nil {
+			ok, err := dst.spool.admitTyped(dst.width)
+			if err != nil {
+				return false, err
+			}
+			if ok {
+				cols, at = dst.spool.native.source.appendSlot()
+			} else {
+				materialized += dst.spool.count // the prefix moved to scratch
+			}
+		}
+		if cols == nil && (parts != nil || direct) && scratch == nil {
 			scratch = make(storedRow, len(touched))
 		}
 		row := scratch
 		if db.paths != nil {
 			visited++
-			if parts != nil || direct {
+			if cols == nil && (parts != nil || direct) {
 				materialized++
 			}
 		}
 		if parts != nil {
-			row = decodeCoveredRow(key, parts, touched, row)
-			if row == nil {
+			if !decodeCovered(key, parts, touched, row, cols, at) {
 				return false, newError(DataCorrupted, "invalid covering index entry")
 			}
 		} else {
@@ -645,7 +740,17 @@ func (db *engine) gatherIndexRows(plan *selectPlan, ri int, ib *indexBoundPlan, 
 				return false, err
 			}
 			read = charge
-			if direct {
+			if cols != nil {
+				for c, want := range touched {
+					if want {
+						v := NullValue()
+						if word, ok := node.indexInteger(slot, c); ok {
+							v = IntValue(word)
+						}
+						cols[c].put(at, v)
+					}
+				}
+			} else if direct {
 				// Decode touched bodies straight into a private row. A rejected
 				// row donates its allocation to the next hit of this interval.
 				for c, want := range touched {
@@ -673,6 +778,14 @@ func (db *engine) gatherIndexRows(plan *selectPlan, ri int, ib *indexBoundPlan, 
 			}
 		}
 		m.Charge(read + costs.StorageRowRead)
+		if dst != nil {
+			if err := dst.eager.reserve(m, dst.width); err != nil {
+				return false, err
+			}
+			if cols != nil {
+				return true, nil
+			}
+		}
 		if pushed != nil {
 			keep, err := pushed.evalFilter(row, env, m)
 			if err != nil {

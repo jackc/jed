@@ -1,11 +1,12 @@
 #!/usr/bin/env ruby
 # frozen_string_literal: true
-#MISE description="Compare direct aggregates with derived, inline and materialized projections under both cost limits"
+#MISE description="Compare aggregate execution across scans, projections, materialized inputs and index ranges under both cost limits"
 #MISE depends=["bench:workloads:build"]
 #USAGE flag "--time-ms <ms>" help="Target per query and core (default 100)"
 #USAGE flag "--resume <dir>" help="Resume a saved projection comparison"
 
 require_relative "../../scripts/lib/bench_paths"
+require_relative "../../scripts/lib/bench_aggregate_inputs"
 require "tmpdir"
 
 # A chain reverses the input slots and changes their names. Its second
@@ -237,6 +238,10 @@ cases = families.flat_map do |family, aggregates|
 end
 abort "incomplete projection matrix" unless cases.map { |c| c.fetch("name") }.uniq.size == 440
 
+aggregate_inputs = BenchAggregateInputs.cases(blend_setup)
+cases.concat(aggregate_inputs.values.map(&:query))
+abort "incomplete aggregate input matrix" unless cases.map { |c| c.fetch("name") }.uniq.size == 700
+
 resume = ENV["usage_resume"]
 abort "resume restores the time target" if resume && ENV["usage_time_ms"]
 dir = resume || "bench/results/projection-pairs-#{Tasks.stamp}"
@@ -262,10 +267,17 @@ BenchRun.lock do
     name = row.fetch("bench")
     family, _, variant = name.delete_prefix("projection_").rpartition("_")
     core = row.fetch("lang")
-    reference = answers.fetch(family, family)
+    input = aggregate_inputs[name]
+    reference = input ? [:input, input.equivalent] : answers.fetch(family, family)
     checksums[reference] ||= row.fetch("checksum")
     abort "#{name} answer mismatch on #{core}" unless row.fetch("checksum") == checksums.fetch(reference)
     _, cost, events = paths.fetch(core).fetch(name).first
+    report << [name, core, format("%.2f", row.fetch("ns_per_op") / 1000.0), profiles.fetch(name).first[2],
+               cost, events.map(&:first).join(" "), row["allocs_per_op"]&.round(2), row["bytes_per_op"]&.round]
+    if input
+      BenchAggregateInputs.verify(input, name, core, profiles, events)
+      next
+    end
     kind = family == "whole" || family.start_with?("whole_") ? "aggregate" : "group"
     folds = events.select { |event| event.first.start_with?("#{kind}/") }
     # Fused producer + consumer windows count all positions entering
@@ -312,8 +324,6 @@ BenchRun.lock do
       folds.all? { |event| allowed.include?(event.first) && event[3] == 0 } &&
       (!owned || events.none? { |label, _, rows| %w[project/row project/column].include?(label) && rows > readers }) &&
       inputs.include?(folds.sum { |event| event[2] }) && events.none? { |event| event.first == "fallback/#{kind}" }
-    report << [name, core, format("%.2f", row.fetch("ns_per_op") / 1000.0), profiles.fetch(name).first[2],
-               cost, events.map(&:first).join(" "), row["allocs_per_op"]&.round(2), row["bytes_per_op"]&.round]
   end
   lines = report.map { |r| r.join("\t") }
   BenchRun.write("#{dir}/report.tsv", lines.join("\n") + "\n")

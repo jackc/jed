@@ -204,7 +204,9 @@ impl HostBatch {
         {
             return None;
         }
-        *units = units.checked_add(hf.cost)?;
+        *units = units
+            .checked_add(hf.cost)?
+            .checked_add(slot.argument_cost)?;
         Some((i, *ty))
     }
 

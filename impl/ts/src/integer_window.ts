@@ -3,6 +3,8 @@
 // permutation, while arithmetic owns just its checked result window.
 import type { ColType } from "./catalog.ts";
 import type { Meter } from "./cost.ts";
+import { checkedIntegerArith, checkedIntegerNeg, operatorCost } from "./eval.ts";
+import type { Value } from "./value.ts";
 import type { RExpr } from "./executor.ts";
 import {
   INTEGER_BATCH,
@@ -10,18 +12,28 @@ import {
   integerColumn,
   integerConstant,
   integerOp,
+  numberOp,
   integerPredicate,
 } from "./integer_pipeline.ts";
 import { decodeWindow, selectedWindow } from "./integer_selection.ts";
 import { colAtNow, type PackedLeaf, type PNode } from "./pmap.ts";
-import { isFloat } from "./types.ts";
+import { COSTS } from "./costs.ts";
+import { overflow } from "./store.ts";
+import { inRange, isFloat, isInteger } from "./types.ts";
 
 // A sealed reader advances the validity view along with the values.
 // Packed input uses one reader-owned mask per requested float column.
 export type FloatView = { width: "f32" | "f64"; missing?: Uint8Array };
 type Slot = { values: Float64Array; first?: number; float?: FloatView };
-type Projection = { filter: RExpr | null; expressions: RExpr[]; required?: boolean[] };
-type Test = { column: Slot; low: number; high: number; invert: boolean };
+export type ColumnProjection = {
+  filter: RExpr | null;
+  expressions: RExpr[];
+  required?: boolean[];
+  // Materialization can price a complete input window by qualifier.
+  // Streaming readers instead account for prefixes at a fixed row rate.
+  filterWork?: { units: bigint };
+};
+type Test = { column: Slot; low: number; high: number; invert: boolean; cost: bigint };
 type Step = { test?: Test; calculations: ((rows: Uint8Array, n: number) => boolean)[] };
 type Slots = (Float64Array | undefined)[];
 
@@ -45,9 +57,30 @@ function selectPositions(test: Test, rows: Uint8Array, n: number, first: boolean
 export class ProjectedColumns {
   columns: Slots = [];
   rows = new Uint8Array(0);
-  readonly wide = new Map<Float64Array, bigint[]>();
+  wide = new Map<Float64Array, bigint[]>();
   floats: (FloatView | undefined)[] = [];
   decimals: (((offset: number) => bigint | null) & { scale: number })[] = [];
+
+  payload: (((j: number) => Value) | undefined)[] = [];
+
+  // A gathered hit and a computed result retain the exact coefficients
+  // which don't fit in a compact slot. The wide sidecar is per binding.
+  write(col: Float64Array, row: number, x: number | bigint | null) {
+    if (x === null) {
+      col[row] = NULL_INTEGER;
+      return;
+    }
+    const n = Number(x);
+    col[row] = n;
+    if (!Number.isSafeInteger(n)) {
+      let side = this.wide.get(col);
+      if (!side) {
+        side = [];
+        this.wide.set(col, side);
+      }
+      side[row] = BigInt(x);
+    }
+  }
 
   bindCount(c: number) {
     const f = this.floats[c];
@@ -105,6 +138,91 @@ export class ProjectedColumns {
   }
 }
 
+export type IntegerRead = (j: number) => number | bigint | null;
+
+export function checkedOperation(
+  e: Extract<RExpr, { kind: "arith" }>,
+  left: IntegerRead,
+  right: IntegerRead,
+) {
+  const { apply, cost } = numberOp(e);
+  const read = (j: number) => {
+    const x = left(j);
+    const y = right(j);
+    if (x === null || y === null) return null;
+    if (typeof x === "number" && typeof y === "number") {
+      const n = apply(x, y);
+      if (!Number.isNaN(n)) return n;
+    }
+    return checkedIntegerArith(e, BigInt(x), BigInt(y));
+  };
+  return { read, cost };
+}
+
+// The producer and the consumer both preserve the resolved width of
+// every arithmetic node. A cast to another layout is a different kernel.
+export function checkedSlotType(e: RExpr) {
+  if (e.kind !== "cast" && e.kind !== "neg" && e.kind !== "arith") return null;
+  if (e.kreg?.hostResult || (e.kind === "cast" && e.to)) return null;
+  const type = e.kind === "cast" ? e.target : e.result;
+  return isInteger(type) ? type : null;
+}
+
+// Bind a fixed-price argument, alias or grouping expression to the same
+// immediate positions. Never run an operand on a rejected position.
+export function bindCheckedSlot(expr: RExpr, types: ColType[], input: ProjectedColumns) {
+  let remaining = 64;
+  let omitted = 0n;
+  function bind(e: RExpr): { read: IntegerRead; cost: bigint } | null {
+    if (--remaining < 0) return null;
+    if (e.kind === "column" && integerColumn(types[e.index]))
+      return { read: (j) => input.read(e.index, j), cost: 0n };
+    if (e.kind === "constInt") {
+      const x = Number(e.value);
+      const literal = Number.isSafeInteger(x) ? x : e.value;
+      return { read: () => literal, cost: 0n };
+    }
+    const type = checkedSlotType(e);
+    if (!type) return null;
+    if (e.kind === "cast" || e.kind === "neg") {
+      const arg = bind(e.operand);
+      if (!arg) return null;
+      return {
+        cost: arg.cost + (e.kind === "neg" ? operatorCost("neg") : COSTS.operatorEval),
+        read(j) {
+          const x = arg.read(j);
+          if (x === null) return null;
+          if (e.kind === "neg") return checkedIntegerNeg(e, BigInt(x));
+          if (!inRange(type, BigInt(x))) throw overflow(type);
+          return x;
+        },
+      };
+    }
+    if (e.kind !== "arith") return null;
+    const left = bind(e.lhs);
+    const right = bind(e.rhs);
+    if (!left || !right) return null;
+    // The operator price precedes both arguments. On a left-side
+    // failure an entire right subtree remains unvisited. Track just
+    // these branches so the successful loop pays no per-node debits.
+    const lhs =
+      left.cost && right.cost
+        ? (j: number) => {
+            try {
+              return left.read(j);
+            } catch (error) {
+              omitted += right.cost;
+              throw error;
+            }
+          }
+        : left.read;
+    const { read, cost } = checkedOperation(e, lhs, right.read);
+    return { read, cost: cost + left.cost + right.cost };
+  }
+  const result = bind(expr);
+  return result && { ...result, reached: () => result.cost - omitted };
+}
+
 function selectedFloat(
   s: Slot & { col: number },
   f: FloatView,
@@ -130,12 +248,12 @@ function selectedFloat(
   return true;
 }
 
-// Bind only fixed-cost expressions already accepted by the ordinary
+// Bind only expressions already accepted by the ordinary
 // typed reader. NULL represents the absence of a packed source (a sealed
 // integer block). A sealed reader owns all bindings, never the input.
 export function bindColumnWindow(
   types: ColType[] | null,
-  projections: Projection[],
+  projections: ColumnProjection[],
   residual: RExpr | null,
   sourceAliases?: number[],
   projected?: ProjectedColumns,
@@ -181,12 +299,37 @@ export function bindColumnWindow(
     const { op, k } = t;
     const low = op === "gt" ? k + 1 : op === "le" || op === "lt" ? -Infinity : k;
     const high = op === "lt" ? k - 1 : op === "ge" || op === "gt" ? Infinity : k;
-    return { column: slot, low, high, invert: op === "ne" };
+    return { column: slot, low, high, invert: op === "ne", cost: t.cost };
+  }
+  const filterWork = types && projections[0]?.filterWork;
+  const qualifiers: Test[] = [];
+  // A WHERE conjunction rejects NULL just like false. Charge each AND
+  // at its leftmost leaf, which sees exactly the rows reaching that AND.
+  function conjunction(e: RExpr, unit = 0n, depth = 16): boolean {
+    if (!depth || qualifiers.length >= 32) return false;
+    if (e.kind === "and")
+      return (
+        conjunction(e.lhs, unit + operatorCost(e.kind), depth - 1) &&
+        conjunction(e.rhs, 0n, depth - 1)
+      );
+    const test = comparison(e);
+    if (!test) return false;
+    test.cost += unit;
+    qualifiers.push(test);
+    return true;
   }
   const steps: Step[] = [];
   for (const { filter, expressions, required } of projections) {
-    const test = filter && comparison(filter);
-    if (filter && !test) return null;
+    let test: Test | undefined;
+    if (filter) {
+      if (!prior && filterWork) {
+        if (!conjunction(filter)) return null;
+        test = qualifiers[0];
+      } else {
+        test = comparison(filter) ?? undefined;
+        if (!test) return null;
+      }
+    }
     const calculations: Step["calculations"] = [];
     const output: Slot[] = [];
     for (const e of expressions) {
@@ -222,7 +365,7 @@ export function bindColumnWindow(
         return true;
       });
     }
-    steps.push({ test: test ?? undefined, calculations });
+    steps.push({ test, calculations });
     prior = output;
   }
   if (residual) {
@@ -232,6 +375,14 @@ export function bindColumnWindow(
   }
   const source = [...sources.values()];
   const firstTest = source.find((slot) => slot === steps[0]?.test?.column);
+  // Decode each additional qualifier column just once, after the earlier
+  // tests have narrowed the selection. Its values also serve projection.
+  const remainingTests = qualifiers.slice(1).map((test) => {
+    const read = source.find((s) => s === test.column && s !== firstTest && sources.has(s.col));
+    if (read) sources.delete(read.col);
+    return { test, read };
+  });
+  const projectedSource = remainingTests.length ? [...sources.values()] : source;
   const rows = new Uint8Array(INTEGER_BATCH);
   // No selection will overwrite these positions between sealed blocks.
   const lastFilter = steps.findLastIndex((s) => s.test);
@@ -291,13 +442,24 @@ export function bindColumnWindow(
         return -1;
     }
     let n = end - first;
+    let units = 0n;
     counts[0] = n;
     passed?.fill(0, 0, n);
     for (let i = 0; i < steps.length; i++) {
       const step = steps[i]!;
       const test = step.test;
       if (test) {
+        if (i === 0 && filterWork) units = test.cost * BigInt(n);
         n = selectPositions(test, rows, n, i === 0);
+        if (i === 0 && remainingTests.length) {
+          for (const { test, read } of remainingTests) {
+            if (!n) break;
+            if (read && (!packed || !selectedWindow(read, packed, first, end, rows, n, meter)))
+              return -1;
+            units += test.cost * BigInt(n);
+            n = selectPositions(test, rows, n, false);
+          }
+        }
         if (passed && i < lastFilter) {
           for (let j = 0; j < n; j++) passed[rows[j]!] = i + 1;
         }
@@ -308,7 +470,7 @@ export function bindColumnWindow(
       if (!n) continue;
       if (selected && block) selected(i, block, rows, n);
       if (i === 0 && !block) {
-        for (const s of source) {
+        for (const s of projectedSource) {
           if (s.float) {
             if (!node || !selectedFloat(s, s.float, node, first, rows, n)) return -1;
             continue;
@@ -323,6 +485,8 @@ export function bindColumnWindow(
       }
       for (const compute of step.calculations) if (!compute(rows, n)) return -1;
     }
+    // A declined window leaves the ordered loop responsible for its cost.
+    if (filterWork) filterWork.units = units;
     return n;
   }
   return { run, rows, counts, values, floats, aliases, prefix };

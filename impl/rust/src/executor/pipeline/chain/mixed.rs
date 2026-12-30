@@ -369,12 +369,9 @@ pub(in crate::executor::pipeline) fn mixed_cte(
     } else {
         None
     };
-    let predicate = match &p.test {
-        None => 0,
-        Some(Test::Integer(_, _, unit)) if store.is_file_backed() => *unit,
-        _ if gather => return Ok(None),
-        _ => 0,
-    };
+    if gather && !store.is_file_backed() && p.test.is_some() {
+        return Ok(None);
+    }
     let row_bytes = MEMORY_ROW + MEMORY_VALUE * types.len() as i64;
     let mut data = owned::IntegerBlocks {
         types,
@@ -398,7 +395,9 @@ pub(in crate::executor::pipeline) fn mixed_cte(
             if let Some(writer) = &mut writer {
                 let read = span.len();
                 let log = engine.paths.as_deref();
-                let Ok(n) = writer.project(node, span.clone(), plan.phys.pk_reverse, log) else {
+                let Ok((n, predicate)) =
+                    writer.project(node, span.clone(), plan.phys.pk_reverse, log)
+                else {
                     declined = true;
                     return Ok(false);
                 };
@@ -412,9 +411,8 @@ pub(in crate::executor::pipeline) fn mixed_cte(
                 scanned += read;
                 kept += n;
                 scan += COSTS.storage_row_read * read as i64;
-                filter += predicate * read as i64;
-                meter
-                    .charge((COSTS.storage_row_read + predicate) * read as i64 + p.unit * n as i64);
+                filter += predicate;
+                meter.charge(COSTS.storage_row_read * read as i64 + predicate + p.unit * n as i64);
                 return Ok(true);
             }
             let mut text = vec![None; cols.len()];

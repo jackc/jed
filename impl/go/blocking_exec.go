@@ -201,6 +201,15 @@ func (db *engine) scanBlockingRel(p *selectPlan, i int, env *evalEnv, m *costMet
 		out := own.spool()
 		return out, db.gatherJoinSpool(p, i, sb.index, nil, env, m, out)
 	}
+	if ib := p.aggregateRange(); ib != nil {
+		out, err := db.typedIndexRange(p, ib, env, m)
+		if err != nil {
+			return nil, err
+		}
+		if out != nil {
+			return own.adopt(out), nil
+		}
+	}
 	if r.srf != nil || r.cte != nil || r.derived != nil || p.phys.relBounds[i].needsEagerScan() {
 		// Those producers retain their existing upstream materialization contract. Transfer their
 		// owned rows into bounded downstream state instead of disabling spill entirely.

@@ -5,7 +5,7 @@
 use super::explain_exec::{select_actual_rel_node, select_actual_root_node};
 use super::*;
 mod typed;
-pub(super) use typed::ProjectedFold;
+pub(super) use typed::{Program as IntegerProgram, ProjectedFold};
 mod whole;
 
 /// Replace each untouched slot (`!mask[i]`) with NULL, so a row entering sort or spill state holds
@@ -4122,6 +4122,15 @@ impl Engine {
         env: &EvalEnv,
         meter: &mut Meter,
     ) -> Result<Emitter> {
+        // Keep direct expression folds inside the same discard-safe
+        // attempt as the other columnar lanes (memory.md §5.4). In
+        // particular, an operand error may need ordinary input admission
+        // and error ordering. Cost exhaustion never retries the scan.
+        if lane_evaluates_expressions(plan)
+            && let Some(em) = outline(|| pipeline::common(plan, env, meter))?
+        {
+            return Ok(em);
+        }
         let gset = &plan.group_sets[0];
 
         let srows = match self.agg_columnar(plan, gset, env, meter)? {

@@ -44,8 +44,9 @@ type hostBatchSlot struct {
 	// A typed result leaves the prefix in lanes.out. Other
 	// consumers use results. An error belongs to batch row answered.
 	typed    *hostFuncEntry
-	operand  int  // aggregate index for an operand's calls
-	filtered bool // only prefetch this operand with a prepared selection
+	argCost  int64 // fixed work of checked arguments on a typed reader hit
+	operand  int   // aggregate index for an operand's calls
+	filtered bool  // only prefetch this operand with a prepared selection
 	answered int
 	results  []Value
 	err      error
@@ -131,9 +132,11 @@ func unfetchedArg(a *rExpr, row storedRow, env *evalEnv) bool {
 // collectHostCalls appends the eligible call nodes reachable from e (extensibility.md §4.2.1): a
 // batch-kernel, non-Volatile host call with at least one argument, all trivially evaluable, reached
 // only through nodes that evaluate every operand (a cast, unary minus, NOT, IS [NOT] NULL, arithmetic,
-// comparison). A zero-argument call is never prefetched: its kernel receives no columns, so it could
+// comparison). A staged consumer binds and checks computed arguments
+// in separate selected slots before it submits any calls.
+// A zero-argument call is never prefetched: its kernel receives no columns, so it could
 // not learn the batch's row count.
-func collectHostCalls(e *rExpr, ext *hostRegistry, slots []hostBatchSlot) []hostBatchSlot {
+func collectHostCalls(e *rExpr, ext *hostRegistry, slots []hostBatchSlot, staged bool) []hostBatchSlot {
 	switch e.kind {
 	case reHostFunc:
 		if len(e.sargs) == 0 || !e.hostEntry(ext).batchable() {
@@ -144,16 +147,16 @@ func collectHostCalls(e *rExpr, ext *hostRegistry, slots []hostBatchSlot) []host
 			return slots
 		}
 		for _, a := range e.sargs {
-			if !triviallyEvaluable(a) {
+			if !staged && !triviallyEvaluable(a) {
 				return slots
 			}
 		}
 		return append(slots, hostBatchSlot{node: e})
 	case reCast, reNeg, reNot, reIsNull:
-		return collectHostCalls(e.operand, ext, slots)
+		return collectHostCalls(e.operand, ext, slots, staged)
 	case reArith, reCompare:
-		slots = collectHostCalls(e.lhs, ext, slots)
-		return collectHostCalls(e.rhs, ext, slots)
+		slots = collectHostCalls(e.lhs, ext, slots, staged)
+		return collectHostCalls(e.rhs, ext, slots, staged)
 	default:
 		return slots
 	}
@@ -168,15 +171,19 @@ func newHostBatch(exprs []*rExpr, ext *hostRegistry) *hostBatch {
 // A direct fold evaluates its keys and operands at the same row. Collect
 // both sets without constructing an extra expression list for the scan.
 func newFoldBatch(exprs []*rExpr, specs []aggSpec, ext *hostRegistry, types []colType, env *evalEnv) *hostBatch {
+	return bindFoldBatch(exprs, specs, ext, types, env, false)
+}
+
+func bindFoldBatch(exprs []*rExpr, specs []aggSpec, ext *hostRegistry, types []colType, env *evalEnv, staged bool) *hostBatch {
 	var slots []hostBatchSlot
 	for _, e := range exprs {
-		slots = collectHostCalls(e, ext, slots)
+		slots = collectHostCalls(e, ext, slots, false)
 	}
 	first := len(slots)
 	for i := range specs {
 		if op := specs[i].operand; op != nil {
 			start := len(slots)
-			slots = collectHostCalls(op, ext, slots)
+			slots = collectHostCalls(op, ext, slots, staged)
 			for j := start; j < len(slots); j++ {
 				slots[j].operand = i
 				slots[j].filtered = specs[i].filter != nil
@@ -330,8 +337,8 @@ func (b *hostBatch) ready(node *rExpr) *hostBatchSlot {
 	return nil
 }
 
-// take returns the prefetched value or prefix error with its size-scaled
-// argument charge. A miss calls the kernel for just this row.
+// take returns the prefetched value or prefix error with its argument
+// charge. A miss calls the kernel for just this row.
 func (b *hostBatch) take(node *rExpr) (v Value, ok bool, size int64, err error) {
 	slot := b.ready(node)
 	if slot == nil {
@@ -342,6 +349,8 @@ func (b *hostBatch) take(node *rExpr) (v Value, ok bool, size int64, err error) 
 	slot.member[i] = -1
 	if m < len(slot.sizes) {
 		size = slot.sizes[m]
+	} else {
+		size = slot.argCost
 	}
 	if m < slot.answered {
 		if slot.typed != nil {

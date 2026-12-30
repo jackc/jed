@@ -30,12 +30,14 @@ import {
 import { kregOf } from "./engine_kernel.ts";
 import {
   INTEGER_BATCH,
+  IntegerInputs,
   integerColumn,
   integerComparison,
   integerConstant,
   integerTest,
   NULL_INTEGER,
 } from "./integer_pipeline.ts";
+import { decimalComparison, type DecimalSlot } from "./pipeline_decimal.ts";
 import { decodeWindow } from "./integer_selection.ts";
 import type { ProjectedColumns } from "./integer_window.ts";
 import { flipCompare } from "./operator_facts.ts";
@@ -206,6 +208,7 @@ export type FoldSelection = {
   keys?: Float64Array;
   cost: bigint;
   projected?(input: ProjectedColumns, j: number): boolean;
+  prices?: Float64Array;
   select(p: PackedLeaf, first: number, end: number, meter: Meter): boolean;
 };
 
@@ -301,6 +304,50 @@ export function bindFoldSelection(
   };
 }
 
+// Fixed scale comparisons share the same coefficient reader for WHERE
+// and FILTER. Charge only the groups actually compared, including NULLs.
+export function bindProjectedTest(
+  e: RExpr,
+  types: ColType[],
+  params: Value[],
+  input: ProjectedColumns,
+): FoldSelection | null {
+  const simple = bindFoldSelection(e, types, params);
+  if (simple?.projected) return simple;
+  if (
+    e.kind !== "compare" ||
+    e.lhs.kind !== "column" ||
+    (e.rhs.kind !== "constInt" && e.rhs.kind !== "constDecimal") ||
+    kregOf(e)
+  )
+    return null;
+  const c = e.lhs.index;
+  const read = input.decimals[c];
+  if (!read) return null;
+  const prior: DecimalSlot[] = [];
+  const slot: DecimalSlot = { value: null, scale: read.scale, mulGroups: 0 };
+  prior[c] = slot;
+  const work = { units: 0n, decimal: 0, textBytes: 0 };
+  const compare = decimalComparison(e, new IntegerInputs(types, null, []), [], prior, work);
+  if (!compare) return null;
+  const prices = new Float64Array(INTEGER_BATCH);
+  return {
+    first: 0,
+    keep: new Uint8Array(INTEGER_BATCH),
+    prices,
+    cost: operatorCost(e.op) + 38n * COSTS.decimalWork,
+    projected(_, j) {
+      slot.value = read(j);
+      work.units = 0n;
+      work.decimal = 0;
+      const hit = compare(null, j);
+      prices[j] = Number(work.units) + work.decimal * Number(COSTS.decimalWork);
+      return hit === true;
+    },
+    select: () => false,
+  };
+}
+
 // FILTER is a Boolean value expression. Its AND must evaluate the right
 // side after a NULL left side, unlike a WHERE qualifier. Precompute only
 // fixed, non-throwing tests. An unbound condition uses the value evaluator.
@@ -313,9 +360,13 @@ export class AggregateFilters {
   first = -1;
   rejected = 0;
 
-  constructor(specs: AggSpec[], types: ColType[], params: Value[]) {
+  constructor(specs: AggSpec[], types: ColType[], params: Value[], input?: ProjectedColumns) {
     this.masks = specs.map((s) =>
-      s.filter ? bindFoldSelection(s.filter, types, params) : undefined,
+      s.filter
+        ? input
+          ? bindProjectedTest(s.filter, types, params, input)
+          : bindFoldSelection(s.filter, types, params)
+        : undefined,
     );
     this.cost = this.masks.reduce((n, mask) => n + (mask?.cost ?? 0n), 0n);
     this.columns = specs.map((s) => {

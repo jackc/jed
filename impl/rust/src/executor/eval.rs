@@ -4229,12 +4229,12 @@ fn eval_host_func(
     // declared weight aborts BEFORE the kernel runs.
     m.charge_checkpoint(hf.cost)?;
     // The kernel's outcome for this row: prefetched by the site's batch (§4.2.1 — speculative batch,
-    // scalar replay), or a batch-of-one call when it has none. A prefetched outcome proves every
-    // argument is trivially evaluable (free, cannot raise), and non-NULL on this row for a strict
-    // call, so evaluating them again here would charge nothing, raise nothing, and not short-circuit
-    // — the replay skips it.
+    // scalar replay), or a batch-of-one call when it has none. A prefetched
+    // outcome proves every argument succeeded. A computed column still
+    // owes its expression charge on this row, including after a spill.
     let out = match env.host_batch.and_then(|b| b.take(node, hf)) {
-        Some((outcome, size)) => {
+        Some((outcome, size, arguments)) => {
+            m.charge(arguments);
             settle_prefetch(hf, info, size, m)?;
             outcome?
         }

@@ -2,7 +2,8 @@
 use super::explain_exec::{select_actual_rel_node, select_actual_root_node};
 use super::*;
 mod chain;
-pub(crate) use chain::{GroupOutput, direct};
+pub(super) use chain::indexed;
+pub(crate) use chain::{GroupOutput, common, direct};
 mod fixed;
 pub(super) use chain::{Word, WordProjection, integer_tag};
 pub(super) use fixed::{DECIMAL_GROUP_BOUND, IntegerSum, checked_integer};
@@ -28,6 +29,7 @@ pub(super) struct BoundColumns<'a> {
     columns: &'a [&'a [Option<i64>]],
     slots: &'a [Option<BoundSlot>],
     owned: Option<(&'a chain::Mixed, &'a owned::Block, usize)>,
+    leaf: Option<(&'a crate::pmap::Node, usize)>,
     pub rows: &'a [u8],
     pub types: &'a [ColType],
 }
@@ -44,32 +46,44 @@ impl BoundColumns<'_> {
     pub fn present(self, c: usize, i: usize) -> bool {
         let row = self.rows[i] as usize;
         match self.slots[c] {
-            Some(BoundSlot::Payload(source)) => self.owned.unwrap().1[source][row].is_some(),
+            Some(BoundSlot::Payload(source)) => match self.leaf {
+                Some((node, start)) => !node.col_is_null(start + row, source),
+                None => self.owned.unwrap().1[source][row].is_some(),
+            },
             Some(BoundSlot::Word(slot)) => self.columns[slot][row].is_some(),
             None => false,
         }
     }
 
-    pub fn decimal(self, c: usize, i: usize) -> Option<Decimal> {
-        let BoundSlot::Payload(source) = self.slots[c]? else {
+    pub fn decimal(self, c: usize, i: usize) -> Result<Option<Decimal>> {
+        if self.leaf.is_some() {
+            return Ok(match self.value(c, i)? {
+                Value::Decimal(d) => Some(d),
+                _ => None,
+            });
+        }
+        let Some(BoundSlot::Payload(source)) = self.slots[c] else {
             unreachable!("bound decimal slot")
         };
         let (m, _, b) = self.owned.unwrap();
-        m.decimal(source, b, self.rows[i] as usize)
+        Ok(m.decimal(source, b, self.rows[i] as usize))
     }
 
-    pub fn value(self, c: usize, i: usize) -> Value {
+    pub fn value(self, c: usize, i: usize) -> Result<Value> {
         if let Some(BoundSlot::Payload(source)) = self.slots[c] {
+            if let Some((node, start)) = self.leaf {
+                return node.col_at_resolved(start + self.rows[i] as usize, source);
+            }
             let (m, block, b) = self.owned.unwrap();
-            return m.value(source, b, self.rows[i] as usize, &block[source]);
+            return Ok(m.value(source, b, self.rows[i] as usize, &block[source]));
         }
-        match self.get(c, i) {
+        Ok(match self.get(c, i) {
             None => Value::Null,
             Some(x) => match &self.types[c] {
                 ColType::Host(h) => crate::host_type::host_int_value_of(&h.entry, x),
                 ty => Word::bind(ty).map_or(Value::Int(x), |w| w.value(x)),
             },
-        }
+        })
     }
 }
 

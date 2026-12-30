@@ -126,6 +126,12 @@ impl Selection<'_> {
 pub(crate) const READ_AHEAD_ROWS: usize = 64;
 
 /// One eligible call node's prefetched outcomes over the site's current chunk.
+struct ComputedArg {
+    arg: usize,
+    ty: ScalarType,
+    program: RefCell<exec_scan::IntegerProgram>,
+}
+
 struct Slot {
     /// The call node's identity (its address in the plan the site evaluates) — compared, never
     /// dereferenced. A node outside this site's expression list (a subquery's) never matches.
@@ -136,6 +142,10 @@ struct Slot {
     /// The function's entry when it is a database's definition (`RExpr::HostFunc`'s `def`).
     def: Option<std::sync::Arc<crate::extension::HostFunction>>,
     args: Vec<RExpr>,
+    // Bound only at a projected input site. These replace the indicated
+    // argument leaves with checked, selected integer expression results.
+    computed: Vec<ComputedArg>,
+    argument_cost: i64,
     /// The call node's NULL handling and input collation (extensibility.md §4.2.4).
     strict: bool,
     coll: Option<HostInputColl>,
@@ -245,6 +255,7 @@ impl Slot {
         meter: &mut Meter,
     ) -> Result<()> {
         meter.charge_checkpoint(hf.cost)?;
+        meter.charge(self.argument_cost);
         let size = if hf.per_byte > 0 {
             self.sizes.borrow().get(i).copied().unwrap_or(0)
         } else {
@@ -330,10 +341,16 @@ fn unfetched(a: &RExpr, row: &[Value], env: &EvalEnv) -> bool {
 }
 
 /// Collect the eligible call nodes reachable from `e` (extensibility.md §4.2.1): a batch- or
-/// lane-kernel, non-`volatile` host call with at least one argument, all trivially evaluable, reached
+/// lane-kernel, non-`volatile` host call with at least one argument. Its inputs
+/// must be trivial or supplied by checked column programs. It is reached
 /// only through nodes that evaluate every operand (a cast, unary minus, NOT, IS [NOT] NULL,
 /// arithmetic, comparison).
-fn collect(e: &RExpr, ext: &crate::extension::ExtensionRegistry, out: &mut Vec<Slot>) {
+fn collect(
+    e: &RExpr,
+    ext: &crate::extension::ExtensionRegistry,
+    out: &mut Vec<Slot>,
+    projected: Option<(&[ColType], &[Value])>,
+) {
     match e {
         RExpr::HostFunc {
             id,
@@ -348,6 +365,12 @@ fn collect(e: &RExpr, ext: &crate::extension::ExtensionRegistry, out: &mut Vec<S
             def,
             ..
         } => {
+            // The projected gather reads word slots. Payload arguments
+            // (including text and fixed bytes) need the packed leaf
+            // gather or ordinary values. They are not missing words.
+            if let Some((types,_)) = projected && args.iter().any(|a| {
+                matches!(a,RExpr::Column(c) if types.get(*c).and_then(pipeline::word_carrier).is_none())
+            }) {return;}
             let hf = e.host_entry(ext);
             // A zero-argument call is never prefetched: its kernel receives no columns, so it could
             // not learn the batch's row count. A call whose prepare failed fails at its first call,
@@ -359,13 +382,51 @@ fn collect(e: &RExpr, ext: &crate::extension::ExtensionRegistry, out: &mut Vec<S
             if hf.batchable()
                 && !args.is_empty()
                 && !prepare_failed
-                && args.iter().all(trivially_evaluable)
+                && (args.iter().all(trivially_evaluable)
+                    || projected.is_some() && hf.lane.is_some())
             {
+                let mut computed = Vec::new();
+                let mut argument_cost = 0i64;
+                for (arg, e) in args.iter().enumerate() {
+                    if trivially_evaluable(e) {
+                        continue;
+                    }
+                    let ty = match e {
+                        RExpr::Arith { result, .. } | RExpr::Neg { result, .. } => *result,
+                        RExpr::Cast { target, .. } => *target,
+                        _ => return,
+                    };
+                    let (types, params) = projected.unwrap();
+                    let Some(program) = exec_scan::IntegerProgram::computed(e, types, params)
+                    else {
+                        return;
+                    };
+                    let Some(units) = argument_cost.checked_add(program.bound) else {
+                        return;
+                    };
+                    argument_cost = units;
+                    computed.push(ComputedArg {
+                        arg,
+                        ty,
+                        program: RefCell::new(program),
+                    });
+                }
                 out.push(Slot {
                     node: e as *const RExpr as usize,
                     id: *id,
                     def: def.clone(),
-                    args: args.iter().map(clone_trivial).collect(),
+                    args: args
+                        .iter()
+                        .map(|e| {
+                            if trivially_evaluable(e) {
+                                clone_trivial(e)
+                            } else {
+                                RExpr::ConstNull
+                            }
+                        })
+                        .collect(),
+                    computed,
+                    argument_cost,
                     strict: *strict,
                     coll: coll.as_deref().cloned(),
                     info: info.as_deref().cloned(),
@@ -395,12 +456,14 @@ fn collect(e: &RExpr, ext: &crate::extension::ExtensionRegistry, out: &mut Vec<S
                 });
             }
         }
-        RExpr::Cast { inner, .. } => collect(inner, ext, out),
-        RExpr::Neg { operand, .. } | RExpr::IsNull { operand, .. } => collect(operand, ext, out),
-        RExpr::Not(operand, _) => collect(operand, ext, out),
+        RExpr::Cast { inner, .. } => collect(inner, ext, out, projected),
+        RExpr::Neg { operand, .. } | RExpr::IsNull { operand, .. } => {
+            collect(operand, ext, out, projected)
+        }
+        RExpr::Not(operand, _) => collect(operand, ext, out, projected),
         RExpr::Arith { lhs, rhs, .. } | RExpr::Compare { lhs, rhs, .. } => {
-            collect(lhs, ext, out);
-            collect(rhs, ext, out);
+            collect(lhs, ext, out, projected);
+            collect(rhs, ext, out, projected);
         }
         _ => {}
     }
@@ -438,10 +501,18 @@ impl<'a> Input<'a> {
 
 impl HostBatch {
     pub(crate) fn for_fold(plan: &SelectPlan, env: &EvalEnv) -> Option<Self> {
+        Self::bind_fold(plan, env, None)
+    }
+
+    pub(super) fn bind_fold(
+        plan: &SelectPlan,
+        env: &EvalEnv,
+        types: Option<&[ColType]>,
+    ) -> Option<Self> {
         let registry = env.exec.host_registry();
         // A filtered operand owns a separate selection and batch. Its
         // slots cannot borrow arguments or answers from another mask.
-        let mut batch = Self::for_expr_iter(
+        let mut batch = Self::bind_exprs(
             plan.group_exprs.iter().chain(
                 plan.agg_specs
                     .iter()
@@ -449,6 +520,7 @@ impl HostBatch {
                     .filter_map(|s| s.operand.as_ref()),
             ),
             registry,
+            types.map(|t| (t, env.params)),
         )?;
         if batch.slots.len() > 1 {
             // Bind once, even for nonadjacent occurrences. Equal size
@@ -460,6 +532,9 @@ impl HostBatch {
                     .def
                     .as_deref()
                     .unwrap_or_else(|| registry.function(slot.id));
+                if !slot.computed.is_empty() {
+                    continue;
+                }
                 let Some(sig) = &hf.lane else { continue };
                 let Some(args) = slot
                     .args
@@ -510,9 +585,17 @@ impl HostBatch {
         exprs: impl Iterator<Item = &'e RExpr>,
         ext: &crate::extension::ExtensionRegistry,
     ) -> Option<Self> {
+        Self::bind_exprs(exprs, ext, None)
+    }
+
+    pub(super) fn bind_exprs<'e>(
+        exprs: impl Iterator<Item = &'e RExpr>,
+        ext: &crate::extension::ExtensionRegistry,
+        projected: Option<(&[ColType], &[Value])>,
+    ) -> Option<Self> {
         let mut slots = Vec::new();
         for e in exprs {
-            collect(e, ext, &mut slots);
+            collect(e, ext, &mut slots, projected);
         }
         (!slots.is_empty()).then(|| HostBatch {
             row: Cell::new(0),
@@ -750,16 +833,18 @@ impl HostBatch {
         &self,
         node: &RExpr,
         hf: &crate::extension::HostFunction,
-    ) -> Option<(Result<Value>, i64)> {
+    ) -> Option<(Result<Value>, i64, i64)> {
         let (slot, i) = self.current(node)?;
         let size = || slot.sizes.borrow().get(i).copied().unwrap_or(0);
         let j = std::mem::replace(&mut slot.positions.borrow_mut()[i], usize::MAX);
         if j != usize::MAX {
-            return Some((slot.value(hf, j), size()));
+            return Some((slot.value(hf, j), size(), slot.argument_cost));
         }
         let mut error = slot.error.borrow_mut();
         match &*error {
-            Some((row, _)) if *row == i => error.take().map(|(_, e)| (Err(e), size())),
+            Some((row, _)) if *row == i => error
+                .take()
+                .map(|(_, e)| (Err(e), size(), slot.argument_cost)),
             _ => None,
         }
     }
@@ -783,12 +868,12 @@ fn prefetch(
         None => env.exec.session.env.functions().function(slot.id),
     };
     let mut n = (end - start).min(HOST_BATCH_ROWS);
-    // Every replayed row charges at least the declared cost, so the kernel never runs on more rows
-    // than the remaining budget could pay for, plus the one that trips it (§4.2.1).
+    // Include the fixed work of any computed arguments in the bound.
+    let units = hf.cost.saturating_add(slot.argument_cost);
     if let Some(h) = headroom
-        && hf.cost > 0
+        && units > 0
     {
-        n = n.min((h.max(0) / hf.cost) as usize + 1);
+        n = n.min((h.max(0) / units) as usize + 1);
     }
     slot.base.set(start);
     slot.valid.set(n);
@@ -957,9 +1042,43 @@ fn gather_lanes(
     if hf.per_byte > 0 {
         sizes.resize(n, 0);
     }
+    // Check all selected argument expressions before strict NULL
+    // compaction. On an arithmetic fault no invocation was submitted,
+    // and the ordinary suffix evaluator will reach the first error.
+    let mut positions = [0u8; HOST_BATCH_ROWS];
+    if !slot.computed.is_empty() {
+        let BatchSource::Projected(input, keep) = source else {
+            return None;
+        };
+        if let Some(keep) = keep {
+            let mut selected = 0;
+            for (j, &yes) in keep.iter().enumerate() {
+                positions[j] = selected;
+                selected = selected.wrapping_add(u8::from(yes));
+            }
+        } else {
+            positions = std::array::from_fn(|i| i as u8);
+        }
+        for arg in &slot.computed {
+            let mut program = arg.program.borrow_mut();
+            program.prepare_projected(input, keep, None).ok()?;
+            if slot.strict {
+                members.retain(|&i| program.read(0, positions[i] as usize, &mut 0).is_some());
+            }
+        }
+    }
     let mut lanes = slot.lanes.borrow_mut();
-    for ((lane, form), arg) in lanes.inputs(sig).zip(&slot.args) {
-        if let RExpr::Column(c) = arg {
+    for (j, ((lane, form), arg)) in lanes.inputs(sig).zip(&slot.args).enumerate() {
+        if let Some(c) = slot.computed.iter().find(|c| c.arg == j) {
+            let program = c.program.borrow();
+            lane.fill_words(
+                form,
+                c.ty,
+                members
+                    .iter()
+                    .map(|&i| program.read(0, positions[i] as usize, &mut 0)),
+            )?;
+        } else if let RExpr::Column(c) = arg {
             match source {
                 BatchSource::Leaf(node, first, _) => lane.fill_packed(
                     form,

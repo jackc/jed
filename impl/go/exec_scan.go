@@ -1532,7 +1532,7 @@ func (db *engine) execStreamingScan(plan *selectPlan, env *evalEnv, meter *costM
 	}
 	// DISTINCT ON over a scan that already yields its sort order (planner.md §4): the last kept key.
 	var onRun distinctOnRun
-	var passed, scanned, duplicates int64
+	var passed, scanned, batched, duplicates int64
 	// A host call in the WHERE or projection reads each table interval ahead into a window and replays
 	// it row by row (extensibility.md §4.2.1 "In-hand and pulled sites"); the filter's and the
 	// projection's prefetches each run on their own env.
@@ -1733,6 +1733,7 @@ func (db *engine) execStreamingScan(plan *selectPlan, env *evalEnv, meter *costM
 						filterWork += prof.filterCost
 						outputWork += prof.outputCost
 						scanned += prof.scanned
+						batched += prof.batched
 						if db.paths != nil && prof.batched > 0 {
 							if typed != nil {
 								db.paths.add("project/typed", prof.batched, 0, -1)
@@ -2012,7 +2013,7 @@ func (db *engine) execStreamingScan(plan *selectPlan, env *evalEnv, meter *costM
 		} else if sb != nil && (sb.index != nil || sb.indexSet != nil || sb.gin != nil) {
 			db.paths.add("scan/index", scanned, scanned, -1)
 		} else {
-			db.paths.add("scan/stream", scanned, -1, -1)
+			db.paths.add("scan/stream", scanned, scanned-batched, -1)
 		}
 	}
 	db.explainActual.selection(scanned, passed+duplicates)

@@ -3,6 +3,7 @@ package jed
 import (
 	"encoding/binary"
 	"math"
+	"slices"
 )
 
 // The table lives across pulls. The native fold may be retired at any
@@ -23,6 +24,7 @@ type pipelineGroups struct {
 	spill          *laneGroupSpill
 	fold           *groupFold
 	keyExprs       typedGroupKeys
+	decorated      [][]batchColumn
 	inputTypes     []colType
 }
 
@@ -257,7 +259,7 @@ func (g *pipelineGroups) bind(r *typedReader, types []colType) bool {
 			// Decimal prefixes change the resident measure after every fold.
 			// Keep the exact sequence of reservations. Both streamed and
 			// sealed input poll in accumulate before committing this block.
-			if g.bounded && g.charge.active() || g.pipeline != nil && !g.meter.canBatchCosts() {
+			if g.bounded && g.charge.active() || r.source == nil && !g.meter.canBatchCosts() {
 				if r.extrema == nil {
 					r.extrema = &pendingReductions{source: &r.typedExpressions}
 					f.extrema = r.extrema
@@ -548,6 +550,10 @@ func (r *typedReader) groupRows(m *costMeter, bounded bool) (groupOutput, bool, 
 		tools.declinedBudget++
 		return groupOutput{}, false, nil
 	}
+	if r.hasCallbacks() && len(r.plan.groupExprs) > 0 && !g.decorateKeys(r) {
+		m.rewind(mark)
+		return groupOutput{}, false, nil
+	}
 	for k := range r.source.blocks {
 		active := &r.selected[k]
 		n := selectedCount(active)
@@ -555,8 +561,20 @@ func (r *typedReader) groupRows(m *costMeter, bounded bool) (groupOutput, bool, 
 			continue
 		}
 		r.loadBlock(&r.source.blocks[k])
-		if !g.evaluateKeys(r, active) || !r.evaluateBlock(active, m) {
+		if g.decorated != nil {
+			for i, col := range g.plan.groupKeys {
+				if col >= len(r.source.types) {
+					r.batch.columns[g.keyExprs.roots[i].slot] = g.decorated[k][col-len(r.source.types)]
+				}
+			}
+		}
+		keysOK := g.evaluateKeys(r, active)
+		if !keysOK || !r.evaluateBlock(active, m) {
 			if r.hasCallbacks() {
+				if !keysOK {
+					// No call was submitted for this block.
+					r.consumer.host.reset()
+				}
 				if err := g.resumeReader(r, k); err != nil {
 					return groupOutput{}, false, g.failedGroupFold(groupOutput{}, err)
 				}
@@ -600,6 +618,46 @@ func (r *typedReader) groupRows(m *costMeter, bounded bool) (groupOutput, bool, 
 	return rows, true, err
 }
 
+// The ordinary sealed reader decorates every row before the first
+// callback can fail. Retain just those additional fixed-width slots,
+// preserving the input's positions, after callbackGroupsFit has
+// checked both the decoration spool and the group/output owners.
+func (g *pipelineGroups) decorateKeys(r *typedReader) bool {
+	g.decorated = make([][]batchColumn, len(r.source.blocks))
+	width := len(r.source.types)
+	for k := range r.source.blocks {
+		active := &r.selected[k]
+		n := selectedCount(active)
+		if n == 0 {
+			continue
+		}
+		r.loadBlock(&r.source.blocks[k])
+		if !g.keyExprs.evaluate(&r.batch, active) {
+			return false
+		}
+		charge := int64(n)*g.keyExprs.cost + r.batch.extra
+		if g.meter.pendingTrips(charge) {
+			return false
+		}
+		g.meter.Charge(charge)
+		g.decorated[k] = make([]batchColumn, len(g.plan.groupExprs))
+		for j, col := range g.plan.groupKeys {
+			if col >= width {
+				v := r.batch.columns[g.keyExprs.roots[j].slot]
+				v.i16, v.i32, v.i64 = slices.Clone(v.i16), slices.Clone(v.i32), slices.Clone(v.i64)
+				g.decorated[k][col-width] = v
+			}
+		}
+	}
+	for j, col := range g.plan.groupKeys {
+		if col >= width {
+			g.keyExprs.roots[j] = &typedExpr{slot: g.keyExprs.roots[j].slot}
+		}
+	}
+	r.cost -= g.keyExprs.cost
+	return true
+}
+
 // A sealed reader with callbacks has already passed callbackGroupsFit.
 // Its keys are input slots, so the suffix can continue in
 // place even if a callback requests ordered execution or raises a trap.
@@ -631,7 +689,11 @@ func (g *pipelineGroups) resumeReader(r *typedReader, block int) (err error) {
 			batch.row = i
 			row := src.row(i)
 			for j, col := range g.plan.groupKeys {
-				g.keys[j] = row[col]
+				if col < len(row) {
+					g.keys[j] = row[col]
+				} else {
+					g.keys[j] = g.decorated[k][col-len(row)].value(i)
+				}
 			}
 			if err = chargeHashKeys(g.meter, g.keys); err != nil {
 				return err

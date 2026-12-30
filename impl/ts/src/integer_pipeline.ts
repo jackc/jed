@@ -268,20 +268,31 @@ export function integerProjection(
   inputs: Sources,
   slots?: (Float64Array | undefined)[],
   conditional = false,
-) {
-  const projection = integerOp(expr, conditional);
-  if (!projection) return null;
-  const { lhs, rhs, apply, cost } = projection;
-  const left = integerReader(lhs, inputs, slots);
-  if (!left) return null;
-  if (!apply) return { read: left, cost };
-  const right = integerReader(rhs, inputs, slots);
-  if (!right) return null;
-  const read = (node: PNode | null, i: number) => {
-    const x = left(node, i);
-    return x === NULL_INTEGER ? NULL_INTEGER : apply(x, right(node, i));
-  };
-  return { read, cost };
+): { read: IntegerReader; cost: bigint } | null {
+  // Keep intermediate widths and charges, even when only the outer
+  // projection will be written to a sealed block.
+  let remaining = 64;
+  function bind(e: RExpr): { read: IntegerReader; cost: bigint } | null {
+    if (--remaining < 0) return null;
+    const projection = integerOp(e, conditional);
+    if (!projection) return null;
+    const { lhs, rhs, apply, cost } = projection;
+    if (!apply) {
+      const read = integerReader(lhs, inputs, slots);
+      return read && { read, cost };
+    }
+    const left = bind(lhs);
+    const right = bind(rhs);
+    if (!left || !right) return null;
+    const read = (node: PNode | null, i: number) => {
+      const x = left.read(node, i);
+      const y = right.read(node, i);
+      if (Number.isNaN(x) || Number.isNaN(y)) return Number.NaN;
+      return x === NULL_INTEGER || y === NULL_INTEGER ? NULL_INTEGER : apply(x, y);
+    };
+    return { read, cost: cost + left.cost + right.cost };
+  }
+  return bind(expr);
 }
 
 // Both typed rows and packed batches select the arm before reading its

@@ -523,6 +523,13 @@ func (db *engine) readTyped(p *selectPlan, env *evalEnv, m *costMeter) (*typedRe
 	}
 	rel := p.rels[0]
 	if rel.cte == nil && rel.derived == nil {
+		if ib := p.aggregateRange(); ib != nil && !db.boundedBlockingEligible(p) {
+			out, err := db.typedIndexRange(p, ib, env, m)
+			if out == nil || err != nil {
+				return nil, err
+			}
+			return out.native, nil
+		}
 		if db.spill != nil || rel.srf != nil || p.phys.relBounds[0].needsEagerScan() {
 			return nil, nil
 		}
@@ -1220,12 +1227,7 @@ func (r *typedReader) bindAggregates(types []colType) bool {
 		if !batchReduction(&spec, &r.operands[j]) {
 			return false
 		}
-		if (spec.plan == planMin || spec.plan == planMax) && (r.batch.columns[x.slot].class == layoutVarbytes || fixedDecimalColumn(&r.operands[j])) {
-			if r.extrema == nil {
-				r.extrema = &pendingReductions{source: &r.typedExpressions}
-			}
-			r.extrema.add(j, x.slot, spec.plan)
-		}
+		r.bindExtremum(j, x)
 		// Integer literals use a wide slot. The wide SUM kernel is decimal.
 		if spec.plan == planSumInt && r.batch.columns[x.slot].class == layoutInt64 {
 			return false
@@ -1234,6 +1236,18 @@ func (r *typedReader) bindAggregates(types []colType) bool {
 		r.cost += x.cost
 	}
 	return true
+}
+
+// Register the final slot, after any FILTER has applied its private
+// validity bitmap. Both ordinary and callback lists share the probe.
+func (r *typedReader) bindExtremum(j int, x *typedExpr) {
+	plan := r.plan.aggSpecs[j].plan
+	if (plan == planMin || plan == planMax) && (r.batch.columns[x.slot].class == layoutVarbytes || fixedDecimalColumn(&r.operands[j])) {
+		if r.extrema == nil {
+			r.extrema = &pendingReductions{source: &r.typedExpressions}
+		}
+		r.extrema.add(j, x.slot, plan)
+	}
 }
 
 // The empty group's fixed charge is already held. Variable states may
@@ -1261,7 +1275,7 @@ func (r *typedReader) foldResident(accs []*acc, groups, seen *stateMap, m *costM
 		// The state holder can admit every prefix. An ordered handover
 		// now needs only this window's answers, even on an operand trap.
 		free := min(int64(groups.budget)-groups.bytes, m.query.limit-m.mark().queryUsed)
-		if r.callbackGrowth() > free {
+		if saturatingCostAdd(r.callbackGrowth(), r.extremumPayload()) > free {
 			return false, nil
 		}
 		if err := r.fold(accs, m); err != nil {

@@ -158,6 +158,57 @@ impl<'a> LaneFilter<'a> {
     }
 }
 
+// Reuse a bound decimal/constant comparison across producer and
+// aggregate masks. The scale-dependent charge belongs to each reached row.
+pub(super) struct DecimalTest {
+    pub col: usize,
+    op: CmpOp,
+    rhs: Decimal,
+}
+
+impl DecimalTest {
+    pub fn bind(expr: &RExpr, types: &[ColType]) -> Option<Self> {
+        let RExpr::Compare {
+            op,
+            lhs,
+            rhs,
+            collation: None,
+            ..
+        } = expr
+        else {
+            return None;
+        };
+        let RExpr::Column(col) = **lhs else {
+            return None;
+        };
+        if !matches!(
+            types.get(col)?,
+            ColType::FixedDecimal { .. } | ColType::Scalar(ScalarType::Decimal)
+        ) {
+            return None;
+        }
+        let rhs = match &**rhs {
+            RExpr::ConstInt(i, _) => Decimal::from_i64(*i),
+            RExpr::ConstDecimal(d) => d.clone(),
+            _ => return None,
+        };
+        Some(Self { col, op: *op, rhs })
+    }
+    pub fn passes(&self, x: Option<Decimal>, cost: &mut i64) -> bool {
+        *cost += operator_cost(self.op.op_name());
+        let Some(x) = x else { return false };
+        *cost += (crate::decimal::work_linear(&x, &self.rhs) - 1) as i64 * COSTS.decimal_work;
+        match self.op {
+            CmpOp::Lt => x < self.rhs,
+            CmpOp::Gt => x > self.rhs,
+            CmpOp::Eq => x == self.rhs,
+            CmpOp::Le => x <= self.rhs,
+            CmpOp::Ge => x >= self.rhs,
+            CmpOp::Ne => x != self.rhs,
+        }
+    }
+}
+
 /// A fixed-cost, non-failing WHERE test can select a window once
 /// without charging a later row early. Both the scan and every prefetch
 /// use the same positions, even when the headroom shortens one batch.
@@ -262,7 +313,7 @@ impl FoldFilter {
         for (i, keep) in selected.iter_mut().enumerate() {
             *keep = match self {
                 Self::Constant(b) => *b,
-                Self::Null(c, negated) => input.get(*c, i).is_none() != *negated,
+                Self::Null(c, negated) => !input.present(*c, i) != *negated,
                 Self::Integer(_, c, test) => test.passes(input.get(*c, i)),
                 Self::Projected(expr, test) => test.passes(
                     expr.eval(|v| match v {

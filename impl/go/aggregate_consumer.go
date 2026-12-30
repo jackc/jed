@@ -13,6 +13,7 @@ type aggregateConsumer struct {
 	*hostFoldWindow
 	host    *hostBatch
 	args    [][]consumerArgument
+	checks  []argumentCheck
 	bound   int64
 	ordered int64
 }
@@ -22,6 +23,11 @@ type consumerArgument struct {
 	constant Value
 }
 
+type argumentCheck struct {
+	expr   *typedExpr
+	active *[4]uint64
+}
+
 // Bind against the immediate source's ordinals. The reader adds group
 // keys afterwards, so never retain a pointer into the growing slot array.
 func (r *typedReader) bindConsumer(types []colType) bool {
@@ -29,7 +35,7 @@ func (r *typedReader) bindConsumer(types []colType) bool {
 		return false
 	}
 	specs := r.plan.aggSpecs
-	b := newFoldBatch(nil, specs, r.env.exec.session.env.hosts, types, r.env)
+	b := bindFoldBatch(nil, specs, r.env.exec.session.env.hosts, types, r.env, true)
 	if b == nil || len(b.outputs) != len(specs) {
 		return false
 	}
@@ -42,8 +48,11 @@ func (r *typedReader) bindConsumer(types []colType) bool {
 	w.batch.perRow = nil
 	c := &aggregateConsumer{hostFoldWindow: w, host: b}
 	if len(b.slots) > 0 {
+		if !c.bindArguments(types, r.env) {
+			return false
+		}
 		c.bound = b.foldBound(specs, types, nil, false)
-		if c.bound == 0 || !c.bindArguments(types, r.env) {
+		if c.bound == 0 {
 			return false
 		}
 		// Only FILTER windows already include transition costs in
@@ -88,6 +97,7 @@ func (r *typedReader) bindConsumer(types []colType) bool {
 			}
 		}
 		r.roots[j] = x
+		r.bindExtremum(j, x)
 	}
 	r.consumer = c
 	return true
@@ -104,12 +114,23 @@ func (c *aggregateConsumer) bindArguments(types []colType, env *evalEnv) bool {
 			if !(layoutClasses[form.class].integer || form.class == layoutFloat32 || form.class == layoutFloat64 || form.class == layoutBool) {
 				return false
 			}
-			if a.kind == reColumn {
+			if a.kind == reColumn || !triviallyEvaluable(a) {
+				// A hit must settle its argument work even on a later
+				// handover. Leave variable-price branches to ordered calls.
+				bound := c.branchBound
 				x := c.bindValue(a, types, env)
-				if x == nil {
+				if x == nil || c.branchBound != bound {
 					return false
 				}
 				args[j].column = x
+				slot.argCost += x.cost
+				if x.left != nil || x.branch != nil {
+					active := &c.batch.selected
+					if slot.filtered {
+						active = &b.selections[slot.operand].selected
+					}
+					c.checks = append(c.checks, argumentCheck{x, active})
+				}
 			} else {
 				if unfetchedArg(a, nil, env) {
 					return false
@@ -121,6 +142,8 @@ func (c *aggregateConsumer) bindArguments(types []colType, env *evalEnv) bool {
 				args[j].constant, _ = coerceSigArg(slot.node.hostArgs()[j], v)
 			}
 		}
+		out := &b.outputs[slot.operand]
+		out.units = satAddInt64(out.units, slot.argCost)
 		c.args[i] = args
 	}
 	return true
@@ -191,6 +214,14 @@ func (s *hostBatchSlot) stageColumns(args []consumerArgument, batch *typedBatch,
 // staged argument tuple or borrow an earlier immutable result.
 func (c *aggregateConsumer) prefetch(env *evalEnv, m *costMeter) bool {
 	b := c.host
+	// Check all selected argument expressions before submitting even
+	// the first callback. A trap leaves the original row and operand
+	// order intact, including an earlier callback error.
+	for _, check := range c.checks {
+		if check.expr.eval(&c.batch, check.active) == nil {
+			return false
+		}
+	}
 	for i := range b.slots {
 		s := &b.slots[i]
 		if s.disabled {
@@ -288,10 +319,16 @@ func (c *aggregateConsumer) nextAnswer() *hostBatch {
 // actual sizes. Each selected payload can occur once in each of the three
 // owners, and its hash work is bounded by its length in bytes.
 func (r *typedReader) callbackGroupsFit(g *pipelineGroups) bool {
-	var payload int64
-	for _, j := range r.plan.groupKeys {
+	payload := r.extremumPayload()
+	for i, j := range r.plan.groupKeys {
 		if j >= len(r.source.types) {
-			return false // computed keys have a separate, fallible decoration pass
+			// Fixed-width decorations need only the already counted
+			// value slot. Other layouts can grow during the key pass.
+			x := g.keyExprs.roots[i]
+			if !layoutClasses[r.batch.columns[x.slot].class].integer {
+				return false
+			}
+			continue
 		}
 		t := &r.source.types[j]
 		if leafTextKey(t) || typedHostSpan(t) || fixedDecimalColumn(t) {
@@ -303,7 +340,7 @@ func (r *typedReader) callbackGroupsFit(g *pipelineGroups) bool {
 		}
 	}
 	n := int64(r.count)
-	charge := r.consumer.bound + costs.StateEntry
+	charge := r.consumer.bound + g.keyExprs.cost + costs.StateEntry
 	hash := saturatingCostMul(payload, costs.HashKey)
 	if g.meter.pendingTrips(saturatingCostAdd(saturatingCostMul(n, charge), hash)) {
 		return false
@@ -315,7 +352,26 @@ func (r *typedReader) callbackGroupsFit(g *pipelineGroups) bool {
 	if g.bounded && n*max(entry, output) > int64(g.env.exec.session.workMem)-payload {
 		return false
 	}
-	return g.buffered == nil || n*(entry+keys+output) <= g.buffered.free-saturatingCostMul(payload, 3)
+	if b := g.buffered; b != nil {
+		free := b.free - b.decoration
+		if g.bounded && b.decoration != 0 && r.retained > free {
+			return false
+		}
+		return n*(entry+keys+output) <= free-saturatingCostMul(payload, 3)
+	}
+	return true
+}
+
+// Each retained extremum is one of its input values. Summing the
+// selected payload bounds every group together, including prefixes.
+func (r *typedReader) extremumPayload() int64 {
+	var size int64
+	for _, s := range r.plan.aggSpecs {
+		if (s.plan == planMin || s.plan == planMax) && s.operand.kind == reColumn {
+			size = saturatingCostAdd(size, r.columnPayload(s.operand.index))
+		}
+	}
+	return size
 }
 
 // The prefix bound for each exact sum also covers the final result,

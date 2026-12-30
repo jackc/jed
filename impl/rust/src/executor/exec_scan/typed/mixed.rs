@@ -16,8 +16,13 @@ enum Source<'a> {
 use span_filter::FoldFilter;
 use std::ops::Range;
 
+enum Mask {
+    Fixed(FoldFilter),
+    Decimal(span_filter::DecimalTest, Box<[i64; ROWS]>),
+}
+
 struct Filter {
-    test: FoldFilter,
+    test: Mask,
     keep: Box<[bool; ROWS]>,
     batch: Option<HostBatch>,
 }
@@ -43,6 +48,8 @@ struct Input {
 
 pub(in crate::executor::exec_scan) struct MixedWindow {
     keys: Option<Keys>,
+    expressions: Vec<Program>,
+    key_units: i64,
     budget: i64,
     inputs: Vec<Input>,
     tags: Vec<Option<HostEntry>>,
@@ -55,49 +62,100 @@ impl MixedWindow {
         types: &[ColType],
         batch: Option<&HostBatch>,
         env: &EvalEnv,
-        sealed: bool,
+        projected: bool,
     ) -> Option<Self> {
-        if !plan.group_exprs.is_empty() || plan.agg_specs.len() > SLOTS {
+        if (!projected && !plan.group_exprs.is_empty()) || plan.agg_specs.len() > SLOTS {
             return None;
         }
         let db = env.exec;
-        let keys = Keys::bind_source(&plan.group_keys, types, sealed)?;
-        let mut units = if keys.is_some() { COSTS.state_entry } else { 0 };
+        let mut expressions = Vec::new();
+        let mut key_types = Vec::new();
+        let mut key_units = 0i64;
+        if !plan.group_exprs.is_empty() {
+            key_types.extend_from_slice(types);
+            for (e, ty) in plan.group_exprs.iter().zip(&plan.group_expr_types) {
+                let ResolvedType::Int(ty) = ty else {
+                    return None;
+                };
+                let program = Program::computed(e, types, env.params)?;
+                key_types.push(ColType::Scalar(*ty));
+                key_units = key_units.checked_add(program.bound)?;
+                expressions.push(program);
+            }
+        }
+        let keys = Keys::bind_source(
+            &plan.group_keys,
+            if expressions.is_empty() {
+                types
+            } else {
+                &key_types
+            },
+            projected,
+        )?;
+        let mut units = if keys.is_some() {
+            COSTS.state_entry + key_units
+        } else {
+            0
+        };
         let mut inputs = Vec::new();
         let mut tags = Vec::new();
         let mut space = SLOTS;
+        for e in &expressions {
+            space = space.checked_sub(e.slots())?;
+        }
         for (si, spec) in plan.agg_specs.iter().enumerate() {
             let filter = if let Some(f) = &spec.filter {
                 let test = LaneFilter::compile(f, types, &plan.rel_masks[0], env);
                 Some(Filter {
-                    test: FoldFilter::bind(&test, types, env.params)?,
+                    test: if projected && let Some(d) = span_filter::DecimalTest::bind(f, types) {
+                        Mask::Decimal(d, Box::new([0; ROWS]))
+                    } else {
+                        Mask::Fixed(FoldFilter::bind(&test, types, env.params)?)
+                    },
                     keep: Box::new([false; ROWS]),
-                    batch: HostBatch::for_expr_iter(spec.operand.iter(), db.host_registry()),
+                    batch: HostBatch::bind_exprs(
+                        spec.operand.iter(),
+                        db.host_registry(),
+                        projected.then_some((types, env.params)),
+                    ),
                 })
             } else {
                 None
             };
-            let filter_units = filter.as_ref().map_or(0, |f| f.test.cost());
+            let filter_units = match filter.as_ref().map(|f| &f.test) {
+                Some(Mask::Fixed(t)) => t.cost(),
+                Some(Mask::Decimal(..)) => {
+                    units = units.checked_add(
+                        COSTS.operator_eval + COSTS.decimal_work * pipeline::DECIMAL_GROUP_BOUND,
+                    )?;
+                    0
+                }
+                None => 0,
+            };
             units = units.checked_add(filter_units)?;
             let calls = filter.as_ref().map_or(batch, |f| f.batch.as_ref());
             let mut float_units = 0;
             let operand = if let Some(RExpr::Column(c)) = &spec.operand
                 && matches!(spec.plan, AggPlan::Count)
-                && (sealed || pipeline::word_carrier(types.get(*c)?).is_some())
+                && (projected || pipeline::word_carrier(types.get(*c)?).is_some())
             {
                 Operand::Present(*c)
-            } else if sealed
+            } else if projected
                 && let Some(RExpr::Column(c)) = &spec.operand
                 && matches!(spec.plan, AggPlan::SumDecimal | AggPlan::Avg)
-                && matches!(&types[*c], ColType::Scalar(t) if t.is_decimal())
+                && matches!(
+                    &types[*c],
+                    ColType::FixedDecimal { .. } | ColType::Scalar(ScalarType::Decimal)
+                )
             {
                 units =
                     units.checked_add((pipeline::DECIMAL_GROUP_BOUND - 1) * COSTS.decimal_work)?;
                 Operand::Decimal(*c)
-            } else if sealed
+            } else if projected
                 && let Some(RExpr::Column(c)) = &spec.operand
                 && matches!(spec.plan, AggPlan::Min | AggPlan::Max)
-                && matches!(&types[*c], ColType::Scalar(t) if t.is_text() || t.is_decimal())
+                && (matches!(&types[*c], ColType::FixedDecimal { .. })
+                    || matches!(&types[*c], ColType::Scalar(t) if t.is_text() || t.is_decimal()))
             {
                 Operand::Extremum(*c)
             } else if let Some(e) = &spec.operand {
@@ -148,6 +206,8 @@ impl MixedWindow {
         }
         Some(Self {
             keys,
+            expressions,
+            key_units,
             budget: i64::try_from(db.session.work_mem).unwrap_or(i64::MAX),
             inputs,
             tags,
@@ -199,16 +259,34 @@ impl MixedWindow {
         meter: &Meter,
     ) -> bool {
         let log = env.exec.paths.as_deref();
+        if let Source::Projected(cols) = source {
+            for expression in &mut self.expressions {
+                if expression.prepare_projected(cols, None, None).is_err() {
+                    return false;
+                }
+            }
+        }
         for input in &mut self.inputs {
             input.next = 0;
             let (selected, calls) = match &mut input.filter {
                 Some(f) => {
                     let bits = &mut f.keep[..n];
-                    let selected = match source {
-                        Source::Leaf(node, start) => {
-                            f.test.select(node, start..start + n, bits, log)
+                    let selected = match (&mut f.test, source) {
+                        (Mask::Fixed(t), Source::Leaf(node, start)) => {
+                            t.select(node, start..start + n, bits, log)
                         }
-                        Source::Projected(cols) => f.test.select_projected(cols, bits),
+                        (Mask::Fixed(t), Source::Projected(cols)) => t.select_projected(cols, bits),
+                        (Mask::Decimal(t, units), Source::Projected(cols)) => {
+                            for (i, bit) in bits.iter_mut().enumerate() {
+                                let Ok(value) = cols.decimal(t.col, i) else {
+                                    return false;
+                                };
+                                units[i] = 0;
+                                *bit = t.passes(value, &mut units[i]);
+                            }
+                            Some(())
+                        }
+                        _ => return false,
                     };
                     if selected.is_none() {
                         return false;
@@ -344,7 +422,15 @@ impl MixedWindow {
                             keys.group(groups, node, start + offset, offset, meter, &mut rejected)?
                         }
                         Source::Projected(cols) => {
-                            keys.projected(groups, cols, offset, meter, &mut rejected)?
+                            progress.work += self.key_units;
+                            keys.projected(
+                                groups,
+                                cols,
+                                &self.expressions,
+                                offset,
+                                meter,
+                                &mut rejected,
+                            )?
                         }
                     }
                 } else {
@@ -352,6 +438,13 @@ impl MixedWindow {
                 };
             for (si, input) in self.inputs.iter_mut().enumerate() {
                 progress.work += input.filter_units;
+                if let Some(Filter {
+                    test: Mask::Decimal(_, work),
+                    ..
+                }) = &input.filter
+                {
+                    progress.work += work[offset];
+                }
                 if input.filter.as_ref().is_some_and(|f| !f.keep[offset]) {
                     progress.skipped += 1;
                     continue;
@@ -389,7 +482,7 @@ impl MixedWindow {
                         // Use the ordinary comparison, collation, and
                         // winner replacement rules on this one operand.
                         let before = blocking_spill::acc_variable_bytes(acc);
-                        acc.fold(cols.value(*c, offset), meter)?;
+                        acc.fold(cols.value(*c, offset)?, meter)?;
                         let delta = blocking_spill::acc_variable_bytes(acc) - before;
                         if delta != 0
                             && let Some(groups) = table.as_deref_mut()
@@ -402,7 +495,7 @@ impl MixedWindow {
                         let Source::Projected(cols) = source else {
                             unreachable!("owned decimal input")
                         };
-                        let Some(value) = cols.decimal(*c, offset) else {
+                        let Some(value) = cols.decimal(*c, offset)? else {
                             continue;
                         };
                         let sum = match acc {
@@ -488,8 +581,8 @@ impl<'a> ProjectedFold<'a> {
         if !plan.agg_specs.iter().all(direct_fold_spec) {
             return None;
         }
-        let host = HostBatch::for_fold(plan, env);
-        let window = MixedWindow::bind(plan, types, host.as_ref(), env, sealed)?;
+        let host = HostBatch::bind_fold(plan, env, Some(types));
+        let window = MixedWindow::bind(plan, types, host.as_ref(), env, true)?;
         let mut table = GroupTable::new(env.exec, plan, meter);
         if sealed {
             // The eager reader accounts for all overlapping structures,
@@ -602,9 +695,17 @@ impl<'a> ProjectedFold<'a> {
             }
             meter.checkpoint()?;
             row.clear();
-            row.extend((0..input.types.len()).map(|c| input.value(c, j)));
+            for c in 0..input.types.len() {
+                row.push(input.value(c, j)?);
+            }
             keys.clear();
-            keys.extend(plan.group_keys.iter().map(|&c| row[c].clone()));
+            for &c in &plan.group_keys {
+                keys.push(if c < row.len() {
+                    row[c].clone()
+                } else {
+                    plan.group_exprs[c - row.len()].eval(&row, env, meter)?
+                });
+            }
             if let Some(host) = &self.host {
                 host.advance(j);
             }

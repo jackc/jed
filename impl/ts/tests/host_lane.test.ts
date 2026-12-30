@@ -137,6 +137,42 @@ function batchDb(f: HostFunctionSpec, n: number): Session {
   ]);
 }
 
+// The path counters cannot tell if a typed fold called the lane once
+// per row. Only the positive half of the 64 hits reaches the callback.
+test("computed lane inputs", () => {
+  const calls: number[] = [];
+  const b = Environment.builder();
+  b.registerFunction(twiceLane(calls, null));
+  const db = createMemoryDatabase({ environment: b.build() });
+  const s = db.session({ maxCost: 1_000_000n, lifetimeMaxCost: 2_000_000n });
+  try {
+    s.execute("CREATE TABLE t(id i32 PRIMARY KEY,k i32 NOT NULL,a i64 NOT NULL)");
+    s.execute("INSERT INTO t SELECT g,g%256,(g-2048)::i64 FROM generate_series(1,4096) g");
+    const fold = "SELECT k%2,sum(host_twice(a*2+k)) FILTER (WHERE a>0),count(*) FROM";
+    const check = (sql: string) => {
+      calls.length = 0;
+      assert.equal(rowsOf(s, sql).length, 2, sql);
+      assert.equal(
+        calls.reduce((n, size) => n + size, 0),
+        32,
+        sql,
+      );
+      assert.ok(largest(calls) > 1, sql);
+    };
+    const direct = `${fold} t WHERE k>=252 GROUP BY k%2`;
+    check(direct);
+    check(`WITH p AS MATERIALIZED (SELECT a,k FROM t WHERE k>=252) ${fold} p GROUP BY k%2`);
+    for (const ddl of ["CREATE INDEX by_k ON t(k)", "CREATE INDEX by_ka ON t(k,a)"]) {
+      s.execute(ddl);
+      s.execute("ANALYZE t");
+      check(direct);
+    }
+  } finally {
+    s.close();
+    db.close();
+  }
+});
+
 // host_twice at the in-hand sites (the buffered projection, aggregate operands, the WHERE over rows
 // in hand, the mutation sites) and the pulled ones (the streaming key scan's projection and WHERE,
 // the streaming sort), each with a follow-up reading the table.

@@ -30,6 +30,7 @@ enum Operation {
 enum Step {
     Column(Operation, Vec<Option<i64>>),
     Filter(Predicate, Option<usize>),
+    Decimal(span_filter::DecimalTest, Option<usize>),
     Window(usize),
 }
 
@@ -134,10 +135,43 @@ impl<'a> Bind<'a> {
         }
     }
 
-    fn filter(&mut self, test: &Test, stage: Option<usize>) -> Option<()> {
+    fn filter(&mut self, test: &Test, stage: Option<usize>, expr: Option<&RExpr>) -> Option<()> {
+        if let Test::And(l, r) = test {
+            let RExpr::And(a, b, _) = expr? else {
+                return None;
+            };
+            let start = self.program.steps.len();
+            self.filter(l, stage, Some(a))?;
+            let Step::Filter(t, _) = self.program.steps[start..]
+                .iter_mut()
+                .find(|s| matches!(s, Step::Filter(..) | Step::Decimal(..)))?
+            else {
+                return None;
+            };
+            t.unit += operator_cost("and");
+            return self.filter(r, stage, Some(b));
+        }
+        if let Test::Decimal(..) = test {
+            if self.aliases.is_some() {
+                return None;
+            }
+            self.program.steps.push(Step::Decimal(
+                span_filter::DecimalTest::bind(expr?, self.types)?,
+                stage,
+            ));
+            return Some(());
+        }
         let Test::Integer(expr, test, unit) = test else {
             return None;
         };
+        // A failing qualification belongs to the ordered producer, not
+        // the projection's checked arithmetic prefix.
+        if matches!(
+            expr.arithmetic,
+            Some((ArithOp::Add | ArithOp::Sub | ArithOp::Mul, ..))
+        ) {
+            return None;
+        }
         let value = self.project(expr)?;
         let input = self.slot(value)?;
         self.program.steps.push(Step::Filter(
@@ -162,6 +196,7 @@ struct Window<'a> {
     rows: [u8; INTEGER_BATCH],
     count: usize,
     pending: i64,
+    overflow: Option<usize>,
 }
 
 impl Program {
@@ -249,6 +284,7 @@ impl Program {
             rows: [0; INTEGER_BATCH],
             count: 0,
             pending: 0,
+            overflow: None,
         };
         if let SourceWindow::Leaf(node, span, _) = &source
             && let Some(selection) = &mut self.selection
@@ -279,6 +315,38 @@ impl Program {
                 break;
             }
             match step {
+                Step::Decimal(predicate, stage) => {
+                    let mut kept = 0;
+                    for k in 0..window.count {
+                        let j = window.rows[k] as usize;
+                        let value = match &source {
+                            SourceWindow::Leaf(node, span, _) => {
+                                match node.col_at(span.start + j, predicate.col).map_err(|_| ())? {
+                                    Value::Decimal(d) => Some(d),
+                                    Value::Null => None,
+                                    _ => return Err(()),
+                                }
+                            }
+                            SourceWindow::Block(_, Some((m, b))) => m.decimal(predicate.col, *b, j),
+                            _ => return Err(()),
+                        };
+                        let mut units = 0;
+                        if predicate.passes(value, &mut units) {
+                            window.rows[kept] = j as u8;
+                            kept += 1;
+                        }
+                        if let Some(p) = prices.as_deref_mut() {
+                            p[j] += units;
+                        }
+                        if let Some(i) = stage {
+                            stages[*i].filtered += units;
+                        } else {
+                            *residual += units;
+                        }
+                        window.pending += units;
+                    }
+                    window.count = kept;
+                }
                 Step::Filter(predicate, stage) => {
                     if let Some(prices) = prices.as_deref_mut() {
                         for &row in &window.rows[..window.count] {
@@ -352,11 +420,21 @@ impl Program {
                         Operation::Literal => values,
                         Operation::Arithmetic(a, op, b, ty) => {
                             let (lhs, rhs) = (window.columns[a], window.columns[b]);
-                            for &j in rows {
+                            for (k, &j) in rows.iter().enumerate() {
                                 let j = j as usize;
                                 values[j] = match (lhs[j], rhs[j]) {
                                     (Some(x), Some(y)) => {
-                                        Some(fixed::checked_integer(op, ty, x, y)?)
+                                        match fixed::checked_integer(op, ty, x, y) {
+                                            Ok(v) => Some(v),
+                                            Err(()) if prices.is_some() => {
+                                                // The earlier positions are still valid. Later
+                                                // columns may narrow this prefix further.
+                                                window.overflow = Some(j);
+                                                window.count = k;
+                                                break;
+                                            }
+                                            Err(()) => return Err(()),
+                                        }
                                     }
                                     _ => None,
                                 };
@@ -396,23 +474,29 @@ impl<'a> Bind<'a> {
         plans: &[&SelectPlan],
         types: &'a [ColType],
         leaf: bool,
+        consumer: Option<&SelectPlan>,
     ) -> Option<(Self, Vec<Option<usize>>)> {
-        if (!fold.text_cols.is_empty() && fold.budget.payload.is_none())
+        if (consumer.is_none() && !fold.text_cols.is_empty() && fold.budget.payload.is_none())
             || !fold.floats.is_empty()
             || fold.stages.len() > MAX_SLOTS
         {
             return None;
         }
         let mut bind = Bind::new(types, leaf);
-        if leaf && let Some(filter) = plans[0].filter.get() {
+        if leaf && let Some(filter) = plans.first().and_then(|p| p.filter.get()) {
             bind.program.selection = selection::Selection::bind(filter, types, &[]);
         }
         let mut exact_slots = vec![None; fold.totals.len()];
         for (i, stage) in fold.stages.iter().enumerate() {
             let terminal = i == plans.len();
-            if !stage.branches.is_empty()
-                || (leaf && !stage.bytes.is_empty())
-                || (!terminal && !stage.decimal_ops.is_empty())
+            if (!stage.branches.is_empty()
+                && (consumer.is_none()
+                    || stage
+                        .branches
+                        .iter()
+                        .any(|(_, b)| !matches!(b, Branch::Arithmetic(..)))))
+                || (consumer.is_none() && leaf && !stage.bytes.is_empty())
+                || (!terminal && consumer.is_none() && !stage.decimal_ops.is_empty())
                 || stage.exprs.len() > MAX_SLOTS
             {
                 return None;
@@ -420,13 +504,22 @@ impl<'a> Bind<'a> {
             if let Some(test) = &stage.test
                 && (i > 0 || bind.program.selection.is_none())
             {
-                bind.filter(test, Some(i))?;
+                bind.filter(test, Some(i), plans.get(i).and_then(|p| p.filter.get()))?;
             }
             bind.program.steps.push(Step::Window(i));
             let mut aliases = Vec::with_capacity(stage.exprs.len());
             for (c, expr) in stage.exprs.iter().enumerate() {
                 aliases.push(match expr {
                     Some(p) => Some(bind.project(p)?),
+                    None if let Some((_, Branch::Arithmetic(series, _))) =
+                        stage.branches.iter().find(|(slot, _)| *slot == c) =>
+                    {
+                        let mut x = bind.input(series.first)?;
+                        for &(op, rhs, ty) in &series.steps {
+                            x = bind.binary(x, op, rhs, ty)?;
+                        }
+                        Some(x)
+                    }
                     None if !terminal => {
                         // A forwarded word needs no producer work. Computed
                         // projections may trap, even when nobody reads them.
@@ -461,7 +554,7 @@ impl<'a> Bind<'a> {
             bind.aliases = Some(aliases);
         }
         if let Some(test) = &fold.test {
-            bind.filter(test, None)?;
+            bind.filter(test, None, consumer.and_then(|p| p.filter.get()))?;
         }
         Some((bind, exact_slots))
     }
@@ -474,7 +567,7 @@ impl Reduction {
         types: &[ColType],
         leaf: bool,
     ) -> Option<Self> {
-        let (mut bind, exact_slots) = Bind::stages(fold, plans, types, leaf)?;
+        let (mut bind, exact_slots) = Bind::stages(fold, plans, types, leaf, None)?;
         let key = match fold.groups {
             Groups::Whole => None,
             Groups::Integer(c, _) => Some(bind.column(c)?),
@@ -669,30 +762,32 @@ impl Writer {
         })
     }
 
+    // Return the actual cost of the selection as well as the number
+    // retained. Later terms of a predicate may inspect fewer positions.
     pub fn project(
         &mut self,
         node: &Node,
         span: Range<usize>,
         reverse: bool,
         log: Option<&paths::PathLog>,
-    ) -> std::result::Result<usize, ()> {
+    ) -> std::result::Result<(usize, i64), ()> {
         // Plain reads cannot trap. Determine the surviving positions now,
         // then decode directly into the owned columns after admission.
         if self.bare {
-            let n = if let Some(s) = &mut self.program.selection {
-                let (n, _) = s.evaluate(node, span, log).ok_or(())?;
+            let (n, cost) = if let Some(s) = &mut self.program.selection {
+                let (n, cost) = s.evaluate(node, span, log).ok_or(())?;
                 self.rows[..n].copy_from_slice(&s.rows[..n]);
-                n
+                (n, cost)
             } else {
                 if reverse {
                     self.rows = std::array::from_fn(|i| i as u8);
                 }
-                span.len()
+                (span.len(), 0)
             };
             if reverse {
                 self.rows[..n].reverse();
             }
-            return Ok(n);
+            return Ok((n, cost));
         }
         let window = self.program.run(
             SourceWindow::Leaf(node, span, reverse),
@@ -703,7 +798,7 @@ impl Writer {
             None,
         )?;
         self.rows[..window.count].copy_from_slice(&window.rows[..window.count]);
-        Ok(window.count)
+        Ok((window.count, window.pending))
     }
 
     pub fn append(
@@ -788,11 +883,11 @@ impl<'a> Projected<'a> {
         env: &EvalEnv<'a>,
         meter: &Meter,
     ) -> Option<Self> {
-        let (mut bind, _) = Bind::stages(fold, plans, types, leaf)?;
-        // Once an aggregate callback is submitted, the producer cannot
-        // restart. Only total producer operations can run ahead. Checked
-        // aggregate expressions use the ordinary ordered suffix instead.
-        if bind.program.steps.iter().any(|step| {
+        let (mut bind, _) = Bind::stages(fold, plans, types, leaf, Some(plan))?;
+        // A checked projection retains a valid prefix on overflow.
+        // A sealed or multi-stage producer instead needs its ordinary
+        // ordering across all stages before an aggregate can start.
+        let checked = bind.program.steps.iter().any(|step| {
             matches!(
                 step,
                 Step::Column(
@@ -800,8 +895,24 @@ impl<'a> Projected<'a> {
                     _
                 )
             )
-        }) {
+        });
+        if checked && (!leaf || plans.len() > 1) {
             return None;
+        }
+        let mut payload: Vec<_> = types
+            .iter()
+            .enumerate()
+            .map(|(c, t)| word_carrier(t).is_none().then_some(c))
+            .collect();
+        for p in plans {
+            payload = p
+                .projections
+                .iter()
+                .map(|e| match e {
+                    RExpr::Column(c) => payload[*c],
+                    _ => None,
+                })
+                .collect();
         }
         let types = match plans.last() {
             Some(p) => projected_types(p)?,
@@ -814,14 +925,19 @@ impl<'a> Projected<'a> {
                 if !plan.rel_masks[0][c] {
                     return Some(None);
                 }
-                if let Some(source) = fold.budget.payload.as_ref().and_then(|p| p.sources[c]) {
+                if let Some(source) = if leaf {
+                    payload[c]
+                } else {
+                    fold.budget.payload.as_ref().and_then(|p| p.sources[c])
+                } {
                     return Some(Some(BoundSlot::Payload(source)));
                 }
                 Some(Some(BoundSlot::Word(bind.column(c)?)))
             })
             .collect::<Option<_>>()?;
         let detailed = leaf
-            && (fold.stages.len() != 1
+            && (checked
+                || fold.stages.len() != 1
                 || fold.test.is_some()
                 || !matches!(fold.stages[0].test, None | Some(Test::Integer(..))));
         Some(Self {
@@ -865,6 +981,10 @@ impl<'a> Projected<'a> {
         env: &EvalEnv,
         meter: &mut Meter,
     ) -> Result<()> {
+        let leaf = match &source {
+            SourceWindow::Leaf(node, span, _) => Some((*node, span.start)),
+            _ => None,
+        };
         let (n, reverse, owned) = match &source {
             SourceWindow::Leaf(_, span, reverse) => (span.len(), *reverse, None),
             SourceWindow::Block(block, mixed) => (0, false, mixed.map(|(m, b)| (m, *block, b))),
@@ -875,6 +995,7 @@ impl<'a> Projected<'a> {
         }
         let w = Self::produce(&mut self.program, fold, source, env, prices.as_deref_mut())?;
         let input = BoundColumns {
+            leaf,
             owned,
             columns: &w.columns,
             slots: &self.slots,
@@ -884,7 +1005,14 @@ impl<'a> Projected<'a> {
         // A sealed producer finishes before the first operand. An inline
         // producer stops at the input whose operand failed. Settle that
         // range on demand without charging or revisiting a later position.
-        let pending = if n == 0 {
+        let pending = if let Some(stop) = w.overflow {
+            // Do not bill the unreachable suffix. The failing position
+            // paid its input and predicate but produced no output.
+            let reached = if reverse { stop..n } else { 0..stop + 1 };
+            let units = reached.len() as i64 * COSTS.storage_row_read
+                + prices.as_deref().unwrap()[reached].iter().sum::<i64>();
+            units - COSTS.row_produced
+        } else if n == 0 {
             meter.charge(w.pending);
             0
         } else {
@@ -931,7 +1059,14 @@ impl<'a> Projected<'a> {
                     budget.reader_state(self.committed);
                 }
             },
-        )
+        )?;
+        if w.overflow.is_some() {
+            return Err(EngineError::new(
+                SqlState::NumericValueOutOfRange,
+                "integer out of range",
+            ));
+        }
+        Ok(())
     }
 
     pub fn leaf(
@@ -993,6 +1128,7 @@ impl<'a> Projected<'a> {
         plan: &SelectPlan,
         stages: &[&SelectPlan],
         data: &owned::IntegerBlocks,
+        index_scan: Option<i64>,
         env: &EvalEnv,
         meter: &mut Meter,
     ) -> Result<Option<Emitter>> {
@@ -1005,13 +1141,15 @@ impl<'a> Projected<'a> {
         if !budget.resident_reader_fits(meter, data.len, groups, plan.agg_specs.len()) {
             return Ok(None);
         }
-        let scan = COSTS.cte_scan_row * data.len as i64;
+        let scan = index_scan.unwrap_or(COSTS.cte_scan_row * data.len as i64);
         fold.scanned = data.len;
         if !fold.budget.admit(meter, fold.budget.original) {
             return Ok(None);
         }
         self.consumer.start(meter)?;
-        meter.charge(scan);
+        if index_scan.is_none() {
+            meter.charge(scan);
+        }
         let mut blocks = data
             .blocks
             .iter()
@@ -1083,7 +1221,13 @@ impl Budget {
     // Check the worst case without reserving it. Every input could
     // introduce a group. Cover both a running exact numerator and its
     // finalized result before dispatching any callbacks.
-    fn resident_reader_fits(&self, meter: &Meter, n: usize, groups: usize, columns: usize) -> bool {
+    pub(super) fn resident_reader_fits(
+        &self,
+        meter: &Meter,
+        n: usize,
+        groups: usize,
+        columns: usize,
+    ) -> bool {
         let groups = groups as i128;
         let digits =
             i128::from(DECIMAL_GROUP_BOUND * crate::costs::MEMORY_DECIMAL_GROUP) * columns as i128;
@@ -1092,7 +1236,7 @@ impl Budget {
             .payload
             .as_ref()
             .map_or(0, |p| i128::from(p.max_projection));
-        let input = n as i128 * i128::from(self.input_width) + projection;
+        let input = n as i128 * i128::from(self.input_width + self.decoration_width) + projection;
         let winners = self
             .payload
             .as_ref()
@@ -1108,7 +1252,7 @@ impl Budget {
         self.work
             .is_none_or(|w| input.max(state).max(output).max(original) <= i128::from(w))
             && (!meter.query.active()
-                || peak <= i128::from(meter.query.limit - meter.query.used.get()))
+                || peak <= i128::from(meter.query.limit - meter.query.used.get() + self.held))
     }
 }
 

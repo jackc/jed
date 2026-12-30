@@ -275,16 +275,17 @@ impl Engine {
         let store = self.store_scoped(rel.db.as_deref(), &rel.table_name);
         let types = store.col_types();
         if sink.is_none()
-            && plan.column_types.iter().any(|t| {
-                matches!(
-                    t,
-                    ResolvedType::Decimal
-                        | ResolvedType::Text
-                        | ResolvedType::Float(_)
-                        | ResolvedType::Bool
-                        | ResolvedType::Host(_)
-                )
-            })
+            && (matches!(plan.filter.get(), Some(RExpr::And(..) | RExpr::Or(..)))
+                || plan.column_types.iter().any(|t| {
+                    matches!(
+                        t,
+                        ResolvedType::Decimal
+                            | ResolvedType::Text
+                            | ResolvedType::Float(_)
+                            | ResolvedType::Bool
+                            | ResolvedType::Host(_)
+                    )
+                }))
         {
             let bound = match &plan.phys.rel_bounds[0] {
                 None => KeyBound::unbounded(),
@@ -435,7 +436,8 @@ impl Engine {
                 && left >= span.len() as i64
             {
                 scanned = span.len() as i64;
-                let Ok(count) = writer.project(node, span.clone(), reverse, self.paths.as_deref())
+                let Ok((count, _)) =
+                    writer.project(node, span.clone(), reverse, self.paths.as_deref())
                 else {
                     declined = true;
                     return Ok(false);

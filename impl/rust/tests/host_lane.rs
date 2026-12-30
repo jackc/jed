@@ -164,6 +164,56 @@ fn head(s: &str) -> &str {
     &s[..s.len().min(300)]
 }
 
+// The path counters cannot tell if a typed fold called the lane once
+// per row. Only the positive half of the 64 hits reaches the callback.
+#[test]
+fn computed_lane_inputs() {
+    let calls = new_calls();
+    let environment = Environment::builder()
+        .register_function(twice_lane(calls.clone(), None))
+        .unwrap()
+        .build();
+    let mut s = jed::Database::create_memory(MemoryOptions {
+        environment,
+        ..Default::default()
+    })
+    .unwrap()
+    .session(SessionOptions {
+        max_cost: crate::Limit::At(1_000_000),
+        lifetime_max_cost: crate::Limit::At(2_000_000),
+        ..Default::default()
+    })
+    .unwrap();
+    s.execute(
+        "CREATE TABLE t(id i32 PRIMARY KEY,k i32 NOT NULL,a i64 NOT NULL)",
+        &[],
+    )
+    .unwrap();
+    s.execute(
+        "INSERT INTO t SELECT g,g%256,(g-2048)::i64 FROM generate_series(1,4096) g",
+        &[],
+    )
+    .unwrap();
+    let fold = "SELECT k%2,sum(host_twice(a*2+k)) FILTER (WHERE a>0),count(*) FROM";
+    let check = |s: &mut Session, sql: &str| {
+        calls.lock().unwrap().clear();
+        assert_eq!(rows_of(s, sql).len(), 2);
+        assert_eq!(calls.lock().unwrap().iter().sum::<usize>(), 32, "{sql}");
+        assert!(largest(&calls) > 1, "{sql}");
+    };
+    let direct = format!("{fold} t WHERE k>=252 GROUP BY k%2");
+    check(&mut s, &direct);
+    check(
+        &mut s,
+        &format!("WITH p AS MATERIALIZED (SELECT a,k FROM t WHERE k>=252) {fold} p GROUP BY k%2"),
+    );
+    for ddl in ["CREATE INDEX by_k ON t(k)", "CREATE INDEX by_ka ON t(k,a)"] {
+        s.execute(ddl, &[]).unwrap();
+        s.execute("ANALYZE t", &[]).unwrap();
+        check(&mut s, &direct);
+    }
+}
+
 /// Statements with `host_twice` at the in-hand sites (the buffered projection, aggregate operands,
 /// the WHERE over rows in hand, the mutation sites) and the pulled ones (the streaming key scan's
 /// projection and WHERE, the streaming sort), each with a follow-up reading the table.

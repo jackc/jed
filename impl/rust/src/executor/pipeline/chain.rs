@@ -1,7 +1,9 @@
 //! Fold a packed scan or owned integer blocks through transient SELECT slots.
 mod floats;
+mod index;
 mod integer_groups;
 mod integer_windows;
+pub(in crate::executor) use index::indexed;
 pub(super) use integer_windows::Writer;
 use integer_windows::{Projected, Reduction, SourceWindow};
 mod mixed;
@@ -1137,14 +1139,31 @@ impl Chain {
         types: &[ColType],
         db: &Engine,
         data: Option<&owned::IntegerBlocks>,
+        shared: bool,
     ) -> Option<Self> {
         let direct = producers.is_empty() && data.is_none();
         if plan.agg_specs.is_empty() {
             return None;
         }
         let demand = column_demands(producers, plan);
-        let (text_cols, mut text) =
-            text_inputs(types, demand.first().unwrap_or(&plan.rel_masks[0]));
+        let inputs = demand.first().unwrap_or(&plan.rel_masks[0]);
+        let (text_cols, mut text) = text_inputs(types, inputs);
+        // A forwarded alias may be charged as a touched column without
+        // ever entering the pipeline. Only a consumed payload requires
+        // the mixed reader in an otherwise narrow inline reduction.
+        let shared = shared
+            || (!direct
+                && data.is_none()
+                && types
+                    .iter()
+                    .zip(inputs)
+                    .any(|(ty, &used)| used && word_carrier(ty).is_none())
+                && plan.agg_specs.iter().any(|s| {
+                    s.filter.is_some()
+                        || s.operand
+                            .as_ref()
+                            .is_some_and(|e| !matches!(e, RExpr::Column(_)))
+                }));
         let mut fixed = data
             .and_then(|d| d.mixed.as_ref())
             .map(|m| fixed::Program::from_inputs(&m.slots, m.width))
@@ -1160,7 +1179,7 @@ impl Chain {
                 data.is_none() && projected.is_none(),
                 None,
                 Some(&demand[i + 1]),
-                data.is_some(),
+                data.is_some() || shared,
             )?);
             projected = Some(projected_types(p)?);
         }
@@ -1175,14 +1194,21 @@ impl Chain {
             (m.variable() && !m.plain_reduction(stage, plan, d.len))
                 .then(|| Box::new(mixed::ReaderPayload::bind(m, stage, plan)))
         });
-        let mixed = payload.is_some()
+        let mixed = shared
+            || payload.is_some()
             || !direct
                 && plan.agg_specs.iter().any(|s| {
                     !vectorized_spec_eligible(s)
                         || matches!(s.operand, Some(RExpr::Neg { .. } | RExpr::Cast { .. }))
                 });
-        if mixed && !plan.group_exprs.is_empty() {
-            return None;
+        if mixed {
+            for stage in &mut stages {
+                for (_, branch) in &stage.branches {
+                    if let Branch::Arithmetic(_, unit) = branch {
+                        stage.unit += unit;
+                    }
+                }
+            }
         }
         let computed = !direct
             && !mixed
@@ -1210,7 +1236,7 @@ impl Chain {
         let mut text_keys = TextKeys::default();
         let (test, operands) = if mixed {
             (
-                Test::bind(plan, schema, &text, false, &mut fixed)?,
+                Test::bind(plan, schema, &text, direct, &mut fixed)?,
                 Vec::new(),
             )
         } else if direct || computed {
@@ -1311,6 +1337,7 @@ impl Chain {
             }
         };
         let groups = match width {
+            _ if mixed => Groups::Whole,
             0 => Groups::Whole,
             1 if bytes.is_empty()
                 && text_keys.rendered.is_empty()
@@ -1669,7 +1696,7 @@ pub(super) fn inline(
         return Ok(None);
     }
     let plans: Vec<_> = inputs.iter().map(|p| p.plan).collect();
-    let Some(mut fold) = Chain::bind(plan, &plans, store.col_types(), env.exec, None) else {
+    let Some(mut fold) = Chain::bind(plan, &plans, store.col_types(), env.exec, None, false) else {
         return Ok(None);
     };
     if fold.folds.is_empty() {
@@ -1760,7 +1787,10 @@ fn scan_leaves(
     }
     // The leaf readers check every borrowed span, including filtered
     // rows. Plain packed spans cannot add chain or decompression units.
-    let byte_inputs = std::mem::take(&mut fold.stages[0].bytes);
+    let byte_inputs = fold
+        .stages
+        .first_mut()
+        .map_or_else(Vec::new, |s| std::mem::take(&mut s.bytes));
     let check_units = variable.is_some_and(|mask| {
         store.col_types().iter().enumerate().any(|(c, ty)| {
             mask[c]
@@ -1908,6 +1938,98 @@ fn scan_leaves(
     Ok((!declined).then_some(survivors))
 }
 
+// Bind a stored window to the same consumer as a projection.
+pub(crate) fn common(
+    plan: &SelectPlan,
+    env: &EvalEnv,
+    meter: &mut Meter,
+) -> Result<Option<Emitter>> {
+    let rel = &plan.rels[0];
+    let store = env.exec.store_scoped(rel.db.as_deref(), &rel.table_name);
+    if !store.is_file_backed() || plan.where_contradiction() {
+        return Ok(None);
+    }
+    let types = store.col_types();
+    let payload = types
+        .iter()
+        .zip(&plan.rel_masks[0])
+        .any(|(t, &used)| used && word_carrier(t).is_none());
+    let calls = plan
+        .agg_specs
+        .iter()
+        .any(|s| s.operand.as_ref().is_some_and(rexpr_calls_host_callback));
+    // Preserve the narrower leaf reductions when the scan requires
+    // neither a computed input nor a mix of physical layout classes.
+    if !(payload
+        || calls
+            && (plan
+                .filter
+                .get()
+                .is_some_and(|e| matches!(e, RExpr::And(..)))
+                || !plan.group_exprs.is_empty()
+                || plan
+                    .agg_specs
+                    .iter()
+                    .any(|s| s.operand.as_ref().is_some_and(computed_argument))))
+    {
+        return Ok(None);
+    }
+    let bound = match &plan.phys.rel_bounds[0] {
+        None => KeyBound::unbounded(),
+        Some(ScanBound::Pk(bp)) => {
+            let Some(b) = build_key_bound(bp, env.params, env.outer, &[]) else {
+                return Ok(None);
+            };
+            b
+        }
+        _ => return Ok(None),
+    };
+    let Some(mut fold) = Chain::bind(plan, &[], types, env.exec, None, true) else {
+        return Ok(None);
+    };
+    let Some(mut reader) = Projected::bind(&fold, plan, &[], types, true, env, meter) else {
+        return Ok(None);
+    };
+    let (pages, slabs) = store.overlap_scan_units(&bound, &plan.rel_masks[0])?;
+    meter.charge_fetch_block(pages, slabs, store.point_fetches(&bound));
+    let initial = meter.accrued;
+    reader.consumer.start(meter)?;
+    scan_leaves(
+        &mut fold,
+        store,
+        bound,
+        false,
+        None,
+        None,
+        Some(Batch::Consumer(&mut reader, env)),
+        meter,
+    )?;
+    fold.record(env, plan, &[], initial);
+    env.exec
+        .observe_path("scan/column", fold.scanned as i64, 0, -1);
+    reader.observe(env, plan, fold.scanned);
+    let groups = reader.consumer.finish(meter)?;
+    env.exec
+        .emit_lane_groups(plan, groups, env, meter)
+        .map(Some)
+}
+
+fn computed_argument(e: &RExpr) -> bool {
+    match e {
+        RExpr::HostFunc { args, .. } => args.iter().any(|a| {
+            matches!(
+                a,
+                RExpr::Arith { .. } | RExpr::Neg { .. } | RExpr::Cast { .. }
+            )
+        }),
+        RExpr::Arith { lhs, rhs, .. } => computed_argument(lhs) || computed_argument(rhs),
+        RExpr::Neg { operand, .. } | RExpr::Cast { inner: operand, .. } => {
+            computed_argument(operand)
+        }
+        _ => false,
+    }
+}
+
 pub(crate) fn direct(
     plan: &SelectPlan,
     store: &TableStore,
@@ -1926,7 +2048,7 @@ pub(crate) fn direct(
     if plan.group_keys.is_empty() && !typed_whole(plan, store.col_types()) {
         return Ok(None);
     }
-    let Some(mut fold) = Chain::bind(plan, &[], store.col_types(), env.exec, None) else {
+    let Some(mut fold) = Chain::bind(plan, &[], store.col_types(), env.exec, None, false) else {
         return Ok(None);
     };
     let mask = plan.rel_masks[0].as_slice();
@@ -2043,8 +2165,14 @@ pub(super) fn materialized(
     {
         return Ok(None);
     }
-    let Some(mut fold) = Chain::bind(plan, stage.as_slice(), &data.types, env.exec, Some(data))
-    else {
+    let Some(mut fold) = Chain::bind(
+        plan,
+        stage.as_slice(),
+        &data.types,
+        env.exec,
+        Some(data),
+        false,
+    ) else {
         return Ok(None);
     };
     if fold.folds.is_empty() {
@@ -2059,7 +2187,7 @@ pub(super) fn materialized(
         ) else {
             return Ok(None);
         };
-        return reader.sealed(fold, plan, stage.as_slice(), data, env, meter);
+        return reader.sealed(fold, plan, stage.as_slice(), data, None, env, meter);
     }
     let mark = meter.mark();
     let scan = COSTS.cte_scan_row * data.len as i64;

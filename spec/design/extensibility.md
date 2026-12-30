@@ -484,7 +484,18 @@ The invocation count of a speculative kernel is an implementation detail.
 Charge every logical occurrence. The rule does not extend to stable
 or volatile kernels.
 
-A call node is eligible when:
+The common aggregate consumer can supply a [computed
+column](layout-classes.md#common-aggregate-consumer) as a ready argument.
+Apply FILTER before evaluating the argument. A consumer may prepare
+a bounded prefix of selected inputs in order, retaining a checked
+arithmetic error at its position. Dispatch the successful prefix and
+surface the error only if execution reaches it. Charge the logical
+work of each occurrence. Evaluate fallible operands even if another
+argument is NULL. Preserve the first error and observable callback
+order, including when handing off or spilling. This does not permit
+unmetered arithmetic, conversions or loads by the prefetcher.
+
+A call node is eligible for speculative prefetch when:
 
 1. its function was registered with a **batch kernel** and is **not `volatile`**, and no earlier
    prefetch of the node in this statement used its context (§4.2.4 *Speculation*). A single-row

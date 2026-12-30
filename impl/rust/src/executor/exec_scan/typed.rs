@@ -9,7 +9,7 @@ pub(in crate::executor) use mixed::ProjectedFold;
 
 use super::*;
 use crate::pmap::Node;
-pub(super) use expressions::Program;
+pub(in crate::executor) use expressions::Program;
 use host_batch::{ArithmeticFold, FoldWindow};
 use pipeline::IntegerSum;
 
@@ -109,17 +109,33 @@ impl Keys {
         &mut self,
         table: &mut GroupTable,
         cols: pipeline::BoundColumns<'_>,
+        expressions: &[Program],
         i: usize,
         meter: &mut Meter,
         rejected: &mut bool,
     ) -> Result<usize> {
+        let computed = |c: usize| expressions[c - cols.types.len()].read(0, i, &mut 0);
+        let value = |c: usize| {
+            if c < cols.types.len() {
+                cols.value(c, i)
+            } else {
+                Ok(computed(c).map_or(Value::Null, Value::Int))
+            }
+        };
         match self {
-            Self::Integer(key) => key.cached(table, cols.get(key.col, i), meter, rejected, |c| {
-                Ok(cols.value(c, i))
-            }),
+            Self::Integer(key) => {
+                let word = if key.col < cols.types.len() {
+                    cols.get(key.col, i)
+                } else {
+                    computed(key.col)
+                };
+                key.cached(table, word, meter, rejected, value)
+            }
             Self::Tuple { columns, scratch } => {
                 scratch.clear();
-                scratch.extend(columns.iter().map(|&c| cols.value(c, i)));
+                for &c in columns.iter() {
+                    scratch.push(value(c)?);
+                }
                 charge_hash_keys(meter, scratch.iter())?;
                 table.group(scratch, meter, rejected)
             }

@@ -105,12 +105,10 @@ func (w *hostFoldWindow) bindOperands(b *hostBatch, types []colType, specs []agg
 			if !ok || !batchReduction(spec, &t) {
 				return false
 			}
-			// COUNT reads only validity. A projected reader also has
-			// exact coefficient transitions, unlike the packed window's
-			// integer-only SUM/AVG accumulator.
+			// COUNT reads only validity. The shared reader also supports
+			// exact coefficients and variable-size extrema transitions.
 			direct := spec.operand.kind == reColumn
-			exact := w.borrowInputs && fixedDecimalColumn(&t) && (spec.plan == planSumDecimal || spec.plan == planAvg)
-			if !(leafIntegerLayout(&t) || leafFloatType(&t) || leafBool(&t) || direct && (spec.plan == planCount || exact)) {
+			if !(leafIntegerLayout(&t) || leafFloatType(&t) || leafBool(&t) || direct && (spec.plan == planCount || w.borrowInputs)) {
 				return false
 			}
 			x := w.bindProjection(spec.operand, types, env)

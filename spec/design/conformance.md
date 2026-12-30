@@ -792,6 +792,11 @@ always true and the row constructor is outside the direct fold's
   Move duplicate aliases and a selection across materialization. Group
   by nullable text-like and binary host bodies, comparing presence counts
   and a callback sum with an independent row fold on the original table.
+  Compare a computed grouping key and filtered callback over a table
+  and two secondary index layouts against a row fold. Vary NULLs,
+  fetch order, range boundaries and the residual selection. Repeat
+  with the conjunction inside a materialized producer that reverses
+  the column order.
   Combine binary, text and decimal keys in one tuple, compare exact
   sums with integer cents and move a repeated alias through the reader.
   Compare exact, real and narrow host operands in the same reduction

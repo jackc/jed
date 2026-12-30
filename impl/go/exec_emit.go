@@ -741,7 +741,7 @@ func (db *engine) execSelectEmit(plan *selectPlan, outer []storedRow, params []V
 	// holds its slot and the join loop re-materializes it per left row.
 	var nativeScanCost int64
 	var native *typedReader
-	if len(plan.rels) == 1 && (plan.distinct || plan.rels[0].cte != nil || plan.rels[0].derived != nil || directCountDistinct(plan) || len(plan.groupKeys) > 0) {
+	if len(plan.rels) == 1 && (plan.distinct || plan.rels[0].cte != nil || plan.rels[0].derived != nil || directCountDistinct(plan) || len(plan.groupKeys) > 0 || plan.aggregateRange() != nil) {
 		var err error
 		native, err = db.readTyped(plan, env, meter)
 		if err != nil {
@@ -1252,7 +1252,9 @@ func (db *engine) execSelectEmit(plan *selectPlan, outer []storedRow, params []V
 	// then applies the window.
 	var em emitter
 	if plan.isAgg {
-		db.paths.rowAggregate(len(plan.groupKeys) != 0, int64(len(rows)))
+		if native == nil {
+			db.paths.rowAggregate(len(plan.groupKeys) != 0, int64(len(rows)))
+		}
 		// Aggregate query — group + accumulate (aggregates.md §5). Bucket the post-WHERE rows by
 		// their group-key values; the bucket key is the value-canonical distinctRowKey (it
 		// collapses 1.5/1.50 and groups NULL with NULL), and the map is only an index — output

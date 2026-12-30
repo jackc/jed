@@ -649,10 +649,11 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 	// stopped on a filter error — for the exact accounting of a failed statement below.
 	var foldLive int64
 	var run hostFoldRun
+	var settled int // survivors whose transitions were settled by the reader
 	// Every survivor creates or finds its group, even on a complete
 	// FILTER miss. Only selected transitions receive this charge.
 	accumulation := func() int64 {
-		return costs.AggregateAccumulate * (int64(nsurv)*int64(len(plan.aggSpecs)) - run.skipped)
+		return costs.AggregateAccumulate * (int64(nsurv-settled)*int64(len(plan.aggSpecs)) - run.skipped)
 	}
 	filterFailed := false
 	if scan {
@@ -1229,6 +1230,7 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 		leaf = coverage.measure(leaf, path)
 		var batchEnd int
 		var selected *typedScan
+		specialized := leaf != nil
 		if batch != nil {
 			selected = batch.filter
 			reduce := !grouped && !spillable && filterInputs == nil && len(outputs) > 0
@@ -1322,11 +1324,69 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 			}
 			if reduce || window != nil {
 				leaf = coverage.measure(leaf, label)
+				specialized = true
 			}
 			env.hostBatch = batch
 		}
+		// When no specialized reduction can cover the complete list,
+		// feed the same bounded consumer as projected inputs. Keep the
+		// existing scan checkpoints, group account and spill owner.
+		var shared *aggregateWindow
+		if exprOps && !specialized && !db.laneTools().relationsOff {
+			shared = bindAggregateScan(plan, env, store.colTypes, accs, meter, charge, bounded)
+		}
+		if shared != nil {
+			batch, outputs, keySlot, selected, env.hostBatch = nil, nil, nil, nil, nil
+			label := "aggregate/typed"
+			if shared.groups != nil {
+				label = "group/typed"
+				groupedFold = shared.groups.fold
+				defer groupedFold.releaseDense()
+			}
+			leaf = coverage.measure(func(n *pnode, first, last int) (int, error) {
+				if shared.reader == nil || n.packed == nil || !shared.reader.accepts(n.packed.dirs) {
+					return 0, nil
+				}
+				for i := first; i < last; {
+					if visited%typedBatchRows == 0 {
+						if err := checkpoint(); err != nil {
+							return i - first, err
+						}
+					}
+					end := min(last, i+typedBatchRows-visited%typedBatchRows)
+					if int64(visited)+int64(end-i) > math.MaxUint32 {
+						return i - first, nil
+					}
+					before := meter.Accrued
+					kept, filter, ok, err := shared.fold(n.packed.dirs, i, end-i, meter, coverage)
+					if !ok {
+						return i - first, nil
+					}
+					foldLive += meter.Accrued - before - filter
+					if shared.groups != nil {
+						resident = shared.groups.resident
+					}
+					settled += kept
+					nsurv += kept
+					visited += end - i
+					if err != nil {
+						return end - first, err
+					}
+					i = end
+				}
+				return last - first, nil
+			}, label)
+		}
 		var werr error
 		rowCount, nodes, werr = store.rows.foldScanWithLeaf(b, store.integerFoldSrc(mask), leaf, func(n *pnode, i int) error {
+			if shared != nil && shared.reader != nil {
+				// Retire the provisional index. The callback prefix belongs
+				// to this uncommitted window, in WHERE survivor order.
+				shared.reader = nil
+				if shared.pending != nil {
+					shared.pending.host.detachResults()
+				}
+			}
 			if run.end != 0 && i == run.end {
 				run.settle(meter, &foldLive)
 			}
@@ -1376,6 +1436,12 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 				scratch.nextRecord() // no filter started a scratch record
 			}
 			nsurv++
+			if shared != nil && shared.pending != nil {
+				env.hostBatch = shared.pending.nextAnswer()
+				if env.hostBatch == nil {
+					shared.pending = nil
+				}
+			}
 			if batch != nil {
 				if run.end == 0 {
 					batch.setInput(i, nil, n, min(batchEnd, i+typedBatchRows), env, meter)
@@ -1505,7 +1571,7 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 		coverage.publish(db.paths)
 		if coverage != nil && plan.filter != nil && coverage.packed > 0 {
 			label := "filter/column"
-			if batch != nil {
+			if batch != nil || shared != nil {
 				label = "filter/typed"
 			}
 			db.paths.add(label, coverage.packed, 0, -1)

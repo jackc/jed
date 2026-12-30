@@ -6,8 +6,8 @@ import type { Acc, RExpr, SelectPlan } from "./executor.ts";
 import { hostColType } from "./catalog.ts";
 import { type HostTypeEntry, hostValueOf, intEntryValue } from "./host_type.ts";
 import { ByteGroupSlot } from "./typed_group_keys.ts";
-import { TextSlot } from "./pipeline_text.ts";
-import { decimalPayload, fixedInput } from "./pipeline_decimal.ts";
+import { bindPredicate, TextSlot } from "./pipeline_text.ts";
+import { decimalComparison, decimalPayload, fixedInput } from "./pipeline_decimal.ts";
 import { rowBytesMasked } from "./memsize.ts";
 import type { KeyBound } from "./pmap.ts";
 import type { Row, TableStore } from "./storage.ts";
@@ -22,7 +22,7 @@ import {
   float64Value,
 } from "./value.ts";
 import { floatProjection } from "./pipeline_float.ts";
-import { bindColumnWindow, type FloatView } from "./integer_window.ts";
+import { bindColumnWindow, type ColumnProjection, type FloatView } from "./integer_window.ts";
 import {
   IntegerInputs,
   type IntegerReader,
@@ -309,9 +309,20 @@ export function* integerBlocksSteps(
   // separately. Bound their shared scratch as for the inline stage.
   const width = Math.max(1, Math.min(INTEGER_BATCH, Math.floor(4096 / plan.projections.length)));
   const inputs = new IntegerInputs(types, plan.filter, plan.projections, sink ? 0 : width);
-  const source = plan.filter && integerPredicate(plan.filter);
-  const read = source && integerReader(source.lhs, inputs);
-  if (plan.filter && !read) return null;
+  const dynamic = { units: 0n, decimal: 0, textBytes: 0 };
+  const predicate =
+    plan.filter &&
+    bindPredicate(plan.filter, [], dynamic, (e) => {
+      const cmp = integerPredicate(e);
+      const read = cmp && integerReader(cmp.lhs, inputs);
+      if (!read || !cmp) return decimalComparison(e, inputs, undefined, [], dynamic);
+      return (node, i) => {
+        const x = read(node, i);
+        dynamic.units += cmp.cost;
+        return Number.isNaN(x) ? null : cmp.test(x);
+      };
+    });
+  if (plan.filter && !predicate) return null;
   const cols: (IntegerReader | null)[] = [];
   const floats: ReturnType<typeof floatProjection>[] = [];
   const lanes: FloatLane[] = [];
@@ -364,7 +375,7 @@ export function* integerBlocksSteps(
   let held = 0;
   let inputBytes = 0;
   const rowBytes = MEMORY_ROW + MEMORY_VALUE * writers.length;
-  const unit = COSTS.storageRowRead + (source?.cost ?? 0n);
+  const unit = COSTS.storageRowRead;
   const data: IntegerBlocks = { blocks: [], length: 0, rowBytes, hosts };
   if (payloads.length) data.payloads = payloads;
   if (lanes.length) data.floats = lanes;
@@ -382,8 +393,10 @@ export function* integerBlocksSteps(
   // scans the selection vector records positions in consumption order.
   const reverse = plan.phys.pkReverse;
   const step = reverse ? -1 : 1;
-  const keep = source || slots || reverse ? new Uint32Array(width) : null;
-  const projections = [{ filter: plan.filter, expressions: plan.projections }];
+  const keep = predicate || slots || reverse ? new Uint32Array(width) : null;
+  const projections: ColumnProjection[] = [
+    { filter: plan.filter, expressions: plan.projections, filterWork: dynamic },
+  ];
   if (sink) projections.push({ filter: sink.filter, expressions: sink.plan.projections });
   const window = !reverse && !data.payloads ? bindColumnWindow(types, projections, null) : null;
   const writer = window && integerBlockWriter(data, window.values!, window.floats);
@@ -395,6 +408,8 @@ export function* integerBlocksSteps(
       meter.guard();
       declined = true;
       let count = 0;
+      dynamic.units = 0n;
+      dynamic.decimal = 0;
       let projected = 0;
       const priorSkip = skip,
         outerPriorSkip = outerSkip;
@@ -426,10 +441,10 @@ export function* integerBlocksSteps(
         i = start + count;
       } else {
         for (; i !== end && left > 0 && outerLeft > 0; i += step) {
-          if (source && read) {
-            const x = read(node, i);
-            if (Number.isNaN(x)) return false;
-            if (!source.test(x)) continue;
+          if (predicate) {
+            const pass = predicate(node, i);
+            if (pass === null) return false;
+            if (!pass) continue;
           }
           if (skip > 0) {
             skip--;
@@ -457,7 +472,9 @@ export function* integerBlocksSteps(
         }
       }
       const scanned = Math.abs(i - first);
+      const filter = dynamic.units + BigInt(dynamic.decimal) * COSTS.decimalWork;
       const total =
+        filter +
         unit * BigInt(scanned) +
         (project + (test?.cost ?? 0n)) * BigInt(projected) +
         emit * BigInt(count);
@@ -565,7 +582,7 @@ export function* integerBlocksSteps(
           costs.stages[1]!.kept += count + (outerPriorSkip - outerSkip);
           costs.stages[1]!.emitted += count;
         }
-        costs.stages[0]!.filter += (source?.cost ?? 0n) * BigInt(scanned);
+        costs.stages[0]!.filter += filter;
         costs.stages[0]!.output += project * BigInt(projected);
         if (sink) costs.stages[1]!.filter += (test?.cost ?? 0n) * BigInt(projected);
       }

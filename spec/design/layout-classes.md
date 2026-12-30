@@ -507,6 +507,45 @@ grouping tuple independently and use normal grouping equality, including
 NULLs. Keep column views and gather buffers bounded by the window, with
 the same ownership and memory handover as a single-layout input.
 
+**Computed columns and gathered positions.** Bind each required
+expression over the immediate input's positions. Its result can feed
+a function argument, a grouping key, a predicate or a transition just
+as a stored column can. A view may borrow immutable values, gather
+selected positions, or fill a bounded scratch column. Expose the SQL
+type, NULLs and the mapping to the original input positions in every
+case. Keep the checked width of each arithmetic operation. Sharing a
+buffer never merges logical charges. Share a computed value only when
+its evaluation and selection permit reuse. Release scratch when the
+last consumer of this window finishes.
+
+Bind keys, conditions and transitions independently. A consumer of a
+bare value can still run when a sibling needs a computed value, a
+decimal coefficient or a text comparison. An operation requiring
+ordered evaluation may fill a bounded column in that order if the
+remaining consumers can safely proceed. A stage that cannot preserve
+error order, callback effects, spill or resource limits hands off at
+the ordinary safe boundary. Never repeat a completed host call to
+change representation. Preserve the existing specialized reductions
+when their stronger preconditions hold.
+
+A secondary B-tree range supplies positions in index order. Decode
+required values from the key if covered, or gather the requested
+table slots on a fetch. Keep the original snapshot, index bounds,
+page and lookup charges and logical scan and spool admission. Check
+residual predicates before making positions available to the fold.
+Each source supplies the same column operations to the consumer.
+An index adapter must not contain an alternative implementation of
+the aggregate list. Keep bounded windows and the existing handover
+to spill or ordinary execution. Preserve the dedicated exact index
+reduction where applicable.
+
+With path capture, count every visited index hit once, including
+residual rejections. Report any reconstruction of complete or masked
+rows, even if immediately consumed by a batched operator. Count the
+aggregate input separately from visits, filter survivors and output
+groups. Keep effective statement and session ceilings, cancellation,
+profiling and memory limits on the same execution path.
+
 **Independent aggregate inputs.** Resolve each surviving row's group once,
 including when no aggregate accepts it. A whole-table fold uses its
 single accumulator set even on empty input. Within that window each
