@@ -65,12 +65,23 @@ module JedNative
       return true if @types[target] && source == 'record'
       return literal_adapts?(expression, target) if expression.kind == :literal && expression.extra&.dig(:untyped)
       if expression.kind == :array && target.end_with?('[]')
-        return expression.args.all? { |child| context_assignable?(child, child.type.end_with?('[]') ? target : target.delete_suffix('[]')) }
+        return expression.args.all? do |child|
+          next context_assignable?(child, target) if child.type.end_with?('[]')
+          element = target.delete_suffix('[]')
+          bare = child.type == 'unknown' || child.type == 'null' || child.kind == :literal && child.extra&.dig(:untyped)
+          context_assignable?(child, element) && (bare || @types[element] || array_element_assigns?(Types.normalize(child.type), element))
+        end
       end
       if source.end_with?('[]') && target.end_with?('[]')
         source, target = source.delete_suffix('[]'), target.delete_suffix('[]')
+        return false unless array_element_assigns?(source, target)
       end
       %w[implicit assignment].include?(FunctionCatalog::CAST_MODES[[source, target]])
+    end
+
+    # An array is stored as its own type or converts between numeric elements (array.md §4).
+    def array_element_assigns?(source, target)
+      source == target || [source, target].all? { |type| Types::INTEGER_BITS.key?(type) || %w[decimal f32 f64].include?(type) }
     end
 
     def validate_comparison(left, right)

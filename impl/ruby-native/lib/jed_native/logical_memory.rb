@@ -120,10 +120,17 @@ module JedNative
       # fold domain kept its constructor from folding, so it was never a bare one.
       return false if expression.args.any? do |arg|
         folded = arg.extra[:folded_from] if arg.extra.is_a?(Hash)
-        folded && !literal_container?(folded) || arg.kind == :literal && !fold_constant?(arg)
+        folded && !literal_container?(folded) || arg.kind == :literal && (!fold_constant?(arg) || typed_text_literal?(arg))
       end
 
       expression.args.all? { |arg| literal_container?(arg) }
+    end
+
+    # `'x'::text` or `'{1}'::int[]`: a cast that left its constant, not a bare literal.
+    def typed_text_literal?(expression)
+      extra = expression.extra
+      !expression.value.nil? && !(extra.is_a?(Hash) && (extra[:untyped] || extra[:folded_from])) &&
+        (%w[text bpchar].include?(expression.type) || expression.type.to_s.end_with?('[]'))
     end
   end
   Engine.prepend(ScalarGrowth)
