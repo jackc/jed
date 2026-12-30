@@ -282,8 +282,7 @@ module JedNative
       expression
     end
 
-    def evaluate(expression, row, group = nil)
-      return super unless %i[regex_operator regex_function].include?(expression.kind)
+    def evaluate_regex(expression, row, group = nil)
       charge_checked
       return similar_substring(expression, row, group) if expression.value == 'substring_similar'
       args = expression.args.map { |arg| evaluate(arg, row, group) }

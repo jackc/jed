@@ -20,10 +20,7 @@ module JedNative
                                jsonb_object_agg jsonb_object_agg_strict jsonb_object_agg_unique jsonb_object_agg_unique_strict]).freeze
     NUMERIC = %w[i16 i32 i64 decimal f32 f64 unknown null].freeze
 
-    def evaluate(expression, row, group = nil)
-      raise Error.new('42803', 'GROUPING requires a grouped query') if expression.kind == :grouping
-      super
-    end
+    def evaluate_grouping(_expression, _row, _group = nil) = raise(Error.new('42803', 'GROUPING requires a grouped query'))
 
     def resolve_group_nodes(statement, columns)
       aliases = (statement[:columns] || []).group_by { |item| item[:alias] }.transform_values { |items| items.map { |item| item[:expr] } }

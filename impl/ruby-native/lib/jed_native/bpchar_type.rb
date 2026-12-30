@@ -228,6 +228,7 @@ module JedNative
     end
 
     def resolve_signature(name, types)
+      return types.signature(name) { resolve_signature(name, types.to_a) } if types.instance_of?(Functions::ArgumentTypes)
       super
     rescue Error => error
       raise unless error.sqlstate == '42883' && types.any? { |type| Types.base(type) == 'bpchar' }

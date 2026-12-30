@@ -156,12 +156,12 @@ module JedNative
         expression.type = 'text' if %w[null unknown].include?(expression.type)
         label = collation_label(node[:name], explicit: true)
         expression = Expression.new(kind: :collate, type: expression.type, args: [expression], value: label)
-        expression.instance_variable_set(:@native_collation, label)
+        expression.collation = label
         return expression
       end
       expression = super
       if node[:collations]
-        expression.instance_variable_set(:@native_collation, node[:collations].map { |name| collation_label(name, explicit: true) }.last)
+        expression.collation = node[:collations].map { |name| collation_label(name, explicit: true) }.last
         return expression
       end
       # A cast to the operand's own type is the operand, which keeps its label.
@@ -192,7 +192,7 @@ module JedNative
         label ||= collation_label(default_collation, default: true) if expression.kind == :literal && collatable_type?(expression.type)
       end
       label = collation_label(default_collation, default: true) if expression.kind == :cast && expression.extra&.dig(:type_mod) && label&.none
-      expression.instance_variable_set(:@native_collation, label) if label
+      expression.collation = label if label
       if expression.kind == :binary && expression.value != '||' && label&.conflict
         raise CollationRules.indeterminate
       end
@@ -215,35 +215,45 @@ module JedNative
       super(value, type, source_type: source_type)
     end
 
-    def evaluate(expression, row, group = nil)
-      if expression.kind == :collate
-        return CollationRules.wrap(evaluate(expression.args[0], row, group), expression.value)
-      elsif expression.kind == :binary && %w[< <= > >= = <> != like ilike not\ like not\ ilike].include?(expression.value) && expression.args.any? { |arg| collatable_type?(arg.type) }
-        charge_checked
-        left, right = expression.args.map { |arg| evaluate(arg, row, group) }
-        return nil if left.nil? || right.nil?
-        if expression.value.include?('like')
-          answer = Functions.like(left, right, insensitive: expression.value.include?('ilike'), context: self)
-          return expression.value.start_with?('not ') ? !answer : answer
-        end
-        label = expression.instance_variable_get(:@native_collation) || CollationRules.combine([CollationRules.label(left), CollationRules.label(right)])
-        if %w[= <> !=].include?(expression.value)
-          scalar_work(expression.value, left, right) if respond_to?(:scalar_work)
-          answer = left == right
-          return expression.value == '=' ? answer : !answer
-        end
-        raise CollationRules.indeterminate if label&.conflict || label&.none
-        if label&.table
-          charge_checked(collation_comparison_points(left, right))
-          left, right = CollationRules.wrap(left, label), CollationRules.wrap(right, label)
-        elsif respond_to?(:scalar_work)
-          scalar_work(expression.value, left, right)
-        end
-        return Types.binary(expression.value, left, right, type: expression.type)
+    def evaluate_collate(expression, row, group = nil)
+      CollationRules.wrap(evaluate(expression.args[0], row, group), expression.value)
+    end
+
+    def evaluate_like(expression, row, group = nil)
+      charge_checked
+      left = evaluate(expression.args[0], row, group)
+      right = evaluate(expression.args[1], row, group)
+      return nil if left.nil? || right.nil?
+      operator = expression.value
+      answer = Functions.like(left, right, insensitive: operator.end_with?('ilike'), context: self)
+      operator.start_with?('not ') ? !answer : answer
+    end
+
+    def evaluate_text_equality(expression, row, group = nil)
+      charge_checked
+      left = evaluate(expression.args[0], row, group)
+      right = evaluate(expression.args[1], row, group)
+      return nil if left.nil? || right.nil?
+      CollationRules.combine([CollationRules.label(left), CollationRules.label(right)]) unless expression.collation
+      scalar_work(expression.value, left, right)
+      answer = left == right
+      expression.value == '=' ? answer : !answer
+    end
+
+    def evaluate_text_ordering(expression, row, group = nil)
+      charge_checked
+      left = evaluate(expression.args[0], row, group)
+      right = evaluate(expression.args[1], row, group)
+      return nil if left.nil? || right.nil?
+      label = expression.collation || CollationRules.combine([CollationRules.label(left), CollationRules.label(right)])
+      raise CollationRules.indeterminate if label&.conflict || label&.none
+      if label&.table
+        charge_checked(collation_comparison_points(left, right))
+        left, right = CollationRules.wrap(left, label), CollationRules.wrap(right, label)
+      else
+        scalar_work(expression.value, left, right)
       end
-      result = super
-      return result unless collatable_type?(expression.type)
-      CollationRules.wrap(result, expression.instance_variable_get(:@native_collation))
+      Types.binary(expression.value, left, right, type: expression.type)
     end
 
     def collation_points(value)

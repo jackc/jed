@@ -43,7 +43,7 @@ module JedNative
 
     def slot_expression(plan, slot)
       expression = Expression.new(kind: :column, type: input_slot_type(plan, slot.slot), value: slot.slot)
-      expression.instance_variable_set(:@native_collation, slot_label(slot))
+      expression.collation = slot_label(slot)
       expression
     end
 

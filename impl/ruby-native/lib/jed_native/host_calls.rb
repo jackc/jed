@@ -608,7 +608,7 @@ module JedNative
         extra.merge!(operator_left: entry.left, operator_right: entry.right, commutator: entry.commutator, restrict: entry.restrict)
       end
       call = Expression.new(kind: :host_call, type: result, value: function, args: converted, extra: extra)
-      call.instance_variable_set(:@native_collation, collation) if collation
+      call.collation = collation if collation
       call
     end
 

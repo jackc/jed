@@ -176,48 +176,47 @@ module JedNative
       argument
     end
 
-    def evaluate(expression, row, group = nil)
-      if expression.kind == :json_operator
-        charge_checked
-        left, right = expression.args.map { |arg| evaluate(arg, row, group) }
-        return nil if left.nil? || right.nil?
-        return JsonMutator.delete(left, right) if expression.value == '-'
-        return JsonMutator.change(left, right, mode: :delete) if expression.value == '#-'
-        result = Types.binary(expression.value, left, right, type: expression.type)
-        if %w[->> #>>].include?(expression.value) && left.binary && result && !growth_constant?(expression)
-          selected = left.operator(expression.value == '->>' ? '->' : '#>', right)
-          charge_checked(result.bytesize) if selected && (selected.value.is_a?(Hash) || selected.value.is_a?(Array))
-        end
-        charge_checked(JsonValue.payload(result.value)) if expression.value == '||' && !(respond_to?(:growth_constant?, true) && growth_constant?(expression))
-        return result
-      elsif expression.kind == :json_mutator
-        charge_checked
-        target, path, replacement, create, treatment = expression.args.map { |arg| evaluate(arg, row, group) }
-        return nil if target.nil? || path.nil? || create.nil?
-        mode = expression.value == 'jsonb_insert' ? :insert : :set
-        if expression.value == 'jsonb_set_lax'
-          message = 'null_value_treatment must be "delete_key", "return_target", "use_json_null", or "raise_exception"'
-          raise Error.new('22023', message) if treatment.nil?
-          if replacement.nil?
-            case treatment
-            when 'return_target' then return target
-            when 'raise_exception'
-              raise Error.new('22004', 'JSON value must not be null',
-                              detail: 'Exception was raised because null_value_treatment is "raise_exception".',
-                              hint: 'To avoid, either change the null_value_treatment argument or ensure that an SQL NULL is not passed.')
-            when 'delete_key' then mode = :delete
-            when 'use_json_null' then replacement = JsonValue.new(nil)
-            else raise Error.new('22023', message)
-            end
-          end
-        else
-          return nil if replacement.nil?
-        end
-        result = JsonMutator.change(target, path, replacement&.value, mode: mode, create: mode == :insert || create, after: mode == :insert && create)
-        charge_checked(JsonValue.payload(result.value)) unless mode == :delete || respond_to?(:growth_constant?, true) && growth_constant?(expression)
-        return result
+    def evaluate_json_operator(expression, row, group = nil)
+      charge_checked
+      left, right = expression.args.map { |arg| evaluate(arg, row, group) }
+      return nil if left.nil? || right.nil?
+      return JsonMutator.delete(left, right) if expression.value == '-'
+      return JsonMutator.change(left, right, mode: :delete) if expression.value == '#-'
+      result = Types.binary(expression.value, left, right, type: expression.type)
+      if %w[->> #>>].include?(expression.value) && left.binary && result && !growth_constant?(expression)
+        selected = left.operator(expression.value == '->>' ? '->' : '#>', right)
+        charge_checked(result.bytesize) if selected && (selected.value.is_a?(Hash) || selected.value.is_a?(Array))
       end
-      super
+      charge_checked(JsonValue.payload(result.value)) if expression.value == '||' && !(respond_to?(:growth_constant?, true) && growth_constant?(expression))
+      return result
+    end
+
+    def evaluate_json_mutator(expression, row, group = nil)
+      charge_checked
+      target, path, replacement, create, treatment = expression.args.map { |arg| evaluate(arg, row, group) }
+      return nil if target.nil? || path.nil? || create.nil?
+      mode = expression.value == 'jsonb_insert' ? :insert : :set
+      if expression.value == 'jsonb_set_lax'
+        message = 'null_value_treatment must be "delete_key", "return_target", "use_json_null", or "raise_exception"'
+        raise Error.new('22023', message) if treatment.nil?
+        if replacement.nil?
+          case treatment
+          when 'return_target' then return target
+          when 'raise_exception'
+            raise Error.new('22004', 'JSON value must not be null',
+                            detail: 'Exception was raised because null_value_treatment is "raise_exception".',
+                            hint: 'To avoid, either change the null_value_treatment argument or ensure that an SQL NULL is not passed.')
+          when 'delete_key' then mode = :delete
+          when 'use_json_null' then replacement = JsonValue.new(nil)
+          else raise Error.new('22023', message)
+          end
+        end
+      else
+        return nil if replacement.nil?
+      end
+      result = JsonMutator.change(target, path, replacement&.value, mode: mode, create: mode == :insert || create, after: mode == :insert && create)
+      charge_checked(JsonValue.payload(result.value)) unless mode == :delete || respond_to?(:growth_constant?, true) && growth_constant?(expression)
+      return result
     end
   end
   Engine.prepend(JsonOperations)

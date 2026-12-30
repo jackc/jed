@@ -671,7 +671,6 @@ module JedNative
       return expression if same_items?(args, expression.args)
 
       copy = expression.dup
-      copy.instance_variables.each { |name| copy.instance_variable_set(name, expression.instance_variable_get(name)) }
       copy.args = args
       copy.extra = lift_metadata(expression.extra, plan, frame)
       copy

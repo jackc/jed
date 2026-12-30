@@ -144,41 +144,42 @@ module JedNative
       expression
     end
 
-    def evaluate(expression, row, group = nil)
-      if expression.kind == :cast && expression.type == 'jsonpath'
-        charge_checked
-        value = evaluate(expression.args.first, row, group)
-        return nil if value.nil?
-        charge_checked(value.bytesize)
-        path = cast_value(value, 'jsonpath')
-        charge_checked(path.regex_instructions)
-        return path
+    def evaluate_jsonpath_cast(expression, row, group = nil)
+      charge_checked
+      value = evaluate(expression.args.first, row, group)
+      return nil if value.nil?
+      charge_checked(value.bytesize)
+      path = cast_value(value, 'jsonpath')
+      charge_checked(path.regex_instructions)
+      path
+    end
+
+    def evaluate_modified_cast(expression, row, group = nil)
+      charge_checked
+      source = expression.args.first.type
+      value = runtime_cast(evaluate(expression.args.first, row, group), expression.type, source)
+      if expression.type == 'text' && (source.end_with?('[]') || %w[bytea jsonb].include?(source)) && !growth_constant?(expression)
+        charge_checked(LogicalMemory.payload(value, expression.type))
       end
-      if expression.kind == :cast && expression.extra&.dig(:type_mod)
-        charge_checked
-        value = runtime_cast(evaluate(expression.args.first, row, group), expression.type, expression.args.first.type)
-        source = expression.args.first.type
-        if !growth_constant?(expression) && expression.type == 'text' && (source.end_with?('[]') || %w[bytea jsonb].include?(source))
-          charge_checked(LogicalMemory.payload(value, expression.type))
-        end
-        return explicit_modifier(value, expression.type, expression.extra[:type_mod])
-      end
-      if expression.kind == :binary && expression.value == '||' && expression.type == 'bytea'
-        charge_checked
-        left, right = expression.args.map { |arg| evaluate(arg, row, group) }
-        return left.nil? || right.nil? ? nil : Bytea.new(left + right)
-      end
-      if expression.kind == :binary && COMPARISONS.include?(expression.value) && record_operands?(expression.args)
-        charge_checked
-        a, b = expression.args
-        types = [a.args.map(&:type), b.args.map(&:type)] if a.kind == :row && b.kind == :row
-        left = evaluate(a, row, group)
-        left = float_fields(left, *types) if types
-        right = evaluate(b, row, group)
-        right = float_fields(right, *types.reverse) if types
-        return compare_sql_rows(expression.value, left, right)
-      end
-      super
+      explicit_modifier(value, expression.type, expression.extra[:type_mod])
+    end
+
+    def evaluate_bytea_concat(expression, row, group = nil)
+      charge_checked
+      left = evaluate(expression.args[0], row, group)
+      right = evaluate(expression.args[1], row, group)
+      left.nil? || right.nil? ? nil : Bytea.new(left + right)
+    end
+
+    def evaluate_record_comparison(expression, row, group = nil)
+      charge_checked
+      a, b = expression.args
+      types = [a.args.map(&:type), b.args.map(&:type)] if a.kind == :row && b.kind == :row
+      left = evaluate(a, row, group)
+      left = float_fields(left, *types) if types
+      right = evaluate(b, row, group)
+      right = float_fields(right, *types.reverse) if types
+      compare_sql_rows(expression.value, left, right)
     end
 
     private

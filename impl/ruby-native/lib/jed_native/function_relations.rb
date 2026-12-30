@@ -103,7 +103,7 @@ module JedNative
             column = scope[positions.first]
             expression = Expression.new(kind: depth.zero? ? :column : :outer, type: column[:type],
                                         value: depth.zero? ? positions.first : [depth - 1, positions.first])
-            expression.instance_variable_set(:@native_collation, column[:collation_label]) if column[:collation_label]
+            expression.collation = column[:collation_label] if column[:collation_label]
             expression.instance_variable_set(:@record_fields, column[:record_fields]) if column[:record_fields]
             return expression
           end

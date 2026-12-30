@@ -192,36 +192,35 @@ module JedNative
       super
     end
 
-    def evaluate(expression, row, group = nil)
-      if expression.kind == :variadic_count
-        charge_checked
-        values = evaluate(expression.args.first, row, group)
-        return nil unless values
-        nulls = values.count(nil)
-        return expression.value == 'num_nulls' ? nulls : values.length - nulls
-      elsif expression.kind == :subscript && expression.extra[:specs].any? { |spec| spec[:slice] }
-        charge_checked
-        value = evaluate(expression.args.first, row, group)
-        return nil unless value
-        ranges = expression.extra[:specs].each_with_index.map do |spec, index|
-          base = value.lower_bounds[index] || 1
-          last = base + (value.dimensions[index] || 0) - 1
-          low = spec[:slice] ? (spec[:low] ? evaluate(expression.args[spec[:low]], row, group) : base) : 1
-          high = spec[:slice] ? (spec[:high] ? evaluate(expression.args[spec[:high]], row, group) : last) : evaluate(expression.args[spec[:index]], row, group)
-          return nil if low.nil? || high.nil?
-          [[low, base].max - base, [high, last].min - base]
-        end
-        empty = ranges.length > value.dimensions.length || ranges.any? { |low, high| low > high }
-        return ArrayValue.new([], element_type: value.element_type) if empty || value.empty?
-        value.dimensions.each_with_index { |length, index| ranges[index] ||= [0, length - 1] }
-        dimensions = ranges.map { |low, high| high - low + 1 }
-        offsets = [0]
-        ranges.each_with_index do |(low, high), index|
-          offsets = offsets.flat_map { |offset| (low..high).map { |coordinate| offset * value.dimensions[index] + coordinate } }
-        end
-        return ArrayValue.new(offsets.map { |offset| value[offset] }, element_type: value.element_type, dimensions: dimensions)
+    def evaluate_variadic_count(expression, row, group = nil)
+      charge_checked
+      values = evaluate(expression.args.first, row, group)
+      return nil unless values
+      nulls = values.count(nil)
+      return expression.value == 'num_nulls' ? nulls : values.length - nulls
+    end
+
+    def evaluate_slice(expression, row, group = nil)
+      charge_checked
+      value = evaluate(expression.args.first, row, group)
+      return nil unless value
+      ranges = expression.extra[:specs].each_with_index.map do |spec, index|
+        base = value.lower_bounds[index] || 1
+        last = base + (value.dimensions[index] || 0) - 1
+        low = spec[:slice] ? (spec[:low] ? evaluate(expression.args[spec[:low]], row, group) : base) : 1
+        high = spec[:slice] ? (spec[:high] ? evaluate(expression.args[spec[:high]], row, group) : last) : evaluate(expression.args[spec[:index]], row, group)
+        return nil if low.nil? || high.nil?
+        [[low, base].max - base, [high, last].min - base]
       end
-      super
+      empty = ranges.length > value.dimensions.length || ranges.any? { |low, high| low > high }
+      return ArrayValue.new([], element_type: value.element_type) if empty || value.empty?
+      value.dimensions.each_with_index { |length, index| ranges[index] ||= [0, length - 1] }
+      dimensions = ranges.map { |low, high| high - low + 1 }
+      offsets = [0]
+      ranges.each_with_index do |(low, high), index|
+        offsets = offsets.flat_map { |offset| (low..high).map { |coordinate| offset * value.dimensions[index] + coordinate } }
+      end
+      return ArrayValue.new(offsets.map { |offset| value[offset] }, element_type: value.element_type, dimensions: dimensions)
     end
   end
   Engine.prepend(ArraySemantics)

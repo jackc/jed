@@ -23,7 +23,7 @@ module JedNative
       end
       @native_compile_depth = depth + 1
       expression = super
-      expression.instance_variable_set(:@native_deep_evaluation, true) if depth.zero? && @native_deep_compilation
+      expression.deep_evaluation! if depth.zero? && @native_deep_compilation
       expression
     ensure
       @native_compile_depth = depth
@@ -88,23 +88,6 @@ module JedNative
       super
     ensure
       @native_interval_reduce_depth = depth
-    end
-
-    def evaluate(expression, row, group = nil)
-      return super unless @native_evaluation_depth || expression.instance_variable_get(:@native_deep_evaluation)
-      depth = @native_evaluation_depth
-      if depth && depth >= STACK_SLICE
-        @native_evaluation_depth = 0
-        return HostRegistry.on_new_stack { evaluate(expression, row, group) }
-      end
-      @native_evaluation_depth = (depth || 0) + 1
-      begin
-        super
-      ensure
-        @native_evaluation_depth = depth
-      end
-    ensure
-      @native_evaluation_depth = depth if defined?(depth) && depth && depth >= STACK_SLICE
     end
   end
   Engine.prepend(DeepStack)

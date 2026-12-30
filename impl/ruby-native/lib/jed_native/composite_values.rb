@@ -49,24 +49,28 @@ module JedNative
       super
     end
 
-    def evaluate(expression, row, group = nil)
-      if expression.kind == :composite_literal
-        charge_checked(expression.value.constructors)
-        return expression.value
-      elsif expression.kind == :composite_construct
-        charge_checked
-        values = expression.args.map { |argument| evaluate(argument, row, group) }
-        return CompositeValue.of(expression.type, @types[expression.type], values)
-      elsif expression.kind == :row
-        charge_checked unless @native_literal_container
-        return CompositeValue.new(expression.args.map { |argument| evaluate(argument, row, group) }, field_types: expression.args.map(&:type))
-      elsif expression.kind == :unary && %w[is\ null is\ not\ null].include?(expression.value) && (@types[expression.args[0].type] || expression.args[0].type == 'record')
-        charge_checked
-        value = evaluate(expression.args[0], row, group)
-        return value.nil? || value.all?(&:nil?) if expression.value == 'is null'
-        return !value.nil? && value.none?(&:nil?)
-      end
-      super
+    def evaluate_composite_literal(expression, row, group = nil)
+      charge_checked(expression.value.constructors)
+      expression.value
+    end
+
+    def evaluate_composite_construct(expression, row, group = nil)
+      charge_checked
+      values = expression.args.map { |argument| evaluate(argument, row, group) }
+      CompositeValue.of(expression.type, @types[expression.type], values)
+    end
+
+    def evaluate_row(expression, row, group = nil)
+      charge_checked unless @native_literal_container
+      CompositeValue.new(expression.args.map { |argument| evaluate(argument, row, group) }, field_types: expression.args.map(&:type))
+    end
+
+    # A composite is NULL when every field is, and not NULL when none is.
+    def evaluate_composite_null_test(expression, row, group = nil)
+      charge_checked
+      value = evaluate(expression.args[0], row, group)
+      return value.nil? || value.all?(&:nil?) if expression.value == 'is null'
+      !value.nil? && value.none?(&:nil?)
     end
 
     def assign(value, column, source = nil)

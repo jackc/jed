@@ -59,15 +59,12 @@ module JedNative
       return TimestampValue.new(TimeZoneData.finite(instant + sign * right.micros), zoned: true)
     end
 
-    def evaluate(expression, row, group = nil)
-      if expression.kind == :binary && %w[+ -].include?(expression.value) && expression.type == 'timestamptz' && expression.args.any? { |arg| arg.type == 'interval' }
-        charge_checked
-        left, right = expression.args.map { |arg| evaluate(arg, row, group) }
-        return nil if left.nil? || right.nil?
-        left, right = right, left if left.is_a?(IntervalValue)
-        return shift_zoned_timestamp(left, right, expression.value == '-' ? -1 : 1)
-      end
-      super
+    def evaluate_zoned_shift(expression, row, group = nil)
+      charge_checked
+      left, right = expression.args.map { |arg| evaluate(arg, row, group) }
+      return nil if left.nil? || right.nil?
+      left, right = right, left if left.is_a?(IntervalValue)
+      return shift_zoned_timestamp(left, right, expression.value == '-' ? -1 : 1)
     end
 
     def binary_type(operator, left, right)

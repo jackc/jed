@@ -18,12 +18,10 @@ module JedNative
       spine.reverse_each do |item|
         expression = super(item.merge(left: { kind: :resolved_expression, expression: expression }), columns)
       end
-      expression.instance_variable_set(:@native_deep_evaluation, true)
-      expression.instance_variable_set(:@native_iterative_arithmetic, true) if expression.kind == :binary
+      expression.deep_evaluation!(iterative: expression.kind == :binary)
       expression
     end
-    def evaluate(expression, row, group = nil)
-      return super unless expression.instance_variable_get(:@native_iterative_arithmetic)
+    def evaluate_arithmetic_spine(expression, row, group = nil)
       spine, current = [], expression
       while current.kind == :binary && ARITHMETIC.include?(current.value)
         charge_checked

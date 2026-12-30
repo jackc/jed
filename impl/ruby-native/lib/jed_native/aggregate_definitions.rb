@@ -211,8 +211,7 @@ module JedNative
       @aggregate_registry = aggregates.equal?(registry.aggregates) ? registry : registry.with(aggregates: aggregates)
     end
 
-    def evaluate(expression, row, group = nil)
-      return super unless expression.kind == :aggregate_lane
+    def evaluate_aggregate_lane(expression, row, group = nil)
       evaluate(expression.args.first, row, group)&.lane
     end
 

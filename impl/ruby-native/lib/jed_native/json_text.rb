@@ -75,29 +75,28 @@ module JedNative
       super
     end
 
-    def evaluate(expression, row, group = nil)
-      if expression.kind == :json_constructor
-        charge_checked
-        value = evaluate(expression.args[0], row, group)
-        return nil if value.nil?
-        value = JsonValue.parse(cast_value(value, 'text'))
-        raise Error.new('22030', 'duplicate JSON object key') if expression.extra[:unique] && !value.unique_keys?
-        return value
-      elsif expression.kind == :is_json
-        charge_checked
-        value = evaluate(expression.args[0], row, group)
-        return nil if value.nil?
-        begin
-          json = value.is_a?(JsonValue) ? value : JsonValue.parse(cast_value(value, 'text'))
-          kind = expression.extra[:json_kind]
-          answer = !kind || kind == 'value' || kind == json.type_name || kind == 'scalar' && !%w[array object].include?(json.type_name)
-          answer &&= json.unique_keys? if expression.extra[:unique]
-        rescue Error
-          answer = false
-        end
-        return expression.extra[:negated] ? !answer : answer
+    def evaluate_json_constructor(expression, row, group = nil)
+      charge_checked
+      value = evaluate(expression.args[0], row, group)
+      return nil if value.nil?
+      value = JsonValue.parse(cast_value(value, 'text'))
+      raise Error.new('22030', 'duplicate JSON object key') if expression.extra[:unique] && !value.unique_keys?
+      return value
+    end
+
+    def evaluate_is_json(expression, row, group = nil)
+      charge_checked
+      value = evaluate(expression.args[0], row, group)
+      return nil if value.nil?
+      begin
+        json = value.is_a?(JsonValue) ? value : JsonValue.parse(cast_value(value, 'text'))
+        kind = expression.extra[:json_kind]
+        answer = !kind || kind == 'value' || kind == json.type_name || kind == 'scalar' && !%w[array object].include?(json.type_name)
+        answer &&= json.unique_keys? if expression.extra[:unique]
+      rescue Error
+        answer = false
       end
-      super
+      return expression.extra[:negated] ? !answer : answer
     end
   end
   Engine.prepend(JsonConstructors)

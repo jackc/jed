@@ -276,8 +276,7 @@ module JedNative
       raise Unsupported if depth > MAX_DEPTH || @node_count >= MAX_NODES
       raise Unsupported unless TYPES.include?(expression.type) && !@types.key?(expression.type)
       raise Unsupported if expression.type == 'text' && !@text
-      raise Unsupported if expression.instance_variable_get(:@native_deep_evaluation) ||
-                           expression.instance_variable_get(:@native_iterative_arithmetic)
+      raise Unsupported if expression.deep_evaluation?
       label = c_label_source(expression.instance_variable_get(:@native_collation))
       line('# C text specialization') if expression.type == 'text'
       output = "v#{@node_count}"
@@ -727,7 +726,7 @@ module JedNative
     def emit_boolean(expression, output, depth)
       charge_checked
       left = child(expression.args[0], depth)
-      filter = expression.instance_variable_defined?(:@native_filter_conjunction)
+      filter = expression.filter_conjunction?
       if filter
         raise Unsupported unless expression.value == 'and'
         line("if #{left} == true")

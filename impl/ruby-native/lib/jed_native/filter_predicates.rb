@@ -34,12 +34,11 @@ module JedNative
       @native_source_order_filter = previous
     end
 
-    def evaluate(expression, row, group = nil)
-      return super unless expression.instance_variable_defined?(:@native_filter_conjunction)
+    def evaluate_filter_conjunction(expression, row, group = nil)
       # Conditions moved into a nested query make a chain as long as the nesting is deep.
       pending = [expression]
       while (condition = pending.pop)
-        if condition.instance_variable_defined?(:@native_filter_conjunction)
+        if condition.filter_conjunction?
           charge_checked
           pending << condition.args[1] << condition.args[0]
         else
@@ -94,7 +93,7 @@ module JedNative
 
     def mark_filter_conjunction(expression)
       return unless expression && expression.kind == :binary && expression.value == 'and'
-      expression.instance_variable_set(:@native_filter_conjunction, true)
+      expression.filter_conjunction!
       expression.args.each { |argument| mark_filter_conjunction(argument) }
     end
   end

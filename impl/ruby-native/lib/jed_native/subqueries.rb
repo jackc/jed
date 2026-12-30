@@ -32,98 +32,102 @@ module JedNative
       super
     end
 
-    def evaluate(expression, row, group = nil)
-      case expression.kind
-      when :initplan
-        guard
-        value = initplan_value(expression)
-        # A folded composite is a ROW of its fields' constants, nested ones too.
-        charge_checked(composite_nodes(value)) if value.is_a?(CompositeValue) || expression.extra[:row_value] && value
+    def evaluate_initplan(expression, row, group = nil)
+      guard
+      value = initplan_value(expression)
+      # A folded composite is a ROW of its fields' constants, nested ones too.
+      charge_checked(composite_nodes(value)) if value.is_a?(CompositeValue) || expression.extra[:row_value] && value
+      nested_checkpoint(expression, value)
+      value
+    end
+
+    def evaluate_query_value(expression, row, group = nil)
+      charge
+      probe = @plan_run&.existence&.[](expression)
+      if probe
+        found = probe.found?(row)
+        return expression.extra[:negated] ? !found : found
+      end
+      relation = correlated(expression.extra[:scope], row) { nested_execution { correlated_query(expression) } }
+      begin
+        value = query_expression_value(expression.extra[:query_kind], relation, expression.type, expression.extra[:row_value], expression.extra[:negated])
         nested_checkpoint(expression, value)
         value
-      when :query_value
-        charge
-        probe = @plan_run&.existence&.[](expression)
-        if probe
-          found = probe.found?(row)
-          return expression.extra[:negated] ? !found : found
-        end
-        relation = correlated(expression.extra[:scope], row) { nested_execution { correlated_query(expression) } }
-        begin
-          value = query_expression_value(expression.extra[:query_kind], relation, expression.type, expression.extra[:row_value], expression.extra[:negated])
-          nested_checkpoint(expression, value)
-          value
-        ensure
-          query_memory_release(relation) if @query_memory
-        end
-      when :row_query_compare
-        charge_checked
-        a, b = expression.args
-        types = [a.args.map(&:type), b.extra[:field_types]]
-        left = float_fields(evaluate(a, row, group), *types)
-        right = float_fields(evaluate(b, row, group), *types.reverse)
-        compare_sql_rows(expression.value, left, right)
-      when :quantified
-        charge_checked
-        left, values = expression.args.map { |argument| evaluate(argument, row, group) }
-        return nil if values.nil?
-        all = expression.extra[:quantifier] == 'all'
-        unknown = false
-        values.each do |right|
-          charge_checked
-          decimal_work(expression.extra[:op], left, right)
-          charge_collated_ordering(left, right) if ORDERINGS.include?(expression.extra[:op])
-          value = Types.element_compare(expression.extra[:op], left, right)
-          return !all if value == !all
-          unknown ||= value.nil?
-        end
-        unknown ? nil : all
-      when :query_membership
-        data = expression.extra
-        operand = expression.args.first
-        types = data[:row_value] ? operand.args.map(&:type) : [operand.type]
-        if data[:correlated]
-          charge
-          query_relation = correlated(data[:scope], row) { nested_execution { correlated_query(expression) } }
-          guard
-          left = evaluate(operand, row, group)
-          choices = float_members(query_relation.rows, data[:field_types], types)
-          choices = cast_members(choices, data[:member_cast]) if data[:member_cast]
-        else
-          # An uncorrelated source runs on first use, before the node is paid for.
-          guard
-          choices = data[:rows] || hoisted_query(expression.value, data[:native_subplan]).rows
-          choices = hoisted_members(choices, data[:field_types], types)
-          choices = ((@cast_members ||= {}.compare_by_identity)[choices] ||= {})[data[:member_cast]] ||= cast_members(choices, data[:member_cast]) if data[:member_cast]
-          charge_checked
-          left = evaluate(operand, row, group)
-        end
-        left = float_fields(left, types, data[:field_types]) if data[:row_value]
-        all = data[:quantifier] == 'all'
-        result = all
-        unknown = false
-        choices.each do |values|
-          charge_checked
-          right = data[:row_value] ? values : values.first
-          value = if data[:row_value]
-            compare_sql_rows(data[:op], left, right)
-          else
-            decimal_work(data[:op], left, right)
-            charge_collated_ordering(left, right) if ORDERINGS.include?(data[:op])
-            data[:quantified] ? Types.element_compare(data[:op], left, right) : Types.binary(data[:op], left, right, type: 'boolean')
-          end
-          unknown ||= value.nil?
-          if all
-            return false if value == false
-          elsif value == true
-            result = true
-            break
-          end
-        end
-        result = nil if !result && unknown || all && unknown
-        data[:negated] && !result.nil? ? !result : result
-      else super
+      ensure
+        query_memory_release(relation) if @query_memory
       end
+    end
+
+    def evaluate_row_query_compare(expression, row, group = nil)
+      charge_checked
+      a, b = expression.args
+      types = [a.args.map(&:type), b.extra[:field_types]]
+      left = float_fields(evaluate(a, row, group), *types)
+      right = float_fields(evaluate(b, row, group), *types.reverse)
+      compare_sql_rows(expression.value, left, right)
+    end
+
+    def evaluate_quantified(expression, row, group = nil)
+      charge_checked
+      left, values = expression.args.map { |argument| evaluate(argument, row, group) }
+      return nil if values.nil?
+      all = expression.extra[:quantifier] == 'all'
+      unknown = false
+      values.each do |right|
+        charge_checked
+        decimal_work(expression.extra[:op], left, right)
+        charge_collated_ordering(left, right) if ORDERINGS.include?(expression.extra[:op])
+        value = Types.element_compare(expression.extra[:op], left, right)
+        return !all if value == !all
+        unknown ||= value.nil?
+      end
+      unknown ? nil : all
+    end
+
+    def evaluate_query_membership(expression, row, group = nil)
+      data = expression.extra
+      operand = expression.args.first
+      types = data[:row_value] ? operand.args.map(&:type) : [operand.type]
+      if data[:correlated]
+        charge
+        query_relation = correlated(data[:scope], row) { nested_execution { correlated_query(expression) } }
+        guard
+        left = evaluate(operand, row, group)
+        choices = float_members(query_relation.rows, data[:field_types], types)
+        choices = cast_members(choices, data[:member_cast]) if data[:member_cast]
+      else
+        # An uncorrelated source runs on first use, before the node is paid for.
+        guard
+        choices = data[:rows] || hoisted_query(expression.value, data[:native_subplan]).rows
+        choices = hoisted_members(choices, data[:field_types], types)
+        choices = ((@cast_members ||= {}.compare_by_identity)[choices] ||= {})[data[:member_cast]] ||= cast_members(choices, data[:member_cast]) if data[:member_cast]
+        charge_checked
+        left = evaluate(operand, row, group)
+      end
+      left = float_fields(left, types, data[:field_types]) if data[:row_value]
+      all = data[:quantifier] == 'all'
+      result = all
+      unknown = false
+      choices.each do |values|
+        charge_checked
+        right = data[:row_value] ? values : values.first
+        value = if data[:row_value]
+          compare_sql_rows(data[:op], left, right)
+        else
+          decimal_work(data[:op], left, right)
+          charge_collated_ordering(left, right) if ORDERINGS.include?(data[:op])
+          data[:quantified] ? Types.element_compare(data[:op], left, right) : Types.binary(data[:op], left, right, type: 'boolean')
+        end
+        unknown ||= value.nil?
+        if all
+          return false if value == false
+        elsif value == true
+          result = true
+          break
+        end
+      end
+      result = nil if !result && unknown || all && unknown
+      data[:negated] && !result.nil? ? !result : result
     ensure
       query_memory_release(query_relation) if @query_memory && query_relation
     end

@@ -102,18 +102,15 @@ module JedNative
       super
     end
 
-    def evaluate(expression, row, group = nil)
-      if expression.kind == :row && expression.extra&.dig(:whole_row)
-        sentinel = expression.extra[:sentinel]
-        unless sentinel.nil?
-          charge_checked(2)
-          return nil if evaluate(expression.args[sentinel], row, group).nil?
-        end
-        charge_checked
-        return CompositeValue.new(expression.args.map { |arg| evaluate(arg, row, group) }, field_names: expression.extra[:names],
-                                  field_types: expression.args.map(&:type))
+    def evaluate_whole_row(expression, row, group = nil)
+      sentinel = expression.extra[:sentinel]
+      unless sentinel.nil?
+        charge_checked(2)
+        return nil if evaluate(expression.args[sentinel], row, group).nil?
       end
-      super
+      charge_checked
+      return CompositeValue.new(expression.args.map { |arg| evaluate(arg, row, group) }, field_names: expression.extra[:names],
+                                field_types: expression.args.map(&:type))
     end
 
     # A bare name is a key column's, never the table's row.

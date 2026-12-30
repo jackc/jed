@@ -73,8 +73,7 @@ module JedNative
       Expression.new(kind: :jsonpath_function, type: JsonPathFunctions.result_type(node[:name]), value: node[:name], args: arguments, extra: {})
     end
 
-    def evaluate(expression, row, group = nil)
-      return super unless expression.kind == :jsonpath_function
+    def evaluate_jsonpath_function(expression, row, group = nil)
       charge_checked
       args = expression.args.map { |arg| evaluate(arg, row, group) }
       JsonPathFunctions.call(expression.value, args, context: self, operator: expression.extra[:operator], constant: respond_to?(:growth_constant?) && growth_constant?(expression))

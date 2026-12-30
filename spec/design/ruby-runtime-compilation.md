@@ -51,6 +51,16 @@ A fused projection may delegate an unsupported complete root to that evaluator,
 in its original position. There is no fallback after execution has started: a
 compiled error is returned immediately, never retried.
 
+The evaluator picks the method for a node once. `Expression#form` names it, from
+the node's kind, operator, and types (`evaluation.rb`), so a row costs one
+dispatch for each node however many modules define types and functions. A copied
+or changed node chooses again, and nothing is kept while the node is still being
+compiled, because compilation changes the types and values of nodes that it has
+already evaluated. A node whose value also owes a growth charge or a collation
+label runs `evaluate_finished`, which adds both in that order. A module that adds
+an expression kind adds one method and one entry of the table, and never wraps
+`evaluate`.
+
 Pipeline admission requires complete supported expression trees, including trivial
 column/literal projections. It has no expression fallback inside its generated
 loop. Specialized point and scalar paths retain their existing execution; DISTINCT,

@@ -129,7 +129,7 @@ module JedNative
                                 extra: { charge: true, type_mod: erased[1] })
         label = inner.instance_variable_get(:@native_collation)
         label = collation_label(erased[3]) if erased[3] && !label&.explicit
-        result.instance_variable_set(:@native_collation, label) if label
+        result.collation = label if label
         return result
       end
       if node[:kind] == :cast && !@domains.empty? && composite_has_domains?(Types.normalize(node[:type]))
@@ -166,16 +166,13 @@ module JedNative
       @domain_checks_deferred = previous
     end
 
-    def evaluate(expression, row, group = nil)
-      if expression.kind == :domain_check
-        value = evaluate(expression.args[0], row, group)
-        charge_checked if expression.extra[:charge]
-        value = assign(value, expression.extra[:assign]) if expression.extra[:assign]
-        domain_check(value, expression.value)
-        label = expression.instance_variable_get(:@native_collation)
-        return label ? CollationRules.wrap(value, label) : value
-      end
-      super
+    def evaluate_checked_domain(expression, row, group = nil)
+      value = evaluate(expression.args[0], row, group)
+      charge_checked if expression.extra[:charge]
+      value = assign(value, expression.extra[:assign]) if expression.extra[:assign]
+      domain_check(value, expression.value)
+      label = expression.instance_variable_get(:@native_collation)
+      return label ? CollationRules.wrap(value, label) : value
     end
 
     # Apply a domain use's check plan to an already converted value (§3).

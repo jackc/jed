@@ -24,14 +24,13 @@ module JedNative
       debit(bytes / CharacterWork::BYTES_PER_BLOCK + (bytes - count) / CharacterWork::CONTINUATIONS_PER_BLOCK)
     end
 
-    def evaluate(expression, row, group = nil)
-      if expression.kind == :binary && OPERATORS.include?(expression.value) && expression.args.any? { |arg| %w[decimal text bpchar bytea].include?(Types.base(arg.type)) }
-        charge_checked
-        left, right = expression.args.map { |arg| evaluate(arg, row, group) }
-        scalar_work(expression.value, left, right)
-        return Types.binary(expression.value, left, right, type: expression.type)
-      end
-      super
+    # A comparison or an arithmetic operator whose work grows with its operands.
+    def evaluate_sized_binary(expression, row, group = nil)
+      charge_checked
+      left = evaluate(expression.args[0], row, group)
+      right = evaluate(expression.args[1], row, group)
+      scalar_work(expression.value, left, right)
+      Types.binary(expression.value, left, right, type: expression.type)
     end
 
     # The size-scaled decimal_work of one operator over two decimals (cost.md §3).

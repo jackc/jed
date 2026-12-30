@@ -32,8 +32,7 @@ module JedNative
       Expression.new(kind: :width_bucket_array, type: 'i32', args: [left, right], value: label)
     end
 
-    def evaluate(expression, row, group = nil)
-      return super unless expression.kind == :width_bucket_array
+    def evaluate_width_bucket_array(expression, row, group = nil)
       charge_checked
       # A strict call evaluates every argument before a NULL decides it.
       operand = evaluate(expression.args[0], row, group)

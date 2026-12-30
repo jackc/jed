@@ -284,7 +284,7 @@ module JedNative
       # An integer in a decimal slot stays an integer constant.
       folded.extra[:native_integer_bound] = true if expression.kind == :numeric_context
       label = expression.instance_variable_get(:@native_collation)
-      folded.instance_variable_set(:@native_collation, label) if label
+      folded.collation = label if label
       folded
     rescue StandardError
       nil

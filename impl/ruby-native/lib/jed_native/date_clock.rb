@@ -25,8 +25,7 @@ module JedNative
       super
     end
 
-    def evaluate(expression, row, group = nil)
-      return super unless expression.kind == :date_clock
+    def evaluate_date_clock(expression, row, group = nil)
       charge_checked
       date_clock_value(expression.value)
     end

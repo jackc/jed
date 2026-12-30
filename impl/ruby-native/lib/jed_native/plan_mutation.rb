@@ -76,7 +76,7 @@ module JedNative
         type = 'f64' if member_types?(operand, type) && !point_types?(operand, type)
         values = literal("#{type}[]", ArrayValue.new(rows.map(&:first), element_type: type))
         copy = Expression.new(kind: :quantified, type: 'boolean', args: [node.args.first, values], extra: { op: '=', quantifier: 'any', source_values: true })
-        copy.instance_variable_set(:@native_collation, node.instance_variable_get(:@native_collation))
+        copy.collation = node.instance_variable_get(:@native_collation)
         copy
       else node
       end

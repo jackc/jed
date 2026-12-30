@@ -162,8 +162,7 @@ module JedNative
       result
     end
 
-    def evaluate(expression, row, group = nil)
-      return super unless expression.kind == :json_sql
+    def evaluate_json_sql(expression, row, group = nil)
       spec = expression.extra
       charge_checked
       document = evaluate(spec[:context], row, group)

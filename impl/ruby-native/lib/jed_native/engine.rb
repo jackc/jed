@@ -4,7 +4,46 @@ module JedNative
   # A resolved expression contains Ruby values and column offsets. Runtime
   # compilation uses trusted templates; SQL text/values never become Ruby source
   # and names never become method dispatch on a host object.
-  Expression = Struct.new(:kind, :type, :value, :args, :extra, keyword_init: true)
+  Expression = Struct.new(:kind, :type, :value, :args, :extra, keyword_init: true) do
+    # The method that evaluates the node, and what it needs beside the node (evaluation.rb). They
+    # follow from the node's other parts, so a copy and a changed node choose again.
+    attr_accessor :form, :finish, :argument_types
+
+    # The collation the node derives.
+    def collation = @native_collation
+    def collation=(label)
+      @form = nil
+      @native_collation = label
+    end
+
+    %i[kind type value args extra].each do |member|
+      define_method(:"#{member}=") do |value|
+        @form = @finish = @argument_types = nil
+        self[member] = value
+      end
+    end
+
+    def initialize_copy(source)
+      super
+      @form = @finish = @argument_types = nil
+    end
+
+    # The root of a tree too deep for one Ruby stack, and of a long run of arithmetic in it.
+    def deep_evaluation? = @native_deep_evaluation
+    def iterative_arithmetic? = @native_iterative_arithmetic
+    def deep_evaluation!(iterative: false)
+      @form = nil
+      @native_deep_evaluation = true
+      @native_iterative_arithmetic = true if iterative
+    end
+
+    # An AND of a filter, which stops at the first condition that is not true.
+    def filter_conjunction? = @native_filter_conjunction
+    def filter_conjunction!
+      @form = nil
+      @native_filter_conjunction = true
+    end
+  end
   Relation = Struct.new(:columns, :rows, keyword_init: true)
 
   class Engine
@@ -949,122 +988,6 @@ module JedNative
       return false unless node.is_a?(Hash)
       return true if node[:kind] == :call && Functions.aggregate_call?(node) && !node[:over]
       node.each_value.any? { |child| contains_aggregate?(child) }
-    end
-
-    def evaluate(expr, row, group = nil)
-      case expr.kind
-      when :literal then expr.value
-      when :column then row[expr.value]
-      when :outer then @outer[-1 - expr.value[0]][1][expr.value[1]]
-      when :param then expr.extra&.dig(:context_type) ? cast_value(@params[expr.value], expr.type) : @params[expr.value]
-      when :cast
-        charge_checked
-        runtime_cast(evaluate(expr.args[0], row, group), expr.type, expr.args[0].type)
-      when :unary
-        charge_checked
-        value = evaluate(expr.args[0], row, group)
-        case expr.value
-        when 'is null' then value.nil?
-        when 'is not null' then !value.nil?
-        when 'is true' then value == true
-        when 'is false' then value == false
-        when 'is not true' then value != true
-        when 'is not false' then value != false
-        when 'is unknown' then value.nil?
-        when 'is not unknown' then !value.nil?
-        else Types.unary(expr.value, value, type: expr.type)
-        end
-      when :binary
-        charge_checked
-        a = evaluate(expr.args[0], row, group)
-        return false if expr.value == 'and' && a == false
-        return true if expr.value == 'or' && a == true
-        b = evaluate(expr.args[1], row, group)
-        return integer_binary(expr, a, b) if expr.extra&.dig(:integer_kernel)
-        case expr.value
-        when 'and' then a == false || b == false ? false : (a.nil? || b.nil? ? nil : true)
-        when 'or' then a == true || b == true ? true : (a.nil? || b.nil? ? nil : false)
-        when 'is distinct from' then a.nil? || b.nil? ? a != b : Types.compare(a, b) != 0
-        when 'is not distinct from' then a.nil? || b.nil? ? a == b : Types.compare(a, b) == 0
-        else
-          array_traversal_work(a, b) if ScalarWork::ARRAY_MATCHES.include?(expr.value) && a.is_a?(ArrayValue) && b.is_a?(ArrayValue)
-          Types.binary(expr.value, a, b, type: expr.type)
-        end
-      when :call
-        return aggregate(expr, group) if Functions.aggregate?(expr.value) && group
-        raise Error.new('0A000', 'window execution is not implemented') if expr.extra[:over]
-        charge_checked
-        if expr.value == 'coalesce'
-          expr.args.each do |arg|
-            value = evaluate(arg, row, group)
-            return cast_value(value, expr.type) unless value.nil?
-          end
-          return nil
-        end
-        args = expr.args.map { |arg| evaluate(arg, row, group) }
-        case expr.value
-        when 'nextval', 'currval' then sequence_value(args[0], expr.value)
-        when 'setval' then sequence_value(args[0], expr.value, args[1], args.length < 3 || args[2])
-        when 'lastval'
-          raise Error.new('55000', 'no previous nextval') if @sequence_last.nil?
-          @sequence_session.fetch(@sequence_last)
-        else
-          result = Functions.call(expr.value, args, context: self, arg_types: expr.args.map(&:type))
-          character_work(args[0], result) if result && ScalarWork::CHARACTER_COUNTS.include?(expr.value)
-          result
-        end
-      when :case
-        charge_checked
-        operand, branches, fallback = expr.args
-        value = evaluate(operand, row, group) if operand
-        branches.each do |condition, result|
-          test = evaluate(condition, row, group)
-          matches = operand ? Types.sql_equal?(value, test) : test == true
-          return cast_value(evaluate(result, row, group), expr.type) if matches
-        end
-        cast_value(evaluate(fallback, row, group), expr.type)
-      when :in
-        charge_checked
-        value = evaluate(expr.args.first, row, group)
-        choices = if expr.extra[:query]
-          correlated(expr.extra[:scope], row) { select(expr.extra[:query]).rows.map(&:first) }
-        else
-          expr.args.drop(1).map { |a| evaluate(a, row, group) }
-        end
-        answer = false
-        choices.each do |item|
-          equal = Types.sql_equal?(value, item)
-          answer = nil if equal.nil?
-          if equal
-            answer = true
-            break
-          end
-        end
-        expr.extra[:negated] && !answer.nil? ? !answer : answer
-      when :between
-        charge_checked
-        value, low, high = expr.args.map { |e| evaluate(e, row, group) }
-        answer = value.nil? || low.nil? || high.nil? ? nil : Types.compare(value, low) >= 0 && Types.compare(value, high) <= 0
-        expr.extra[:negated] && !answer.nil? ? !answer : answer
-      when :array
-        values = expr.args.map { |a| evaluate(a, row, group) }
-        # Sub-arrays that are all NULL are known only by their type (array.md §11).
-        if values.any?(&:nil?) && expr.args.any? { |arg| arg.type.to_s.end_with?('[]') }
-          raise Error.new('2202E', 'multidimensional arrays must have matching dimensions')
-        end
-        cast_value(values, expr.type)
-      when :row then expr.args.map { |a| evaluate(a, row, group) }
-      when :subquery, :exists
-        rel = correlated(expr.extra[:scope], row) { select(expr.value) }
-        if expr.kind == :exists
-          expr.extra[:negated] ? rel.rows.empty? : !rel.rows.empty?
-        else
-          raise Error.new('21000', 'scalar subquery returned multiple rows') if rel.rows.length > 1
-          raise Error.new('42601', 'scalar subquery must have one column') unless rel.columns.length == 1
-          rel.rows.first&.first
-        end
-      else raise Error.new('0A000', "evaluation of #{expr.kind} is not implemented")
-      end
     end
 
     def correlated(columns, row)

@@ -70,15 +70,12 @@ module JedNative
       raise Error.new('42804', "default of #{name} must match the value type")
     end
 
-    def evaluate(expr, row, group = nil)
-      if expr.kind == :call && expr.extra && expr.extra[:over]
-        key = [expr.extra[:window_id], row.object_id, group&.object_id]
-        unless @window_values && @window_values.key?(key)
-          raise Error.new('42P20', 'window functions are not allowed in this context')
-        end
-        return @window_values[key]
+    def evaluate_window_call(expression, row, group = nil)
+      key = [expression.extra[:window_id], row.object_id, group&.object_id]
+      unless @window_values && @window_values.key?(key)
+        raise Error.new('42P20', 'window functions are not allowed in this context')
       end
-      super
+      @window_values[key]
     end
 
     # The window calls of a SELECT over an input of these columns, each with its

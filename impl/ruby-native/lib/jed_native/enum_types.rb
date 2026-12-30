@@ -414,26 +414,23 @@ module JedNative
                      extra: { enum: type })
     end
 
-    def evaluate(expression, row, group = nil)
-      if expression.kind == :enum_function
-        charge_checked
-        enum = @enums[expression.extra[:enum]] or raise Error.new('42704', "type \"#{expression.extra[:enum]}\" does not exist")
-        values = enum.values
-        case expression.value
-        when 'enum_first', 'enum_last'
-          # The argument's value does not matter, but reading it can fail.
-          evaluate(expression.args.first, row, group)
-          raise Error.new('55000', "enum #{enum.name} contains no values") if values.empty?
+    def evaluate_enum_function(expression, row, group = nil)
+      charge_checked
+      enum = @enums[expression.extra[:enum]] or raise Error.new('42704', "type \"#{expression.extra[:enum]}\" does not exist")
+      values = enum.values
+      case expression.value
+      when 'enum_first', 'enum_last'
+        # The argument's value does not matter, but reading it can fail.
+        evaluate(expression.args.first, row, group)
+        raise Error.new('55000', "enum #{enum.name} contains no values") if values.empty?
 
-          return expression.value == 'enum_first' ? values.first : values.last
-        else
-          args = expression.args.map { |arg| evaluate(arg, row, group) }
-          lower, upper = args.length == 2 ? args : [nil, nil]
-          selected = values.select { |value| (lower.nil? || value >= lower) && (upper.nil? || value <= upper) }
-          return ArrayValue.new(selected, element_type: enum.name)
-        end
+        return expression.value == 'enum_first' ? values.first : values.last
+      else
+        args = expression.args.map { |arg| evaluate(arg, row, group) }
+        lower, upper = args.length == 2 ? args : [nil, nil]
+        selected = values.select { |value| (lower.nil? || value >= lower) && (upper.nil? || value <= upper) }
+        return ArrayValue.new(selected, element_type: enum.name)
       end
-      super
     end
 
     private

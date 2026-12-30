@@ -728,67 +728,67 @@ module JedNative
                      extra: { array: array, node: node, cast: cast })
     end
 
-    def evaluate(expression, row, group = nil)
-      case expression.kind
-      when :host_cast
-        function = expression.value
-        unless expression.extra[:array]
-          # A call of the cast's function: its cost is charged before its strict NULL check, as
-          # any host call's is (extensibility.md §4.2), then a NULL operand yields NULL.
-          charge_checked(function.cost) unless function.self_charged?
-          value = evaluate(expression.args[0], row, group)
-          return nil if value.nil?
-          return bind_host_result(function, function.call_one(value))
-        end
-        # An element-wise array cast is a cast node (one operator_eval) calling the function per
-        # present element (host-types.md §5.2); an implicit unifying conversion charges only the calls.
-        charge_checked if expression.extra[:node]
+    # A call of the cast's function: its cost is charged before its strict NULL check, as any host
+    # call's is (extensibility.md §4.2), then a NULL operand yields NULL. An element-wise array cast
+    # is a cast node (one operator_eval) calling the function per present element (host-types.md
+    # §5.2); an implicit unifying conversion charges only the calls.
+    def evaluate_host_cast(expression, row, group = nil)
+      function = expression.value
+      unless expression.extra[:array]
+        charge_checked(function.cost) unless function.self_charged?
         value = evaluate(expression.args[0], row, group)
         return nil if value.nil?
-        if expression.extra[:array]
-          return ArrayValue.new(value.map { |element| element.nil? ? nil : host_cast_call(function, element) },
-                                element_type: expression.type.delete_suffix('[]'), dimensions: value.dimensions, lower_bounds: value.lower_bounds)
-        end
-        host_cast_call(function, value)
-      when :host_call
-        value = bind_host_result(expression.value, super)
-        return value unless collatable_type?(expression.type)
-        CollationRules.wrap(value, expression.instance_variable_get(:@native_collation))
-      when :host_typmod_input
-        charge_checked(2)
-        text = evaluate(expression.args.first, row, group)
-        return nil if text.nil?
-        return read_host_text(text, expression.value, expression.extra[:typmod], expression.extra[:array])
-      when :host_typmod
-        host_apply_typmod(evaluate(expression.args[0], row, group), expression.value, expression.extra[:typmod], true)
-      when :cast
-        if expression.extra.is_a?(Hash) && (expression.extra[:host_argument] || expression.extra[:unify])
-          return cast_value(evaluate(expression.args.first, row, group), expression.type, source_type: expression.args.first.type)
-        end
-        return super unless expression.extra.is_a?(Hash) && expression.extra[:host_output]
-        # anynonarray || text renders the host value through its output, not a registered cast.
-        value = evaluate(expression.args[0], row, group)
-        if value.is_a?(ArrayValue)
-          charge_checked
-          return render_host_elements(value, expression)
-        end
-        if value.nil?
-          charge_checked
-          return nil
-        end
-        return super unless value.is_a?(HostValue)
-        charge_checked
-        explicit_modifier(render_metered(value, expression.args.first.type), expression.type, expression.extra[:type_mod])
-      when :binary
-        if Resolution::COMPARISONS.include?(expression.value) && expression.args.any? { |arg| host_scalar_type?(arg.type) }
-          charge_checked
-          left, right = expression.args.map { |arg| evaluate(arg, row, group) }
-          scalar_work(expression.value, left, right)
-          return Types.binary(expression.value, left, right, type: expression.type)
-        end
-        super
-      else super
+        return bind_host_result(function, function.call_one(value))
       end
+      charge_checked if expression.extra[:node]
+      value = evaluate(expression.args[0], row, group)
+      return nil if value.nil?
+      ArrayValue.new(value.map { |element| element.nil? ? nil : host_cast_call(function, element) },
+                     element_type: expression.type.delete_suffix('[]'), dimensions: value.dimensions, lower_bounds: value.lower_bounds)
+    end
+
+    def evaluate_host_call(expression, row, group = nil)
+      value = bind_host_result(expression.value, host_call_value(expression, row, group))
+      return value unless collatable_type?(expression.type)
+      CollationRules.wrap(value, expression.collation)
+    end
+
+    def evaluate_host_typmod_input(expression, row, group = nil)
+      charge_checked(2)
+      text = evaluate(expression.args.first, row, group)
+      return nil if text.nil?
+      read_host_text(text, expression.value, expression.extra[:typmod], expression.extra[:array])
+    end
+
+    def evaluate_host_typmod(expression, row, group = nil)
+      host_apply_typmod(evaluate(expression.args[0], row, group), expression.value, expression.extra[:typmod], true)
+    end
+
+    # An argument converted for a call, or a sibling to the common type: the node is not charged.
+    def evaluate_host_argument(expression, row, group = nil)
+      operand = expression.args.first
+      cast_value(evaluate(operand, row, group), expression.type, source_type: operand.type)
+    end
+
+    # anynonarray || text renders the host value through its output, not a registered cast.
+    def evaluate_host_output(expression, row, group = nil)
+      value = evaluate(expression.args[0], row, group)
+      if value.is_a?(ArrayValue)
+        charge_checked
+        return render_host_elements(value, expression)
+      end
+      if value.nil?
+        charge_checked
+        return nil
+      end
+      unless value.is_a?(HostValue)
+        cast = operand_cast_form(expression, expression.type, expression.args[0].type)
+        value = __send__(cast, expression, row, group)
+        charge_checked(LogicalMemory.payload(value, expression.type)) if value && growth?(expression)
+        return CollationRules.wrap(value, expression.collation)
+      end
+      charge_checked
+      explicit_modifier(render_metered(value, expression.args.first.type), expression.type, expression.extra[:type_mod])
     end
 
     # Each element's output, under the target's length.

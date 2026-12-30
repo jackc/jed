@@ -60,12 +60,9 @@ module JedNative
       expression
     end
 
-    def evaluate(expression, row, group = nil)
-      if expression.kind == :numeric_context
-        value = evaluate(expression.args.first, row, group)
-        return value && Decimal.parse(value)
-      end
-      super
+    def evaluate_numeric_context(expression, row, group = nil)
+      value = evaluate(expression.args.first, row, group)
+      return value && Decimal.parse(value)
     end
 
     def contextual_binary(operator, left, right)

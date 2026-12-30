@@ -462,19 +462,13 @@ module JedNative
       return node unless node.is_a?(Expression)
       if node.kind == :column
         copy = node.dup
-        copy_metadata(node, copy)
         copy.value -= offset
         return copy
       end
       return node if node.args.nil? || node.args.empty?
       copy = node.dup
-      copy_metadata(node, copy)
       copy.args = relation_expression(node.args, offset)
       copy
-    end
-
-    def copy_metadata(from, to)
-      from.instance_variables.each { |name| to.instance_variable_set(name, from.instance_variable_get(name)) }
     end
 
     def order_hash(slot)

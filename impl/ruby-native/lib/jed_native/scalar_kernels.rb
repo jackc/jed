@@ -243,8 +243,7 @@ module JedNative
       Expression.new(kind: :text_builder, type: 'text', value: name, args: args, extra: node)
     end
 
-    def evaluate(expression, row, group = nil)
-      return super unless expression.kind == :text_builder
+    def evaluate_text_builder(expression, row, group = nil)
       charge_checked
       values = expression.args.map { |arg| evaluate(arg, row, group) }
       types = expression.args.map(&:type)

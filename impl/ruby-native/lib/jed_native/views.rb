@@ -109,12 +109,9 @@ module JedNative
       super
     end
 
-    def evaluate(expression, row, group = nil)
-      if expression.kind == :view_filter
-        return false unless evaluate(expression.args.first, row, group) == true
-        return evaluate(expression.args.last, row, group)
-      end
-      super
+    def evaluate_view_filter(expression, row, group = nil)
+      return false unless evaluate(expression.args.first, row, group) == true
+      return evaluate(expression.args.last, row, group)
     end
 
     def table_columns(table, name = table[:name])

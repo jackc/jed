@@ -200,8 +200,7 @@ module JedNative
       end
       super
     end
-    def evaluate(expression, row, group = nil)
-      return super unless expression.kind == :datetime_format
+    def evaluate_datetime_format(expression, row, group = nil)
       charge_checked
       value, template = expression.args.map { |arg| evaluate(arg, row, group) }
       return nil if value.nil? || template.nil?

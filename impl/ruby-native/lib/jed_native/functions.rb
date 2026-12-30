@@ -10,6 +10,16 @@ require 'openssl'
 
 module JedNative
   module Functions
+    # The types of one call node's arguments. They remember the signature that they selected, so a
+    # node resolves its call once and not for every row.
+    class ArgumentTypes < Array
+      def signature(name)
+        return @signature if @name == name
+        @signature, @name = yield, name
+        @signature
+      end
+    end
+
     AGGREGATES = %w[count sum avg min max bool_and bool_or every bit_and bit_or bit_xor array_agg string_agg json_agg jsonb_agg json_agg_strict jsonb_agg_strict variance var_samp var_pop stddev stddev_samp stddev_pop corr covar_pop covar_samp regr_avgx regr_avgy regr_count regr_intercept regr_r2 regr_slope regr_sxx regr_sxy regr_syy].freeze
     WINDOWS = %w[row_number rank dense_rank percent_rank cume_dist ntile lag lead first_value last_value nth_value].freeze
     NULL_TOLERANT = %w[coalesce nullif greatest least concat concat_ws num_nulls num_nonnulls array_append array_prepend array_cat array_remove array_replace array_position array_positions array_to_string string_to_array json_build_array jsonb_build_array json_build_object jsonb_build_object json_scalar to_json to_jsonb array_to_json row_to_json i32range i64range int4range int8range numrange tsrange tstzrange daterange format quote_nullable].freeze
@@ -127,6 +137,16 @@ module JedNative
       end
       raise Error.new('42883', "function #{name}(#{types.join(', ')}) does not exist") unless match
       match
+    end
+    # Why a call reached no function. Patterns stay out of the case above, which Ruby answers with
+    # one lookup only while every branch is a literal.
+    def unavailable(name)
+      if name.start_with?('regexp_') || name == 'regex_match' || name == 'regex_imatch'
+        Error.new('0A000', 'bounded regular expressions are not implemented in the Ruby experiment')
+      elsif name.start_with?('json_path_', 'jsonb_path_') || %w[json_exists json_value json_query].include?(name)
+        Error.new('0A000', 'SQL/JSON path is not implemented in the Ruby experiment')
+      else Error.new('42883', "function #{name} does not exist in the experimental Ruby core")
+      end
     end
     def call(name, args, context: nil, arg_types: nil)
       name = name.to_s.downcase
@@ -308,8 +328,6 @@ module JedNative
       when 'like', 'ilike' then like(a, b, escape: c || '\\', insensitive: name == 'ilike', context: context)
       when 'like_escape' then like_escape(a, b)
       when 'similar_to_escape' then Similar.translate(a, args.length > 1 ? b : nil)
-      when /\Aregexp_/, 'regex_match', 'regex_imatch'
-        raise Error.new('0A000', 'bounded regular expressions are not implemented in the Ruby experiment')
       when 'array_append'
         raise Error.new('22000', 'argument must be empty or one-dimensional array') if a && a.dimensions.length > 1
         array_extend(a, (a || []) + [b])
@@ -434,9 +452,7 @@ module JedNative
         rendered
       when 'json_strip_nulls', 'jsonb_strip_nulls' then a.without_nulls
       when 'json_serialize' then a.to_s
-      when /\Ajsonb?_path_/, 'json_exists', 'json_value', 'json_query'
-        raise Error.new('0A000', 'SQL/JSON path is not implemented in the Ruby experiment')
-      else raise Error.new('42883', "function #{name} does not exist in the experimental Ruby core")
+      else raise unavailable(name)
       end
     rescue Math::DomainError, FloatDomainError
       raise Error.new('22003', 'argument outside function domain')

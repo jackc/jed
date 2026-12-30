@@ -312,12 +312,12 @@ module JedNative
       state
     end
 
-    def evaluate(expression, row, group = nil)
-      if expression.kind == :host_conversion
-        operand = expression.args.first
-        return cast_value(evaluate(operand, row, group), expression.type, source_type: operand.type)
-      end
-      return super unless expression.kind == :host_call
+    def evaluate_host_conversion(expression, row, group = nil)
+      operand = expression.args.first
+      cast_value(evaluate(operand, row, group), expression.type, source_type: operand.type)
+    end
+
+    def host_call_value(expression, row, group = nil)
       function = expression.value
       # A kernel run as a built-in charges its node again inside the call.
       own = function.self_charged? ? CostSchedule::OPERATOR_EVAL : 0

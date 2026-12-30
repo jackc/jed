@@ -66,10 +66,9 @@ module JedNative
       end
     end
 
-    def evaluate(expression, row, group = nil)
-      charge_checked if %i[array row].include?(expression.kind) && !@native_literal_container
-      result = super
-      return result if result.nil? || growth_constant?(expression)
+    # Whether the node pays for the size of its value: it builds one from its operands, and no
+    # constant takes its place.
+    def growth?(expression)
       growth = expression.kind == :array ||
                expression.kind == :binary && expression.value == '||' ||
                expression.kind == :call && GROWTH_FUNCTIONS.include?(expression.value)
@@ -78,8 +77,7 @@ module JedNative
         growth ||= expression.type == 'text' && !expression.extra&.dig(:type_mod) && (source.end_with?('[]') || %w[bytea jsonb record].include?(source) || @types[source].is_a?(Array)) ||
                    expression.type == 'json' && source == 'jsonb' || expression.type == 'text[]' && source == 'bytea[]'
       end
-      charge_checked(LogicalMemory.payload(result, expression.type)) if growth
-      result
+      growth && !growth_constant?(expression)
     end
 
     def growth_constant?(expression)

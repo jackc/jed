@@ -312,12 +312,11 @@ module JedNative
 
     def resolved_plan_window(plan, window)
       call = window.call.dup
-      copy_metadata(window.call, call)
       call.args = window.arguments unless window.arguments.empty?
       call.extra = call.extra.merge(filter_expr: window.filter) if window.filter
       order = window.order.map do |slot|
         key = Expression.new(kind: :column, type: window_slot_type(plan, slot.slot), value: slot.slot)
-        key.instance_variable_set(:@native_collation, slot_label(slot)) if labeled_collations? && collatable_type?(key.type)
+        key.collation = slot_label(slot) if labeled_collations? && collatable_type?(key.type)
         key
       end
       partition = window.partition.map { |slot| Expression.new(kind: :column, type: window_slot_type(plan, slot), value: slot) }

@@ -90,8 +90,7 @@ module JedNative
       end
     end
 
-    def evaluate(expression, row, group = nil)
-      return super unless expression.kind == :json_image
+    def evaluate_json_image(expression, row, group = nil)
       charge_checked
       values = expression.args.map { |arg| evaluate(arg, row, group) }
       args = expression.args
