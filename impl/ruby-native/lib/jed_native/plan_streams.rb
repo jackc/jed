@@ -68,6 +68,42 @@ module JedNative
       seen&.close
     end
 
+    # A host set function hands over its rows one at a time, so a LIMIT leaves
+    # the rest of them unasked for (streaming.md §4).
+    def streaming_set?(plan)
+      relation = plan.relations.first
+      plan.relations.length == 1 && relation.kind == :function && !relation.function.signature.nil? &&
+        !plan.aggregate && plan.windows.empty? && !plan.sorted? && !plan.distinct && !plan.distinct_on
+    end
+
+    def stream_set(plan, output)
+      profile = @plan_run.profile
+      filter = plan.residual_filter
+      source = plan.relations.first.source
+      profile&.at(:scan)
+      signature, columns, arguments = bind_set(source, set_candidates(source[:expr]))
+      skip = plan.offset || 0
+      read = kept = taken = 0
+      each_set_row(signature, columns, arguments, limit: plan.limit) do |row|
+        read += 1
+        if filter
+          profile&.at(:filter)
+          accepted = evaluate(filter, row) == true
+          profile&.at(:scan)
+          next unless accepted
+        end
+        kept += 1
+        next if kept <= skip
+        profile&.at_root
+        output.project(row)
+        taken += 1
+        break if taken == plan.limit
+        profile&.at(:scan)
+      end
+      stream_counts(plan, read, kept, 0) if profile
+      true
+    end
+
     # What a stream read from its one relation, kept by WHERE and found to be the
     # first of its DISTINCT key.
     def stream_counts(plan, read, kept, unique)

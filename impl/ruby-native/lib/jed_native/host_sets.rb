@@ -71,10 +71,12 @@ module JedNative
       [sig, set_columns(source, sig, result), convert_signature_arguments(sig, ordered, targets, spread)]
     end
 
-    def each_set_row(sig, columns, args)
+    # The rows of a call. A `limit` of zero opens it and asks for none.
+    def each_set_row(sig, columns, args, limit: nil)
       values = args.map { |arg| evaluate(arg, []) }
       return if sig.strict && values.any?(&:nil?)
       prepared = sig.prepare&.call(self, values.last)
+      return if limit&.zero?
       sig.kernel.call(values, columns, prepared) do |row|
         charge
         charge_checked(sig.cost)
@@ -104,47 +106,6 @@ module JedNative
         rows << row
       end
       rel = Relation.new(columns: columns, rows: rows)
-      query_memory_attach(rel, owner) if owner
-      rel
-    end
-
-    def stream_set?(stmt)
-      stmt[:kind] == :select && stmt[:from]&.length == 1 && stmt[:from].first[:kind] == :function &&
-        !stmt[:with] && !stmt[:distinct] && !stmt[:having] && Array(stmt[:joins]).empty? &&
-        Array(stmt[:group_by]).empty? && Array(stmt[:order_by]).empty? &&
-        !local_aggregate?(stmt[:columns]) && !contains_window?(stmt[:columns])
-    end
-
-    def select(stmt)
-      return super unless stream_set?(stmt)
-      source = stmt[:from].first
-      return super unless (candidates = set_candidates(source[:expr]))
-      sig, scope, args = bind_set(source, candidates)
-      predicate = compile_filter(stmt[:where], scope)
-      projections = expand_stars(stmt[:columns], scope)
-      expressions = projections.map { |p| fold_constants(compile(p[:expr], scope)) }
-      columns = projections.zip(expressions).map { |p, e| { name: p[:alias] || expression_name(p[:expr]), type: e.type } }
-      limit = evaluate(compile(stmt[:limit], []), []) if stmt[:limit]
-      offset = stmt[:offset] ? evaluate(compile(stmt[:offset], []), []).to_i : 0
-      raise Error.new('2201X', 'negative OFFSET') if offset.negative?
-      raise Error.new('2201W', 'negative LIMIT') if limit && limit.negative?
-      output = cursor_output(columns)
-      owner = query_memory_owner if @query_memory && query_memory_collect_result?
-      unless limit == 0
-        each_set_row(sig, scope, args) do |row|
-          next if predicate && evaluate(predicate, row) != true
-          if offset.positive?
-            offset -= 1
-            next
-          end
-          result = expressions.map { |expr| evaluate(expr, row) }
-          query_memory_add_row(owner, result, columns) if owner
-          charge_checked
-          output << result
-          break if limit && output.length >= limit
-        end
-      end
-      rel = Relation.new(columns: columns, rows: output)
       query_memory_attach(rel, owner) if owner
       rel
     end

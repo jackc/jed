@@ -388,6 +388,7 @@ module JedNative
     def execute_lane(plan, output)
       return if plan.contradiction?
       if plan.physical.nearest then stream_nearest(plan, output)
+      elsif streaming_set?(plan) then stream_set(plan, output)
       elsif streaming_block?(plan) then stream_block(plan, output)
       elsif streaming_sort?(plan) then stream_sort(plan, output)
       elsif plan.physical.join_primary_order then stream_join(plan, output)
@@ -654,7 +655,6 @@ module JedNative
     end
 
     def executable_relation?(relation)
-      return relation.function.signature.nil? if relation.kind == :function
       relation.body.nil? || executable_plan?(relation.body)
     end
 
