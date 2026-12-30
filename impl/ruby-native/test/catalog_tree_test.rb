@@ -90,6 +90,37 @@ module RubyCatalogTreeTest
     end
   end
 
+  # A commit that folds the remap list writes interiors of trees the statement did not edit, and the
+  # commits after it start from those new pages (format.md *Deferral*).
+  def fold_moves_untouched_trees
+    Dir.mktmpdir('ruby-catalog-fold') do |dir|
+      path = File.join(dir, 'fold.jed')
+      database = JedNative.create(path, page_size: 256)
+      db = database.session
+      %w[t u].each do |name|
+        db.execute("CREATE TABLE #{name} (id i64 PRIMARY KEY, a i64, c i64)")
+        db.execute("INSERT INTO #{name} SELECT g, g, g FROM generate_series(1, 2000) g")
+        db.execute("CREATE INDEX #{name}_c ON #{name} (c)")
+      end
+      db.execute('UPDATE u SET c = -1, a = -1 WHERE id = 7')
+      assert(storage(db).meta[:remap].any?, 'the index root was not deferred')
+      folds = 0
+      6.times do |i|
+        deferred = storage(db).meta[:remap].any?
+        db.execute("UPDATE t SET a = a + 1 WHERE id % #{i.even? ? 11 : 700} = 0")
+        folds += 1 if deferred && storage(db).meta[:remap].empty?
+        db.execute("UPDATE u SET a = a + 1 WHERE id = #{i * 300 + 5}")
+        assert(database.integrity_check.findings.empty?, "commit #{i} left a damaged file")
+      end
+      assert(folds.positive?, 'the remap list never folded')
+      db.close
+      database.close
+      reopened = JedNative.open(path)
+      assert(reopened.session.query('SELECT id FROM u WHERE c = -1').rows == [[7]], 'reopen lost an index entry')
+      reopened.close
+    end
+  end
+
   # Under synchronous = off a commit with no tree page to write puts the database entry, so the
   # relaxed batch writes a page (format.md *Catalog*, *Commit* step 2).
   def relaxed_commit_writes_a_page
@@ -132,7 +163,7 @@ module RubyCatalogTreeTest
   end
 
   def run
-    %i[unchanged_catalog_is_not_written catalog_interiors_defer relaxed_commit_writes_a_page reserved_page_flags].each do |name|
+    %i[unchanged_catalog_is_not_written catalog_interiors_defer fold_moves_untouched_trees relaxed_commit_writes_a_page reserved_page_flags].each do |name|
       public_send(name)
       puts "ruby-native catalog tree: #{name} passed"
     end

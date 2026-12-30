@@ -439,12 +439,14 @@ module JedNative
       pool = LeafPool.new(reader, image, @page_size, image.cache_pages)
       previous = @snapshot.fetch(:tables, []).to_h { |table| [table[:name], table] }
       exported = snapshot.fetch(:tables, []).to_h { |table| [table[:name], table] }
+      # A commit that applies the deferred pointers also writes the interiors of trees it did not edit.
+      in_place = ->(before, tree) { before.equal?(tree) && !(tree && plan.written_page(tree)) }
       tables = plan.table_catalog.map do |entry|
         old, table = previous[entry[:name]], exported.fetch(entry[:name])
         tree = table[:physical_tree]
         known = old && same_columns?(old[:columns], entry[:columns]) && old[:rows].is_a?(PagedRows)
         entry = entry.merge(columns: old[:columns]) if known
-        rows = if known && old[:rows].tree.equal?(tree)
+        rows = if known && in_place.call(old[:rows].tree, tree)
                  old[:rows]
                elsif tree && tree[:children].empty? && !tree[:recs].any? { |record| record[:forms]&.any? { |form| form == :external || form == :external_comp } }
                  # large-values.md §15.2: a root leaf is re-read from the page the commit just wrote,
@@ -465,7 +467,7 @@ module JedNative
           end
           prior = old && old[:indexes].find { |item| item[:name] == index[:name] && item[:kind] == index[:kind] }&.dig(:tree_profile)
           tree = written.dig(index[:name], :physical_tree)
-          index[:tree_profile] = if prior && prior[:tree].equal?(tree)
+          index[:tree_profile] = if prior && in_place.call(prior[:tree], tree)
                                    prior
                                  else
                                    columns = reader.index_leaf_columns(index[:kind])
