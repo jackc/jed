@@ -121,7 +121,10 @@ module JedNative
       end
       return expression unless expression[:kind] == :star && @relation_fields && (group || expression[:table])
       columns = star_columns(expression, scope)
-      raise Error.new('42601', 'SELECT * with no tables specified is not valid') if columns.empty? && !expression[:table]
+      if columns.empty?
+        raise Error.new('42601', 'SELECT * with no tables specified is not valid') unless expression[:table]
+        raise Error.new('42P01', "missing FROM-clause entry for table \"#{expression[:table]}\"")
+      end
       return expression unless group || columns.first && columns.first[:binding_scope] != @scope_depth
       items = columns.map do |column|
         slot = scope.index { |candidate| candidate.equal?(column) }
