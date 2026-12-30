@@ -17,7 +17,7 @@ module JedNative
     def grouped_rows(plan, input, columnar: false)
       @plan_run.profile&.at(:aggregate)
       return spooled_groups(plan, input) if input.is_a?(SpooledRows)
-      append_group_keys(plan, input) unless plan.group_expressions.empty?
+      append_group_keys(plan, input)
       output = RowBuffer.new(self)
       folded = []
       plan.group_sets.each do |set|
@@ -31,7 +31,9 @@ module JedNative
     end
 
     def append_group_keys(plan, input)
-      kernel = native_compiled_relation_keys(plan.group_expressions) unless @query_memory
+      return if plan.group_expressions.empty?
+      return input.append_values(plan.group_expressions) if @query_memory
+      kernel = native_compiled_relation_keys(plan.group_expressions)
       keys = kernel.call(self, input.rows, @params).each if kernel
       input.extend_rows { |row| keys ? keys.next : plan.group_expressions.map { |expression| evaluate(expression, row) } }
     end
@@ -105,8 +107,8 @@ module JedNative
     # Whether the aggregates fold straight from a scan, whose rows are then
     # never reserved (cost.md §6.1, memory.md §5.4).
     def columnar_fold?(plan)
-      return plan.columnar unless plan.columnar.nil?
-      plan.columnar = plan_folds_columns?(plan)
+      plan.columnar = plan_folds_columns?(plan) if plan.columnar.nil?
+      plan.columnar && !plan.contradiction? && (!fold_attempt?(plan) || discardable_fold?(plan))
     end
 
     def plan_folds_columns?(plan)
@@ -115,20 +117,45 @@ module JedNative
       return false unless plan.group_sets.first == plan.group_keys && plan.aggregates.all? { |call| lane_aggregate?(call) }
       return false unless %i[full primary].include?((plan.physical.accesses.first || PlanAccess::FULL).kind)
       types = plan.relations.first.columns.map { |column| column[:type] } + plan.group_expressions.map(&:type)
-      plan.group_keys.all? { |slot| lane_key_type?(types[slot]) } && plan.group_expressions.all? { |key| discard_safe?(key) } && discardable_fold?(plan)
+      plan.group_keys.all? { |slot| lane_key_type?(types[slot]) } && plan.group_expressions.all? { |key| discard_safe?(key) }
     end
 
     # A run that evaluates an expression, or runs under a ceiling, may be
     # discarded, so everything it evaluates must be safe to run again.
+    def fold_attempt?(plan)
+      cost_limited? || !plan.group_expressions.empty? || plan.aggregates.any? { |call| !%i[column star].include?(call.args.first.kind) }
+    end
+
     def discardable_fold?(plan)
-      return true unless cost_limited? || !plan.group_expressions.empty? || plan.aggregates.any? { |call| !%i[column star].include?(call.args.first.kind) }
       (plan.filter.nil? || discard_safe?(plan.filter)) && (plan.having.nil? || discard_safe?(plan.having, groups: true)) &&
         plan.order_expressions.all? { |expression| discard_safe?(expression, groups: true) }
     end
 
-    # The grouped rows of a columnar fold, or nil when an error discarded the
-    # attempt and the ordinary stages decide which error is reported.
-    def columnar_groups(plan)
+    # The finished groups of a columnar fold, kept by HAVING and sorted. When it
+    # evaluates an expression or runs under a ceiling, an error discards what it
+    # did: the answer is nil, and the ordinary stages report their own error.
+    def columnar_groups(plan, code)
+      return finished_groups(plan, folded_columns(plan), code) unless fold_attempt?(plan) && (cost_limited? || @query_memory)
+      attempt, opened = meter_mark, @scratch.keys
+      profile = @plan_run.profile
+      recorded = profile&.snapshot
+      begin
+        finished_groups(plan, folded_columns(plan), code)
+      rescue Error => error
+        raise if FoldLane::ENDING_STATES.include?(error.sqlstate)
+        (@scratch.keys - opened).each { |owner| discard(owner) }
+        meter_rewind(attempt)
+        profile&.restore(recorded)
+        nil
+      end
+    end
+
+    def finished_groups(plan, rows, code)
+      rows = kept_groups(plan, rows)
+      plan.sorted? ? sort_rows(plan, rows, code) : rows
+    end
+
+    def folded_columns(plan)
       whole = plan.group_keys.empty?
       if whole && @query_memory
         # The one group is open before the scan reads a row.
@@ -136,19 +163,18 @@ module JedNative
         query_memory_add(group, MemorySchedule::ENTRY)
         query_memory_release(group)
       end
-      limited = limited_columnar_groups(plan, whole) if cost_limited?
-      return limited if limited
-      return scanned_groups(plan) if @spilling
       filter = plan.residual_filter
+      free = [filter, *plan.group_expressions, *fold_inputs(plan.aggregates)].compact.all? { |expression| trap_free?(expression) }
+      return limited_columnar_groups(plan, whole) if cost_limited? && !free
+      if @spilling
+        return scanned_groups(plan) if free || @query_memory
+        return grouped_rows(plan, filtered_rows(plan))
+      end
       grouped_rows(plan, RowBuffer.adopt(self, scanned_rows(plan, filter && row_test(filter)), nil), columnar: true)
     end
 
     def limited_columnar_groups(plan, whole)
       filter = plan.residual_filter
-      return if [filter, *plan.group_expressions, *fold_inputs(plan.aggregates)].compact.all? { |expression| trap_free?(expression) }
-      attempt = meter_mark
-      profile = @plan_run.profile
-      recorded = profile&.snapshot
       stored = plan.relations.first.stored
       width = plan.input_width
       keys = whole ? AggregateExecution::EMPTY_GROUP_KEYS : lambda do |row, _|
@@ -159,16 +185,7 @@ module JedNative
       rows = Enumerator.new { |output| ranges.each { |range| each_primary_row(stored, range, false) { |row| output << row } } }
       owners = {} if @query_memory
       groups, runs = fold_lane(rows, filter, keys, plan.aggregates, scan_units: units, whole: whole, owners: owners)
-      unless groups
-        profile&.restore(recorded)
-        return
-      end
       folded_groups(plan, groups, runs, owners)
-    rescue Error => error
-      raise if FoldLane::ENDING_STATES.include?(error.sqlstate)
-      meter_rewind(attempt)
-      profile&.restore(recorded)
-      nil
     end
 
     # Windows -------------------------------------------------------------
@@ -188,7 +205,7 @@ module JedNative
       return if rows.empty?
       facts = block_facts(plan)
       facts.windows ||= plan.windows.map { |window| resolved_plan_window(plan, window) }
-      rows.extend_rows { |row| plan.window_keys.map { |expression| evaluate(expression, row) } }
+      rows.append_values(plan.window_keys)
       enclosing = [@window_values, @query_memory_window_partition_owner]
       @window_values = {}
       @query_memory_window_partition_owner = query_memory_owner if @query_memory

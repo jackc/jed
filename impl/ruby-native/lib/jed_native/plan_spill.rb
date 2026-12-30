@@ -86,10 +86,8 @@ module JedNative
       output
     end
 
-    # Groups straight from the scan of one table. A fold that can fail runs once
-    # every row has passed the filter.
+    # Groups straight from the scan of one table.
     def scanned_groups(plan)
-      return grouped_rows(plan, filtered_rows(plan)) unless [*plan.group_expressions, *fold_inputs(plan.aggregates)].all? { |expression| trap_free?(expression) }
       profile = @plan_run.profile
       filter = plan.residual_filter
       groups = scratch(HandoverGroups, plan.aggregates)

@@ -389,7 +389,7 @@ module JedNative
         take = aggregate_intake(expression, state.add)
         group.each { |row| take.call(row) }
       else
-        ordered_inputs(expression, group).each { |values| state.add.call(values) }
+        ordered_inputs(expression, group) { |values| state.add.call(values) }
       end
       state.result.call
     end
@@ -413,7 +413,7 @@ module JedNative
       expression.value.match?(/\A(?:array_agg|jsonb?_agg)/)
     end
 
-    # The argument values of an ordered aggregate in key order.
+    # Yields the argument values of an ordered aggregate in key order.
     def ordered_inputs(expression, group)
       rows = @taken_aggregate_inputs
       @taken_aggregate_inputs = nil
@@ -429,8 +429,10 @@ module JedNative
       end.map { |(values, _), _| values }
       owner = @query_memory && @query_memory_aggregate_owner
       retained = aggregate_retention(expression) if owner
-      ordered.each { |values| query_memory_add(owner, retained.call(values)) } if retained
-      ordered
+      ordered.each do |values|
+        yield values
+        query_memory_add(owner, retained.call(values)) if retained
+      end
     end
 
     def compare_ordered_inputs(left, right, orderings)

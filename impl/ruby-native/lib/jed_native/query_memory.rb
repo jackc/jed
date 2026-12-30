@@ -5,7 +5,9 @@ module JedNative
   # Tokens move with buffers; releasing a token twice is harmless.
   class QueryMemoryAccount
     Owner = Struct.new(:bytes)
-    attr_reader :used, :peak, :limit
+    attr_reader :used, :limit
+    # A discarded attempt gives its peak back (cost.md §6.1).
+    attr_accessor :peak
 
     def initialize(limit, pending = 0)
       @limit, @used, @peak, @pending = limit, pending, pending, pending

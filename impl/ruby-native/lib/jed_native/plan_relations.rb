@@ -33,13 +33,20 @@ module JedNative
       relation = plan.relations[index]
       # A FROM-order loop starts from the relation's own buffer.
       return input if relation.offset.zero? && plan.physical.relation_order.nil?
+      width = joined_width(plan, relation)
       if plan.relations.length == 2 && !@spilling
-        placed = input.map { |row| place_row(Array.new(plan.input_width), relation.offset, row) }
+        placed = input.map { |row| place_row(Array.new(width), relation.offset, row) }
         return RowBuffer.adopt(self, placed, input.owner)
       end
       rows = input_buffer(plan)
-      input.each { |row| rows << place_row(Array.new(plan.input_width), relation.offset, row) }
+      input.each { |row| rows << place_row(Array.new(width), relation.offset, row) }
       rows
+    end
+
+    # Joined in FROM order a row grows by each relation; a chosen order places
+    # every relation in the whole input row (memory.md §5.1).
+    def joined_width(plan, relation)
+      plan.physical.relation_order ? plan.input_width : relation.offset + relation.width
     end
 
     def place_row(joined, offset, row)
@@ -65,6 +72,7 @@ module JedNative
       profile = @plan_run.profile
       profile&.at(:join, step)
       relation = plan.relations[index]
+      width = joined_width(plan, relation)
       shape = join_shape(plan, step, index)
       output = input_buffer(plan)
       table = join_table(shape, relation, input)
@@ -81,9 +89,9 @@ module JedNative
           found = true
           matched&.add(position)
         end
-        output << join_rows(plan, left, 0, []) if emit_left && !found
+        output << join_rows(width, left, 0, []) if emit_left && !found
       end
-      input.rows.each_with_index { |right, position| output << place_row(Array.new(plan.input_width), relation.offset, right) unless matched.include?(position) } if matched
+      input.rows.each_with_index { |right, position| output << place_row(Array.new(width), relation.offset, right) unless matched.include?(position) } if matched
       profile&.output(:join, output.length, step)
       left_rows.close
       table&.close
@@ -117,6 +125,7 @@ module JedNative
       end
       candidates = fetched ? fetched.rows : table ? table.probe(left) : input.rows
       ordinary = table.nil? && plan.physical.probes[index].nil?
+      width = joined_width(plan, relation)
       candidates.each_with_index do |right, position|
         if ordinary
           guard
@@ -124,7 +133,7 @@ module JedNative
         else
           guard
         end
-        joined = join_rows(plan, left, relation.offset, right)
+        joined = join_rows(width, left, relation.offset, right)
         yield joined, position if shape.tests.all? { |test| test.call(self, joined, @params) == true }
       end
     ensure
@@ -132,8 +141,8 @@ module JedNative
       candidates.close if candidates.is_a?(RowSpool)
     end
 
-    def join_rows(plan, left, offset, right)
-      joined = Array.new(plan.input_width)
+    def join_rows(width, left, offset, right)
+      joined = Array.new(width)
       left.length.times { |slot| joined[slot] = left[slot] }
       place_row(joined, offset, right)
     end

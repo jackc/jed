@@ -377,7 +377,7 @@ module JedNative
       check_row_counts(plan)
       block_facts(plan)
       run_block_sources(plan)
-      output = SelectOutput.new(self, plan, root, block_code(plan))
+      output = SelectOutput.new(self, plan, root && !collects_output?(plan), block_code(plan))
       with_scratch(plan) { with_existence_probes(plan) { execute_lane(plan, output) || execute_stages(plan, output) } }
       output.relation
     end
@@ -458,14 +458,11 @@ module JedNative
 
     def execute_stages(plan, output)
       profile = @plan_run.profile
-      if plan.aggregate
-        rows = aggregate_rows(plan)
-        profile&.at(:aggregate)
-        rows.keep { |row| guard; evaluate(plan.having, row) == true } if plan.having
-        profile&.output(:aggregate, rows.length)
-      else
-        rows = filtered_rows(plan)
+      if columnar_fold?(plan) && (rows = columnar_groups(plan, output.code))
+        profile&.at_root
+        return emit_rows(plan, rows.rows, output)
       end
+      rows = plan.aggregate ? kept_groups(plan, aggregate_rows(plan)) : filtered_rows(plan)
       unless plan.windows.empty?
         profile&.at(:window)
         rows = windowed_rows(plan, rows)
@@ -477,13 +474,22 @@ module JedNative
       emit_rows(plan, rows.rows, output)
     end
 
+    # The groups HAVING accepts.
+    def kept_groups(plan, rows)
+      profile = @plan_run.profile
+      profile&.at(:aggregate)
+      rows.keep { |row| guard; evaluate(plan.having, row) == true } if plan.having
+      profile&.output(:aggregate, rows.length)
+      rows
+    end
+
     # The first way of grouping that takes the block's shape (cost.md §3).
     def aggregate_rows(plan)
       return grouped_rows(plan, filtered_rows(plan)) if plan.contradiction?
       pipeline = open_pipeline(plan)
       return pipeline_groups(plan, pipeline) if pipeline
       (unnested_groups(plan) if folds_elements?(plan)) || (index_groups(plan) if folds_index?(plan)) ||
-        (columnar_groups(plan) if columnar_fold?(plan)) || grouped_join(plan) ||
+        grouped_join(plan) ||
         grouped_rows(plan, filtered_rows(plan))
     end
 
@@ -534,7 +540,9 @@ module JedNative
       facts = block_facts(plan)
       keep = plan.physical.top_k
       charge_order_work(rows.length, row_number_sort?(plan) ? 0 : order_units(keep))
-      rows.extend_rows { |row| code.keys.call(self, row, @params) } unless plan.order_expressions.empty?
+      if @query_memory then rows.append_values(plan.order_expressions)
+      elsif !plan.order_expressions.empty? then rows.extend_rows { |row| code.keys.call(self, row, @params) }
+      end
       entries = rows.map { |row| [row, sort_keys(plan, facts, row)] }
       decorations = query_memory_owner if @query_memory
       entries.each do |_, keys|
@@ -685,7 +693,7 @@ module JedNative
       @columns = plan.columns
       @rows = root ? engine.cursor_output(@columns) : []
       collected = !root || engine.accounts_memory? && engine.query_memory_collect_result?
-      @owner = engine.query_memory_owner if engine.accounts_memory? && (collected || plan.distinct)
+      @owner = engine.query_memory_owner if engine.accounts_memory? && (collected || plan.distinct && !engine.streaming_block?(plan))
     end
 
     # Pays for one row of the result, then projects it.

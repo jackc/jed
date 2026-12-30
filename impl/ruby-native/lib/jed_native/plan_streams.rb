@@ -10,6 +10,14 @@ module JedNative
       plan.streams = planner.streaming_scan?(plan) || !plan.physical.index_order.nil?
     end
 
+    # Whether the lane finishes the block before its first row leaves it: only a
+    # walk of the primary tree hands each row to the host (memory.md §5.4).
+    def collects_output?(plan)
+      return false if plan.contradiction? || !accounts_memory?
+      return !plan.physical.index_order.nil? || !%i[full primary].include?((plan.physical.accesses.first || PlanAccess::FULL).kind) if streaming_block?(plan)
+      plan.physical.join_primary_order
+    end
+
     # Rows arrive in the order the block returns them, so OFFSET, LIMIT,
     # DISTINCT and DISTINCT ON act on one row at a time.
     def stream_block(plan, output)

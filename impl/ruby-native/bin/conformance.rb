@@ -124,6 +124,11 @@ module NativeCorpusMemory
       super
     end
 
+    def peak=(bytes)
+      super
+      NativeCorpusMemory.peak = bytes
+    end
+
     def pending=(bytes)
       super
       NativeCorpusMemory.peak = used if used > NativeCorpusMemory.peak

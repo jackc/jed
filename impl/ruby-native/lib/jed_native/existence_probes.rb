@@ -120,7 +120,7 @@ module JedNative
         range = @engine.primary_ranges(stored, @join.target, candidate).first or return
         fetches = stored[:native_primary_metadata][:height] < 2 ? 0 : 1
         other = @engine.existence_row(stored, range.low, @engine.touched_ordinals(@body, 1), fetches) or return
-        joined = @engine.join_rows(@body, candidate, relation.offset, other)
+        joined = @engine.join_rows(@body.input_width, candidate, relation.offset, other)
         joined if @engine.evaluate(@predicate, joined) == true
       end
     end

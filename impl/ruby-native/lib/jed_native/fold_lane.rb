@@ -53,7 +53,8 @@ module JedNative
       when :unary then DISCARD_SAFE_UNARY.include?(expression.value) && args.all?(&safe)
       when :binary
         array = ScalarWork::ARRAY_MATCHES.include?(expression.value) && args.all? { |arg| arg.type.to_s.end_with?('[]') }
-        (array || DISCARD_SAFE_BINARY.include?(expression.value)) && args.all?(&safe)
+        joined = expression.value == '||' && %w[text bytea].include?(expression.type)
+        (array || joined || DISCARD_SAFE_BINARY.include?(expression.value)) && args.all?(&safe)
       when :cast
         source = args.first
         DISCARD_SAFE_TYPES.include?(expression.type) && DISCARD_SAFE_TYPES.include?(source.type) && safe.call(source)

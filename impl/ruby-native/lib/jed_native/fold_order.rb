@@ -114,10 +114,8 @@ module JedNative
 
     # The columnar aggregate lane under a cost ceiling (cost.md §6.1): scan,
     # filter and fold one row at a time, testing the work still owed before every
-    # 256th row. A reached ceiling ends the statement there. Any other error
-    # answers nil, and the ordinary stages decide which error wins.
+    # 256th row. A reached ceiling ends the statement there.
     def fold_lane(rows, predicate, keys, aggregates, scan_units:, whole:, owners:)
-      attempt = meter_mark
       enclosing = @query_memory_aggregate_owner
       groups, runs = {}, {}
       open = lambda do |key|
@@ -161,10 +159,6 @@ module JedNative
         profile.output(:filter, folded) if predicate
       end
       [groups, runs]
-    rescue Error => error
-      raise if %w[54P01 54P02 57014].include?(error.sqlstate)
-      meter_rewind(attempt)
-      nil
     ensure
       @query_memory_aggregate_owner = enclosing
     end
@@ -210,10 +204,10 @@ module JedNative
       AggregateRun.new(take, finish)
     end
 
-    MeterMark = Struct.new(:cost, :session, :scalar_bytes, :owners, :initplans, :hoists)
+    MeterMark = Struct.new(:cost, :session, :scalar_bytes, :owners, :peak, :initplans, :hoists)
 
     def meter_mark
-      MeterMark.new(@cost, @session_cost.total, @scalar_bytes, @query_memory_contexts&.last&.dig(:owners)&.length,
+      MeterMark.new(@cost, @session_cost.total, @scalar_bytes, @query_memory_contexts&.last&.dig(:owners)&.length, @query_memory&.peak,
                     copy_query_results(@initplan_values), copy_query_results(@subquery_hoists))
     end
 
@@ -227,6 +221,7 @@ module JedNative
       @initplan_values, @subquery_hoists = mark.initplans, mark.hoists
       return unless mark.owners
       @query_memory_contexts.last[:owners].slice!(mark.owners..).each { |owner| query_memory_release(owner) }
+      @query_memory.peak = mark.peak
     end
   end
   Engine.include(FoldOrder)

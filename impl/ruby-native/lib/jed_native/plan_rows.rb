@@ -51,6 +51,21 @@ module JedNative
       self
     end
 
+    # Appends the values of expressions over each row, each reserved before the
+    # next is evaluated.
+    def append_values(expressions)
+      return self if expressions.empty?
+      @rows = @rows.map do |row|
+        values = expressions.map do |expression|
+          value = @engine.evaluate(expression, row)
+          @engine.query_memory_add(@owner, LogicalMemory.value_bytes(value, expression.type)) if @owner
+          value
+        end
+        row + values
+      end
+      self
+    end
+
     # Replaces the rows with a selection of them.
     def replace(rows)
       if @owner
