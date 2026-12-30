@@ -16,16 +16,6 @@ module JedNative
       @subquery_hoists = @initplan_values = @converted_members = nil
     end
 
-    # A WHERE / ON's key-bound sources run when its block is set up (cost.md
-    # "Subqueries — Key-bound sources"): an uncorrelated, non-negated
-    # `col IN (SELECT …)` / `col = ANY (SELECT …)` over a bare column whose
-    # values are point-capable, reached from the root through AND / OR alone.
-    def compile_filter(node, columns)
-      expression = super
-      run_key_bound_sources(expression) if expression
-      expression
-    end
-
     def compile(node, columns)
       if node[:kind] == :binary && ROW_QUERY_OPERATORS.include?(node[:op]) && node.dig(:left, :kind) == :row && node.dig(:right, :kind) == :subquery
         left = compile(node[:left], columns)
@@ -208,8 +198,12 @@ module JedNative
       value
     end
 
-    # Walks the AND/OR spine with an explicit stack: a long IN list's OR
-    # chain must not recurse per element (resource limits, planner.md §3.6).
+    # A WHERE / ON's key-bound sources run when its block is set up (cost.md
+    # "Subqueries — Key-bound sources"): an uncorrelated, non-negated
+    # `col IN (SELECT …)` / `col = ANY (SELECT …)` over a bare column whose
+    # values are point-capable, reached from the root through AND / OR alone.
+    # Walks that spine with an explicit stack: a long IN list's OR chain must
+    # not recurse per element (resource limits, planner.md §3.6).
     def run_key_bound_sources(root)
       pending = [root]
       until pending.empty?
@@ -262,7 +256,7 @@ module JedNative
         raise Error.new('42883', 'quantified comparison has incompatible operands') if quantified && error.sqlstate == '42804'
         raise
       end
-      # Uncorrelated sources run on first use unless key-bound (compile_filter).
+      # Uncorrelated sources run on first use unless key-bound (run_key_bound_sources).
       deferred = !metadata[:correlated]
       rows = nil
       member_cast = membership_cast(fields, metadata[:columns], row_value)

@@ -378,14 +378,14 @@ module JedNative
       @subquery_hoists[expression.value]&.[](plan_scope(body))&.rows
     end
 
-    # Key-bound sources run before the block reads a row (cost.md §3).
+    # Key-bound sources run before the block reads a row, those of the ON clauses first (cost.md §3).
     def run_block_sources(plan)
-      return if plan.contradiction?
+      plan.joins.each { |join| run_key_bound_sources(join.on) if join.on }
+      return unless plan.filter
       profile = @plan_run.profile
       profile&.at(:filter) if plan.residual_filter
-      run_key_bound_sources(plan.filter) if plan.filter
+      run_key_bound_sources(plan.filter)
       profile&.at_root
-      plan.joins.each { |join| run_key_bound_sources(join.on) if join.on }
     end
 
     # Blocks --------------------------------------------------------------

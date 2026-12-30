@@ -210,7 +210,7 @@ module JedNative
     # Runs the key-bound sources of a target's filter, whose values may change
     # how its rows are found.
     def settled_target(target)
-      return target if target.filter.nil? || target.contradiction
+      return target if target.filter.nil?
       run_key_bound_sources(target.filter)
       QueryPlanner.new(self, @params).settle_target(target)
     end
