@@ -44,8 +44,11 @@ module JedNative
       if columns.any? { |column| (label = column[:collation_label]) && (label.none || label.conflict) }
         raise CollationRules.indeterminate('materialized view column needs a determinate collation')
       end
-      return Result.new if statement[:if_not_exists] && relation_name_taken?(name)
-      raise Error.new('42P07', 'relation already exists') if relation_name_taken?(name)
+      if relation_name_taken?(name)
+        resolve_view_body(frozen_query)
+        return Result.new if statement[:if_not_exists]
+        raise Error.new('42P07', 'relation already exists')
+      end
       names = statement[:columns] || []
       raise Error.new('42601', 'too many column names were specified') if names.length > columns.length
       columns = columns.each_with_index.map do |column, index|

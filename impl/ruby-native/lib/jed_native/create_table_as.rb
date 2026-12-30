@@ -7,6 +7,7 @@ module JedNative
       if inner[:kind] == :create_table && inner[:query] || inner[:kind] == :create_matview
         view_query_columns(inner[:query])
         if relation_exists?(inner[:name])
+          resolve_view_body(inner[:query])
           raise Error.new('42P07', 'relation already exists') unless inner[:if_not_exists]
           columns, types = explain_columns(statement)
           return Result.new(columns: columns, column_types: types, rows: [])
@@ -26,8 +27,12 @@ module JedNative
       end
       raise Error.new('42601', 'too many table column names') if names.length > columns.length
       name = statement[:name]
-      return Result.new if statement[:if_not_exists] && relation_exists?(name)
-      raise Error.new('42P07', 'relation already exists') if relation_exists?(name)
+      if relation_exists?(name)
+        # The query is analyzed before the name is looked at (grammar.md §13).
+        resolve_view_body(query)
+        return Result.new if statement[:if_not_exists]
+        raise Error.new('42P07', 'relation already exists')
+      end
       raise Error.new('42P16', 'ON COMMIT requires a temporary table') if statement[:on_commit] && !statement[:temporary]
       columns = columns.each_with_index.map do |column, index|
         { name: names[index] || column[:name], type: column[:type] == 'unknown' ? 'text' : Types.normalize(column[:type]),
