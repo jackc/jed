@@ -12,8 +12,7 @@ module JedNative
       end
       if name.include?('_to_record')
         raise Error.new('42601', 'record function requires a column definition list') unless source[:definitions]
-        columns = source[:definitions].map { |column| erase_domain_member(column.merge(type: Types.normalize(column[:type]))) }
-        columns.each { |column| require_type(column[:type], column[:type_mod]) }
+        columns = declared_record_columns(source[:definitions])
       elsif name.include?('_populate_record')
         arguments ||= source[:expr][:args].map { |arg| source_expression(arg) }
         base = arguments[0]&.type
@@ -33,6 +32,12 @@ module JedNative
       raise Error.new('42701', 'duplicate record column') unless columns.map { |column| column[:name] }.uniq.length == columns.length
       raise Error.new('42P10', 'too many table function column aliases') if (source[:columns] || []).length > columns.length
       columns.each_with_index.map { |column, i| column.merge(json_field: column[:name], name: source[:columns]&.[](i) || column[:name], table: source[:alias] || name) }
+    end
+
+    # The columns a definition list gives a record function's rows.
+    def declared_record_columns(definitions)
+      columns = definitions.map { |column| erase_domain_member(column.merge(type: Types.normalize(column[:type]))) }
+      columns.each { |column| require_type(column[:type], column[:type_mod]) }
     end
 
     def refuse_column_definitions(name)

@@ -59,11 +59,13 @@ module JedNative
       columns = if sig.columns
                   sig.columns.map { |field, type| { name: field, type: type } }
                 elsif sig.result == 'record'
-                  source[:definitions] || raise(Error.new('42601', 'record function requires columns'))
+                  raise Error.new('42601', 'record function requires columns') unless source[:definitions]
+                  declared_record_columns(source[:definitions])
                 else
                   [{ name: label, type: result, function_label: label }]
                 end
-      columns = columns.map { |col| erase_domain_member(col) }
+      raise Error.new('42701', 'duplicate column definition') if source[:definitions] && columns.map { |col| col[:name] }.uniq.length < columns.length
+      columns = columns.map { |col| erase_domain_member(col) } unless source[:definitions]
       raise Error.new('42P10', 'too many function aliases') if Array(source[:columns]).length > columns.length
       columns.each_with_index.map { |col, i| col.merge(name: source[:columns]&.[](i) || col[:name], table: label) }
     end
