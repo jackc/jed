@@ -107,13 +107,16 @@ module NativeTypedOperatorsTests
     end
 
     def query
-      case @random.rand(12)
+      case @random.rand(13)
       when 0, 1, 2
         "SELECT #{some(COLUMNS + ['a + 1', 'length(c)'], 4).join(', ')} FROM t#{where} ORDER BY #{order(some(COLUMNS + ['a % 3'], 3))}#{limit}"
       when 3, 4, 5 then "SELECT id, #{Array.new(pick(1, 1, 2)) { window }.join(', ')} FROM t#{where}#{pick('', ' ORDER BY id')}"
       when 6, 7
         columns = some(COLUMNS - ['id'], 3)
         "SELECT DISTINCT #{columns.join(', ')} FROM t#{where}#{pick('', " ORDER BY #{order(columns)}")}#{limit}"
+      when 12
+        keys = some(COLUMNS - ['id'], 2)
+        "SELECT DISTINCT ON (#{keys.join(', ')}) #{some(COLUMNS).join(', ')} FROM t#{where} ORDER BY #{order(keys + pick([], ['id']))}#{limit}"
       when 8 then "SELECT x.k, x.s FROM (SELECT a AS k, id + a AS s FROM t#{where}) x WHERE x.s > #{@random.rand(200)}#{pick('', ' ORDER BY x.k, x.s')}"
       when 9
         "WITH x AS (SELECT a % 5 AS k, b AS v, n, c FROM t#{where}) SELECT k, count(*), min(v), sum(n), max(c) FROM x#{pick('', ' WHERE k > 0')} GROUP BY k"

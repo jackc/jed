@@ -55,11 +55,20 @@ module JedNative
     # `columns` are the definitions of the table's columns. `dense` leaves out every NULL test of a
     # column and of an input. Answers the program and its layout, or nil.
     # A `priced` projection also tells what was owed when each row left, and the slot it came from.
-    def self.prepare(columns, types:, dense:, filter: nil, outputs: nil, keys: nil, folds: nil, priced: false)
-      new(types, columns, dense).prepare(filter, outputs, keys, folds, priced)
+    # `sort` is for a scan that feeds a sort, whose output is an Array for the slots of the rows and one for
+    # each key.
+    def self.prepare(columns, types:, dense:, filter: nil, outputs: nil, keys: nil, folds: nil, priced: false, sort: nil)
+      new(types, columns, dense).prepare(filter, outputs, keys, folds, priced, sort)
     rescue Unsupported
       nil
     end
+
+    # The keys of a sort, whose bytes each row pays for. They go out when the sort `holds` its rows. With
+    # `cutoff` the first key of a row is held against the last row the sort keeps so far. The kernel takes
+    # three values for it: whether a NULL goes on; whether every other value does, or nil where that takes
+    # a comparison; and the bound. A value as good as the bound goes on where later keys may still decide,
+    # which `equal` says.
+    Sort = Struct.new(:keys, :holds, :cutoff, :descending, :equal, keyword_init: true)
 
     # `ordinals` are the columns a program reads, in the order it takes them, and `inputs` the expressions
     # it takes the values of.
@@ -75,8 +84,8 @@ module JedNative
       @work = 'work'
     end
 
-    def prepare(filter, outputs, keys, folds, priced = false)
-      line("def call(columns, first, last, inputs, state, #{priced ? 'prices' : 'groups'}, output)")
+    def prepare(filter, outputs, keys, folds, priced = false, sort = nil)
+      line("def call(columns, first, last, inputs, state, #{priced ? 'prices' : sort&.cutoff ? 'cutoff' : 'groups'}, output)")
       @indent += 1
       prologue = @lines.length
       line('pool = @pool')
@@ -85,6 +94,7 @@ module JedNative
       line('row = first - 1')
       line('final = last - 1')
       load_folds(keys, folds) if folds
+      load_sort(sort) if sort&.holds
       line('while row < final')
       @indent += 1
       line('row += 1')
@@ -97,6 +107,7 @@ module JedNative
         @work = 'folding'
         open_segment(kept[:count])
       end
+      emit_sort_keys(sort) if sort
       emit_output(outputs) if outputs
       price = @lines.length
       line('prices') if priced
@@ -691,6 +702,39 @@ module JedNative
         read.nullable ? "(#{read.code}.nil? ? nil : #{made})" : made
       end
       line("output << [#{values.join(', ')}]")
+    end
+
+    # Sort keys ---------------------------------------------------------------------------
+
+    def load_sort(sort)
+      line('absent, present, bound = cutoff') if sort.cutoff
+      line("slots, #{sort.keys.each_index.map { |index| "keys#{index}" }.join(', ')} = output")
+    end
+
+    # Every row pays for its keys, whether the sort keeps it or not.
+    def emit_sort_keys(sort)
+      values = sort.keys.map do |key|
+        loaded(key).tap { |read| key_work(read) }
+      end
+      return unless sort.holds
+      emit_cutoff(values.first, sort) if sort.cutoff
+      line('slots << row')
+      values.each_with_index { |read, index| line("keys#{index} << #{read.code}") }
+    end
+
+    # Text pays for its bytes and a decimal for its digit groups.
+    def key_work(read)
+      return unless %i[text decimal].include?(read.form)
+      guarded(read) do
+        next line("#{@work} += #{read.code}.bytesize") if read.form == :text
+        size, group = magnitude(read.code), MemorySchedule::DECIMAL_GROUP
+        line("#{@work} += #{size} < 10000 ? #{group} : ::JedNative::ColumnProgram.groups(#{size}) * #{group} if #{size} > 0")
+      end
+    end
+
+    def emit_cutoff(read, sort)
+      test = "(present.nil? ? #{read.code} #{sort.descending ? '>' : '<'}#{'=' if sort.equal} bound : present)"
+      line("next unless #{read.nullable ? "(#{read.code}.nil? ? absent : #{test})" : test}")
     end
 
     # Folds -------------------------------------------------------------------------------

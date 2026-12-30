@@ -54,6 +54,16 @@ module JedNative
       end
     end
 
+    # The form of a computed value, or nil.
+    def of_type(type)
+      case type
+      when *INTEGER_TYPES then :integer
+      when 'boolean' then :boolean
+      when 'f64' then :float
+      when 'text', 'decimal' then type.to_sym
+      end
+    end
+
     # The scale every value of a decimal column has, or nil.
     def fixed_scale(column)
       precision, scale = modifier(column)

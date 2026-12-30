@@ -53,7 +53,7 @@ module JedNative
       # that no program runs.
       def layout(dense)
         @layouts.fetch(dense) do
-          @layouts[dense] = ColumnProgram.prepare(@definitions, types: @types, dense: dense, filter: @filter, outputs: @outputs, keys: @keys, folds: @folds, priced: @priced)
+          @layouts[dense] = ColumnProgram.prepare(@definitions, types: @types, dense: dense, filter: @filter, outputs: @outputs, keys: @keys, folds: @folds, priced: @priced, sort: @sort)
         end
       end
 
@@ -200,6 +200,8 @@ module JedNative
     # they left.
     class ColumnRun
       attr_reader :visited, :state, :folding, :source, :units
+      # What a sort keeps a row by (column_sort.rb), in the place of the groups.
+      attr_writer :groups
 
       # `units` are the pages and large values of the scan. `width` is what each kept row owes.
       def initialize(engine, columnar, source, inputs, state:, units:, width: 0, groups: nil)
@@ -263,7 +265,7 @@ module JedNative
       def pay(output)
         filtering, folding = @state[ColumnProgram::FILTERING], @state[ColumnProgram::FOLDING]
         @state[ColumnProgram::FILTERING] = @state[ColumnProgram::FOLDING] = 0
-        return false if output && @limited && filtering >= @engine.cost_headroom
+        return false if output && @limited && filtering + folding >= @engine.cost_headroom
         @folding += folding
         filtering += folding
         return true if filtering.zero?
@@ -628,10 +630,10 @@ module JedNative
       @paths.aggregate(plan, run.folded)
     end
 
-    def trace_scan(plan, source, index = 0)
+    def trace_scan(plan, source, index = 0, stream: false)
       return unless @paths
       built = PathCapture.built(plan.relations[index].stored)
-      stream = plan.aggregate && (cost_limited? || @query_memory && !@spilling && !plan.group_keys.empty?)
+      stream ||= plan.aggregate && (cost_limited? || @query_memory && !@spilling && !plan.group_keys.empty?)
       source.each_range do |range, length|
         @paths.add(range.low || range.high ? 'scan/range' : stream ? 'scan/stream' : 'scan/row', length, built)
       end

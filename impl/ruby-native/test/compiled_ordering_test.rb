@@ -122,8 +122,10 @@ module NativeCompiledOrderingTests
     database.execute("INSERT INTO ordering_t VALUES(1,3,TRUE,'one'),(2,NULL,NULL,'two'),(3,-7,FALSE,'three'),(4,0,TRUE,'four'),(5,3,FALSE,'five'),(6,-7,TRUE,'six'),(7,NULL,FALSE,'seven'),(8,0,NULL,'eight')")
   end
 
+  # A sort over columns compares no rows, so the comparators are tested without it.
   def session(database, disabled: false)
     current = database.session
+    current.engine.instance_variable_set(:@native_columns_disabled, true)
     current.engine.instance_variable_set(:@native_ordering_disabled, disabled)
     current
   end
