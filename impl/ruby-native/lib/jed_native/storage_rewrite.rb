@@ -221,6 +221,8 @@ module JedNative
       end
       snapshot, selected_meta, source_image = captured
       codec = @codec.reader
+      # Reading an interior kept in place notes its children's tags, which the remap entries correct.
+      codec.instance_variable_set(:@remap, selected_meta[:remap] || {})
       destination = File.join(File.realpath(File.dirname(destination)), File.basename(destination))
       raise Error.new('58P02', 'backup destination exists') if File.exist?(destination) || File.symlink?(destination)
       temporary = "#{destination}.jedtmp"
