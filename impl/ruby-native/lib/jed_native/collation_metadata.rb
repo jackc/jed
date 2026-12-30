@@ -156,6 +156,12 @@ module JedNative
         when :array then node[:elements] || node[:args] || []
         else [node[:expr]]
         end
+        if node[:kind] == :call
+          [*node[:within_group], *node[:order_by]].each do |order|
+            label = query_expression_collation(order[:expr], scope, ctes, analyzer)
+            raise CollationRules.undetermined(label, 'indeterminate collation in an aggregate ORDER BY') if label&.conflict || label&.none
+          end
+        end
         labels = children.map { |child| query_expression_collation(child, scope, ctes, analyzer) }
         label = CollationRules.combine(labels)
         type = analyzer.send(:expression, node, scope)

@@ -185,7 +185,7 @@ module JedNative
       if plan.order.empty?
         return !plan.distinct if plan.limit
 
-        return !plan.distinct && plan.distinct_on.nil? && plan.projections.any? { |expression| expression.kind != :column } && !calls_host_function?(plan)
+        return !plan.distinct && plan.distinct_on.nil? && plan.projections.any? { |expression| @engine.uncollated(expression).kind != :column } && !calls_host_function?(plan)
       end
       return access.nil? || access.full? || !access.index? if plan.physical.primary_order
 

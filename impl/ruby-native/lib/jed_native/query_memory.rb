@@ -321,15 +321,8 @@ module JedNative
     # array key over each element's sort key (memory.md §6.8).
     def collated_key_bytes(table, value)
       return table.sort_key(value.is_a?(Bpchar) ? value.stripped : value) unless value.is_a?(ArrayValue)
-      key = +''.b
-      value.each { |item| key << (item.nil? ? "\x02".b : "\x01".b + table.sort_key(item).b) }
-      key << "\x00".b
-      dimensions = value.empty? ? [] : value.dimensions
-      key << [dimensions.length].pack('C')
-      dimensions.each_with_index do |length, axis|
-        key << [length, (value.lower_bounds[axis] || 1) ^ -0x80000000].pack('NN')
-      end
-      key
+      stored = { elements: value, dims: value.empty? ? [] : value.dimensions, lbounds: value.lower_bounds }
+      statistics_codec.encode_array_key(value.element_type, stored, table)
     end
 
     def query_memory_collation_bytes(values, owner = nil)

@@ -543,8 +543,9 @@ module JedNative
           unless position
             position = frame[:keys].length
             frame[:keys] << key
-            slot = key.kind == :column ? key.value : plan.input_width + plan.group_expressions.length
-            plan.group_expressions << key unless key.kind == :column
+            stored = key.kind == :column && !conversion_node?(node, key.type)
+            slot = stored ? key.value : plan.input_width + plan.group_expressions.length
+            plan.group_expressions << key unless stored
             plan.group_keys << slot
           end
           plan.group_keys[position]
@@ -750,6 +751,11 @@ module JedNative
       [node[:expr], collation || node[:name]]
     end
 
+    # Casts to these types stay conversions, whatever they are applied to.
+    def conversion_node?(node, type)
+      node[:kind] == :cast && (%w[bpchar interval].include?(type) || type.end_with?('[]') || Types::RANGES.key?(type))
+    end
+
     # A key that names an output is that expression written again (cost.md §3): its
     # subqueries are other subqueries, which run and are charged by themselves.
     def output_occurrence(node) = @engine.send(:host_subquery?, node) ? Marshal.load(Marshal.dump(node)) : node
@@ -767,7 +773,8 @@ module JedNative
         end
         lifted = lift(expression, plan, frame)
         name = collation || order_collation(expression, node, frame[:scope])
-        slot = if expression.kind == :column
+        # A cast that changes nothing is still an expression key (grammar.md §10).
+        slot = if expression.kind == :column && node[:kind] != :cast
           lifted.value
         else
           plan.order_expressions << lifted

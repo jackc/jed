@@ -162,9 +162,15 @@ module JedNative
     # are then gathered instead of whole rows (memory.md §6.5).
     def projects_columns?(plan)
       return false if plan.aggregate || plan.sorted? || plan.distinct || plan.limit || plan.offset || !plan.windows.empty?
-      return false unless plan.relations.length == 1 && plan.relations.first.base? && plan.projections.all? { |expression| expression.kind == :column }
+      return false unless plan.relations.length == 1 && plan.relations.first.base? && plan.projections.all? { |expression| uncollated(expression).kind == :column }
       return false unless %i[full primary].include?((plan.physical.accesses.first || PlanAccess::FULL).kind)
       !cost_limited? || plan.filter.nil? || discard_safe?(plan.filter)
+    end
+
+    # COLLATE names the comparison of a value it leaves alone.
+    def uncollated(expression)
+      expression = expression.args.first while expression.kind == :collate
+      expression
     end
 
     def project_columns(plan, output)
@@ -180,7 +186,7 @@ module JedNative
       @plan_run.profile&.at_root
       if @query_memory
         gathered = query_memory_owner
-        columns = plan.projections.map(&:value).uniq
+        columns = plan.projections.map { |expression| uncollated(expression).value }.uniq
         query_memory_add(gathered, rows.sum { |row| query_memory_key_bytes(row.values_at(*columns)) })
       end
       rows.each { |row| output.project(row) }
