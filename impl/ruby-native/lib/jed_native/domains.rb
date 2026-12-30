@@ -297,11 +297,23 @@ module JedNative
       end
     end
 
+    # Under IF EXISTS, a qualified name that its database does not hold is skipped.
+    def drop_present_views(node)
+      return node unless node[:targets]
+      targets = node[:targets].reject do |target|
+        view = @views[target[:name]]
+        %w[main temp].include?(target[:database]) && view && !!view[:temporary] != (target[:database] == 'temp')
+      end
+      return node if targets.length == node[:targets].length
+      node.merge(targets: targets, names: targets.map { |target| target[:name] }, name: targets.first&.dig(:name), database: targets.first&.dig(:database))
+    end
+
     def route_domain_node(node, checks)
       case node
       when Array then SourcePosition.keep(node, node.map { |item| route_domain_node(item, checks) })
       when Hash
         return node if node[:native_routed]
+        node = drop_present_views(node) if node[:if_exists] && %i[drop_view drop_matview].include?(node[:kind])
         routed = WrittenExpression.bind(node) { |value| route_domain_node(value, checks) }
         kind, database = routed[:kind], routed[:database]
         if database

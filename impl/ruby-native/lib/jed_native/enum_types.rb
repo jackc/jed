@@ -421,6 +421,8 @@ module JedNative
         values = enum.values
         case expression.value
         when 'enum_first', 'enum_last'
+          # The argument's value does not matter, but reading it can fail.
+          evaluate(expression.args.first, row, group)
           raise Error.new('55000', "enum #{enum.name} contains no values") if values.empty?
 
           return expression.value == 'enum_first' ? values.first : values.last

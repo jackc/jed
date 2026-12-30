@@ -941,6 +941,9 @@ module JedNative
       at?('is') && %w[true false unknown].any? { |word| at?(word, at?('not', 1) ? 2 : 1) }
     end
 
+    # A WITH that no UNIQUE follows belongs to the statement, as in WITH NO DATA.
+    def unique_keys_clause? = (at?('with') || at?('without')) && at?('unique', 1)
+
     def similar_to?(offset) = at?('similar', offset) && at?('to', offset + 1)
 
     def predicate(left)
@@ -953,10 +956,11 @@ module JedNative
         if accept('json')
           json_kind = %w[value scalar object array].any? { |word| at?(word) } ? advance.value : 'value'
           unique = nil
-          if accept('with') || accept('without')
+          if unique_keys_clause?
+            advance
             unique = @tokens[@index - 1].value == 'with'
             expect('unique')
-            expect('keys')
+            accept('keys')
           end
           return { kind: :is_json, expr: left, negated: negated, json_kind: json_kind, unique: unique }
         end
@@ -2436,10 +2440,11 @@ module JedNative
       format = json_format
       if name == 'json'
         unique = nil
-        if accept('with') || accept('without')
+        if unique_keys_clause?
+          advance
           unique = @tokens[@index - 1].value == 'with'
           expect('unique')
-          expect('keys')
+          accept('keys')
         end
         expect(')')
         return { kind: :json_constructor, expr: context, format_json: format, unique: unique }

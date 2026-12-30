@@ -1039,6 +1039,7 @@ end
       when '%', 'mod'
         raise Error.new('22012', 'division by zero') if b.zero? && !(a.is_a?(Float) && a.nan?)
         result = if a.is_a?(Integer) then a.remainder(b)
+                 elsif a.is_a?(Float) && a.nan? then a
                  # The result has the dividend's sign, a zero included.
                  elsif a.is_a?(Float) then a.negative? || a.zero? && (1.0 / a).negative? ? -(a.abs % b.abs) : a % b.abs
                  else a % b
