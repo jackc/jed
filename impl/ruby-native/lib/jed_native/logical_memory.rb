@@ -7,14 +7,21 @@ module JedNative
     module_function
     def value_bytes(value, type = nil) = MemorySchedule::VALUE + payload(value, type)
     def row_bytes(row, types = nil)
-      MemorySchedule::ROW + row.each_with_index.sum { |value, i| value_bytes(value, types && types[i]) }
+      bytes, index, count = MemorySchedule::ROW + row.length * MemorySchedule::VALUE, 0, row.length
+      while index < count
+        value = row[index]
+        bytes += payload(value, types && types[index]) unless value.nil? || value.is_a?(Integer)
+        index += 1
+      end
+      bytes
     end
     def payload(value, type = nil)
       case value
       when nil, UUID then 0
       when String, Bpchar then value.bytesize
       when Decimal
-        value.zero? ? 0 : (value.coefficient.abs.to_s.length + 3) / 4 * MemorySchedule::DECIMAL_GROUP
+        coefficient = value.coefficient
+        coefficient.zero? ? 0 : ColumnProgram.groups(coefficient.abs) * MemorySchedule::DECIMAL_GROUP
       when JsonValue then value.binary ? JsonValue.payload(value.value) : value.to_s.bytesize
       when JsonPathValue then value.to_s.bytesize
       when ArrayValue

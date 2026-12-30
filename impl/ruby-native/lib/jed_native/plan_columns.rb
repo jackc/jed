@@ -128,16 +128,15 @@ module JedNative
 
       def describe_folds(engine, plan)
         slot = ColumnProgram::SLOTS
-        @openings = []
         @folds = plan.aggregates.map do |call|
           argument = call.args.first
           op = OPERATIONS.fetch(call.value) { argument.kind == :star ? :count_star : :count }
           counted = op == :average || op == :sum && call.type == 'f64'
           slots = counted ? [slot, slot + 1] : [slot]
           slot += slots.length
-          @openings.concat(%i[count count_star].include?(op) ? [0] : counted ? [nil, 0] : [nil])
           ColumnProgram::Fold.new(op: op, slots: slots, type: call.type, call: call, argument: argument)
         end
+        @openings = @folds.flat_map(&:openings)
         return if plan.group_keys.empty?
         @keys = plan.group_keys.map do |key|
           next plan.group_expressions[key - plan.input_width] if key >= plan.input_width
@@ -161,38 +160,30 @@ module JedNative
     # The groups of a fold: the number of each key, in the order the rows open them.
     class ColumnGroups
       # `single` numbers the values of a lone key. Several keys number their own values in `ids` and
-      # each pair of numbers in `pairs`.
-      attr_reader :single, :ids, :pairs, :keys
+      # each pair of numbers in `pairs`, and leave the keys of each group in `opened`.
+      attr_reader :single, :ids, :pairs, :opened
 
-      def initialize(width, state, openings)
-        @state, @openings = state, openings
-        @single = {}
+      def initialize(width)
+        @width = width
+        @single, @opened = {}, []
         @ids, @pairs = Array.new(width) { {} }, Array.new(width) { {} }
-        @keys = []
         @measured = @bytes = 0
       end
 
-      def length = @keys.length
+      def length = @width == 1 ? @single.length : @opened.length
 
-      def open(key)
-        group = @keys.length
-        @keys << key
-        @single[key[0]] = group if key.length == 1
-        slot = ColumnProgram::SLOTS
-        @openings.each do |opening|
-          @state[slot] << opening
-          slot += 1
-        end
-        group
-      end
+      # The values of each key, one for every group.
+      def columns = @width == 1 ? [@single.keys] : @opened.empty? ? Array.new(@width) { [] } : @opened.transpose
 
       # What the entries of the groups reserve (memory.md §6.2).
       def bytes(types)
-        while @measured < @keys.length
-          @bytes += MemorySchedule::ENTRY
-          @keys[@measured].each_with_index { |value, index| @bytes += MemorySchedule::VALUE + ColumnGroups.payload(types[index], value) }
-          @measured += 1
+        return @bytes if @measured == length
+        added = columns.each_with_index.sum do |values, index|
+          fresh = values.drop(@measured)
+          fresh.length * MemorySchedule::VALUE + (%w[text decimal].include?(types[index]) ? fresh.sum { |value| ColumnGroups.payload(types[index], value) } : 0)
         end
+        @bytes += added + (length - @measured) * MemorySchedule::ENTRY
+        @measured = length
         @bytes
       end
 
@@ -389,7 +380,7 @@ module JedNative
       return if !plan.aggregate && cost_limited? && !primary_scan_units(stored, nil, columns).sum.zero?
       units = ranges.sum { |range| primary_range_units(stored, range, columns) }
       state = columnar.state
-      groups = ColumnGroups.new(columnar.keys.length, state, columnar.openings) if columnar.grouped?
+      groups = ColumnGroups.new(columnar.keys.length) if columnar.grouped?
       [ColumnRun.new(self, columnar, source, inputs, state: state, units: units, width: width, groups: groups), groups]
     end
 
@@ -450,9 +441,7 @@ module JedNative
       held = if @spilling then SpillOwner.new(self).tap { |owner| owner.reserve(resident_group_bytes(columnar, run, groups)) }
              elsif @query_memory then query_memory_owner.tap { |owner| query_memory_add(owner, groups.bytes(types)) }
              end
-      keys = group_key_rows(columnar, groups)
-      columns = columnar.folds.map { |fold| Array.new(groups.length) { |group| fold_result(fold, run.state, group) } }
-      rows = keys.each_with_index { |row, group| columns.each { |column| row << column[group] } }
+      rows = [*group_key_columns(columnar, groups), *columnar.folds.map { |fold| fold_results(fold, run.state) }].transpose
       if @spilling then held.release
       elsif held then query_memory_release(held)
       else return RowBuffer.adopt(self, rows, nil)
@@ -462,12 +451,28 @@ module JedNative
       output
     end
 
-    # The keys of the groups as the engine's values.
-    def group_key_rows(columnar, groups)
-      types = columnar.keys.map(&:type)
-      return groups.keys if types.all? { |type| %w[i16 i32 i64 boolean text].include?(type) }
-      scales = columnar.key_scales
-      groups.keys.map { |key| key.each_with_index.map { |value, index| ColumnForms.engine_value(types[index], value, scales[index]) } }
+    # The engine's values of each key of the groups.
+    def group_key_columns(columnar, groups)
+      groups.columns.each_with_index.map do |values, index|
+        type = columnar.keys[index].type
+        next values if ENGINE_TYPES.include?(type)
+        values.map { |value| ColumnForms.engine_value(type, value, columnar.key_scales[index]) }
+      end
+    end
+
+    # Types whose typed values are the engine's own.
+    ENGINE_TYPES = %w[i16 i32 i64 boolean text f64].freeze
+
+    # The result of a fold in each group.
+    def fold_results(fold, state)
+      values = state[fold.slots.first]
+      case fold.op
+      when :count, :count_star then return values
+      when :minimum, :maximum then return values if ENGINE_TYPES.include?(fold.argument.type)
+      when :sum then return values if fold.form == :integer
+        return values.map { |total| total && Decimal.new(total, fold.scale) } if fold.form == :decimal
+      end
+      Array.new(values.length) { |group| fold_result(fold, state, group) }
     end
 
     # What the groups would hold in memory if they could move to scratch (memory.md §6.6.1).
@@ -532,7 +537,7 @@ module JedNative
     def resumed_groups(plan, columnar, run, groups)
       scanned = @spilling && !cost_limited?
       rows = scanned ? scratch(HandoverGroups, plan.aggregates) : lane_groups(plan, charged: false)
-      group_key_rows(columnar, groups).each_with_index do |key, group|
+      group_key_columns(columnar, groups).transpose.each_with_index do |key, group|
         rows.adopt(key, columnar.folds.map { |fold| packed_fold(fold, run.state, group) })
       end
       resumed = ResumedFold.new(run.source.rows(run.visited), run.visited, run.folded, run.folding, run.units, rows)

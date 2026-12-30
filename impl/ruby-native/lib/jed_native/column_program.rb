@@ -23,7 +23,10 @@ module JedNative
 
     # How an aggregate folds: `op` is :count_star, :count, :sum, :average, :minimum or :maximum;
     # `slots` are where its running values are in the state.
-    Fold = Struct.new(:op, :form, :scale, :digits, :slots, :type, :call, :argument, keyword_init: true)
+    Fold = Struct.new(:op, :form, :scale, :digits, :slots, :type, :call, :argument, keyword_init: true) do
+      # What its slots start from: a count at zero, any other value without one.
+      def openings = %i[count count_star].include?(op) ? [0] : [nil, 0].first(slots.length)
+    end
 
     # The state a kernel keeps between calls: what its filter and its folds owe beside the rows
     # themselves, the rows it kept, then the slots of the folds. In a grouped fold each slot is an array
@@ -694,7 +697,7 @@ module JedNative
 
     def load_folds(keys, folds)
       if keys
-        line('single = groups.single') if keys.length == 1
+        line(keys.length == 1 ? 'single = groups.single' : 'opened = groups.opened')
         keys.each_index { |index| line("ids#{index} = groups.ids[#{index}]") } if keys.length > 1
         (1...keys.length).each { |index| line("pairs#{index} = groups.pairs[#{index}]") }
       end
@@ -706,13 +709,13 @@ module JedNative
     end
 
     def emit_folds(keys, folds)
-      emit_keys(keys) if keys
+      emit_keys(keys, folds.flat_map(&:openings)) if keys
       folds.each { |fold| emit_fold(fold, keys ? '[group]' : '') }
     end
 
     # Finds the row's group, or opens it. Several keys are numbered one by one: each pair of numbers so
     # far has a number of its own, and that of the last is the group's.
-    def emit_keys(keys)
+    def emit_keys(keys, openings)
       values = keys.map do |key|
         read = loaded(key)
         raise Unsupported if read.form == :float || read.form == :text && key.kind != :column
@@ -737,8 +740,15 @@ module JedNative
       end
       line('if group.nil?')
       @indent += 1
-      line("group = groups.open([#{values.map(&:code).join(', ')}])")
-      line('pairs%d[pair] = group' % (values.length - 1)) if values.length > 1
+      if values.length == 1
+        line('group = single.length')
+        line("single[#{values[0].code}] = group")
+      else
+        line('group = opened.length')
+        line("opened << [#{values.map(&:code).join(', ')}]")
+        line("pairs#{values.length - 1}[pair] = group")
+      end
+      openings.each_with_index { |opening, index| line("slot#{SLOTS + index} << #{opening.inspect}") }
       @indent -= 1
       line('end')
     end
@@ -817,7 +827,7 @@ module JedNative
       if opening > 1
         line("#{@work} += #{size} < #{constant(10**(GROUP_DIGITS * opening))} ? #{opening - 1} : ::JedNative::ColumnProgram.groups(#{size}) - 1")
       else
-        line("#{@work} += ::JedNative::ColumnProgram.groups(#{size}) - 1 if #{size} >= 10000")
+        line("#{@work} += #{size} < 100000000 ? 1 : ::JedNative::ColumnProgram.groups(#{size}) - 1 if #{size} >= 10000")
       end
       line("#{slot} = #{read.code}")
       @indent -= 1
