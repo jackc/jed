@@ -276,6 +276,8 @@ module JedNative
             clause[:columns] = columns + extra.map { |name| writable_view_column(plan, name) }
             clause[:values] = values + extra.map { |name| insert_defaults[name] }
             clause[:default_values] = false
+            defaulted = names.each_index.select { |index| values[index]&.equal?(insert_defaults[names[index]]) }
+            clause[:view_defaults] = columns.values_at(*defaulted) + clause[:columns].drop(columns.length)
           end
         end
         clause
@@ -373,8 +375,11 @@ module JedNative
         if column[:identity] == :always && clause[:overriding] != 'system'
           raise identity_write_error(column, 'Use OVERRIDING SYSTEM VALUE to override.')
         end
-        # Not a clause constant folding covers (planner.md §3.7).
+        # Constant folding covers a default and a container value, but not a
+        # written value of a built-in scalar column (planner.md §3.7).
+        written = !clause[:view_defaults]&.include?(column[:name]) && HostTypeRegistration::BUILTIN_SCALARS.include?(column[:type])
         provided[ordinal] = compile(node, scope)
+        provided[ordinal] = fold_constants(provided[ordinal]) unless written
         require_written(provided[ordinal], column, node, scope)
         provided[ordinal] = assignment_conversion(provided[ordinal], column)
       end
@@ -383,7 +388,7 @@ module JedNative
 
     def merge_insert_defaults(t, provided)
       t[:columns].each_with_index.map do |column, ordinal|
-        provided[ordinal] || !(node = column_default_node(column)) ? nil : compile(node, [])
+        provided[ordinal] || !(node = column_default_node(column)) ? nil : fold_constants(compile(node, []))
       end
     end
 
