@@ -460,11 +460,27 @@ module NativeCompiledJoinsTests
         cost = same_answers(database, sql, {})[-2]
         [cost, cost + 1, 1 + random.rand(cost), 1 + random.rand(cost)].each { |ceiling| same_answers(database, sql, max_cost: ceiling) }
         peak = same_answers(database, sql, max_query_memory_bytes: 10_000_000)[-3]
-        [3000, peak - 1, peak].each { |bytes| same_answers(database, sql, max_query_memory_bytes: bytes) if bytes.positive? }
+        # A limit also decides whether rows stay in a heap, so a statement can fail with more than it holds without one.
+        [3000, peak - 1, peak, peak * 21 / 20].each { |bytes| same_answers(database, sql, max_query_memory_bytes: bytes) if bytes.positive? }
         peak = same_answers(database, sql, max_query_memory_bytes: 10_000_000, max_cost: 10_000_000)[-3]
         [peak - 1, peak].each { |bytes| same_answers(database, sql, max_query_memory_bytes: bytes, max_cost: 10_000_000) if bytes.positive? }
         [256, 5000].each { |bytes| same_answers(database, sql, work_mem: bytes) }
         same_answers(database, sql, max_query_memory_bytes: 10_000_000, work_mem: 20_000)
+      end
+    end
+  end
+
+  # A body that keeps the first rows of a scan leaves its heap at a row wider than its share of the memory (spill.md §4.1).
+  def bodies_leave_their_heap_where_the_block_does
+    stores do |database, _|
+      [[90, 18, 4], [45, 15, 2]].each do |rows, groups, wide|
+        database.execute('CREATE TABLE notes (id i32 PRIMARY KEY, a i32, body text)')
+        database.execute("INSERT INTO notes SELECT x, x % #{groups}, repeat('w', CASE WHEN x % #{wide} = 0 THEN 60 ELSE x % 5 END) FROM generate_series(1, #{rows}) x")
+        sql = 'SELECT u.id, ARRAY(SELECT n.body FROM notes n WHERE n.a = u.id ORDER BY n.body DESC, n.id LIMIT 1) FROM u LIMIT 8'
+        peak = same_answers(database, sql, max_query_memory_bytes: 10_000_000)[-3]
+        (-40..80).step(4) { |more| same_answers(database, sql, max_query_memory_bytes: peak + more) }
+        (100..700).step(40) { |bytes| same_answers(database, sql, max_query_memory_bytes: 10_000_000, work_mem: bytes) }
+        database.execute('DROP TABLE notes')
       end
     end
   end
@@ -650,6 +666,7 @@ module NativeCompiledJoinsTests
     as_many_joined_rows_as_a_leaf_has
     declined_joins_are_given_up
     last_charges_are_not_tested
+    bodies_leave_their_heap_where_the_block_does
     puts 'ruby-native compiled joins: lanes, accounts, spilling and fallback passed'
   end
 end

@@ -218,6 +218,7 @@ module JedNative
         rows = chosen.map { |number| rows[number].first(width) }
       end
       if engine.accounts_memory?
+        JoinFrames.decline unless @footprint.fits_heap?(engine)
         taken = engine.query_memory_rows_bytes(rows, @plan.columns)
         @held = @footprint.most(found, rows.length, replaced, taken, engine.spill_available? && engine.work_mem, engine.query_memory_free)
         JoinFrames.decline unless engine.query_memory_room?(@held)
@@ -293,6 +294,8 @@ module JedNative
         @largest = [@largest, sizes.max].max
       end
 
+      def fits_heap?(_engine) = true
+
       private
 
       # The least and the most that `count` of the rows hold.
@@ -339,7 +342,15 @@ module JedNative
 
       def initialize(plan, constant, columns, indexed)
         super(plan, gathers: indexed, scans: !plan.sorted? && !plan.filter.nil?)
-        @constant, @columns, @sorted = constant, columns, plan.sorted?
+        @plan, @constant, @columns, @sorted = plan, constant, columns, plan.sorted?
+      end
+
+      # Whether a sort with a LIMIT keeps its rows in a heap. One wider than a share of the memory there is goes to
+      # a sorter, which holds all rows that follow and may then leave no room for the result (spill.md §4.1).
+      def fits_heap?(engine)
+        return true if @gathers || !@sorted || @plan.physical.top_k.nil? || engine.heap_fits?(@plan)
+        widest = engine.heap_width(@plan)
+        !widest.nil? && @row + @largest <= widest
       end
 
       # `kept` rows passed the filter, `left` of them leave, and those take `taken` bytes. A sort that keeps
