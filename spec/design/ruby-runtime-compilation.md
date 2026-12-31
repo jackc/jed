@@ -381,7 +381,7 @@ serves each group. Counts, sums, extremes, `string_agg`, `array_agg`, percentile
 their own; the rest feed the row operators' fold state one group after another. Decimals of several scales are
 added at the largest scale a group has met, as the row operators do. What is owed is computed beside the
 results and paid at the end. An error, or a sum that would reach a ceiling, puts the meter back and leaves the
-block to the row operators, and so do volatile expressions, regular expressions, subqueries and host code.
+block to the row operators, and so do volatile expressions, subqueries and host code.
 DISTINCT over projections that no fold program has numbers its rows in the same way.
 Under a query-memory limit (`group_footprint.rb`) the entries of the groups, their DISTINCT values and their
 rows are added up set by set, in a statement that may spill with the running values as well, and the most that

@@ -67,7 +67,7 @@ module JedNative
     # The result of a block that answers it with what it owes beside the charges of its expressions. After
     # an error, or too close to a ceiling, the meter goes back and the result is nil.
     def paid_together
-      spent, lifetime, allocated = @cost, @session_cost.total, @scalar_bytes
+      spent, lifetime, mark = @cost, @session_cost.total, values_mark
       begin
         result, owed = yield
         unless cost_limited? && owed >= cost_headroom
@@ -77,7 +77,8 @@ module JedNative
       rescue Declined, Error
         nil
       end
-      @cost, @session_cost.total, @scalar_bytes = spent, lifetime, allocated
+      @cost, @session_cost.total = spent, lifetime
+      rewind_values(mark)
       nil
     end
 
@@ -99,11 +100,9 @@ module JedNative
     end
 
     # Whether evaluating the expression again does and costs the same, with no code of the host's and no
-    # query. The program of a regular expression is paid for once.
+    # query.
     def repeatable?(expression)
-      !volatile_expression?(expression) && ColumnProgram.nodes(expression).none? do |node|
-        ColumnProgram::UNCALLED_KINDS.include?(node.kind) || node.value.instance_of?(String) && node.value.match?(/\A(?:!?~\*?|regexp_.*|similar to|not similar to)\z/)
-      end
+      !volatile_expression?(expression) && ColumnProgram.nodes(expression).none? { |node| ColumnProgram::UNCALLED_KINDS.include?(node.kind) }
     end
 
     # The values of expressions over each of the rows, one Array for each expression.
@@ -177,7 +176,7 @@ module JedNative
       def operands(call)
         extra, taken, rows = call.extra, @input, nil
         paid = @engine.instance_variable_get(:@cost)
-        allocated = @engine.scalar_bytes
+        allocated, patterns = @engine.values_mark
         if (filter = extra[:filter_expr])
           accepted = values_of(filter, nil)
           rows = accepted.each_index.select { |index| accepted[index] == true }
@@ -186,8 +185,9 @@ module JedNative
         arguments = extra[:within_group] ? [] : call.args
         values = arguments.map { |argument| values_of(argument, rows, taken) unless argument.kind == :star }
         keys = (extra[:aggregate_order] || []).map { |key, _| values_of(key, rows, taken) }
-        # Every set evaluates them again.
+        # Every set evaluates them again, but only the first pays for a pattern.
         repeated = @plan.group_sets.length - 1
+        raise Declined if repeated.positive? && @engine.values_mark.last != patterns
         @owed += repeated * (@engine.instance_variable_get(:@cost) - paid)
         @engine.consume_scalar_bytes(repeated * (@engine.scalar_bytes - allocated)) if repeated.positive? && @engine.scalar_bytes > allocated
         units = taken.length * (@engine.row_operand?(call) ? 2 : 1)
