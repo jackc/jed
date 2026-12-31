@@ -334,14 +334,24 @@ module JedNative
       bytes
     end
 
+    # Reserves rows of one buffer, at once where all of them fit.
+    def query_memory_add_rows(owner, rows, columns = nil, mask = nil)
+      if columns && rows.first&.length == columns.length
+        bytes = query_memory_rows_bytes(rows, columns, mask)
+        return query_memory_add(owner, bytes) if query_memory_room?(bytes)
+      end
+      rows.each { |row| query_memory_add_row(owner, row, columns, mask) }
+    end
+
     # The same for all of `rows` together.
-    def query_memory_rows_bytes(rows, columns)
+    def query_memory_rows_bytes(rows, columns, mask = nil)
       # Looking at the types pays from a few rows on.
-      return rows.sum { |row| query_memory_row_bytes(row, columns) } if rows.length < 8
+      return rows.sum { |row| query_memory_row_bytes(row, columns, mask) } if rows.length < 8
       types = columns.map { |column| column[:type] }
-      return rows.length * (MemorySchedule::ROW + types.length * MemorySchedule::VALUE) if types.all? { |type| JoinFootprint::SIZELESS.include?(type) }
-      return rows.sum { |row| query_memory_row_bytes(row, columns) } unless rows.all? { |row| row.instance_of?(Array) }
-      rows.length * MemorySchedule::ROW + query_memory_values_bytes(rows, types.each_index, types)
+      sized = types.each_index.reject { |index| mask && index < mask.length && !mask[index] || JoinFootprint::SIZELESS.include?(types[index]) }
+      return rows.sum { |row| query_memory_row_bytes(row, columns, mask) } unless sized.empty? || rows.all? { |row| row.instance_of?(Array) }
+      rows.length * (MemorySchedule::ROW + types.length * MemorySchedule::VALUE) +
+        sized.sum { |index| LogicalMemory.payloads(rows.map { |row| row[index] }, types[index]) }
     end
 
     # The bytes of the values at some positions of rows, which have these types.

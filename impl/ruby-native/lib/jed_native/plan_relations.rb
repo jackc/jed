@@ -496,7 +496,7 @@ module JedNative
     # The rows of a finished query as a stage's rows.
     def stage_result(result, mask)
       rows = RowBuffer.adopt(self, result.rows, result.instance_variable_get(:@native_memory_owner), mask: mask)
-      rows.remeasure if @query_memory
+      rows.remeasure(result.columns) if @query_memory
       rows
     end
 

@@ -86,10 +86,10 @@ module JedNative
     end
 
     # Replaces the rows with a selection of them.
-    def replace(rows)
+    def replace(rows, columns = @columns)
       if @owner
         @engine.query_memory_release(@owner)
-        rows.each { |row| @engine.query_memory_add_row(@owner, row, @columns, @mask) }
+        @engine.query_memory_add_rows(@owner, rows, columns, @mask)
       end
       @rows = rows
       self
@@ -101,8 +101,8 @@ module JedNative
       self
     end
 
-    # Reserves the rows again under this buffer's own columns.
-    def remeasure = replace(@rows)
+    # Reserves the rows again under this buffer's own mask. Their `columns` tell which hold nothing beside their value.
+    def remeasure(columns) = replace(@rows, columns)
 
     def drop(row)
       @engine.query_memory_release(@owner, @engine.query_memory_row_bytes(row, @columns, @mask)) if @owner
