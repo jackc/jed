@@ -582,7 +582,7 @@ module JedNative
       rows = sort_rows(plan, rows, output.code) if plan.sorted?
       keep_first_of_runs(plan, rows) if plan.distinct_on
       profile&.at_root
-      emit_rows(plan, rows.rows, output)
+      emit_rows(plan, rows.resident || rows.rows, output)
     end
 
     # The groups HAVING accepts.

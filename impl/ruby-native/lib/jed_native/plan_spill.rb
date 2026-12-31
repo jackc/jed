@@ -165,6 +165,7 @@ module JedNative
     # row carries its sort keys from here on, as scratch holds them.
     def sort_spooled(plan, rows, code)
       charge_order_work(rows.length, row_number_sort?(plan) ? 0 : order_units(plan.physical.top_k))
+      sorted = sort_resident(plan, rows) and return sorted
       # The rows are copied with their sort expressions even when there are none.
       rows.extend_rows { |row| plan.order_expressions.empty? ? [] : code.keys.call(self, row, @params) }
       facts, count = block_facts(plan), plan.order.length
@@ -177,6 +178,31 @@ module JedNative
         sorter.push(row + sort_key_images(keys, facts.labels))
       end
       sorted_spool(rows, sorter)
+    end
+
+    # The same where all of that stays in memory: the copy of the rows, the rows with their keys, and those
+    # once more as they come from the sort. Under a LIMIT that leaves only the first. nil, with nothing
+    # reserved, where something of it might move to scratch.
+    def sort_resident(plan, rows)
+      facts, held = block_facts(plan), rows.resident
+      return if !typed_operators? || held.nil? || held.empty? || !plan.order_expressions.empty? || facts.labels.any? { |label| label&.table }
+      columns = plan.order.map { |slot| held.map { |row| row[slot.slot] } }
+      codes = columns.map { |values| KeyOrder.codes(values) or return }
+      # A key owes its payload.
+      units = columns.sum { |values| KeyOrder.key_units(values) }
+      return if units.positive? && cost_limited? && units >= cost_headroom
+      bytes = rows.reserved
+      keyed = bytes + held.length * columns.length * MemorySchedule::VALUE + units
+      return if keyed > work_mem || @query_memory && !query_memory_room?(2 * keyed - bytes)
+      debit(units)
+      if @query_memory
+        owner = query_memory_owner
+        query_memory_add(owner, 2 * keyed - bytes)
+        query_memory_release(owner)
+      end
+      discard(rows)
+      keys = codes.each_with_index.map { |values, index| KeyOrder::Key.new(values, plan.order[index].descending, plan.order[index].nulls_first) }
+      stage_rows.hold(KeyOrder.gather(held, KeyOrder.permutation(keys, (plan.physical.top_k unless plan.distinct || plan.distinct_on))), keyed)
     end
 
     # Sorts rows by the Integers of their keys (key_order.rb), each a column the block picks from the rows.
