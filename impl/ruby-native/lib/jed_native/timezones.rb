@@ -61,7 +61,6 @@ module JedNative
       return nil if args.any?(&:nil?)
       unit, value, zone_name = args
       return date_trunc(unit, value) if value.micros.is_a?(Float)
-      datetime_unit(unit, truncate: true)
       zone = context.resolve_timezone(zone_name)
       context.charge_checked
       wall = TimestampValue.new(zone.instant_to_local(value.micros))
@@ -77,9 +76,9 @@ module JedNative
       return call_builtin(name, args, context, types) unless context && args[1].is_a?(TimestampValue) && args[1].zoned
       return nil if args.any?(&:nil?)
       unit, value = args
-      unit = datetime_unit(unit)
       return call_builtin(name, args, context, types) if unit.downcase == 'epoch' || value.micros.is_a?(Float)
       context.charge_checked
+      unit = datetime_unit(unit)
       offset = context.timezone_at(value.micros)[0]
       if %w[timezone timezone_hour timezone_minute].include?(unit.downcase)
         result = case unit.downcase

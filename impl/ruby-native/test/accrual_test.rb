@@ -54,6 +54,21 @@ module NativeAccrualTests
     end
   end
 
+  # A conversion to the session's zone is charged before the unit is looked at.
+  def unknown_units
+    JedNative.memory do |db|
+      session = db.session
+      session.execute('CREATE TABLE z (id i32 PRIMARY KEY, u text, t timestamptz)')
+      session.execute("INSERT INTO z VALUES (1, 'day', '2024-01-01 00:00+00'), (2, 'xx', '2024-01-01 00:00+00')")
+      check(session, {
+              'SELECT date_trunc(u, t) FROM z WHERE id = 1' => [nil, 6],
+              'SELECT date_trunc(u, t) FROM z WHERE id = 2' => ['22023', 6],
+              "SELECT date_trunc(u, t, 'UTC') FROM z WHERE id = 2" => ['22023', 6],
+              'SELECT date_part(u, t) FROM z WHERE id = 2' => ['22023', 6]
+            })
+    end
+  end
+
   # The square of a long value keeps every digit, and so does the sum of squares.
   def long_moments
     JedNative.memory do |db|
@@ -118,9 +133,10 @@ module NativeAccrualTests
     ceilings
     failing_folds
     overflowing_moments
+    unknown_units
     long_moments
     index_keys
-    puts 'ruby-native accrual: ceilings, failed folds, overflowing and long moments, and index key reservations passed'
+    puts 'ruby-native accrual: ceilings, failed folds, overflowing and long moments, unknown units and index key reservations passed'
   end
 end
 
