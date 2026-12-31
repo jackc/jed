@@ -164,10 +164,15 @@ module JedNative
 
     # The values of an expression for each row and what they cost, or nil where they allocate, or take a
     # subquery or the host's code.
-    def computed_operand(rows, expression)
+    def computed_operand(places, rows, expression)
       return if !discard_safe?(expression) || ColumnProgram.nodes(expression).any? { |node| ColumnProgram::UNCALLED_KINDS.include?(node.kind) }
-      allocated, spent = @scalar_bytes, 0
-      values = rows.map { |row| evaluate_apart(expression, row).tap { spent += @apart } }
+      allocated, cost, lifetime, spent = @scalar_bytes, @cost, @session_cost.total, 0
+      if (values = computed_values(places, expression, rows))
+        spent = @cost - cost
+        @cost, @session_cost.total = cost, lifetime
+      else
+        values = rows.map { |row| evaluate_apart(expression, row).tap { spent += @apart } }
+      end
       return [values, spent] if @scalar_bytes == allocated
       nil
     ensure
@@ -192,8 +197,8 @@ module JedNative
       # Only a row that passes the filter has its operand computed.
       return if filter && computed
       values = window_operand(rows, argument) unless argument.kind == :star || computed
-      taken, spent = computed_operand(rows, filter) || return if filter
-      values, spent = computed_operand(rows, argument) || return if computed
+      taken, spent = computed_operand(resolved.places, rows, filter) || return if filter
+      values, spent = computed_operand(resolved.places, rows, argument) || return if computed
       # A frame pays for a row that the filter refuses, too.
       values = taken.each_with_index.map { |take, number| (values ? values[number] : true) if take } if filter
       # Only a frame that is written out keeps its operands, and those of the rows no frame has are never read.

@@ -243,7 +243,7 @@ module JedNative
       end
       return unless done
       if projected then output.pass_all(rows)
-      else host_batch_rows(rows, plan.projections).each { |row| output.project(row) }
+      else project_rows(plan, rows, output)
       end
       true
     end

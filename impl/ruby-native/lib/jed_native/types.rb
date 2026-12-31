@@ -135,9 +135,7 @@ module JedNative
       coefficient = @coefficient
       return [0, 0] if coefficient == 0
       coefficient = -coefficient if coefficient < 0
-      weight = (Decimal.digits(coefficient) - 1 - @scale) / 4
-      shift = 4 * weight + @scale
-      [weight, shift < 0 ? coefficient * Decimal.power(-shift) : coefficient / Decimal.power(shift)]
+      Decimal.first_group(coefficient, Decimal.digits(coefficient), @scale)
     end
     def /(other)
       other = self.class.parse(other)
@@ -156,6 +154,40 @@ module JedNative
       quotient = (2 * numerator + denominator) / (2 * denominator)
       self.class.new(negative ? -quotient : quotient, scale, check: check)
     end
+    # The quotient of two decimals given by their coefficients and scales, as `/` gives it, and the products of
+    # digit groups that `ScalarWork.division_units` counts for it.
+    def self.quotient(left, left_scale, right, right_scale)
+      negative = (left < 0) != (right < 0)
+      left = -left if left < 0
+      right = -right if right < 0
+      left_digits, right_digits = left == 0 ? 0 : digits(left), digits(right)
+      left_weight, left_first = left == 0 ? [0, 0] : first_group(left, left_digits, left_scale)
+      right_weight, right_first = first_group(right, right_digits, right_scale)
+      scale = 16 - 4 * (left_weight - right_weight - (left_first <= right_first ? 1 : 0))
+      scale = left_scale if scale < left_scale
+      scale = right_scale if scale < right_scale
+      scale = 1000 if scale > 1000
+      shift = scale + right_scale - left_scale
+      if shift >= 0
+        left *= power(shift)
+        left_digits += shift
+      else
+        right *= power(-shift)
+        right_digits -= shift
+      end
+      units = (left_digits > 4 ? (left_digits + 3) / 4 : 1) * (right_digits > 4 ? (right_digits + 3) / 4 : 1)
+      # Twice the quotient and one more, halved, rounds half away from zero.
+      quotient = (2 * left + right) / (2 * right)
+      [new(negative ? -quotient : quotient, scale), units]
+    end
+
+    # The weight and the value of the first base-10000 digit of a coefficient that is not zero.
+    def self.first_group(coefficient, digits, scale)
+      weight = (digits - 1 - scale) / 4
+      shift = 4 * weight + scale
+      [weight, shift < 0 ? coefficient * power(-shift) : coefficient / power(shift)]
+    end
+
     # The whole quotient, truncated toward zero.
     def quotient(other)
       raise Error.new('22012', 'division by zero') if other.zero?

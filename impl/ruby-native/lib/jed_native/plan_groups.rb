@@ -349,7 +349,7 @@ module JedNative
       contexts.map { |row, _| @window_values.delete([window.object_id, row.object_id, nil]) }
     end
 
-    ResolvedPlanWindow = Struct.new(:definition, :call, :spec, :partition, :order, :frame)
+    ResolvedPlanWindow = Struct.new(:definition, :call, :spec, :partition, :order, :frame, :places)
 
     def resolved_plan_window(plan, window)
       call = window.call.dup
@@ -362,7 +362,7 @@ module JedNative
       end
       partition = window.partition.map { |slot| Expression.new(kind: :column, type: window_slot_type(plan, slot), value: slot) }
       spec = { partition_by: window.partition, order_by: window.order.map { |slot| order_hash(slot) }, frame: window.frame }
-      ResolvedPlanWindow.new([window.partition, window.order], call, spec, partition, order, prepare_window_frame(spec, [], order))
+      ResolvedPlanWindow.new([window.partition, window.order], call, spec, partition, order, prepare_window_frame(spec, [], order), row_places(plan))
     end
 
     # The type of a slot of the row windows read.

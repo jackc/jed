@@ -10,7 +10,8 @@ module JedNative
   # is the engine's own value.
   # NULL is nil. Every value is in storage-key order, and everything a batch answers is shared and frozen.
   class BatchColumn
-    # `form` is one of :integer, :decimal, :boolean, :float, :text and :uuid. `dense` says that no value is NULL
+    # `form` is one of :integer, :decimal, :boolean, :float, :text and :uuid, or :engine for values as the
+    # evaluator reads them (row_programs.rb). `dense` says that no value is NULL
     # or left in storage. `codes` and `entries`, if set, are the dictionary the values came from.
     # `widest` is the most bytes a value of a text column has.
     attr_reader :form, :scale, :dense, :codes, :entries, :widest, :bytes
@@ -396,7 +397,8 @@ module JedNative
 
     def column(ordinal)
       return @columns[ordinal] if @columns.key?(ordinal)
-      typed = ColumnForms.typed(@definitions[ordinal], @rows.map { |row| row[ordinal] })
+      values = @rows.map { |row| row[ordinal] }
+      typed = @definitions[ordinal][:plain] ? BatchColumn.new(:engine, values.freeze, dense: false) : ColumnForms.typed(@definitions[ordinal], values)
       @columns = @columns.drop(1).to_h if @columns.length >= COLUMNS
       @columns[ordinal] = typed
     end

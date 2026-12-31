@@ -276,6 +276,7 @@ module JedNative
     # Forms -----------------------------------------------------------------------
 
     def value(expression, depth = 1)
+      return plain_column(expression) if plain?(expression)
       # The evaluator, too, takes a column from its typed form.
       return form(expression, depth) if !@calls || expression.is_a?(Expression) && expression.kind == :column
       emitted = emission
@@ -306,6 +307,17 @@ module JedNative
       when :initplan then scalar(expression)
       else raise Unsupported
       end
+    end
+
+    # A column that is taken as the evaluator reads it (row_programs.rb).
+    def plain?(expression) = expression.is_a?(Expression) && expression.kind == :column && @width.nil? && @columns[expression.value]&.fetch(:plain, false)
+
+    def plain_column(expression)
+      ordinal = expression.value
+      known = @scopes.reverse_each.find { |scope| scope[ordinal] }
+      return known[ordinal] if known
+      slot = @ordinals.index(ordinal) || (@ordinals << ordinal).length - 1
+      @scopes.last[ordinal] = Value.new(code: local("column#{slot}[row]"), form: :engine, scale: 0, nullable: true)
     end
 
     # What a part that turns out to have no form has to undo. Its own segments and scopes go; those
@@ -353,7 +365,7 @@ module JedNative
       key = [:cell, ordinal]
       return if @scopes.any? { |scope| scope[key] }
       type = @columns[ordinal]&.fetch(:type)
-      read = loaded(Expression.new(kind: :column, type: type, value: ordinal))
+      read = loaded(Expression.new(kind: :column, type: type, value: ordinal), leaving: true)
       made = engine_value(read, type)
       line("cells[#{ordinal}] = #{read.nullable && made != read.code ? "#{read.code}.nil? ? nil : #{made}" : made}")
       @scopes.last[key] = true
@@ -743,6 +755,7 @@ module JedNative
     end
 
     def decimal_arithmetic(operator, left, right)
+      return quotient(left, right) if operator == '/'
       raise Unsupported unless %w[+ - *].include?(operator)
       scale = operator == '*' ? left.scale + right.scale : [left.scale, right.scale].max
       digits = operator == '*' ? left.digits + right.digits : [left.digits + scale - left.scale, right.digits + scale - right.scale].max + 1
@@ -757,6 +770,17 @@ module JedNative
         assign(result, "#{a} #{operator} #{b}")
       end
       Value.new(code: name, form: :decimal, scale: scale, digits: digits, nullable: nullable?(left, right))
+    end
+
+    # The scale of a quotient depends on its operands, so it is the engine's value. `digits` bounds its
+    # whole digits.
+    def quotient(left, right)
+      name = strict(left, right) do |result|
+        line("return if #{right.code} == 0")
+        made = apart("quotient_apart(#{left.code}, #{left.scale}, #{right.code}, #{right.scale})")
+        result ? assign(result, made) : made
+      end
+      Value.new(code: name, form: :engine, scale: 0, digits: left.digits + right.scale, nullable: nullable?(left, right))
     end
 
     # Comparison -------------------------------------------------------------------
@@ -982,7 +1006,15 @@ module JedNative
     def round(arguments, depth)
       places = arguments.length == 1 ? 0 : arguments[1].kind == :literal && arguments[1].value
       raise Unsupported unless places.is_a?(Integer) && places.between?(0, MAX_PLACES)
-      operand = loaded(arguments.first, depth + 1)
+      operand = loaded(arguments.first, depth + 1, leaving: true)
+      if operand.form == :engine
+        # Of the engine's decimals only a quotient has a known size.
+        raise Unsupported unless operand.digits
+        digits = operand.digits + places + 1
+        raise Unsupported if digits > MAX_DIGITS
+        name = strict(operand) { |result| assign(result, "#{operand.code}.round(#{places}).coefficient") }
+        return Value.new(code: name, form: :decimal, scale: places, digits: digits, nullable: operand.nullable)
+      end
       drop = operand.scale - places
       digits = [operand.digits - drop + 1, 1].max
       raise Unsupported if digits > MAX_DIGITS
@@ -1062,11 +1094,13 @@ module JedNative
 
     # Output ------------------------------------------------------------------------------
 
-    # Each kept row as an Array of the engine's values, or its slot alone for :slots.
+    # Each kept row as an Array of the engine's values, as the value of a lone expression, or as its slot
+    # for :slots.
     def emit_output(expressions)
       return line('output << row') if expressions == :slots
-      raise Unsupported if expressions.length > MAX_NODES
-      values = expressions.map do |expression|
+      raise Unsupported if expressions.is_a?(Array) && expressions.length > MAX_NODES
+      lone = expressions.is_a?(Expression)
+      values = (lone ? [expressions] : expressions).map do |expression|
         next 'nil' unless expression
         label = expression.kind == :collate ? expression.value : expression.collation
         label = nil if expression.kind != :collate && label&.lone
@@ -1078,7 +1112,7 @@ module JedNative
         next made if made == read.code
         read.nullable ? "(#{read.code}.nil? ? nil : #{made})" : made
       end
-      line("output << [#{values.join(', ')}]")
+      line("output << #{lone ? values.first : "[#{values.join(', ')}]"}")
     end
 
     # Sort keys ---------------------------------------------------------------------------

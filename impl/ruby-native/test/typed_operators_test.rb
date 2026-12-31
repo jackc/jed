@@ -157,8 +157,46 @@ module NativeTypedOperatorsTests
       "SELECT #{list}, #{calls.join(', ')} FROM #{table}#{where} GROUP BY #{sets}#{pick('', '', ' HAVING count(*) > 1')}"
     end
 
+    # An expression over a row and, if given, over a number computed beside it.
+    def computed(value = nil)
+      number = value || pick(*%w[a b n free id])
+      other = pick('nullif(a, 0)', 'nullif(n, 0)', 'nullif(free, 0)', 'id', 'id', '3', '0.5', '100.0', '(a + 100)', 'a')
+      case @random.rand(value ? 9 : 13)
+      when 0 then "#{number} / #{other}::numeric"
+      when 1 then "round(100.0 * #{number} / #{other}, #{pick(0, 2, 5)})"
+      when 2 then "#{other} #{pick('+', '-', '*')} #{number}"
+      when 3 then "CASE WHEN #{pick('a > 3', 'flag', "#{number} IS NULL")} THEN #{number} / 7.0 ELSE #{other} END"
+      when 4 then "coalesce(#{number}, #{other}) * 2"
+      when 5 then "round(#{other}::numeric, 1) - #{number}"
+      when 6 then "#{number} #{pick('<', '>=', '=', '<>')} #{other}"
+      when 7 then "#{number}::text || c"
+      when 8 then "round(#{number} / 3.0, 1) / #{other}"
+      when 9 then pick("c || '-' || a::text", 'upper(c) || name', "lpad(c, 6, '0')", 'name || c', 'length(c) + a')
+      when 10 then pick('day + a', 'day', 'at', "extract(year FROM day)", "coalesce(day, '2020-01-01')")
+      when 11 then pick('f * 2', 'g + 0.5', 'g * g', 'f > g', 'pad', 'name')
+      else pick('10 / a', 'a % 3', '-b', 'abs(a)', 'greatest(a, id)', 'a IN (1, 2, 5)', 'flag AND a > 2')
+      end
+    end
+
+    # Projections that are computed after a sort, a join, a window or a grouping.
+    def projected
+      list = Array.new(pick(1, 1, 2, 3)) { computed }.join(', ')
+      rows = "#{table}#{where}"
+      case @random.rand(5)
+      when 0 then "SELECT id, #{list} FROM #{rows} ORDER BY #{order(some(COLUMNS + ['a % 3'], 2))}#{limit}"
+      when 1 then "SELECT id, #{computed(window)}#{pick('', ", #{list}")} FROM #{rows}#{pick('', ' ORDER BY id', ' ORDER BY id LIMIT 90')}"
+      when 2 then "SELECT t.id, #{list} FROM #{table} JOIN (SELECT id AS key, a AS w FROM t) u ON u.key = t.#{pick('id', 'a')}#{where}#{pick('', ' ORDER BY t.id')}"
+      when 3
+        key = pick('id', 'id', 'id % 97', 'a', 'c')
+        value = pick('sum(b)', 'sum(n)', 'sum(free)', 'count(*)', 'avg(n)', 'max(free)', 'max(b) - min(a)')
+        "SELECT #{key} AS k, #{value} / #{pick('count(*)', 'sum(a)', '3.0')}, round(#{value} * 1.0 / #{pick('count(*)', 'nullif(sum(a), 0)')}, 2) FROM #{rows} GROUP BY #{key}"
+      else "SELECT DISTINCT #{list} FROM #{rows}"
+      end
+    end
+
     def query
       return folds if @random.rand(5).zero?
+      return projected if @random.rand(4).zero?
       case @random.rand(19)
       when 0, 1, 2
         "SELECT #{some(COLUMNS + ['a + 1', 'length(c)'], 4).join(', ')} FROM #{table}#{where} ORDER BY #{order(some(COLUMNS + ['a % 3'], 3))}#{limit}"
@@ -251,6 +289,9 @@ module NativeTypedOperatorsTests
 
   # Shapes that once charged or ran otherwise than the row operators.
   NAMED = [
+    'SELECT x.id, y.a, x.free / 3 FROM t x JOIN t y ON x.a = y.a AND x.id > 100 ORDER BY y.day DESC, x.id, y.id LIMIT 90 OFFSET 5',
+    'SELECT id, b * 100.0 / sum(b) OVER (PARTITION BY a), round(100.0 * a / count(*) OVER (), 1) FROM t WHERE id > 400',
+    'SELECT id, free / 3, n / nullif(a, 0), day FROM t ORDER BY b, id',
     "SELECT id FROM t WHERE f = (SELECT avg(f) FROM t WHERE id < 90)",
     "SELECT upper('z' || k::text) AS label, count(*) FROM (SELECT a + 1 AS k FROM t) x GROUP BY 1 ORDER BY 1 LIMIT 4",
     "SELECT a, count(DISTINCT c), sum(id), count(*) FROM t GROUP BY a",

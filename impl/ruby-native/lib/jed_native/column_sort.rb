@@ -158,7 +158,7 @@ module JedNative
       trace_column_sort(plan, run, keep)
       rows = KeyOrder.gather(taken.rows, row_window(plan, order))
       if reader.projected? then output.pass_all(rows)
-      else host_batch_rows(rows, plan.projections, pulled: true).each { |row| output.project(row) }
+      else project_rows(plan, rows, output, pulled: true)
       end
       query_memory_release(owner) if owner
       true

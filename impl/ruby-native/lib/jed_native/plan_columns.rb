@@ -452,6 +452,13 @@ module JedNative
       @cost, @session_cost.total = spent, lifetime
     end
 
+    # The quotient of two decimals, given by their coefficients and scales.
+    def quotient_apart(left, left_scale, right, right_scale)
+      quotient, units = Decimal.quotient(left, left_scale, right, right_scale)
+      @apart = units - 1
+      quotient
+    end
+
     # Opens the pass of a relation of a block, or nil. `width` is what each kept row owes.
     def column_run(plan, columnar, width: 0, index: 0)
       stored = plan.relations[index].stored

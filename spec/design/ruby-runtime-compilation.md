@@ -314,6 +314,19 @@ that run are processed one by one. With a LIMIT the first run is as long as the 
 up to 256 rows. An OFFSET qualifies only when every output is a bare column, since the rows it drops are
 not projected.
 
+**Rows in hand** (`row_programs.rb`). The last expressions of a block that sorted, joined, grouped or
+windowed its rows run in a priced program, 256 rows at a time, over typed columns made from those rows. So
+do the computed keys and arguments of a grouping or window over rows. The columns are those that the
+expressions name. A decimal column takes the scale that its values share. The program is made again when they come with
+another one, at most four times for a plan. A column with several scales, or of a type
+without a typed form, is handed over as the evaluator reads it: a program copies such a value to an output
+or passes it to a call into the engine. A run that would raise an error or pass a ceiling
+is given back, and the evaluator projects its rows one by one. The rows that OFFSET and LIMIT leave of a
+spool, an ANALYZE, host calls and labeled collations stay with the evaluator.
+
+A decimal quotient has a scale that depends on its operands, so it is a call into the engine that also
+answers what the division owes. `round` of it to a constant scale is a typed decimal again.
+
 **Order by Integer** (`key_order.rb`, `column_sort.rb`, `column_distinct.rb`). A sort turns its key
 columns into Integers that compare as the values do, and packs the keys of a row and the row's number into
 one Integer, which stays immediate where 62 bits are enough. Sorting those without a block gives the order,

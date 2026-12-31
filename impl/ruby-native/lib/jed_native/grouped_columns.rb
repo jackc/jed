@@ -31,7 +31,7 @@ module JedNative
     def distinct_by_column(plan, rows)
       return unless by_column?(rows) && plan.projections.all? { |expression| repeatable?(expression) }
       paid_together do
-        columns = projected_columns(plan.projections, rows)
+        columns = expression_columns(plan, plan.projections, rows)
         numbers = columns.map { |values| RowNumbers.of(RowNumbers.comparable(values, self)) }
         firsts = numbers.reduce { |left, right| RowNumbers.of(RowNumbers.pairs(left, right)) }.last
         kept = columns.map { |values| values.values_at(*firsts) }.transpose
@@ -41,11 +41,6 @@ module JedNative
 
     def by_column?(rows)
       typed_operators? && !@query_memory && !@host_batch_source_charges && rows.length >= ColumnScans::MIN_ROWS && !labeled_collations?
-    end
-
-    def projected_columns(expressions, rows)
-      return expression_columns(expressions, rows) unless expressions.all? { |expression| expression.kind == :column }
-      expressions.map { |expression| rows.map { |row| row[expression.value] } }
     end
 
     # The result of a block that answers it with what it owes beside the charges of its expressions. After
@@ -91,11 +86,11 @@ module JedNative
     end
 
     # The values of expressions over each of the rows, one Array for each expression.
-    def expression_columns(expressions, rows)
-      return expressions.map { [] } if rows.empty?
-      kernel = native_compiled_relation_keys(expressions)
-      return kernel.call(self, rows, @params).transpose if kernel
-      expressions.map { |expression| rows.map { |row| evaluate(expression, row) } }
+    def expression_columns(plan, expressions, rows)
+      expressions.map do |expression|
+        next rows.map { |row| row[expression.value] } if expression.kind == :column
+        computed_values(row_places(plan), expression, rows) || rows.map { |row| evaluate(expression, row) }
+      end
     end
 
     # One run of a block's grouping.
@@ -130,7 +125,7 @@ module JedNative
 
       def column(slot)
         return @columns[slot] ||= @input.map { |row| row[slot] } if slot < @plan.input_width
-        @expressions ||= @engine.expression_columns(@plan.group_expressions, @input)
+        @expressions ||= @engine.expression_columns(@plan, @plan.group_expressions, @input)
         @expressions[slot - @plan.input_width]
       end
 
@@ -189,7 +184,7 @@ module JedNative
           values = column(expression.value)
           rows ? KeyOrder.gather(values, rows) : values
         when :literal, :param then Array.new(taken.length, @engine.evaluate(expression, []))
-        else @engine.expression_columns([expression], taken).first
+        else @engine.expression_columns(@plan, [expression], taken).first
         end
       end
 

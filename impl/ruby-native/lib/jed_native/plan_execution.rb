@@ -15,7 +15,7 @@ module JedNative
     PlanRun = Struct.new(:common, :frames, :existence, :profile, :statement, :pending, :write, :source_calls, :recalls, :joins)
 
     # What execution derives from a SelectPlan once.
-    BlockFacts = Struct.new(:filters, :orders, :labels, :mask, :windows, :deferrable, :tests, keyword_init: true)
+    BlockFacts = Struct.new(:filters, :orders, :labels, :mask, :windows, :deferrable, :tests, :programs, keyword_init: true)
 
     # A statement's plans, good while everything they were resolved against is
     # unchanged. Each serves the parameters its planner would read alike. `programs`
@@ -640,7 +640,7 @@ module JedNative
     def emit_rows(plan, rows, output)
       rows = row_window(plan, rows)
       return output.project_columns(rows) if typed_operators? && plan.projections.all? { |expression| expression.kind == :column }
-      host_batch_rows(rows, plan.projections).each { |row| output.project(row) }
+      project_rows(plan, rows, output)
     end
 
     # The rows OFFSET and LIMIT leave.
