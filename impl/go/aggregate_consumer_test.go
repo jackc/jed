@@ -102,8 +102,9 @@ func TestJoinLaneConsumer(t *testing.T) {
 		"CREATE TABLE s(id i32 PRIMARY KEY, k i32, v i64, b i32, note text, body blobkey)",
 		"INSERT INTO s SELECT g, nullif(g%64,0), CASE WHEN g%7<>0 THEN (g-42)::i64 END, g%8, CASE WHEN g%4>1 THEN 'é' END,"+
 			"CASE WHEN g%2=0 THEN '\\x'::blobkey ELSE '\\xff00'::blobkey END FROM generate_series(1,512) g",
-		"CREATE TABLE d(id i32 PRIMARY KEY, k i32, w i64, note text, body bytea)",
-		"INSERT INTO d SELECT g, (g-1)%48+1, CASE WHEN g%11<>0 THEN g::i64 END, (g%11)::text, CASE WHEN g%5<>0 THEN '\\x00ff'::bytea END FROM generate_series(1,96) g",
+		"CREATE TABLE d(id i32 PRIMARY KEY, k i32, w i64, note text, body bytea, tag blobkey)",
+		"INSERT INTO d SELECT g, (g-1)%48+1, CASE WHEN g%11<>0 THEN g::i64 END, (g%11)::text, CASE WHEN g%5<>0 THEN '\\x00ff'::bytea END,"+
+			"CASE WHEN g%2=0 THEN '\\x'::blobkey ELSE '\\xff00'::blobkey END FROM generate_series(1,96) g",
 		"ANALYZE s", "ANALYZE d")
 	db := openGeoFile(t, path, env)
 	t.Cleanup(func() { db.Close() })
@@ -130,6 +131,9 @@ func TestJoinLaneConsumer(t *testing.T) {
 		"WITH p AS MATERIALIZED (SELECT e.w AS z,s.v AS x,d.w AS w,s.b AS y" + join + " LEFT JOIN d e ON e.id=d.id) SELECT y%4,sum(host_twice(x+w+z)) FILTER (WHERE x>0),count(z),count(*) FROM p GROUP BY y%4",
 		// Variable bodies must not force the callback back to one row per call.
 		"SELECT s.note,s.body,sum(host_twice(s.v+d.w)) FILTER (WHERE s.v>0),count(d.body)" + join + " GROUP BY s.note,s.body",
+		// Both hits have the same parity as the driver. A registered
+		// comparison used only by ON must not split callback windows.
+		"SELECT s.b%4,sum(host_twice(s.v+d.w)) FILTER (WHERE s.v>0),count(d.body)" + join + " AND d.tag=s.body GROUP BY s.b%4",
 		"WITH p AS MATERIALIZED (SELECT s.note,s.body,s.v,d.w,e.w AS z,d.body AS raw,e.note AS detail" + join + " LEFT JOIN d e ON e.id=d.id) SELECT note,body,sum(host_twice(v+w+z)) FILTER (WHERE v>0),count(raw),count(detail) FROM p GROUP BY note,body",
 	} {
 		before := len(calls.get())

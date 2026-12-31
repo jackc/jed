@@ -86,6 +86,22 @@ paths.last[2] = 223
 check(reason.call, "accepted incomplete payload projection")
 paths.pop
 check(reason.call, "accepted missing payload projection")
+
+check(inputs.count { |name, _| name.start_with?("join_key_") } == 966, "incomplete variable-key matrix")
+check(BenchJoinInputs.body_keys(%w[k t r]) == %w[k t r], "duplicated a semi-join grouping slot")
+keyed = inputs.fetch("join_key_hash_left_group_filtered_derived_sql")
+check(keyed.checksum == inputs.fetch("join_key_raw_left_group_filtered_inline_lane").checksum,
+      "registered binary equality classes differ from bytea")
+check(inputs.fetch("join_key_cover_inner_whole_plain_direct_sql").access == "scan/index",
+      "mistook a variable-key fetch for an integer covering read")
+compound = inputs.fetch("join_key_compound_inner_whole_plain_direct_sql")
+nodes = [[0, 1, 0, 0, "Aggregate", "", [1, 192]], [1, 192, 0, 0, "Hash Join", "inner; keys=2; on:conjuncts=2", [192, 224]]]
+paths = [["scan/column", 2, 224, 0, -1], ["join/hash", 1, 128, -1, -1], ["join/typed", 1, 192, 0, -1],
+         ["aggregate/typed", 1, 192, 0, -1]]
+reason = -> { BenchJoinInputs.failure(compound, {compound.pair => nodes}, nodes, paths) }
+check(!reason.call, "complete mixed equality key")
+nodes.last[5] = "inner; keys=1; on:conjuncts=2"
+check(reason.call, "accepted an incomplete mixed equality key")
 %w[0 -1 0.5 3600001 junk].each { |s| rejected("--time-ms") { BenchRun.time_ms(s) } }
 corpus = TomlRB.load_file("bench/corpus/benchmarks.toml")
 cases = corpus.fetch("bench")

@@ -9879,6 +9879,7 @@ def gen_host_fold(seed)
     q(out, "IIIIITD", "#{sql} GROUP BY b,s,d ORDER BY b,s,d", expected)
   end
   host_payload_join(out, packets, rng.dup)
+  host_key_join(out, packets)
 
   # A selected argument, an unfiltered count and a decimal extremum
   # share a computed key. Move the argument across a CTE boundary.
@@ -9947,6 +9948,32 @@ def gen_host_fold(seed)
     host_join_fold(out, probes, by_key, step)
   end
   out.join("\n") + "\n"
+end
+
+def host_key_join(out, packets)
+  # Evaluate a composite LEFT JOIN in Ruby, including the missing
+  # position when the only candidate is rejected by the residual.
+  by_key = packets.group_by { |r| r[2, 2] }
+  expected = by_key.flat_map do |key, group|
+    pairs = group.flat_map do |p|
+      hits = key.include?(nil) ? [] : group.reject { |q| q.first == p.first }
+      hits.empty? ? [[p, nil]] : hits.map { |q| [p, q] }
+    end
+    values = pairs.filter_map { |p, q| (p[1] + q[1]) * 3 if q && p[1].positive? }
+    [pairs.size, pairs.count(&:last), values.empty? ? "NULL" : values.sum]
+  end.map(&:to_s)
+  src = "FROM packets p LEFT JOIN packets q ON p.t=q.t AND p.b=q.b AND p.id<>q.id"
+  direct = "SELECT count(*),count(q.b),sum(lane_scale(p.v+q.v,3)) FILTER (WHERE p.v>0) " \
+           "#{src} GROUP BY p.t,p.b"
+  owned = "WITH x AS MATERIALIZED (SELECT q.b AS z,p.t,p.v,p.b,q.v AS w #{src}) " \
+          "SELECT count(*),count(z),sum(lane_scale(v+w,3)) FILTER (WHERE v>0) FROM x GROUP BY t,b"
+  ref = "SELECT count(*)#{ROW_FOLD_FILTER},count(q.b),sum(CASE WHEN p.v>0 THEN (p.v+q.v)*3 END) " \
+        "#{src} GROUP BY p.t,p.b"
+  [direct, owned, ref].each do |sql|
+    out << "# max_cost: 2000000" << "# max_query_memory_bytes: 16777216"
+    out << "query IIT rowsort" << sql << "----"
+    out.concat(expected) << ""
+  end
 end
 
 def host_payload_join(out, packets, rng)

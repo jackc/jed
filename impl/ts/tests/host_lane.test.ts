@@ -306,6 +306,47 @@ test("joined lane callbacks share nullable byte keys and repeated payload aliase
   }
 });
 
+test("joined lanes bind hidden byte keys and hand off custom equality before callbacks", () => {
+  const calls: number[] = [];
+  const b = withLaneTypes();
+  b.registerType({
+    name: "first_byte",
+    componentId: "test/first-byte",
+    input: (s: string) => UTF8.encode(s),
+    output: (x: Uint8Array) => UTF8_DECODE.decode(x),
+    key: (x: Uint8Array) => x.slice(0, 1),
+  });
+  b.registerFunction(twiceLane(calls, null));
+  const db = createMemoryDatabase({ environment: b.build() });
+  const s = db.session({ maxCost: 1_000_000n, lifetimeMaxCost: 2_000_000n, capturePaths: true });
+  try {
+    s.execute("CREATE TABLE s(k lvar, x first_byte, v i64)");
+    s.execute("CREATE TABLE d(k lvar, x first_byte, w i64)");
+    s.execute(
+      "INSERT INTO s SELECT CASE WHEN g%2=0 THEN ''::lvar END, 'ab'::first_byte, g FROM generate_series(1,512) g",
+    );
+    s.execute("INSERT INTO d VALUES ('','ac',1),(NULL,'aa',2)");
+    for (const key of ["k", "x"]) {
+      calls.length = 0;
+      const rows = s.query(`SELECT sum(host_twice(v+w)) FROM s JOIN d ON s.${key}=d.${key}`, []);
+      assert.equal(show([...rows][0]![0]!), key === "k" ? "132096" : "528384");
+      rows.close();
+      assert.equal(
+        rows.stats.paths.some((p) => p.path === "join/typed"),
+        key === "k",
+      );
+      assert.equal(
+        calls.reduce((n, k) => n + k, 0),
+        key === "k" ? 256 : 1024,
+      );
+      if (key === "k") assert.ok(largest(calls) > 1);
+    }
+  } finally {
+    s.close();
+    db.close();
+  }
+});
+
 test("joined lanes keep exact computed integers and hand off wide input before callbacks", () => {
   const calls: number[] = [];
   const b = Environment.builder();

@@ -616,17 +616,37 @@ pub(crate) struct IndexBound {
     pub(crate) suffix: Vec<KeySlot>,
 }
 
-impl IndexEqCol {
-    /// The same single integer prefix as build_index_bound. The caller
-    /// has already bound a single sibling or outer slot, so the prefix
-    /// needs no SQL tuple.
-    pub(super) fn integer_prefix(&self, value: i64) -> Option<KeyBound> {
-        if !self.col_type.in_range(value) {
-            return None;
+/// A borrowed column operand shared by resident joins and existence probes.
+/// A present empty byte string is a key. A NULL never seeks.
+#[derive(Clone, Copy)]
+pub(super) enum ColumnKey<'a> {
+    Null,
+    Word(i64),
+    Body(&'a [u8]),
+}
+
+impl ColumnKey<'_> {
+    pub(super) fn supports(ty: ScalarType) -> bool {
+        ty.is_integer() || ty.is_text() || ty.is_varbytes_carrier()
+    }
+
+    pub(super) fn encode(self, ty: ScalarType) -> Option<Vec<u8>> {
+        match self {
+            Self::Word(x) if ty.is_integer() && ty.in_range(x) => Some(encode_int(ty, x)),
+            Self::Body(bytes) if ty.is_text() || ty.is_varbytes_carrier() => {
+                Some(crate::encoding::encode_terminated(bytes))
+            }
+            _ => None,
         }
-        let mut prefix = Vec::with_capacity(1 + self.col_type.width_bytes());
-        self.order
-            .push_present(&mut prefix, &encode_int(self.col_type, value));
+    }
+}
+
+impl IndexEqCol {
+    /// Same single-component prefix as build_index_bound, without a tuple.
+    pub(super) fn column_prefix(&self, key: ColumnKey<'_>) -> Option<KeyBound> {
+        let bytes = key.encode(self.col_type)?;
+        let mut prefix = Vec::with_capacity(1 + bytes.len());
+        self.order.push_present(&mut prefix, &bytes);
         Some(KeyBound {
             hi: prefix_successor(&prefix),
             hi_inc: false,

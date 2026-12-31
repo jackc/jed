@@ -57,6 +57,11 @@ pub fn encode_bool(value: bool) -> Vec<u8> {
 /// the stored key is this bare body with no presence tag.
 pub fn encode_terminated(content: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(content.len() + 2);
+    append_terminated(&mut out, content);
+    out
+}
+
+pub(crate) fn append_terminated(out: &mut Vec<u8>, content: &[u8]) {
     for &b in content {
         out.push(b);
         if b == 0x00 {
@@ -65,7 +70,6 @@ pub fn encode_terminated(content: &[u8]) -> Vec<u8> {
     }
     out.push(0x00);
     out.push(0x01);
-    out
 }
 
 /// The longest source a variable-width GIN term keeps (spec/design/gin.md §4.1/§4.2): a longer

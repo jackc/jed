@@ -6,13 +6,21 @@ import { cancellationCheckpoint } from "./cancel.ts";
 import type { ColType } from "./catalog.ts";
 import type { Meter } from "./cost.ts";
 import { COSTS, MEMORY_ENTRY, MEMORY_VALUE } from "./costs.ts";
-import { encodeInt, keyOrderPresentSlot, prefixSuccessor } from "./encoding.ts";
+import {
+  encodeInt,
+  encodeTerminated,
+  keyOrderPresentSlot,
+  prefixSuccessor,
+  terminatedWidth,
+} from "./encoding.ts";
 import { engineError } from "./errors.ts";
 import { operatorCost } from "./eval.ts";
 import { COOPERATE, shouldCooperate, type Steps } from "./execution.ts";
 import {
   bindCoveredInteger,
-  buildIndexBound,
+  byteKey,
+  type IndexEqCol,
+  type PkEqCol,
   collectTouched,
   gatherKey,
   integerCover,
@@ -39,15 +47,16 @@ import {
   hashPositions,
   Input,
   joinBodyColumn,
+  joinBodyKey,
   read,
   width,
 } from "./resident.ts";
 import { joinOn, postJoinFilter, pushedFilter, whereContradiction } from "./rewrite.ts";
 import { callsHostKernel } from "./session.ts";
 import type { Snapshot } from "./snapshot.ts";
-import type { Row } from "./storage.ts";
-import { inRange, isInteger } from "./types.ts";
-import { intValue } from "./value.ts";
+import { TextSlot } from "./pipeline_text.ts";
+import { ByteGroupSlot } from "./typed_group_keys.ts";
+import { inRange, isInteger, isText, isVarbytesCarrier } from "./types.ts";
 
 type Context = Pick<EvalEnv, "ctes" | "outer" | "params" | "existenceSets">;
 type Lookup = (rel: PlanRel) => Snapshot;
@@ -70,9 +79,25 @@ export type JoinedColumns = {
   gather(columns: (Float64Array | undefined)[], first: number, count: number): void;
 };
 
-// Bind a single sibling equality by its global slot. The source may
-// be anywhere in the physical prefix. Pass just that value to the
-// integer key encoder, without assembling a logical row.
+// Bind the storage encoder once to the source slot. Primary probes use
+// its bare body and secondary probes wrap it with the index slot order.
+function indexKey(eq: IndexEqCol | PkEqCol, from: ColType) {
+  if (eq.host || eq.coll) return null;
+  if (isInteger(eq.colType) && integerColumn(from))
+    return (input: Input, c: number, i: number) => {
+      const x = input.get(c, i);
+      if (x === NULL_INTEGER) return null;
+      const v = BigInt(x);
+      return inRange(eq.colType, v) ? encodeInt(eq.colType, v) : null;
+    };
+  if ((isText(eq.colType) || isVarbytesCarrier(eq.colType)) && joinBodyKey(from))
+    return (input: Input, c: number, i: number) => {
+      const body = input.bodies[c]?.[i];
+      return body ? encodeTerminated(body.bytes) : null;
+    };
+  return null;
+}
+
 function indexReader(
   plan: SelectPlan,
   inner: number,
@@ -94,8 +119,9 @@ function indexReader(
     return null;
   const eq = bound.eqCols[0]!;
   const src = eq.srcs[0];
-  if (eq.host || !isInteger(eq.colType) || eq.srcs.length !== 1 || src?.kind !== "column")
-    return null;
+  if (eq.srcs.length !== 1 || src?.kind !== "column") return null;
+  const encode = indexKey(eq, stats.types[src.index]!);
+  if (!encode) return null;
   const rel = plan.rels[inner]!;
   const snap = lookup(rel);
   const store = snap.store(rel.tableName);
@@ -152,11 +178,16 @@ function indexReader(
     hits.n++;
     return true;
   }
-  function* probeHits(x: number, hits: Input, running: number, joined: number): Steps<boolean> {
-    if (x === NULL_INTEGER) return true;
-    const value = BigInt(x);
-    if (!inRange(eq.colType, value)) return true;
-    const encoded = encodeInt(eq.colType, value);
+  function* probeHits(
+    input: Input,
+    slot: number,
+    pos: number,
+    hits: Input,
+    running: number,
+    joined: number,
+  ): Steps<boolean> {
+    const encoded = encode!(input, slot, pos);
+    if (!encoded) return true;
     // Only this probe's new candidates occupy its spool.
     const start = hits.bytes;
     if (pk) {
@@ -239,7 +270,7 @@ function* loopPositions(
   const running = stats.work ? row * probe.n + probe.payload : probe.bytes;
   if (stats.work && !stats.phase(a.bytes, z.bytes, running)) return null;
   const expr = joinOn(plan, 0);
-  const on = expr && condition(expr, a, z, split, m);
+  const on = expr && condition(expr, a, z, split, m, stats.types);
   if (expr && !on) return null;
   const left: number[] = [],
     right: number[] = [];
@@ -251,7 +282,7 @@ function* loopPositions(
     const prior = seek && hitSizes ? hits.payload : 0;
     if (seek) {
       const before = m.accrued;
-      if (!(yield* seek.seek(probe.get(from, i), hits, running, joined))) return null;
+      if (!(yield* seek.seek(probe, from, i, hits, running, joined))) return null;
       if (inner) stats.second += m.accrued - before;
       else stats.first += m.accrued - before;
       stats.examined[inner] += hits.n - base;
@@ -300,6 +331,74 @@ function* loopPositions(
   };
 }
 
+// Build each existence key directly from its leaf and probe it from
+// admitted columns. Frame the exact bytes by length for tuples. The set
+// owes the original component payloads, independent of this framing.
+function existenceKeys(
+  components: { build: number; probe: number; fixed: number }[],
+  types: ColType[],
+  input: Input,
+  stats: JoinCounts,
+) {
+  const columns = new IntegerInputs(types, null, []);
+  const parts = components.map(({ build, probe, fixed }) => {
+    const t = types[build]!;
+    if (fixed && integerColumn(t) && integerColumn(stats.types[probe]))
+      return { probe, column: columns.column(build), blocks: hashJoinWork(fixed) };
+    if (!fixed && t.kind === "scalar" && joinBodyKey(t) && joinBodyKey(stats.types[probe]))
+      return {
+        probe,
+        slot: t.host ? new ByteGroupSlot(build, t.host, t.hostWidth ?? 0) : new TextSlot(build),
+      };
+    return null;
+  });
+  if (parts.some((p) => !p)) return null;
+  const m = stats.meter;
+  return {
+    bytes: 0,
+    key(node: PNode | null, i: number) {
+      const unit = node ? COSTS.hashBuild : COSTS.hashProbe;
+      this.bytes = parts.length * MEMORY_VALUE;
+      let result = "",
+        present = true;
+      for (const part of parts) {
+        m.guard();
+        const { probe, column, blocks, slot } = part!;
+        let k: string;
+        if (column) {
+          const x = node ? column(node, i) : input.get(probe, i);
+          if (Number.isNaN(x)) return undefined;
+          if (x === NULL_INTEGER) {
+            present = false;
+            m.charge(unit);
+            continue;
+          }
+          m.charge(unit * blocks);
+          k = String(x);
+        } else {
+          let body: Uint8Array | undefined;
+          if (node) {
+            if (!slot.read(node, i)) return undefined;
+            if (!slot.missing) body = slot.buf.subarray(slot.start, slot.end);
+            slot.release();
+          } else body = input.bodies[probe]?.[i]?.bytes;
+          if (!body) {
+            present = false;
+            m.charge(unit);
+            continue;
+          }
+          this.bytes += body.length;
+          m.charge(unit * hashJoinWork(terminatedWidth(body)));
+          k = byteKey(body);
+        }
+        if (parts.length === 1) return k;
+        result += k.length + ":" + k;
+      }
+      return present ? result : null;
+    },
+  };
+}
+
 // A single, key-only existence join is a selection, never a list of
 // pairs. Open the build only when the first outer position reaches it.
 function* existencePositions(
@@ -315,9 +414,7 @@ function* existencePositions(
   if (
     join.filter ||
     join.inner.rels.length !== 1 ||
-    (join.kind === "hash"
-      ? join.components.length !== 1
-      : !join.only || !!join.index.eqCols[0]?.host)
+    (join.kind === "index" && (!join.only || join.index.endpoint))
   )
     return null;
   const rel = join.inner.rels[0]!;
@@ -336,60 +433,60 @@ function* existencePositions(
   );
   if (!input) return null;
   stats.first = m.accrued;
-  const col = join.kind === "hash" ? join.components[0]!.probe : join.outerKey;
-  if (!integerColumn(lookup(base).store(base.tableName).columnTypes()[col])) return null;
+  const store = lookup(rel).store(rel.tableName);
+  const mask = join.inner.relMasks[0]!;
+  const keys =
+    join.kind === "hash" ? existenceKeys(join.components, store.columnTypes(), input, stats) : null;
+  const encode =
+    join.kind === "index" ? indexKey(join.index.eqCols[0]!, stats.types[join.outerKey]!) : null;
+  if (join.kind === "hash") {
+    if (!keys || mask.some((v, c) => v && !join.components.some((k) => k.build === c))) return null;
+  } else if (!encode) return null;
   const anti = term.negated !== (filter?.kind === "not");
   const left: number[] = [];
   const row = width(base.colCount);
   const seen = join.kind === "hash" ? new SpillSet(0, null, m.stateCharge()) : null;
-  const hashKey = join.kind === "hash" ? join.components[0]! : undefined;
   const tree = join.kind === "index" ? lookup(rel).indexStore(join.index.nameKey) : null;
-  const outer: Row = [];
   if (seen && join.kind === "hash") {
     if (!ctx.existenceSets || ctx.existenceSets[join.slot]) return null;
     ctx.existenceSets[join.slot] = seen;
   }
   const not = filter?.kind === "not" ? operatorCost("not") : 0n;
-  const hashUnit = hashKey ? hashJoinWork(hashKey.fixed) : 0n;
   let filtered = 0;
   for (let i = 0; i < input.n; i++) {
     if (shouldCooperate()) yield COOPERATE;
     m.guard();
     if (not) m.chargeGuard(not);
     m.charge(COSTS.operatorEval);
-    const x = input.get(col, i);
     let found = false;
     if (join.kind === "index") {
-      if (x !== NULL_INTEGER) {
-        outer[col] = intValue(BigInt(x));
-        const built = buildIndexBound(join.index, ctx.params, [outer], []);
-        if (built) {
-          m.charge(BigInt(tree!.height()) * COSTS.pageRead);
-          const cursor = tree!.scanRowsStepsIter(built.bound, false);
-          try {
-            if (yield* cursor.nextLeafSteps()) {
-              m.guard();
-              m.charge(COSTS.storageRowRead);
-              stats.buildRows++;
-              found = true;
-            }
-          } finally {
-            yield* cursor.returnSteps();
+      const body = encode!(input, join.outerKey, i);
+      if (body) {
+        const prefix = keyOrderPresentSlot(join.index.eqCols[0]!.order, body);
+        const range = { lo: prefix, loInc: true, hi: prefixSuccessor(prefix), hiInc: false };
+        m.charge(BigInt(tree!.height()) * COSTS.pageRead);
+        const cursor = tree!.scanRowsStepsIter(range, false);
+        try {
+          if (yield* cursor.nextLeafSteps()) {
+            m.guard();
+            m.charge(COSTS.storageRowRead);
+            stats.buildRows++;
+            found = true;
           }
+        } finally {
+          yield* cursor.returnSteps();
         }
       }
     } else {
       if (!i) {
-        const store = lookup(rel).store(rel.tableName);
-        const types = store.columnTypes();
-        const mask = join.inner.relMasks[0]!;
-        const key = hashKey!.build;
-        if (!hashKey!.fixed || !integerColumn(types[key]) || mask.some((v, c) => v && c !== key))
-          return null;
         const bound = unboundedBound();
         const u = yield* store.overlapScanUnitsSteps(bound, mask);
         m.charge(COSTS.pageRead * BigInt(u.pages) + COSTS.valueDecompress * BigInt(u.slabs));
-        const column = new IntegerInputs(types, null, []).column(key);
+        if (
+          join.components.some((k) => !k.fixed) &&
+          (u.slabs || u.pages !== store.overlapNodeCount(bound))
+        )
+          return null;
         let distinct = 0,
           complete = true;
         yield* store
@@ -399,32 +496,30 @@ function* existencePositions(
               m.guard();
               m.chargeGuard(COSTS.storageRowRead);
               stats.buildRows++;
-              const v = column(node, j);
-              if (Number.isNaN(v)) {
+              const k = keys!.key(node, j);
+              if (k === undefined) {
                 complete = false;
                 return false;
               }
-              m.charge(v === NULL_INTEGER ? COSTS.hashBuild : COSTS.hashBuild * hashUnit);
-              if (v === NULL_INTEGER) continue;
-              const k = String(v);
-              if (seen!.has(k)) continue;
-              const bytes = MEMORY_ENTRY + MEMORY_VALUE;
+              if (k === null || seen!.has(k)) continue;
+              const bytes = MEMORY_ENTRY + keys!.bytes;
+              distinct += bytes;
               if (
-                (stats.work && ++distinct * bytes > stats.work) ||
+                (stats.work && distinct > stats.work) ||
                 (m.query.active() && bytes > m.query.limit - m.query.used)
               ) {
                 complete = false;
                 return false;
               }
-              seen!.insert(k, [], MEMORY_VALUE);
+              seen!.insert(k, [], keys!.bytes);
             }
             return true;
           });
         if (!complete) return null;
       }
-      m.guard();
-      m.charge(x === NULL_INTEGER ? COSTS.hashProbe : COSTS.hashProbe * hashUnit);
-      found = x !== NULL_INTEGER && seen!.has(String(x));
+      const k = keys!.key(null, i);
+      if (k === undefined) return null;
+      found = k !== null && seen!.has(k);
     }
     if (found === anti) continue;
     filtered += row + input.extra(i);
@@ -483,16 +578,24 @@ export function bindJoinedColumns(
   const columns = plan.rels.flatMap((_, i) => store(i).columnTypes());
   const touched = plan.relMasks.flat();
   if (touched.filter(Boolean).length > 32) return null;
-  // Conditions and physical lookups still use integer slots. A body
-  // carried for a later consumer must never be compared as an ordinal.
+  // A payload may have a custom equality rule. Require a bytewise
+  // key capability only where a comparison actually consumes the slot.
   const keys = new Array<boolean>(columns.length).fill(false);
   for (const [i] of plan.joins.entries()) {
     const on = joinOn(plan, i);
     if (on) collectTouched(on, 0, keys);
   }
-  for (const [c, used] of touched.entries())
-    if (used && !integerColumn(columns[c]) && (keys[c] || !joinBodyColumn(columns[c]!)))
-      return null;
+  for (const join of exists ?? []) {
+    if (join.kind === "index") keys[join.outerKey] = true;
+    else for (const key of join.components) keys[key.probe] = true;
+  }
+  for (const [c, t] of columns.entries()) {
+    if (!touched[c]) {
+      if (keys[c]) return null;
+      continue;
+    }
+    if (!integerColumn(t) && !(keys[c] ? joinBodyKey(t) : joinBodyColumn(t))) return null;
+  }
   const slots: number[] = [];
   // A projected value refers to the immediate logical slot, independent
   // of the optimizer's choice of probe side.
@@ -511,6 +614,7 @@ export function bindJoinedColumns(
   }
   const driver = physicalRelOrdinal(plan, 0);
   const stats: JoinCounts = Object.assign(new Budget(work, m, n), {
+    types: columns,
     scans: new Array<bigint>(n).fill(0n),
     steps: [],
     buildRows: 0,
@@ -519,7 +623,7 @@ export function bindJoinedColumns(
   for (let i = 0; i < n; i++) {
     if (!plan.phys.relINLBounds[i]) continue;
     probes[i] = indexReader(plan, i, lookup, stats);
-    if (i === driver || !probes[i] || !integerColumn(columns[probes[i]!.from])) return null;
+    if (i === driver || !probes[i] || !touched[probes[i]!.from]) return null;
   }
   let positions: Positions;
   const types = plan.isAgg ? columns : slots.map((c) => columns[c]!);
@@ -554,7 +658,7 @@ export function bindJoinedColumns(
           : n === 1
             ? yield* existencePositions(plan, ctx, lookup, stats)
             : plan.phys.hashJoin
-              ? yield* hashPositions(plan, ctx, store, stats, true)
+              ? yield* hashPositions(plan, ctx, store, stats, columns)
               : yield* loopPositions(plan, ctx, lookup, stats, probe);
       if (!matches) return false;
       positions = matches;

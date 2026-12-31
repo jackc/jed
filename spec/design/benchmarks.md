@@ -326,6 +326,27 @@ or grouping key to keep the typed path. Retain all probe, scan, prefix,
 ownership, final fold and zero-reconstruction checks. The resulting
 matrix has 1,558 cases per core, including 760 unchanged controls.
 
+**Variable-width keys.** Retain those controls. Repeat the join inputs
+with bytewise text and binary keys, including registered layouts,
+NULL, empty and shared prefixes, multibyte text and arbitrary octets.
+Include several equality components, key reuse through missing and
+reordered prefixes, point and secondary probes, hash and indexed
+existence checks and nested-loop residuals. Keep the payloads and
+all 21 consumers. Verify keys by their actual contents against an
+independent enumeration, including index hits before residuals,
+each prefix and the aggregate input. Apply the same zero-reconstruction
+and cost-limit checks throughout.
+
+Repeat the 38 shapes above and add five registered binary hash inputs
+and three two-component hash inputs. In the latter, adjacent IDs share a
+text key and differ on an integer component. Require both hash components
+in the plan. Include the probe key itself in the counts and grouping
+tuple. Short text keys keep the two reordered fixtures on their expected
+orders. The secondary index on (k,w) still uses fetched access for
+variable-width keys under the integer covering rule. The index-only
+existence probes need no projected inner value. The 46 inputs add 966
+cases for a total of **2,524 per core**.
+
 ### Registered engine kernels and host callbacks
 
 `mise run bench:kernel_pairs` compares expressions using the same engine

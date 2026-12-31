@@ -7,8 +7,8 @@ module BenchJoinInputs
   module_function
 
   Case = Struct.new(:query, :method, :strategy, :probes, :matches, :fold, :groups, :checksum, :pair,
-                    :projected, :owned, :access, :hits, :steps, keyword_init: true)
-  Match = Struct.new(:bucket, :terms, :bodies)
+                    :projected, :owned, :access, :hits, :steps, :components, keyword_init: true)
+  Match = Struct.new(:bucket, :terms, :bodies, :key)
   FORMS = %w[direct derived inline materialized].freeze
   ORDINARY = %w[inner left residual].freeze
   EXISTENCE = %w[semi anti].freeze
@@ -37,6 +37,22 @@ module BenchJoinInputs
     "fetch" => ["fetch", %i[key next], %w[index index], [128, 192, 384], 576],
     "nullable" => ["fetch", %i[left_residual left_next], %w[index index], [128, 176, 320], 480],
     "hybrid" => ["hash", %i[key left_residual left_same], %w[hash nested index], [128, 192, 288, 288]]
+  }.freeze
+
+  # Repeat the consumer cross product with keys from each bytewise
+  # layout. The combined key needs both components to distinguish rows.
+  KEY_INPUTS = {
+    "large" => ["large", "text"], "hash" => ["hash", "bytea"],
+    "host" => ["host", "label"], "raw" => ["hash", "rawbytes"],
+    "pk" => ["pk", "text"], "cover" => ["cover", "rawbytes"],
+    "fetch" => ["fetch", "bytea"], "nested" => ["nested", "text"],
+    "compound" => ["hash", "text"]
+  }.freeze
+  MULTI_KEYS = {
+    "star" => "text", "chain" => "bytea", "large" => "text", "deep" => "rawbytes",
+    "host" => "label", "reordered" => "text", "mixed" => "bytea", "outer" => "label",
+    "residual" => "rawbytes", "preserved" => "text", "primary" => "rawbytes",
+    "cover" => "rawbytes", "fetch" => "bytea", "nullable" => "label", "hybrid" => "text"
   }.freeze
 
   def multi_relation(edges)
@@ -84,13 +100,34 @@ module BenchJoinInputs
     end
   end
 
-  # The covering index keeps its original key and includes only w.
-  # Its probe side still supplies both kinds of variable-width data.
-  def fixture(source, probes, payload)
+  # An injective spelling of the logical key, including a present
+  # empty key and byte prefixes with embedded zero and high octets.
+  def encoded_key(type, expr, compact = false)
+    binary = %w[bytea rawbytes].include?(type)
+    values = binary ? ["\\x", "\\xff", "\\xff00"] : ["", "漢", "漢字"]
+    body = binary ? "'\\x00ff'||lpad((#{expr})::text,4,'0')" : "'漢字-'||(#{expr})::text"
+    body = "(#{expr})::text" if compact
+    "CASE (#{expr}) WHEN 1 THEN '#{values[0]}' WHEN 2 THEN '#{values[1]}' " \
+      "WHEN 3 THEN '#{values[2]}' ELSE #{body} END::#{type}"
+  end
+
+  def fixture(source, probes, payload, type: nil, point: false, compound: false, compact: false)
     key = source == "host" ? "ord16" : "i32"
     outer = "nullif(g%64,0)"
     inner = "CASE WHEN g<=96 THEN (g-1)%48+1 ELSE g END"
-    if source == "host"
+    if type
+      key = type
+      # Adjacent IDs share a byte key. Only the second component
+      # distinguishes them, so dropping it changes the fanout.
+      if compound
+        outer_seg = ",(#{outer})%2"
+        inner_seg = ",(#{inner})%2"
+        outer = "(#{outer})+(#{outer})%2"
+        inner = "(#{inner})+(#{inner})%2"
+      end
+      outer = encoded_key(type, outer, compact)
+      inner = encoded_key(type, inner, compact)
+    elsif source == "host"
       outer = "('#'||(#{outer})::text)::ord16"
       inner = "('#'||(#{inner})::text)::ord16"
     end
@@ -101,11 +138,14 @@ module BenchJoinInputs
       target = ",CASE WHEN g%13=0 THEN NULL WHEN g%5=0 THEN ''::label ELSE ('é'||(g%4)::text)::label END," \
                "CASE WHEN g%7=0 THEN NULL WHEN g%11=0 THEN '\\x'::bytea WHEN g%3=0 THEN '\\xff00'::bytea ELSE '\\xff'::bytea END"
     end
+    seg = ", seg i32" if compound
+    id_type = point ? type : "i32"
+    id = point ? encoded_key(type, "g") : "g"
     setup = [
-      "CREATE TABLE s(id i32 PRIMARY KEY, k #{key}, v i64, b i32#{', t text, r rawbytes' if payload})",
-      "INSERT INTO s SELECT g,#{outer},CASE WHEN g%7<>0 THEN (g-42)::i64 END,g%8#{driver} FROM generate_series(1,#{probes}) g",
-      "CREATE TABLE d(id i32 PRIMARY KEY, k #{key}, w i64#{', l label, m bytea' if payload})",
-      "INSERT INTO d SELECT g,#{inner},CASE WHEN g%11<>0 THEN (g-7)::i64 END#{target} FROM generate_series(1,#{rows}) g"
+      "CREATE TABLE s(id i32 PRIMARY KEY, k #{key}#{seg}, v i64, b i32#{', t text, r rawbytes' if payload})",
+      "INSERT INTO s SELECT g,#{outer}#{outer_seg},CASE WHEN g%7<>0 THEN (g-42)::i64 END,g%8#{driver} FROM generate_series(1,#{probes}) g",
+      "CREATE TABLE d(id #{id_type} PRIMARY KEY, k #{key}#{seg}, w i64#{', l label, m bytea' if payload})",
+      "INSERT INTO d SELECT #{id},#{inner}#{inner_seg},CASE WHEN g%11<>0 THEN (g-7)::i64 END#{target} FROM generate_series(1,#{rows}) g"
     ]
     setup << "CREATE INDEX dest ON d(k,w)" if source == "cover"
     setup << "CREATE INDEX dest ON d(k)" if source == "fetch"
@@ -168,11 +208,11 @@ module BenchJoinInputs
         end
       end
     end
-    Match.new(id % 8, terms, bodies)
+    Match.new(id % 8, terms, bodies, (id % 64).nonzero?)
   end
 
   def body_keys(slots)
-    slots.size <= 2 ? slots : slots.first(2) + slots.last(2)
+    slots.size <= 4 ? slots : slots.first(2) + slots.last(2)
   end
 
   def answer(rows, exists, grouped, filtered)
@@ -237,15 +277,29 @@ module BenchJoinInputs
 
   def cases
     result = {}
-    [false, true].each { |payload| add_sources(result, payload) }
-    raise "incomplete join matrix" unless result.size == 1558
+    add_sources(result, :integer)
+    add_sources(result, :payload)
+    add_sources(result, :key)
+    raise "incomplete join matrix" unless result.size == 2524
     result
   end
 
-  def add_sources(result, payload)
-    SOURCES.each do |source, kinds|
+  # The existing covering gather decodes integer keys. A secondary
+  # entry containing a byte key still requires a table fetch.
+  def access_path(source, keyed)
+    return "scan/covering" if source == "cover" && !keyed
+    "scan/index" if %w[cover fetch].include?(source)
+  end
+
+  def add_sources(result, mode)
+    keyed = mode == :key
+    payload = mode != :integer
+    (keyed ? KEY_INPUTS.keys : SOURCES.keys).each do |name|
+      source, type = keyed ? KEY_INPUTS.fetch(name) : [name, nil]
+      compound = name == "compound"
+      kinds = compound ? ORDINARY : SOURCES.fetch(source)
       probes = source == "large" ? 4096 : 128
-      setup = fixture(source, probes, payload)
+      setup = fixture(source, probes, payload, type: type, point: keyed && source == "pk", compound: compound)
       strategy = case source
                  when "pk", "cover", "fetch" then "index"
                  when "nested" then "nested"
@@ -262,11 +316,13 @@ module BenchJoinInputs
                  end
         bodies = payload && (source == "cover" || exists ? :driver : :both)
         rows = expected(source, kind, probes, bodies)
-        access = exists ? nil : {"cover" => "scan/covering", "fetch" => "scan/index"}[source]
+        access = exists ? nil : access_path(source, keyed)
         hits = access && expected(source, "inner", probes).size
         from = relation(source, kind)
-        add_consumers(result, source, kind, setup, from, exists ? [] : ["d.w"], rows, probes,
-                      method: method, strategy: strategy, access: access, hits: hits, payload: bodies)
+        from += " AND d.seg=s.seg" if compound
+        add_consumers(result, name, kind, setup, from, exists ? [] : ["d.w"], rows, probes,
+                      method: method, strategy: strategy, access: access, hits: hits, payload: bodies, keyed: keyed,
+                      components: compound ? 2 : nil)
       end
     end
     MULTI.each do |name, (source, edges, strategies, sizes, hits)|
@@ -276,25 +332,41 @@ module BenchJoinInputs
       rows = multi_expected(edges, probes, bodies)
       raise "bad #{name} cardinality: #{rows.size}" unless rows.size == sizes.last
       from, operands = multi_relation(edges)
-      access = {"cover" => "scan/covering", "fetch" => "scan/index"}[source]
-      add_consumers(result, "multi", name, fixture(source, probes, payload), from, operands, rows, steps.sum { |step| step[1] },
-                    steps: steps, access: access, hits: hits, payload: bodies)
+      type = keyed ? MULTI_KEYS.fetch(name) : nil
+      # Shorter text keys retain the reordered plans in the two
+      # fixtures that exercise a build before the driver scan.
+      setup = fixture(source, probes, payload, type: type, point: keyed && edges.intersect?(%i[pk left_pk]),
+                      compact: %w[large reordered].include?(name))
+      add_consumers(result, "multi", name, setup, from, operands, rows, steps.sum { |step| step[1] },
+                    steps: steps, access: access_path(source, keyed), hits: hits, payload: bodies, keyed: keyed)
     end
   end
 
   def add_consumers(result, source, kind, setup, from, operands, rows, probes,
-                    method: nil, strategy: nil, access: nil, hits: nil, steps: nil, payload:)
+                    method: nil, strategy: nil, access: nil, hits: nil, steps: nil, payload:, keyed:, components: nil)
     exists = operands.empty?
     bodies = payload ? %w[s.t s.r] : []
     if payload == :both
       operands.each { |w| bodies.push(w.sub(/w$/, "l"), w.sub(/w$/, "m")) }
+    end
+    prefix = payload ? "join_payload" : "join"
+    if keyed
+      prefix = "join_key"
+      # Group the key by its logical equivalence class. The fixture
+      # spellings are injective apart from the compound key's low bit.
+      bodies.unshift("s.k")
+      rows.each do |row|
+        key = row.key
+        key += key % 2 if key && source == "compound"
+        row.bodies.unshift(key)
+      end
     end
     [false, true].repeated_permutation(2) do |grouped, filtered|
       output = answer(rows, exists, grouped, filtered)
       groups = output.size
       digest = checksum(output)
       (filtered ? FORMS : ["direct"]).each do |form|
-        stem = [payload ? "join_payload" : "join", source, kind, grouped ? "group" : "whole", filtered ? "filtered" : "plain", form].join("_")
+        stem = [prefix, source, kind, grouped ? "group" : "whole", filtered ? "filtered" : "plain", form].join("_")
         sides = %w[sql lane]
         sides << "counts" if payload && !grouped && !filtered
         sides.each do |side|
@@ -309,7 +381,7 @@ module BenchJoinInputs
             matches: rows.size, fold: grouped ? "group" : "aggregate", groups: groups,
             checksum: expected, pair: side == "lane" ? "#{stem}_sql" : name,
             projected: form != "direct", owned: form == "materialized",
-            access: access, hits: hits, steps: steps)
+            access: access, hits: hits, steps: steps, components: components)
         end
       end
     end
@@ -349,6 +421,9 @@ module BenchJoinInputs
     else
       join = nodes.select { |n| n[4] == test.method || n[5].include?(test.method) }
       return "expected #{test.method} producing #{test.matches}" unless join.size == 1 && join.first[6][0] == test.matches
+      if test.components && !join.first[5].split("; ").include?("keys=#{test.components}")
+        return "wrong hash key component count"
+      end
     end
     owned = nodes.filter_map { |n| n[6][0] if n[4].start_with?("CTE ") && n[5] == "materialized" }
     return "materialized cardinality" unless owned == (test.owned ? [test.matches] : [])

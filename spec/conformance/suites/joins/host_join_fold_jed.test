@@ -227,6 +227,83 @@ NULL
 \x11
 45
 
+# Both slots have to match. Empty bodies compare equal, NULLs never
+# match, and neither a byte prefix nor a text prefix is sufficient.
+statement ok
+CREATE TABLE packet_keys(id i32 PRIMARY KEY,t text,r rawbytes,w i64)
+
+statement ok
+INSERT INTO packet_keys VALUES (1,'漢','\x00ff',2),(2,'漢','\x00ff',-2),
+ (3,'','\x',1),(4,NULL,NULL,3),(5,'漢','\x00',5),(6,'漢字','\x00ff',7)
+
+# max_cost: 5000
+# max_query_memory_bytes: 65536
+query IIITI rowsort
+SELECT count(p.t),count(p.r),count(d.r),sum(lane_scale(p.v+d.w,3)),count(*)
+FROM packets p LEFT JOIN packet_keys d ON p.t=d.t AND p.r=d.r GROUP BY p.t,p.r
+----
+4
+4
+4
+48
+4
+1
+1
+1
+24
+1
+0
+0
+0
+NULL
+1
+1
+1
+0
+NULL
+1
+
+# The inner key only participates in the join. Its bytes still belong
+# to the admitted input when a group is added.
+# max_cost: 5000
+# max_query_memory_bytes: 65536
+query TIII rowsort
+SELECT sum(lane_scale(p.v+d.w,3)),count(p.t),count(p.r),count(*) FROM packets p
+JOIN packet_keys d ON d.r=p.r GROUP BY p.r,p.t
+----
+24
+1
+1
+1
+114
+6
+6
+6
+
+# Repeated grouping positions can share one decoded value while both
+# positions count toward the logical key cost. Use enough rows to
+# exercise the packed membership reader on disk.
+statement ok
+CREATE TABLE repeated(id i32 PRIMARY KEY,t text,r rawbytes,v i64)
+
+statement ok
+INSERT INTO repeated SELECT g,'漢','\x00ff'::rawbytes,g::i64 FROM generate_series(1,64) g
+
+statement ok
+ANALYZE repeated
+
+# max_cost: 5000
+# max_query_memory_bytes: 1048576
+# cost: 1935
+query TIII nosort
+SELECT sum(lane_scale(p.v,3)),count(p.t),count(p.r),count(*) FROM repeated p
+WHERE EXISTS (SELECT 1 FROM repeated d WHERE p.r=d.r) GROUP BY p.r,p.t,p.t
+----
+6240
+64
+64
+64
+
 # Force an overflow body on each side and consume both after the
 # source cursors have advanced. Repeated values must share one group.
 statement ok
@@ -244,6 +321,21 @@ SELECT count(t),count(l),count(r),sum(lane_scale(v+w,3)) FROM p GROUP BY l,t,m
 2
 2
 0
+
+# Probe with the overflow body itself, then with the nullable right
+# position. Transfer all three positions across a spill boundary.
+# work_mem: 1
+# max_cost: 2000000
+query IIIT nosort
+WITH x AS MATERIALIZED (SELECT p.v AS a,d.v AS b,e.v AS c,p.t
+ FROM packets p LEFT JOIN packets d ON p.t=d.t AND p.id<>d.id
+ LEFT JOIN packets e ON d.t=e.t AND d.r=e.r WHERE p.id>5)
+SELECT count(t),count(b),count(c),sum(lane_scale(a+b+c,3)) FROM x
+----
+2
+2
+2
+36
 
 # Fetch a compressed column by secondary index and another by primary
 # key. Both lookups owe the same read work on decoded and packed leaves.

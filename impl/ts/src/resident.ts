@@ -1,15 +1,14 @@
 // Column position readers for the resident part of bounded execution.
 // The caller rewinds a declined attempt before opening any scratch files.
-import { chargeOrderInput, hashJoinWork } from "./key_meter.ts";
+import { chargeOrderInput } from "./key_meter.ts";
 import { cancellationCheckpoint } from "./cancel.ts";
 import type { ColType } from "./catalog.ts";
 import { COSTS, MEMORY_ENTRY, MEMORY_ROW, MEMORY_VALUE } from "./costs.ts";
 import type { Meter } from "./cost.ts";
 import { COOPERATE, shouldCooperate, type Steps } from "./execution.ts";
 import { decimalCmpWork, operatorCost, varlenCompareCost, varlenCompareWork } from "./eval.ts";
-import { encodeIntInto } from "./encoding.ts";
+import { buildPositionHash } from "./join_keys.ts";
 import {
-  hashJoinFnv1a,
   encodeTypedKey,
   finalizeAcc,
   foldSmallDecimal,
@@ -38,15 +37,7 @@ import { joinOn, postJoinFilter, pushedFilter, whereContradiction } from "./rewr
 import type { Row, TableStore } from "./storage.ts";
 import { compareInteger } from "./typed_positions.ts";
 import { ByteGroupSlot } from "./typed_group_keys.ts";
-import {
-  isBytesCarrier,
-  isDecimal,
-  isInteger,
-  isText,
-  isVarbytesCarrier,
-  typeScalar,
-  widthBytes,
-} from "./types.ts";
+import { isBytesCarrier, isDecimal, isInteger, isText, isVarbytesCarrier } from "./types.ts";
 import { type Value, intValue, nullValue } from "./value.ts";
 
 export function width(n: number) {
@@ -158,6 +149,14 @@ export function joinBodyColumn(t: ColType) {
   return (
     t.kind === "scalar" &&
     (t.host ? t.host.cls === "varbytes" && !t.host.inline && !t.host.storedValid : isText(t.scalar))
+  );
+}
+
+export function joinBodyKey(t: ColType | undefined) {
+  return (
+    t?.kind === "scalar" &&
+    joinBodyColumn(t) &&
+    (!t.host || (isVarbytesCarrier(t.scalar) && t.host.comparable && !t.host.customKey))
   );
 }
 
@@ -440,12 +439,24 @@ function* distinct(
   return b.emit(out, plan, values.length, (i) => [value(values[i]!)]);
 }
 
-// Conditions are bound once. Short-circuit AND left to right, including
-// its own node charge. No temporary joined row is needed for a failed pair.
+// As in evalFilter, stop at the first NULL or FALSE conjunct.
+// No temporary joined row is needed for a failed pair.
 type Test = (l: number, r: number) => boolean;
-export function condition(expr: RExpr, a: Input, z: Input, split: number, m: Meter): Test | null {
-  return columnCondition(expr, m, (c) =>
-    c < split ? (l) => a.get(c, l) : (_, r) => z.get(c - split, r),
+export type ReadBody = (c: number) => (l: number, r: number) => ByteBody | undefined;
+export function condition(
+  expr: RExpr,
+  a: Input,
+  z: Input,
+  split: number,
+  m: Meter,
+  types?: ColType[],
+): Test | null {
+  return columnCondition(
+    expr,
+    m,
+    (c) => (c < split ? (l) => a.get(c, l) : (_, r) => z.get(c - split, r)),
+    (c) => (c < split ? (l) => a.bodies[c]?.[l] : (_, r) => z.bodies[c - split]?.[r]),
+    types,
   );
 }
 
@@ -453,10 +464,12 @@ export function columnCondition(
   expr: RExpr,
   m: Meter,
   column: (c: number) => (l: number, r: number) => number,
+  body: ReadBody,
+  types?: ColType[],
 ): Test | null {
   if (expr.kind === "and") {
-    const lhs = columnCondition(expr.lhs, m, column),
-      rhs = columnCondition(expr.rhs, m, column);
+    const lhs = columnCondition(expr.lhs, m, column, body, types),
+      rhs = columnCondition(expr.rhs, m, column, body, types);
     if (!lhs || !rhs) return null;
     const unit = operatorCost("and");
     return (l, r) => {
@@ -466,6 +479,39 @@ export function columnCondition(
     };
   }
   if (expr.kind !== "compare" || expr.collation) return null;
+  const op = expr.op,
+    unit = operatorCost(op);
+  const a = expr.lhs,
+    z = expr.rhs;
+  const ta = a.kind === "column" ? types?.[a.index] : undefined;
+  const tz = z.kind === "column" ? types?.[z.index] : undefined;
+  if ((ta && !integerColumn(ta)) || (tz && !integerColumn(tz))) {
+    if (
+      a.kind !== "column" ||
+      z.kind !== "column" ||
+      ta?.kind !== "scalar" ||
+      !joinBodyKey(ta) ||
+      !joinBodyKey(tz)
+    )
+      return null;
+    const left = body(a.index),
+      right = body(z.index),
+      text = !ta.host;
+    return (l, r) => {
+      m.guard();
+      m.charge(unit);
+      m.guard();
+      const x = left(l, r),
+        y = right(l, r);
+      if (!x || !y) return false;
+      const shorter = text
+        ? Math.min(x.points, y.points)
+        : Math.min(x.bytes.length, y.bytes.length);
+      m.charge(varlenCompareCost(Math.max(0, shorter - 1)));
+      m.guard();
+      return compare(compareBytes(x.bytes, y.bytes), 0);
+    };
+  }
   function operand(e: RExpr) {
     if (e.kind === "constInt") {
       const x = Number(e.value);
@@ -473,18 +519,18 @@ export function columnCondition(
     }
     return e.kind === "column" ? column(e.index) : null;
   }
-  const lhs = operand(expr.lhs),
-    rhs = operand(expr.rhs);
+  const lhs = operand(a),
+    rhs = operand(z);
   if (!lhs || !rhs) return null;
-  const op = expr.op,
-    unit = operatorCost(op);
   return (l, r) => {
     m.guard();
     m.charge(unit);
     m.guard();
     const x = lhs(l, r),
       y = rhs(l, r);
-    if (x === NULL_INTEGER || y === NULL_INTEGER) return false;
+    return x !== NULL_INTEGER && y !== NULL_INTEGER && compare(x, y);
+  };
+  function compare(x: number, y: number) {
     switch (op) {
       case "eq":
         return x === y;
@@ -501,7 +547,7 @@ export function columnCondition(
       default:
         throw new Error("unexpected comparison");
     }
-  };
+  }
 }
 
 function* join(
@@ -530,7 +576,7 @@ function* join(
       ))
   )
     return null;
-  const matches = yield* hashPositions(plan, env, store, b, false);
+  const matches = yield* hashPositions(plan, env, store, b);
   if (!matches) return null;
   const { n, filtered, get, fill, left, right } = matches;
   if (plan.isAgg) return yield* foldMatches(plan, b, accs, filtered, n, get);
@@ -561,8 +607,9 @@ export function* hashPositions(
   env: Pick<EvalEnv, "ctes">,
   store: Store,
   b: Budget,
-  typed: boolean,
+  types?: ColType[],
 ) {
+  const typed = !!types;
   const hp = plan.phys.hashJoin!,
     key = hp.keys[0]!,
     edge = plan.joins[0]!,
@@ -570,29 +617,23 @@ export function* hashPositions(
   const driver = plan.phys.relationOrder[0] ?? 0,
     inner = 1 - driver;
   if (
-    hp.keys.length !== 1 ||
+    (!typed && hp.keys.length !== 1) ||
     plan.joins.length !== 1 ||
     edge.kind === "right" ||
     edge.kind === "full"
   )
     return null;
-  const ty =
-    key.type.kind === "scalar"
-      ? key.type.scalar
-      : typed && key.type.kind === "host" && key.type.entry?.isInt
-        ? typeScalar(key.type)
-        : null;
+  const ty = key.type.kind === "scalar" ? key.type.scalar : null;
   const decimal = ty !== null && isDecimal(ty);
   const binary =
     key.type.kind === "host" &&
     key.type.entry?.customKey === false &&
     (layoutInClass(key.type.layout, "bytes") || layoutInClass(key.type.layout, "varbytes"));
-  const framed = decimal || binary;
+  const framed = !typed && (decimal || binary);
   const onExpr = joinOn(plan, 0),
     residual = postJoinFilter(plan);
   const columns: (number | undefined)[] = [];
   if (framed) {
-    if (typed) return null;
     // The canonical bucket proves exactly this one equality.
     if (
       residual ||
@@ -614,7 +655,7 @@ export function* hashPositions(
       return null;
     columns[driver] = key.left - plan.rels[driver]!.offset;
     columns[inner] = key.right - plan.rels[inner]!.offset;
-  } else if (ty === null || !isInteger(ty)) return null;
+  } else if (!typed && (ty === null || !isInteger(ty))) return null;
   const a = yield* read(plan, 0, env, store, b, 0, columns[0], typed);
   if (!a) return null;
   b.first = m.accrued;
@@ -625,49 +666,25 @@ export function* hashPositions(
     build = driver ? a : z;
   const split = plan.rels[1]!.offset,
     w = split + plan.rels[1]!.colCount;
-  const on = onExpr && condition(onExpr, a, z, split, m),
-    filter = residual && condition(residual, a, z, split, m);
+  const on = onExpr && condition(onExpr, a, z, split, m, types),
+    filter = residual && condition(residual, a, z, split, m, types);
   if ((onExpr && !on) || (residual && !filter)) return null;
   const row = width(w),
     buildRow = width(build.cols.length),
     running = b.work ? row * probe.n + probe.payload : a.bytes + z.bytes;
   if (b.work && !b.phase(a.bytes, z.bytes, running)) return null;
-  const table = new Map<bigint, number[]>(),
-    buildKey = key.right - plan.rels[inner]!.offset;
-  let bytes = 0;
-  // Preserve the canonical framed-key hash. A hash collision still owes
-  // its candidate comparison even though native equality will reject it.
-  const len = framed ? 0 : widthBytes(ty!),
-    frame = new Uint8Array(4 + len);
-  frame[3] = len;
-  function encoded(input: Input, i: number, x: number, cost: bigint) {
-    m.guard();
-    if (framed) {
-      const bytes = input.keys[i]!.frame;
-      m.charge(cost * hashJoinWork(bytes.length - 4));
-      return bytes.length ? bytes : null;
-    }
-    if (x === NULL_INTEGER) {
-      m.charge(cost);
-      return null;
-    }
-    encodeIntInto(frame, 4, ty!, BigInt(x));
-    m.charge(cost * hashJoinWork(len));
-    return frame;
-  }
-  for (let i = 0; i < build.n; i++) {
-    if (shouldCooperate()) yield COOPERATE;
-    const k = encoded(build, i, build.get(buildKey, i), COSTS.hashBuild);
-    if (!k) continue;
-    bytes += b.work
-      ? MEMORY_ENTRY + 2 * MEMORY_VALUE + buildRow + build.extra(i) + k.length
-      : MEMORY_ENTRY + MEMORY_VALUE;
-    if (!b.phase(running, b.work ? build.bytes : 0, bytes)) return null;
-    const h = hashJoinFnv1a(k),
-      list = table.get(h);
-    if (list) list.push(i);
-    else table.set(h, [i]);
-  }
+  const table = yield* buildPositionHash(
+    hp,
+    probe,
+    plan.rels[driver]!.offset,
+    build,
+    plan.rels[inner]!.offset,
+    running,
+    b,
+    b.work ? build.bytes : 0,
+  );
+  if (!table) return null;
+  const { bytes } = table;
   const left: number[] = [],
     right: number[] = [];
   function push(i: number, j: number) {
@@ -684,29 +701,23 @@ export function* hashPositions(
     for (let c = 0; c < w; c++) out[c] = c < split ? a!.value(c, l) : z!.value(c - split, r);
     return out;
   }
-  function equal(j: number, k: Uint8Array, x: number) {
-    return framed ? compareBytes(k, build.keys[j]!.frame) === 0 : build.get(buildKey, j) === x;
-  }
   let joined = 0;
   for (let i = 0; i < probe.n; i++) {
     if (shouldCooperate()) yield COOPERATE;
-    const x = probe.get(key.left - plan.rels[driver]!.offset, i);
-    const k = encoded(probe, i, x, COSTS.hashProbe),
-      bucket = k && table.get(hashJoinFnv1a(k)),
+    const bucket = table.probe(i),
       before = left.length;
-    if (k && bucket) {
+    if (bucket) {
       let candidates = 0;
       for (const j of bucket) {
         if (shouldCooperate()) yield COOPERATE;
         m.guard();
-        const work = framed ? Math.min(k.length, build.keys[j]!.frame.length) : k.length;
-        m.charge(COSTS.hashProbe * hashJoinWork(work));
-        if (b.work && equal(j, k, x)) candidates += buildRow + build.extra(j);
+        m.charge(table.verify(j));
+        if (b.work && table.equal(i, j)) candidates += buildRow + build.extra(j);
       }
       if (!b.phase(running, bytes, candidates, joined)) return null;
       for (const j of bucket) {
         if (shouldCooperate()) yield COOPERATE;
-        if (!equal(j, k, x)) continue;
+        if (!table.equal(i, j)) continue;
         if (framed) {
           m.guard();
           m.charge(operatorCost("eq"));

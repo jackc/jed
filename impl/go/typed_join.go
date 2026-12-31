@@ -165,13 +165,20 @@ func (db *engine) typedBlockingScan(p *selectPlan, store *tableStore, mask []boo
 	if len(store.colTypes) > maxTypedSlots {
 		return nil
 	}
-	single := (directDistinct(p) || directCountDistinct(p) || residentDecimalGroup(p, store.colTypes, env, m) || membershipInput(p) != nil) &&
+	// Membership passes a selection over a sealed input. Require the
+	// same grouping layout as any other join: repeated grouping-set
+	// slots cannot be folded using the deduplicated master key.
+	membership := membershipInput(p) != nil
+	if membership && p.isAgg && !typedConsumerShape(p, env, m) {
+		return nil
+	}
+	single := (membership || directDistinct(p) || directCountDistinct(p) || residentDecimalGroup(p, store.colTypes, env, m)) &&
 		!db.laneTools().relationsOff && (m.canBatchCosts() || !db.laneTools().ceilingOff)
 	if !single && !chain && !db.typedJoinEligible(p, m) {
 		return nil
 	}
 	types := store.colTypes
-	if (!single || membershipInput(p) != nil) && len(mask) == len(types) && slices.Contains(mask, false) {
+	if (!single || membership) && len(mask) == len(types) && slices.Contains(mask, false) {
 		types = slices.Clone(types)
 		for j, used := range mask {
 			if !used {
@@ -294,8 +301,16 @@ func (r *typedRelation) joinKey(dst []byte, pos int, indices []int, types []data
 		switch c.class {
 		case layoutVarbytes:
 			if c.host == nil || !c.host.customKey() {
-				part = encodeTerminated(c.textAt(i))
-				break
+				// Encode into the retained build key or reusable probe
+				// scratch. The frame length includes escapes and terminator.
+				body := c.textAt(i)
+				at := len(dst)
+				dst = slices.Grow(dst, 4+len(body)+2)
+				dst = appendTerminated(dst[:at+4], body)
+				n := len(dst) - at - 4
+				binary.BigEndian.PutUint32(dst[at:], uint32(n))
+				m.Charge(unit * hashJoinWork(int64(n)))
+				continue
 			}
 			fallthrough
 		case layoutBytes:
@@ -799,6 +814,9 @@ func (x *typedMatches) emit(left *typedRelation, pos int, right *typedRelation, 
 	b := &x.input
 	b.rows = len(hits)
 	x.gather(left, pos, right, hits, lo, ro, out.pairs != nil)
+	if len(x.spanPairs) != 0 && x.windowTrips(m, 0) {
+		return false, false, nil
+	}
 	keep, units, ok := x.selection()
 	// Nothing has been published for these candidates. At a crossing
 	// evaluate them in order so partial output, traps and spills agree.
@@ -829,6 +847,26 @@ func (x *typedMatches) emit(left *typedRelation, pos int, right *typedRelation, 
 		}
 	}
 	return selectedCount(&keep) > 0, true, nil
+}
+
+// A comparison of two variable columns has no fixed per-row bound.
+// Before examining a window of possibly large bodies, use their lengths
+// alone. The shorter byte count also bounds the text code-point cost.
+func (x *typedMatches) windowTrips(m *costMeter, unit int64) bool {
+	headroom, limited := m.headroom()
+	if !limited {
+		return false
+	}
+	n := x.input.rows
+	charge := int64(n) * (unit + x.bound)
+	for _, pair := range x.spanPairs {
+		a, b := &x.input.columns[pair[0]], &x.input.columns[pair[1]]
+		for i := range n {
+			width := min(len(a.textAt(i)), len(b.textAt(i)))
+			charge += costs.VarlenCompare * int64(max(0, width-1))
+		}
+	}
+	return charge >= headroom
 }
 
 // Match windows and their downstream columns have the same logical

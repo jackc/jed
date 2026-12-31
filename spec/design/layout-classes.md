@@ -616,6 +616,29 @@ decoded value in memory. A reader that cannot do this can hand over
 before callbacks begin. A representation change must never replay a
 callback or silently turn a byte sequence into text.
 
+**Variable-width join keys.** Bind each comparison and probe to the
+capabilities of its input slots. A text or binary column can both supply
+a key and remain a payload for a later step, a projection or a group.
+Support the same bytewise layouts for built-in and registered types.
+Use the existing canonical encoding, component boundaries, equality
+and NULL semantics for the chosen physical operator. A nonempty hash
+bucket alone never establishes equality. Compare the complete framed
+key or its exact components. Empty is present, NULL cannot match an
+ordinary equality, and a NULL extension can become a later probe.
+Combine fixed and variable components without changing their order.
+Use the appropriate index encoding for point and secondary probes.
+Keep the ordinary reader for comparisons that need an unavailable
+collation, validation or comparison capability.
+
+Keep the column representation across hash, nested-loop, indexed,
+semi and anti execution and across multiway prefixes. Preserve
+candidate and predicate order, actual operator work, frame lengths,
+key and comparison charges, admission and spill rules. Reuse the
+admitted column bodies. Charge retained frames under the existing
+hash table or existence set rules, including keys used only in ON.
+Do not allocate an unaccounted copy of every probe key, reconstruct a
+row for a key or run callbacks again on handover.
+
 **Independent aggregate inputs.** Resolve each surviving row's group once,
 including when no aggregate accepts it. A whole-table fold uses its
 single accumulator set even on empty input. Within that window each

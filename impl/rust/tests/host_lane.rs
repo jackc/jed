@@ -361,6 +361,40 @@ fn joined_lane_inputs() {
         );
         assert!(largest(&calls) > 1, "{sql}");
     }
+    // A body used only by a join must survive projection pruning. The
+    // second join consumes empty or zero-containing keys and NULLs from
+    // the first LEFT JOIN. Only its final matches enter the callback.
+    let expected = (1..250)
+        .filter(|i| i % 7 != 0)
+        .flat_map(|i| (1..=10).filter(move |j| j % 3 != 0 && (j - 1) % 5 + 1 == i % 8 && *j != i))
+        .map(|j| {
+            (1..=10)
+                .filter(|k| k % 3 != 0 && k % 2 == j % 2 && *k != j)
+                .count()
+        })
+        .sum::<usize>();
+    calls.lock().unwrap().clear();
+    let sql = "SELECT sum(host_twice(a.v+d.w+e.w)) FILTER (WHERE a.v>0)
+               FROM a LEFT JOIN d ON d.k=a.k AND a.id<>d.id
+               LEFT JOIN d e ON e.m=d.m AND e.id<>d.id";
+    let mut cursor = s.query(sql, &[]).unwrap();
+    assert_eq!(
+        cursor
+            .by_ref()
+            .collect::<jed::Result<Vec<_>>>()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(calls.lock().unwrap().iter().sum::<usize>(), expected);
+    assert!(largest(&calls) > 1);
+    assert!(
+        cursor
+            .stats()
+            .paths
+            .iter()
+            .any(|p| p.path == "join/typed" && p.materialized_rows == Some(0))
+    );
 }
 
 /// Statements with `host_twice` at the in-hand sites (the buffered projection, aggregate operands,

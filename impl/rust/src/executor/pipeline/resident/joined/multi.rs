@@ -120,52 +120,19 @@ impl Joined {
 struct Edge<'a> {
     inner: usize,
     keep_left: bool,
-    tests: Vec<&'a FilterChain<'a>>,
-    keys: Vec<(usize, usize, ScalarType)>,
+    tests: Tests,
+    keys: Option<HashColumns<'a>>,
     lookup: Option<Lookup<'a>>,
 }
 
 impl Edge<'_> {
-    fn passes(&self, m: &mut Meter, at: impl Fn(usize) -> Cell + Copy) -> Result<bool> {
-        m.join_pair(self.lookup.is_none() && self.keys.is_empty())?;
-        for test in &self.tests {
-            if !passes(&test.conjuncts, m, at)? {
-                return Ok(false);
-            }
-        }
-        Ok(true)
-    }
-
-    // Reuse a frame for all build or probe positions. Charge every key
-    // component, even when an earlier NULL already rules out a match.
-    fn hash(
+    fn passes<'a>(
         &self,
-        input: &Input,
-        i: usize,
-        build: bool,
-        frame: &mut Vec<u8>,
         m: &mut Meter,
-    ) -> Result<Option<u64>> {
-        let unit = if build {
-            COSTS.hash_build
-        } else {
-            COSTS.hash_probe
-        };
-        frame.clear();
-        let mut valid = true;
-        for &(l, r, ty) in &self.keys {
-            m.checkpoint()?;
-            let Some(x) = input.get(if build { r } else { l }, i) else {
-                m.charge(unit);
-                valid = false;
-                continue;
-            };
-            let len = ty.width_bytes();
-            m.charge(unit * hash_join_work(len as i64));
-            frame.extend_from_slice(&(len as u32).to_be_bytes());
-            crate::encoding::append_int(frame, ty, x);
-        }
-        Ok(valid.then(|| hash_join_fnv1a(frame)))
+        at: impl Fn(usize) -> (&'a Input, usize, usize),
+    ) -> Result<bool> {
+        m.join_pair(self.lookup.is_none() && self.keys.is_none())?;
+        self.tests.passes(m, at)
     }
 }
 
@@ -209,16 +176,13 @@ pub(super) fn produce(
     let n = plan.rels.len();
     let physical = plan.phys.relation_order.len() == n && plan.phys.join_steps.len() == n - 1;
     let ons = plan.join_ons();
-    let filter = plan.post_join_filter();
+    let Some(filter) = Tests::bind(plan.post_join_filter().iter(), bodies) else {
+        return Ok(None);
+    };
     if plan
         .joins
         .iter()
         .any(|j| matches!(j.kind, JoinKind::Full | JoinKind::Right))
-        || ons
-            .iter()
-            .flatten()
-            .chain(&filter)
-            .any(|f| !f.conjuncts.iter().all(|e| comparison(e)))
     {
         return Ok(None);
     }
@@ -240,27 +204,28 @@ pub(super) fn produce(
         } else {
             (std::slice::from_ref(&pos), None)
         };
-        let mut keys = Vec::new();
-        if let Some(hash) = hash {
-            for k in &hash.keys {
-                let ty = match &k.ty {
-                    Type::Scalar(t) if t.is_integer() => *t,
-                    Type::Host(h) if h.layout.is_int() => h.layout.carrier(),
-                    _ => return Ok(None),
-                };
-                keys.push((k.left, k.right - plan.rels[inner].offset, ty));
-            }
-        }
+        let keys = if let Some(hash) = hash {
+            let Some(keys) = HashColumns::bind(&hash.keys, 0, plan.rels[inner].offset, true) else {
+                return Ok(None);
+            };
+            Some(keys)
+        } else {
+            None
+        };
         let lookup = Lookup::bind(plan, inner, env.exec, covers[inner].as_ref());
         if lookup.is_none() && plan.phys.rel_inl_bounds[inner].is_some() {
             return Ok(None);
         }
         joined.scans[inner].dynamic = lookup.as_ref().map(Lookup::path);
+        let Some(tests) = Tests::bind(indices.iter().filter_map(|&i| ons[i].as_ref()), bodies)
+        else {
+            return Ok(None);
+        };
         edges.push(Edge {
             inner,
             keys,
             lookup,
-            tests: indices.iter().filter_map(|&i| ons[i].as_ref()).collect(),
+            tests,
             keep_left: indices
                 .iter()
                 .any(|&i| matches!(plan.joins[i].kind, JoinKind::Left)),
@@ -321,7 +286,8 @@ pub(super) fn produce(
         }
         let mut active = Projection::default();
         active.include(plan, driver, bodies);
-        for (pos, edge) in edges.iter_mut().enumerate() {
+        // Drop each step's retained hash frames with its source spool.
+        for (pos, mut edge) in edges.into_iter().enumerate() {
             let ri = edge.inner;
             let rel = &plan.rels[ri];
             let right = &mut sources[ri];
@@ -334,7 +300,7 @@ pub(super) fn produce(
             let start = m.accrued;
             let step = &mut joined.steps[pos];
             step.probes = joined.input.n;
-            step.hash = !edge.keys.is_empty();
+            step.hash = edge.keys.is_some();
             let scan = &mut joined.scans[ri];
             let stage = Stage {
                 active: &active,
@@ -342,7 +308,7 @@ pub(super) fn produce(
                 row,
                 prior: total + bytes,
             };
-            let Some(next) = extend(edge, &joined.input, right, stage, scan, b, m)? else {
+            let Some(next) = extend(&mut edge, &joined.input, right, stage, scan, b, m)? else {
                 return Ok(None);
             };
             step.matches = next.n;
@@ -356,12 +322,12 @@ pub(super) fn produce(
         }
     }
     joined.joined_bytes = joined.input.bytes();
-    if let Some(f) = filter {
+    if !filter.0.is_empty() {
         let input = &mut joined.input;
         let mut kept = 0;
         for i in 0..input.n {
             m.poll()?;
-            if passes(&f.conjuncts, m, |c| input.get(c, i))? {
+            if filter.passes(m, |c| (&*input, c, i))? {
                 input.retain_at(kept, i);
                 kept += 1;
             }
@@ -401,22 +367,15 @@ fn extend(
     let mut frame = Vec::new();
     let inner_width = width(right.cols.len());
     let range = offset..(offset + right.cols.len());
-    if !edge.keys.is_empty() {
+    if let Some(keys) = &mut edge.keys {
         let mut bytes = 0;
         for j in 0..right.n {
-            if let Some(hash) = edge.hash(right, j, true, &mut frame, m)? {
-                bytes += if b.bounded {
-                    MEMORY_ENTRY
-                        + 2 * MEMORY_VALUE
-                        + inner_width
-                        + frame.len() as i64
-                        + right.extra(j)
-                } else {
-                    MEMORY_ENTRY + edge.keys.len() as i64 * MEMORY_VALUE
-                };
+            if let Some(hash) = keys.hash(right, j, true, &mut frame, m)? {
+                bytes += keys.entry_bytes(right, j, &frame, b.bounded);
                 if !b.phase_with(m, prior, &[bytes]) {
                     return Ok(None);
                 }
+                keys.retain(j, &mut frame);
                 table.entry(hash).or_default().push(j);
             }
         }
@@ -433,7 +392,7 @@ fn extend(
             right.truncate(0);
             let start = m.accrued;
             if !lookup.append(
-                left.get(lookup.key, i),
+                left.key(lookup.key, i),
                 right,
                 m,
                 b,
@@ -445,19 +404,14 @@ fn extend(
             scan.rows += right.n;
             scan.visited += right.n;
             candidates = right.bytes();
-        } else if !edge.keys.is_empty() {
+        } else if let Some(keys) = &mut edge.keys {
             bucket.clear();
-            if let Some(hash) = edge.hash(left, i, false, &mut frame, m)?
+            if let Some(hash) = keys.hash(left, i, false, &mut frame, m)?
                 && let Some(hits) = table.get(&hash)
             {
                 for &j in hits {
-                    m.checkpoint()?;
-                    m.charge(COSTS.hash_probe * hash_join_work(frame.len() as i64));
-                    if edge
-                        .keys
-                        .iter()
-                        .all(|&(l, r, _)| left.get(l, i) == right.get(r, j))
-                    {
+                    keys.charge_candidate(&frame, j, m)?;
+                    if keys.equal(&frame, left, i, right, j) {
                         if b.bounded {
                             candidates += inner_width + right.extra(j);
                             if !b.phase_with(
@@ -504,9 +458,16 @@ fn extend(
         };
         // A loop consumes a contiguous range. A hash probe instead
         // consumes the verified positions, in their original order.
-        let contiguous = if edge.keys.is_empty() { right.n } else { 0 };
+        let contiguous = if edge.keys.is_none() { right.n } else { 0 };
         for j in (0..contiguous).chain(bucket.iter().copied()) {
-            if edge.passes(m, |c| at(c, j))? && !append(j, m, &mut next) {
+            if edge.passes(m, |c| {
+                if range.contains(&c) {
+                    (&*right, c - offset, j)
+                } else {
+                    (left, c, i)
+                }
+            })? && !append(j, m, &mut next)
+            {
                 return Ok(None);
             }
         }
@@ -556,7 +517,7 @@ impl Joined {
             }
             let at = |c: usize| {
                 let (r, i) = slot[c];
-                inputs[r].get(i, pos[r])
+                (&inputs[r], i, pos[r])
             };
             if depth > 0 {
                 let step = &mut self.steps[depth - 1];
@@ -582,7 +543,8 @@ impl Joined {
                     return Ok(false);
                 }
                 for &c in &used.words {
-                    self.input.cols[c].push(at(c));
+                    let (r, i) = slot[c];
+                    self.input.cols[c].push(inputs[r].get(i, pos[r]));
                 }
                 for &c in &used.bodies {
                     let (r, i) = slot[c];
@@ -596,8 +558,9 @@ impl Joined {
             let edge = &mut edges[depth];
             let lookup = edge.lookup.as_mut().unwrap();
             m.checkpoint()?;
-            let x = at(lookup.key);
-            let input = &mut inputs[edge.inner];
+            let (r, c) = slot[lookup.key];
+            let [source, input] = inputs.get_disjoint_mut([r, edge.inner]).unwrap();
+            let x = source.key(c, pos[r]);
             let start = m.accrued;
             if !lookup.append(x, input, m, b, live + self.input.bytes())? {
                 return Ok(false);

@@ -255,8 +255,7 @@ pub(super) struct ReaderPayload {
 
 impl ReaderPayload {
     // A direct join is already filtered. No staged selections remain.
-    pub fn joined(plan: &SelectPlan, sizes: &[i64]) -> Self {
-        let total = sizes.iter().sum();
+    pub fn joined(plan: &SelectPlan, sizes: &[i64], total: i64) -> Self {
         let max_keys = plan.group_keys.iter().filter_map(|&c| sizes.get(c)).sum();
         let max_winners = plan
             .agg_specs

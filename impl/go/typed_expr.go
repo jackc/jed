@@ -18,6 +18,7 @@ type typedExpressions struct {
 	borrowInputs bool  // input payloads supplied by another block
 	batch        typedBatch
 	inputs       []typedInput
+	spanPairs    [][2]int // comparisons whose work depends on two input lengths
 }
 
 type typedInput struct {
@@ -775,7 +776,9 @@ func (x *typedComparison) eval(b *predicateBatch, active *[4]uint64, negated boo
 				l, r := a.textAt(i), rhs.textAt(i)
 				order = bytes.Compare(l, r)
 				var width int
-				if order == 0 {
+				if a.host != nil {
+					width = min(len(l), len(r))
+				} else if order == 0 {
 					width = textCodePoints(l)
 				} else {
 					width = textCompareWidth(l, r, nil)
@@ -816,6 +819,15 @@ func typedMatch(op binaryOp, order int) bool {
 	}
 }
 
+// Span storage alone does not imply bytewise ordering. Require the
+// registered comparison capability as well as the native reader.
+func typedSpanPair(a, b *colType) bool {
+	if a.Host == nil {
+		return leafTextKey(a) && leafTextKey(b)
+	}
+	return a.Host == b.Host && typedHostSpan(a) && typedHostSpan(b) && leafBinaryKey(a) && leafBinaryKey(b)
+}
+
 func (p *leafPredicate) bindComputed(program *typedExpressions, e *rExpr, types []colType, env *evalEnv) bool {
 	x := &typedComparison{op: e.op}
 	switch e.kind {
@@ -839,15 +851,16 @@ func (p *leafPredicate) bindComputed(program *typedExpressions, e *rExpr, types 
 				break
 			}
 		}
-		// Two native text columns have no constant width bound. Only
-		// the unguarded pipeline reader can charge them in bulk.
+		// Compare the original bodies. Text charges code points and
+		// registered byte spans charge bytes, including embedded zeros.
 		if program.nativeInputs && e.lhs.kind == reColumn && e.rhs.kind == reColumn &&
-			leafTextKey(&types[e.lhs.index]) && leafTextKey(&types[e.rhs.index]) {
+			typedSpanPair(&types[e.lhs.index], &types[e.rhs.index]) {
 			x.left = program.bindProjection(e.lhs, types, env)
 			x.right = program.bindProjection(e.rhs, types, env)
 			if x.right == nil {
 				return false
 			}
+			program.spanPairs = append(program.spanPairs, [2]int{e.lhs.index, e.rhs.index})
 			p.charge = operatorCost(e.op.catalogName())
 			break
 		}

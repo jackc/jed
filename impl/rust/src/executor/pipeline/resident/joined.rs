@@ -53,8 +53,8 @@ impl Slots {
                 input.push(ty.clone());
             }
         }
-        // ON and WHERE still consume integer operands. A payload length
-        // must never leak into a comparison or a probe key.
+        // A custom key may use different equality from the stored body.
+        // It may be carried as payload, but cannot be compared directly.
         if !bodies.is_empty() && source.rels.len() > 1 {
             let mut tests = vec![false; input.len()];
             for f in source
@@ -67,10 +67,11 @@ impl Slots {
                     collect_touched(expr, 0, &mut tests);
                 }
             }
-            for (c, &needed) in tests.iter().enumerate() {
-                if needed {
-                    integer_slot(&input[c])?;
-                }
+            if bodies
+                .iter()
+                .any(|&c| tests[c] && matches!(&input[c], ColType::Host(h) if h.entry.custom_key()))
+            {
+                return None;
             }
         }
         let bind = |c: usize, slot| {
@@ -148,8 +149,7 @@ impl Slots {
             for start in (0..src.len()).step_by(INTEGER_BATCH) {
                 m.poll()?;
                 for row in start..src.len().min(start + INTEGER_BATCH) {
-                    let (input, col, at) = src.position(c, row);
-                    sizes[i] += input.get(col, at).unwrap_or(0);
+                    sizes[i] += src.body(c, row).map_or(0, |bytes| bytes.len() as i64);
                 }
             }
         }
@@ -159,6 +159,14 @@ impl Slots {
     fn fill(&self, source: &Source, start: usize, len: usize, columns: &mut [Cell]) {
         let (out, _) = columns.as_chunks_mut::<INTEGER_BATCH>();
         for (&c, out) in self.sources.iter().zip(out) {
+            // Only the consumer window needs a length lane. Empty
+            // bodies contribute Some(0), missing positions contribute None.
+            if self.bodies.binary_search(&c).is_ok() {
+                for (i, cell) in out[..len].iter_mut().enumerate() {
+                    *cell = source.body(c, start + i).map(|bytes| bytes.len() as i64);
+                }
+                continue;
+            }
             let pairs = match source {
                 Source::Multi(join) => {
                     out[..len].copy_from_slice(&join.input.cols[c][start..start + len]);
@@ -204,7 +212,7 @@ impl Source {
 
     fn body(&self, c: usize, row: usize) -> Option<&[u8]> {
         let (input, col, at) = self.position(c, row);
-        input.bodies.get(col)?.get(at)?.as_deref()
+        Some(&input.body(col, at)?.bytes)
     }
 
     fn len(&self) -> usize {
@@ -350,9 +358,9 @@ fn produce(
         let Some(mut src) = (if plan.rels.len() == 1 {
             probes::existence(plan, env, m, &mut b)?
         } else if plan.phys.hash_join.is_some() {
-            hash_matches(plan, env, m, &mut b)?
+            hash_matches(plan, env, m, &mut b, &slots.bodies)?
         } else {
-            probes::loops(plan, env, m, &mut b)?
+            probes::loops(plan, env, m, &mut b, &slots.bodies)?
         }) else {
             return Ok(None);
         };
@@ -361,11 +369,7 @@ fn produce(
         } else {
             src.pairs.positions.len()
         };
-        if plan.rels.len() == 2
-            && let Some(f) = plan.post_join_filter()
-        {
-            src.pairs.filter(&f, m)?;
-        }
+        src.pairs.filter(&src.filter, m)?;
         let bytes = src.joined;
         (Source::Pairs(src), bytes, rows)
     };

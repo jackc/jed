@@ -71,7 +71,13 @@ type Cell = Option<i64>;
 // Each admitted source owns its immutable bytes. Repeated matches,
 // staged prefixes and reused probes can share the same allocation.
 // Logical admission still includes the length at every position.
-type Body = Option<Rc<[u8]>>;
+#[derive(Clone)]
+struct Span {
+    bytes: Rc<[u8]>,
+    // Count text scalars once, independent of repeated uses in ON and WHERE.
+    work: i64,
+}
+type Body = Option<Span>;
 
 #[derive(Clone, Copy)]
 enum Payload {
@@ -134,10 +140,11 @@ impl Input {
         if self.bodies[c].len() < self.n {
             self.bodies[c].resize(self.n, None);
         }
-        let size = body.as_ref().map(|v| v.len() as i64);
-        self.sizes[self.n] += size.unwrap_or(0);
-        self.payload += size.unwrap_or(0);
-        self.cols[c].push(size);
+        // The span already owns its length and nullability. Do not
+        // carry a second word column through every joined prefix.
+        let size = body.as_ref().map_or(0, |v| v.bytes.len() as i64);
+        self.sizes[self.n] += size;
+        self.payload += size;
         self.bodies[c].push(body);
     }
     fn read_bodies(
@@ -148,10 +155,16 @@ impl Input {
         keep: bool,
         mut admit: impl FnMut(i64) -> bool,
     ) -> Result<bool> {
+        fn text(s: &str) -> (&[u8], i64) {
+            (s.as_bytes(), s.chars().count() as i64)
+        }
+        fn binary(b: &[u8]) -> (&[u8], i64) {
+            (b, b.len() as i64)
+        }
         for &(c, kind) in slots {
             let span = match kind {
-                Payload::Text => node.text_at(i, c).map(|v| v.map(str::as_bytes)),
-                Payload::Bytes => node.bytes_at(i, c, false),
+                Payload::Text => node.text_at(i, c).map(|v| v.map(text)),
+                Payload::Bytes => node.bytes_at(i, c, false).map(|v| v.map(binary)),
             };
             // A compressed or external value uses the ordinary checked
             // single-column decoder. Resolve every touched slot before a
@@ -163,10 +176,10 @@ impl Input {
                     resolved = node.col_at_resolved(i, c)?;
                     match &resolved {
                         Value::Null => None,
-                        Value::Text(v) => Some(v.as_bytes()),
-                        Value::Bytea(v) => Some(v.as_slice()),
+                        Value::Text(v) => Some(text(v)),
+                        Value::Bytea(v) => Some(binary(v)),
                         v => match v.host_body() {
-                            Some(body) => Some(body),
+                            Some(body) => Some(binary(body)),
                             None => return Ok(false),
                         },
                     }
@@ -175,10 +188,16 @@ impl Input {
             if !keep {
                 continue;
             }
-            if !admit(self.payload + body.map_or(0, |v| v.len() as i64)) {
+            if !admit(self.payload + body.map_or(0, |(v, _)| v.len() as i64)) {
                 return Ok(false);
             }
-            self.push_body(c, body.map(Rc::from));
+            self.push_body(
+                c,
+                body.map(|(bytes, work)| Span {
+                    bytes: Rc::from(bytes),
+                    work,
+                }),
+            );
         }
         Ok(true)
     }
@@ -223,6 +242,16 @@ impl Input {
             return self.keys.get(i).cloned().unwrap_or(Value::Null);
         }
         self.get(c, i).map_or(Value::Null, Value::Int)
+    }
+    fn body(&self, c: usize, i: usize) -> Option<&Span> {
+        self.bodies.get(c)?.get(i)?.as_ref()
+    }
+    fn key(&self, c: usize, i: usize) -> ColumnKey<'_> {
+        if let Some(body) = self.body(c, i) {
+            ColumnKey::Body(&body.bytes)
+        } else {
+            self.get(c, i).map_or(ColumnKey::Null, ColumnKey::Word)
+        }
     }
     fn get(&self, c: usize, i: usize) -> Cell {
         self.cols[c].get(i).copied().flatten()
@@ -541,30 +570,14 @@ impl Matches {
             }
         }
     }
-}
-// Apply only integer comparisons to the two source positions. A residual
-// chain owns a left-deep AND prefix just like FilterChain::eval_filter.
-fn comparison(e: &RExpr) -> bool {
-    match e {
-        RExpr::And(l, r, None) => comparison(l) && comparison(r),
-        RExpr::Compare {
-            lhs,
-            rhs,
-            collation: None,
-            kreg: None,
-            ..
-        } => [lhs.as_ref(), rhs.as_ref()]
-            .iter()
-            .all(|x| matches!(x, RExpr::Column(_) | RExpr::ConstInt(..))),
-        _ => false,
-    }
-}
-impl Matches {
-    fn filter(&mut self, f: &FilterChain, m: &mut Meter) -> Result<()> {
+    fn filter(&mut self, tests: &Tests, m: &mut Meter) -> Result<()> {
+        if tests.0.is_empty() {
+            return Ok(());
+        }
         let mut n = 0;
         for i in 0..self.positions.len() {
             m.poll()?;
-            if self.passes(self.positions[i], &f.conjuncts, m)? {
+            if self.passes(self.positions[i], tests, m)? {
                 self.positions[n] = self.positions[i];
                 n += 1;
             }
@@ -573,53 +586,314 @@ impl Matches {
         Ok(())
     }
 
-    fn passes(&self, p: Pair, tests: &[&RExpr], m: &mut Meter) -> Result<bool> {
-        passes(tests, m, |c| self.get(p, c))
+    fn passes(&self, p: Pair, tests: &Tests, m: &mut Meter) -> Result<bool> {
+        tests.passes(m, |c| {
+            if c < self.split {
+                (&self.inputs[0], c, p.0)
+            } else {
+                (&self.inputs[1], c - self.split, p.1)
+            }
+        })
     }
 }
 
-// Bind ON and WHERE directly to the relevant column positions. Each ON
-// owns its own left-deep AND prefix, even when a step has multiple ONs.
-fn passes(tests: &[&RExpr], m: &mut Meter, at: impl Fn(usize) -> Cell + Copy) -> Result<bool> {
-    for _ in 1..tests.len() {
-        m.guard()?;
-        m.charge(operator_cost("and"))
-    }
-    for &expr in tests {
-        if !test(expr, m, at)? {
-            return Ok(false);
-        }
-    }
-    Ok(true)
+#[derive(Clone, Copy)]
+enum WordOperand {
+    Column(usize),
+    Literal(i64),
 }
-fn test(e: &RExpr, m: &mut Meter, at: impl Fn(usize) -> Cell + Copy) -> Result<bool> {
-    m.guard()?;
-    if let RExpr::And(l, r, _) = e {
-        m.charge(operator_cost("and"));
-        return Ok(test(l, m, at)? && test(r, m, at)?);
+
+enum Test {
+    And(i64),
+    Words(CmpOp, i64, WordOperand, WordOperand),
+    Bodies(CmpOp, i64, usize, usize),
+}
+
+// Bind operands and charges once per edge. Flatten in evaluation order:
+// an AND pays before its left child and any rejection ends the chain.
+#[derive(Default)]
+struct Tests(Vec<Test>);
+
+impl Tests {
+    fn bind<'a>(
+        chains: impl Iterator<Item = &'a FilterChain<'a>>,
+        bodies: &[usize],
+    ) -> Option<Self> {
+        let mut tests = Self::default();
+        for f in chains {
+            for _ in 1..f.conjuncts.len() {
+                tests.0.push(Test::And(operator_cost("and")));
+            }
+            for e in &f.conjuncts {
+                tests.push(e, bodies)?;
+            }
+        }
+        Some(tests)
     }
-    let RExpr::Compare { lhs, rhs, op, .. } = e else {
-        unreachable!()
-    };
-    let get = |x: &RExpr| match x {
-        RExpr::Column(c) => at(*c),
-        RExpr::ConstInt(n, _) => Some(*n),
-        _ => unreachable!(),
-    };
-    m.charge(operator_cost(op.op_name()));
-    m.guard()?;
-    let Some(rhs) = get(rhs) else {
-        return Ok(false);
-    };
-    Ok(IntegerPredicate { op: *op, rhs }.passes(get(lhs)))
+
+    fn push(&mut self, e: &RExpr, bodies: &[usize]) -> Option<()> {
+        if let RExpr::And(l, r, None) = e {
+            self.0.push(Test::And(operator_cost("and")));
+            self.push(l, bodies)?;
+            return self.push(r, bodies);
+        }
+        let RExpr::Compare {
+            lhs,
+            rhs,
+            op,
+            collation: None,
+            kreg: None,
+            ..
+        } = e
+        else {
+            return None;
+        };
+        let cost = operator_cost(op.op_name());
+        let is_body = |c: &usize| bodies.binary_search(c).is_ok();
+        let word = |e: &RExpr| match e {
+            RExpr::Column(c) if !is_body(c) => Some(WordOperand::Column(*c)),
+            RExpr::ConstInt(n, _) => Some(WordOperand::Literal(*n)),
+            _ => None,
+        };
+        self.0.push(match (lhs.as_ref(), rhs.as_ref()) {
+            (RExpr::Column(x), RExpr::Column(y)) if is_body(x) && is_body(y) => {
+                Test::Bodies(*op, cost, *x, *y)
+            }
+            _ => Test::Words(*op, cost, word(lhs)?, word(rhs)?),
+        });
+        Some(())
+    }
+
+    fn passes<'a>(
+        &self,
+        m: &mut Meter,
+        at: impl Fn(usize) -> (&'a Input, usize, usize),
+    ) -> Result<bool> {
+        let word = |operand| match operand {
+            WordOperand::Literal(n) => Some(n),
+            WordOperand::Column(c) => {
+                let (input, c, i) = at(c);
+                input.get(c, i)
+            }
+        };
+        let body = |c| {
+            let (input, c, i) = at(c);
+            input.body(c, i)
+        };
+        for test in &self.0 {
+            m.guard()?;
+            let keep = match *test {
+                Test::And(cost) => {
+                    m.charge(cost);
+                    continue;
+                }
+                Test::Words(op, cost, l, r) => {
+                    m.charge(cost);
+                    m.guard()?;
+                    let Some(rhs) = word(r) else {
+                        return Ok(false);
+                    };
+                    IntegerPredicate { op, rhs }.passes(word(l))
+                }
+                Test::Bodies(op, cost, l, r) => {
+                    m.charge(cost);
+                    m.guard()?;
+                    let (Some(x), Some(y)) = (body(l), body(r)) else {
+                        return Ok(false);
+                    };
+                    m.charge(COSTS.varlen_compare * (x.work.min(y.work).max(1) - 1));
+                    m.guard()?;
+                    let (x, y) = (&*x.bytes, &*y.bytes);
+                    match op {
+                        CmpOp::Eq => x == y,
+                        CmpOp::Ne => x != y,
+                        CmpOp::Lt => x < y,
+                        CmpOp::Gt => x > y,
+                        CmpOp::Le => x <= y,
+                        CmpOp::Ge => x >= y,
+                    }
+                }
+            };
+            if !keep {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
 }
 
 struct Produced {
     pairs: Matches,
+    filter: Tests,
     scans: [i64; 2],
     cost: i64,
     joined: i64,
     dynamic: Option<&'static str>,
+}
+
+// Bind the same ordered components for a binary join or a staged prefix.
+// A scalar-only reduction can still use the general key encoder for a
+// single decimal or fixed byte key outside the column consumer.
+struct HashColumns<'a> {
+    parts: Vec<(usize, usize, ScalarType)>,
+    scalar: Option<&'a Type>,
+    frames: Option<Vec<Vec<u8>>>,
+}
+
+impl<'a> HashColumns<'a> {
+    fn bind(keys: &'a [HashJoinKey], left: usize, right: usize, typed: bool) -> Option<Self> {
+        if keys.is_empty() || (!typed && keys.len() != 1) {
+            return None;
+        }
+        let mut parts = Vec::with_capacity(keys.len());
+        let mut scalar = None;
+        let mut framed = false;
+        for key in keys {
+            let ty = match &key.ty {
+                Type::Scalar(t) if t.is_integer() || (typed && t.is_text()) => *t,
+                Type::Host(h)
+                    if typed
+                        && !h.layout.custom_key()
+                        && (h.layout.is_int() || h.layout.class() == LayoutClass::Varbytes) =>
+                {
+                    h.layout.carrier()
+                }
+                ty if !typed
+                    && (ty.is_decimal()
+                        || matches!(ty, Type::Host(h) if !h.layout.custom_key()
+                        && matches!(h.layout.class(), LayoutClass::Bytes | LayoutClass::Varbytes))) =>
+                {
+                    scalar = Some(ty);
+                    framed = true;
+                    break;
+                }
+                _ => return None,
+            };
+            framed |= !ty.is_integer();
+            parts.push((
+                key.left.checked_sub(left)?,
+                key.right.checked_sub(right)?,
+                ty,
+            ));
+        }
+        Some(Self {
+            parts,
+            scalar,
+            frames: framed.then(Vec::new),
+        })
+    }
+
+    // Reuse one frame across probes. Charge every component, including
+    // those after a NULL, then charge each collision by the shorter frame.
+    fn hash(
+        &self,
+        input: &Input,
+        i: usize,
+        build: bool,
+        frame: &mut Vec<u8>,
+        m: &mut Meter,
+    ) -> Result<Option<u64>> {
+        let unit = if build {
+            COSTS.hash_build
+        } else {
+            COSTS.hash_probe
+        };
+        frame.clear();
+        if let Some(ty) = self.scalar {
+            m.checkpoint()?;
+            let value = &input.keys[i];
+            if matches!(value, Value::Null) {
+                m.charge(unit);
+                return Ok(None);
+            }
+            let part = encode_typed_key(ty, value, None)?;
+            m.charge(unit * hash_join_work(part.len() as i64));
+            frame.extend_from_slice(&(part.len() as u32).to_be_bytes());
+            frame.extend_from_slice(&part);
+        }
+        let mut valid = true;
+        for &(l, r, ty) in &self.parts {
+            m.checkpoint()?;
+            let c = if build { r } else { l };
+            let len = if ty.is_integer() {
+                input.get(c, i).map(|x| {
+                    let len = ty.width_bytes();
+                    frame.extend_from_slice(&(len as u32).to_be_bytes());
+                    crate::encoding::append_int(frame, ty, x);
+                    len
+                })
+            } else {
+                input.body(c, i).map(|body| {
+                    let start = frame.len();
+                    frame.extend_from_slice(&[0; 4]);
+                    crate::encoding::append_terminated(frame, &body.bytes);
+                    let len = frame.len() - start - 4;
+                    frame[start..start + 4].copy_from_slice(&(len as u32).to_be_bytes());
+                    len
+                })
+            };
+            if let Some(len) = len {
+                m.charge(unit * hash_join_work(len as i64));
+            } else {
+                m.charge(unit);
+                valid = false;
+            }
+        }
+        Ok(valid.then(|| hash_join_fnv1a(frame)))
+    }
+
+    fn entry_bytes(&self, input: &Input, i: usize, frame: &[u8], bounded: bool) -> i64 {
+        if bounded {
+            return MEMORY_ENTRY
+                + 2 * MEMORY_VALUE
+                + width(input.cols.len())
+                + input.extra(i)
+                + frame.len() as i64;
+        }
+        if self.scalar.is_some() {
+            return MEMORY_ENTRY + MEMORY_VALUE + input.extra(i);
+        }
+        MEMORY_ENTRY
+            + self
+                .parts
+                .iter()
+                .map(|&(_, c, ty)| {
+                    MEMORY_VALUE
+                        + if ty.is_integer() {
+                            0
+                        } else {
+                            input.body(c, i).unwrap().bytes.len() as i64
+                        }
+                })
+                .sum::<i64>()
+    }
+
+    fn retain(&mut self, i: usize, frame: &mut Vec<u8>) {
+        if let Some(frames) = &mut self.frames {
+            frames.resize_with(i, Vec::new);
+            frames.push(std::mem::take(frame));
+        }
+    }
+
+    fn charge_candidate(&self, frame: &[u8], j: usize, m: &mut Meter) -> Result<()> {
+        m.checkpoint()?;
+        let len = self
+            .frames
+            .as_ref()
+            .map_or(frame.len(), |f| frame.len().min(f[j].len()));
+        m.charge(COSTS.hash_probe * hash_join_work(len as i64));
+        Ok(())
+    }
+
+    fn equal(&self, frame: &[u8], left: &Input, i: usize, right: &Input, j: usize) -> bool {
+        if let Some(frames) = &self.frames {
+            frame == frames[j]
+        } else {
+            self.parts
+                .iter()
+                .all(|&(l, r, _)| left.get(l, i) == right.get(r, j))
+        }
+    }
 }
 
 fn hash_matches(
@@ -627,11 +901,12 @@ fn hash_matches(
     env: &EvalEnv,
     m: &mut Meter,
     b: &mut Budget,
+    bodies: &[usize],
 ) -> Result<Option<Produced>> {
     let Some(hash) = &plan.phys.hash_join else {
         return Ok(None);
     };
-    let [key] = hash.keys.as_slice() else {
+    let Some(key) = hash.keys.first() else {
         return Ok(None);
     };
     let [edge] = plan.joins.as_slice() else {
@@ -645,27 +920,22 @@ fn hash_matches(
     }
     let on = plan.join_on(0);
     let filter = plan.post_join_filter();
-    if on
-        .iter()
-        .chain(&filter)
-        .any(|f| !f.conjuncts.iter().all(|e| comparison(e)))
-    {
+    let Some(tests) = Tests::bind(on.iter(), bodies) else {
         return Ok(None);
-    }
-    let integer = match &key.ty {
-        Type::Scalar(t) if t.is_integer() => Some(*t),
-        Type::Host(h) if b.typed && h.layout.is_int() => Some(h.layout.carrier()),
-        Type::Scalar(t) if t.is_decimal() => None,
-        Type::Host(h)
-            if !h.layout.custom_key()
-                && matches!(h.layout.class(), LayoutClass::Bytes | LayoutClass::Varbytes) =>
-        {
-            None
-        }
-        _ => return Ok(None),
+    };
+    let Some(filter) = Tests::bind(filter.iter(), bodies) else {
+        return Ok(None);
+    };
+    let Some(mut keys) = HashColumns::bind(
+        &hash.keys,
+        plan.rels[driver].offset,
+        plan.rels[inner].offset,
+        b.typed,
+    ) else {
+        return Ok(None);
     };
     let mut columns = [None, None];
-    if integer.is_none() {
+    if keys.scalar.is_some() {
         // ON must be exactly the equality already proven by the bucket.
         let Some(f) = &on else { return Ok(None) };
         let [
@@ -685,7 +955,7 @@ fn hash_matches(
         let same_key = (*x, *y) == (key.left, key.right) || (*y, *x) == (key.left, key.right);
         let is_key = |c| c == key.left || c == key.right;
         if !same_key
-            || filter.is_some()
+            || !filter.0.is_empty()
             || plan.order.iter().any(|k| is_key(k.col))
             || plan
                 .agg_specs
@@ -726,88 +996,28 @@ fn hash_matches(
     let mut table: HashMap<u64, Vec<usize>> = HashMap::new();
     let mut bytes = 0;
     let mut frame = Vec::new();
-    let mut frames = if integer.is_none() {
-        vec![Vec::new(); build.n]
-    } else {
-        Vec::new()
-    };
-    let encoded = |input: &Input,
-                   i: usize,
-                   v: Cell,
-                   buffer: &mut Vec<u8>,
-                   cost: i64,
-                   m: &mut Meter|
-     -> Result<Option<(u64, usize)>> {
-        m.checkpoint()?;
-        let Some(ty) = integer else {
-            let value = &input.keys[i];
-            if matches!(value, Value::Null) {
-                m.charge(cost);
-                return Ok(None);
-            }
-            let part = encode_typed_key(&key.ty, value, None)?;
-            m.charge(cost * hash_join_work(part.len() as i64));
-            buffer.clear();
-            buffer.extend_from_slice(&(part.len() as u32).to_be_bytes());
-            buffer.extend_from_slice(&part);
-            return Ok(Some((hash_join_fnv1a(buffer), buffer.len())));
-        };
-        let Some(x) = v else {
-            m.charge(cost);
-            return Ok(None);
-        };
-        let len = ty.width_bytes();
-        m.charge(cost * hash_join_work(len as i64));
-        // A single framed integer. Preserve the same collision buckets
-        // and comparison charges as the spill-capable table.
-        buffer.clear();
-        buffer.extend_from_slice(&(len as u32).to_be_bytes());
-        crate::encoding::append_int(buffer, ty, x);
-        Ok(Some((hash_join_fnv1a(buffer), 4 + len)))
-    };
-    let build_key = key.right - plan.rels[inner].offset;
     for i in 0..build.n {
-        let v = build.get(build_key, i);
-        let Some((k, size)) = encoded(build, i, v, &mut frame, COSTS.hash_build, m)? else {
+        let Some(k) = keys.hash(build, i, true, &mut frame, m)? else {
             continue;
         };
-        bytes += if b.bounded {
-            MEMORY_ENTRY + 2 * MEMORY_VALUE + build_row + build.extra(i) + size as i64
-        } else {
-            MEMORY_ENTRY + MEMORY_VALUE
-        };
+        bytes += keys.entry_bytes(build, i, &frame, b.bounded);
         if !b.phase(m, &[running, build.bytes(), bytes]) {
             return Ok(None);
         }
-        if integer.is_none() {
-            frames[i] = std::mem::take(&mut frame);
-        }
+        keys.retain(i, &mut frame);
         table.entry(k).or_default().push(i);
     }
     let pair = |p, q| if driver == 0 { (p, q) } else { (q, p) };
     let mut joined = 0;
     for i in 0..probe.n {
-        let v = probe.get(key.left - plan.rels[driver].offset, i);
         let before = pairs.positions.len();
-        if let Some((k, size)) = encoded(probe, i, v, &mut frame, COSTS.hash_probe, m)?
+        if let Some(k) = keys.hash(probe, i, false, &mut frame, m)?
             && let Some(bucket) = table.get(&k)
         {
-            let equal = |j: usize| {
-                if integer.is_none() {
-                    frame == frames[j]
-                } else {
-                    build.get(build_key, j) == v
-                }
-            };
+            let equal = |j| keys.equal(&frame, probe, i, build, j);
             let mut candidates = 0;
             for &j in bucket {
-                m.checkpoint()?;
-                let work = if integer.is_none() {
-                    size.min(frames[j].len())
-                } else {
-                    size
-                };
-                m.charge(COSTS.hash_probe * hash_join_work(work as i64));
+                keys.charge_candidate(&frame, j, m)?;
                 if b.bounded && equal(j) {
                     candidates += build_row + build.extra(j);
                 }
@@ -821,7 +1031,7 @@ fn hash_matches(
                 }
                 m.poll()?;
                 let p = pair(i, j);
-                if integer.is_none() {
+                if keys.scalar.is_some() {
                     m.guard()?;
                     m.charge(operator_cost(CmpOp::Eq.op_name()));
                     m.guard()?;
@@ -831,9 +1041,7 @@ fn hash_matches(
                     let bytes = varlen_compare_work(&probe.keys[i], &build.keys[j]);
                     m.charge(COSTS.varlen_compare * (bytes - 1));
                     m.guard()?;
-                } else if let Some(f) = &on
-                    && !pairs.passes(p, &f.conjuncts, m)?
-                {
+                } else if !pairs.passes(p, &tests, m)? {
                     continue;
                 }
                 joined += row + probe.extra(i) + build.extra(j);
@@ -853,6 +1061,7 @@ fn hash_matches(
     }
     Ok(Some(Produced {
         pairs,
+        filter,
         scans,
         cost: m.accrued,
         joined,
@@ -886,11 +1095,12 @@ fn join(plan: &SelectPlan, env: &EvalEnv, m: &mut Meter, mut b: Budget) -> Resul
     }
     let Some(Produced {
         mut pairs,
+        filter,
         scans,
         cost: joined_cost,
         joined,
         ..
-    }) = hash_matches(plan, env, m, &mut b)?
+    }) = hash_matches(plan, env, m, &mut b, &[])?
     else {
         return Ok(None);
     };
@@ -899,9 +1109,7 @@ fn join(plan: &SelectPlan, env: &EvalEnv, m: &mut Meter, mut b: Budget) -> Resul
     let total_width = plan.rels[1].offset + plan.rels[1].col_count;
     let row = width(total_width);
     let joined_rows = pairs.positions.len();
-    if let Some(f) = plan.post_join_filter() {
-        pairs.filter(&f, m)?;
-    }
+    pairs.filter(&filter, m)?;
     let n = pairs.positions.len();
     env.exec.observe_join(true, false, pairs.inputs[driver].n);
     for input in &pairs.inputs {

@@ -29,7 +29,7 @@ pub(super) fn existence(
     let Some(join) = &inner.phys.existence else {
         return Ok(None);
     };
-    let Some(c) = join.integer_source(inner) else {
+    let Some(c) = join.column_source(inner) else {
         return Ok(None);
     };
     let Some(input) = read(plan, 0, env, m, b, 0, None)? else {
@@ -47,7 +47,7 @@ pub(super) fn existence(
             m.guard()?;
         }
         m.charge(COSTS.operator_eval);
-        let found = join.probe_integer(inner, input.get(c, i), env, m)?;
+        let found = join.probe_column(inner, input.key(c, i), env, m)?;
         hits += i64::from(found);
         if found != anti {
             retained += width(input.cols.len()) + input.extra(i);
@@ -67,6 +67,7 @@ pub(super) fn existence(
     };
     Ok(Some(Produced {
         pairs,
+        filter: Tests::default(),
         scans: [cost, 0],
         cost,
         joined,
@@ -89,7 +90,7 @@ impl<'a> Seek<'a> {
                 let [BoundSrc::Sibling(c)] = eq.srcs.as_slice() else {
                     return None;
                 };
-                (eq.col_type.is_integer()
+                (ColumnKey::supports(eq.col_type)
                     && eq.host.is_none()
                     && eq.coll.is_none()
                     && eq.ranges.is_empty())
@@ -102,7 +103,7 @@ impl<'a> Seek<'a> {
                 let [BoundSrc::Sibling(c)] = eq.srcs.as_slice() else {
                     return None;
                 };
-                (eq.col_type.is_integer() && eq.host.is_none() && eq.coll.is_none())
+                (ColumnKey::supports(eq.col_type) && eq.host.is_none() && eq.coll.is_none())
                     .then_some((Self::Secondary(b), *c))
             }
             _ => None,
@@ -193,7 +194,7 @@ impl<'a> Lookup<'a> {
     }
     pub(super) fn append(
         &mut self,
-        x: Cell,
+        x: ColumnKey<'_>,
         right: &mut Input,
         m: &mut Meter,
         b: &mut Budget,
@@ -243,8 +244,8 @@ impl<'a> Lookup<'a> {
         };
         match seek {
             Seek::Primary(ty) => {
-                if let Some(x) = x.filter(|&x| ty.in_range(x)) {
-                    let hit = slots.lookup(&encode_int(*ty, x))?;
+                if let Some(key) = x.encode(*ty) {
+                    let hit = slots.lookup(&key)?;
                     m.charge_fetch_block(table.height(), 0, table.descent_fetches());
                     if let Some((node, at)) = hit {
                         add(m, node, at)?;
@@ -252,9 +253,9 @@ impl<'a> Lookup<'a> {
                 }
             }
             Seek::Secondary(ib) => {
-                if let Some(bound) = x.and_then(|v| ib.eq_cols[0].integer_prefix(v)) {
+                if let Some(bound) = ib.eq_cols[0].column_prefix(x) {
                     let index = self.index.unwrap();
-                    let prefix = 1 + ib.eq_cols[0].col_type.width_bytes();
+                    let prefix = bound.lo.as_ref().unwrap().len();
                     let mut key = Vec::new();
                     m.charge_block(index.overlap_node_count(&bound), 0);
                     index.store_scan(bound, false).fold_prefix(
@@ -295,6 +296,7 @@ pub(super) fn loops(
     env: &EvalEnv,
     m: &mut Meter,
     b: &mut Budget,
+    bodies: &[usize],
 ) -> Result<Option<Produced>> {
     let [edge] = plan.joins.as_slice() else {
         return Ok(None);
@@ -302,14 +304,12 @@ pub(super) fn loops(
     if matches!(edge.kind, JoinKind::Right | JoinKind::Full) {
         return Ok(None);
     }
-    let on = plan.join_on(0);
-    if on
-        .iter()
-        .chain(plan.post_join_filter().iter())
-        .any(|f| !f.conjuncts.iter().all(|e| comparison(e)))
-    {
+    let Some(on) = Tests::bind(plan.join_on(0).iter(), bodies) else {
         return Ok(None);
-    }
+    };
+    let Some(filter) = Tests::bind(plan.post_join_filter().iter(), bodies) else {
+        return Ok(None);
+    };
     let driver = optimize::physical_rel_ordinal(plan, 0);
     let inner = 1 - driver;
     let rel = &plan.rels[inner];
@@ -358,9 +358,10 @@ pub(super) fn loops(
         let mut start = 0;
         let prior_bytes = pairs.inputs[inner].bytes();
         if let Some(lookup) = &mut dynamic {
-            let x = pairs.inputs[driver].get(lookup.key - plan.rels[driver].offset, i);
+            let [a, z] = &mut pairs.inputs;
+            let (left, right) = if driver == 0 { (a, z) } else { (z, a) };
+            let x = left.key(lookup.key - plan.rels[driver].offset, i);
             let before = m.accrued;
-            let right = &mut pairs.inputs[inner];
             start = right.n;
             if !lookup.append(x, right, m, b, running + joined)? {
                 return Ok(None);
@@ -377,9 +378,7 @@ pub(super) fn loops(
         for j in start..end {
             m.join_pair(dynamic.is_none())?;
             let p = pair(i, j);
-            if let Some(f) = &on
-                && !pairs.passes(p, &f.conjuncts, m)?
-            {
+            if !pairs.passes(p, &on, m)? {
                 continue;
             }
             joined += row + pairs.inputs[driver].extra(i) + pairs.inputs[inner].extra(j);
@@ -409,6 +408,7 @@ pub(super) fn loops(
     }
     Ok(Some(Produced {
         pairs,
+        filter,
         scans,
         cost: m.accrued,
         joined,

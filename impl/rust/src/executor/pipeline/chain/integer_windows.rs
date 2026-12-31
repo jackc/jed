@@ -1333,10 +1333,15 @@ impl<'a> Joined<'a> {
 
     pub fn admit(&mut self, n: usize, held: i64, sizes: &[i64], meter: &Meter) -> bool {
         self.budget.held = held;
-        if !sizes.is_empty() {
-            self.budget.payload = Some(Box::new(mixed::ReaderPayload::joined(self.plan, sizes)));
-        }
         self.kept = n as i64;
+        if !sizes.is_empty() {
+            // The filtered spool also owns keys used only in ON or WHERE.
+            // Only gathered columns can become group keys or winners.
+            let payload = held - self.kept * self.budget.input_width;
+            self.budget.payload = Some(Box::new(mixed::ReaderPayload::joined(
+                self.plan, sizes, payload,
+            )));
+        }
         let groups = if self.plan.group_keys.is_empty() {
             1
         } else {

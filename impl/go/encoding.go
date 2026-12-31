@@ -1,5 +1,7 @@
 package jed
 
+import "bytes"
+
 // Order-preserving key encoding (CLAUDE.md §8; spec/design/encoding.md). Encoded
 // keys sort byte-for-byte identically to logical order, so stored key order needs no
 // comparator. Method int-be-signflip: fixed-width big-endian with the sign bit
@@ -45,11 +47,19 @@ func encodeBool(value bool) []byte {
 // — a value sorts before any value that extends it. A PK is NOT NULL, so the stored key is this
 // bare body with no presence tag.
 func encodeTerminated(content []byte) []byte {
-	out := make([]byte, 0, len(content)+2)
-	for _, b := range content {
-		out = append(out, b)
-		if b == 0x00 {
-			out = append(out, 0xFF)
+	return appendTerminated(make([]byte, 0, len(content)+2), content)
+}
+
+func appendTerminated(out, content []byte) []byte {
+	if i := bytes.IndexByte(content, 0); i < 0 {
+		out = append(out, content...)
+	} else {
+		out = append(out, content[:i]...)
+		for _, b := range content[i:] {
+			out = append(out, b)
+			if b == 0x00 {
+				out = append(out, 0xFF)
+			}
 		}
 	}
 	return append(out, 0x00, 0x01)

@@ -101,13 +101,25 @@ export function encodeBool(value: boolean): Uint8Array {
 // byte < 0xFF, so it sorts below any real continuation — a value sorts before any value that extends
 // it. A PK is NOT NULL, so the stored key is this bare body with no presence tag.
 export function encodeTerminated(content: Uint8Array): Uint8Array {
-  const out: number[] = [];
+  const out = new Uint8Array(terminatedWidth(content));
+  encodeTerminatedInto(out, 0, content);
+  return out;
+}
+
+export function terminatedWidth(content: Uint8Array): number {
+  let width = content.length + 2;
+  for (const b of content) if (b === 0) width++;
+  return width;
+}
+
+// A join can write directly into one reusable, framed key.
+export function encodeTerminatedInto(out: Uint8Array, at: number, content: Uint8Array): void {
   for (const b of content) {
-    out.push(b);
-    if (b === 0x00) out.push(0xff);
+    out[at++] = b;
+    if (b === 0x00) out[at++] = 0xff;
   }
-  out.push(0x00, 0x01);
-  return Uint8Array.from(out);
+  out[at] = 0x00;
+  out[at + 1] = 0x01;
 }
 
 // GIN_MAX_TERM_BYTES is the longest source a variable-width GIN term keeps (spec/design/gin.md

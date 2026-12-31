@@ -811,6 +811,10 @@ always true and the row constructor is outside the direct fold's
   bodies from both inputs. Compare direct, permuted materialized
   and guarded arithmetic forms, including empty bodies, NULLs and
   high bytes. Check unmatched probes and repeated aliases separately.
+  Use two registered bytewise columns as a single join key. Enumerate
+  equal non-NULL component pairs independently, exclude the same ID
+  and preserve an unmatched left row. Compare direct grouped execution
+  and a materialized permutation against the guarded row fold.
   Combine binary, text and decimal keys in one tuple, compare exact
   sums with integer cents and move a repeated alias through the reader.
   Compare exact, real and narrow host operands in the same reduction

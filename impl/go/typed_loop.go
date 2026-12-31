@@ -275,7 +275,7 @@ func (x *typedLoop) window(m *costMeter) (bool, error) {
 	n := x.input.rows
 	// A preflight decline leaves every candidate in this window
 	// untouched. An eager admission may fail before the next ON.
-	ordered := m.pendingTrips(int64(n) * (unit + x.bound))
+	ordered := x.windowTrips(m, unit)
 	if x.eager && m.queryMemoryActive() {
 		size := int64(n) * x.out.native.source.rowBytes()
 		for _, j := range x.payload {

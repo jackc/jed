@@ -537,9 +537,9 @@ impl ExistenceJoin {
         Ok(set)
     }
 
-    /// Bind a single stored integer key. Residual and chained probes
+    /// Bind a single stored column key. Residual and chained probes
     /// still need their full inner evaluator and first-match schedule.
-    pub(super) fn integer_source(&self, inner: &SelectPlan) -> Option<usize> {
+    pub(super) fn column_source(&self, inner: &SelectPlan) -> Option<usize> {
         let [key] = self.keys.as_slice() else {
             return None;
         };
@@ -558,10 +558,10 @@ impl ExistenceJoin {
             return None;
         }
         match &key.ty {
-            Type::Scalar(t) if t.is_integer() => {}
+            Type::Scalar(t) if t.is_integer() || t.is_text() => {}
             Type::Host(h)
-                if !self.is_indexed()
-                    && h.layout.is_int()
+                if ((!self.is_indexed() && h.layout.is_int())
+                    || h.layout.class() == crate::layout_gen::LayoutClass::Varbytes)
                     && !h.layout.custom_key()
                     && h.entry.is_some() => {}
             _ => return None,
@@ -575,7 +575,7 @@ impl ExistenceJoin {
             };
             if b.range.is_some()
                 || b.endpoint.is_some()
-                || !eq.col_type.is_integer()
+                || !ColumnKey::supports(eq.col_type)
                 || eq.host.is_some()
                 || eq.coll.is_some()
                 || !matches!(eq.srcs.as_slice(), [BoundSrc::Outer {level: 1, index}] if *index == key.outer)
@@ -586,31 +586,38 @@ impl ExistenceJoin {
         Some(key.outer)
     }
 
-    pub(super) fn probe_integer(
+    pub(super) fn probe_column(
         &self,
         inner: &SelectPlan,
-        x: Option<i64>,
+        x: ColumnKey<'_>,
         env: &EvalEnv,
         m: &mut Meter,
     ) -> Result<bool> {
         match &self.method {
             Method::Hash { distinct, .. } => {
-                let value = x.map_or(Value::Null, |v| match &self.keys[0].ty {
-                    Type::Host(h) => {
+                let value = match (x, &self.keys[0].ty) {
+                    (ColumnKey::Null, _) => Value::Null,
+                    (ColumnKey::Word(v), Type::Host(h)) => {
                         crate::host_type::host_int_value_of(h.entry.as_ref().unwrap(), v)
                     }
-                    _ => Value::Int(v),
-                });
+                    (ColumnKey::Word(v), _) => Value::Int(v),
+                    (ColumnKey::Body(bytes), Type::Host(h)) => {
+                        crate::host_type::host_value_of(h.entry.as_ref().unwrap(), bytes.to_vec())
+                    }
+                    (ColumnKey::Body(bytes), _) => {
+                        Value::Text(String::from_utf8(bytes.to_vec()).expect("validated text"))
+                    }
+                };
                 self.probe_set(inner, distinct, |_| &value, env, m)
             }
             Method::Index { .. } => {
                 let Some(ScanBound::Index(index)) = &inner.phys.rel_bounds[0] else {
                     unreachable!()
                 };
-                let Some(bound) = x.and_then(|v| index.eq_cols[0].integer_prefix(v)) else {
+                let Some(bound) = index.eq_cols[0].column_prefix(x) else {
                     return Ok(false);
                 };
-                let prefix = 1 + index.eq_cols[0].col_type.width_bytes();
+                let prefix = bound.lo.as_ref().unwrap().len();
                 self.first_match(inner, (bound, prefix), true, env, m)
             }
         }

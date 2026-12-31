@@ -2,28 +2,27 @@
 // columns indexed by the original logical slots. A streaming index chain
 // instead borrows the selected position in each live probe.
 import { cancellationCheckpoint } from "./cancel.ts";
-import { COSTS, MEMORY_ENTRY, MEMORY_VALUE } from "./costs.ts";
-import { encodeIntInto } from "./encoding.ts";
+import type { ColType } from "./catalog.ts";
+import { COSTS } from "./costs.ts";
 import { COOPERATE, shouldCooperate, type Steps } from "./execution.ts";
-import {
-  hashJoinFnv1a,
-  physicalRelOrdinal,
-  type EvalEnv,
-  type HashJoinPlan,
-  type SelectPlan,
-} from "./executor.ts";
-import { NULL_INTEGER } from "./integer_pipeline.ts";
-import { hashJoinWork } from "./key_meter.ts";
-import { type Budget, columnCondition, Input, read, width } from "./resident.ts";
+import { physicalRelOrdinal, type EvalEnv, type SelectPlan } from "./executor.ts";
+import { buildPositionHash } from "./join_keys.ts";
+import { type Budget, columnCondition, Input, read, type ReadBody, width } from "./resident.ts";
 import { joinOn, pushdownSafe } from "./rewrite.ts";
 import type { TableStore } from "./storage.ts";
-import { typeScalar, widthBytes } from "./types.ts";
 
 export type IndexProbe = {
   from: number;
   variable: boolean;
   access: string;
-  seek(x: number, hits: Input, running: number, joined: number): Steps<boolean>;
+  seek(
+    input: Input,
+    slot: number,
+    pos: number,
+    hits: Input,
+    running: number,
+    joined: number,
+  ): Steps<boolean>;
 };
 
 type Step = {
@@ -34,7 +33,12 @@ type Step = {
   cost: bigint;
 };
 
-export type JoinCounts = Budget & { scans: bigint[]; steps: Step[]; buildRows: number };
+export type JoinCounts = Budget & {
+  types: ColType[];
+  scans: bigint[];
+  steps: Step[];
+  buildRows: number;
+};
 
 // The ordinary spool executor uses exactly this gate. In particular a
 // LEFT edge keeps its own completion and NULL-extension boundary.
@@ -59,12 +63,18 @@ type ReadColumn = (slot: number) => (left: number, right: number) => number;
 
 // Each step owns every ON tree made ready at that depth, in the order
 // chosen by the planner. A rejected candidate never reaches a later tree.
-function bindOn(plan: SelectPlan, indices: number[], read: ReadColumn, stats: JoinCounts) {
+function bindOn(
+  plan: SelectPlan,
+  indices: number[],
+  read: ReadColumn,
+  body: ReadBody,
+  stats: JoinCounts,
+) {
   const tests: ((left: number, right: number) => boolean)[] = [];
   for (const i of indices) {
     const on = joinOn(plan, i);
     if (!on) continue;
-    const test = columnCondition(on, stats.meter, read);
+    const test = columnCondition(on, stats.meter, read, body, stats.types);
     if (!test) return null;
     tests.push(test);
   }
@@ -75,94 +85,21 @@ function bindOn(plan: SelectPlan, indices: number[], read: ReadColumn, stats: Jo
   };
 }
 
-// Borrow both sets of columns. Hash the canonical framed key in a
-// reusable buffer. Compare the exact components on every bucket hit,
-// including when more than one prefix relation contributes to the key.
-function* buildHash(
-  hash: HashJoinPlan,
-  offset: number,
-  left: Input,
-  right: Input,
-  running: number,
-  stats: JoinCounts,
-) {
-  const m = stats.meter;
-  let length = 0;
-  const parts = hash.keys.map((k) => {
-    const type = typeScalar(k.type);
-    const len = widthBytes(type);
-    const at = length + 4;
-    length = at + len;
-    const blocks = hashJoinWork(len);
-    return {
-      probe: left.cols[k.left]!,
-      build: right.cols[k.right - offset]!,
-      type,
-      len,
-      at,
-      buildCost: COSTS.hashBuild * blocks,
-      probeCost: COSTS.hashProbe * blocks,
-    };
-  });
-  const frame = new Uint8Array(length);
-  for (const part of parts) frame[part.at - 1] = part.len;
-  function key(i: number, build: boolean) {
-    let present = true;
-    for (const p of parts) {
-      m.guard();
-      const x = (build ? p.build : p.probe)[i]!;
-      if (x === NULL_INTEGER) {
-        present = false;
-        m.charge(build ? COSTS.hashBuild : COSTS.hashProbe);
-      } else {
-        m.charge(build ? p.buildCost : p.probeCost);
-        encodeIntInto(frame, p.at, p.type, BigInt(x));
-      }
-    }
-    return present ? hashJoinFnv1a(frame) : null;
-  }
-  const entry = stats.work
-    ? MEMORY_ENTRY + 2 * MEMORY_VALUE + length + width(right.cols.length)
-    : MEMORY_ENTRY + parts.length * MEMORY_VALUE;
-  const buckets = new Map<bigint, number[]>();
-  let bytes = 0;
-  for (let j = 0; j < right.n; j++) {
-    if (shouldCooperate()) yield COOPERATE;
-    const k = key(j, true);
-    if (k === null) continue;
-    bytes += entry + (stats.work ? right.extra(j) : 0);
-    if (!stats.phase(running, bytes)) return null;
-    const bucket = buckets.get(k);
-    if (bucket) bucket.push(j);
-    else buckets.set(k, [j]);
-  }
-  return {
-    bytes,
-    verify: COSTS.hashProbe * hashJoinWork(length),
-    probe(i: number) {
-      const k = key(i, false);
-      return k === null ? undefined : buckets.get(k);
-    },
-    equal(i: number, j: number) {
-      for (const p of parts) if (p.probe[i] !== p.build[j]) return false;
-      return true;
-    },
-  };
-}
-
 // One dynamic scan contributes its own work even when it has no hits.
 // Both staged and depth-first probes use the same bound readers.
 function* probeSteps(
   stats: JoinCounts,
   ordinal: number,
   probe: IndexProbe,
-  value: number,
+  input: Input,
+  slot: number,
+  pos: number,
   hits: Input,
   running: number,
   joined: number,
 ) {
   const before = stats.meter.accrued;
-  if (!(yield* probe.seek(value, hits, running, joined))) return false;
+  if (!(yield* probe.seek(input, slot, pos, hits, running, joined))) return false;
   stats.scans[ordinal]! += stats.meter.accrued - before;
   stats.examined[ordinal]! += hits.n;
   stats.emitted[ordinal]! += hits.n;
@@ -182,7 +119,7 @@ function* indexedPositions(
   const variable = order.filter((r) => inputs[r]!.payload || probes[r]?.variable);
   const at = plan.rels.map(() => -1);
   const slots = plan.relMasks.flatMap((mask, r) =>
-    mask.map((used, c) => (used ? () => inputs[r]!.get(c, at[r]!) : undefined)),
+    mask.map((used, c) => (used ? { r, c } : undefined)),
   );
   const output = new Input(slots.length);
   const columns = plan.relMasks.flatMap((mask, r) =>
@@ -190,7 +127,19 @@ function* indexedPositions(
   );
   const tests = [];
   for (const edge of plan.phys.joinSteps) {
-    const on = bindOn(plan, edge.onIndices, (c) => slots[c]!, stats);
+    const on = bindOn(
+      plan,
+      edge.onIndices,
+      (slot) => {
+        const { r, c } = slots[slot]!;
+        return () => inputs[r]!.get(c, at[r]!);
+      },
+      (slot) => {
+        const { r, c } = slots[slot]!;
+        return () => inputs[r]!.bodies[c]?.[at[r]!];
+      },
+      stats,
+    );
     if (!on) return null;
     tests.push(on);
   }
@@ -231,9 +180,22 @@ function* indexedPositions(
     stats.steps[depth]!.probes++;
     const inner = order[++depth]!;
     const probe = probes[inner]!;
-    const value = slots[probe.from]!();
+    const src = slots[probe.from]!;
     const hits = inputs[inner]!;
-    if (!(yield* probeSteps(stats, inner, probe, value, hits, 0, output.bytes))) return null;
+    if (
+      !(yield* probeSteps(
+        stats,
+        inner,
+        probe,
+        inputs[src.r]!,
+        src.c,
+        at[src.r]!,
+        hits,
+        0,
+        output.bytes,
+      ))
+    )
+      return null;
     stats.prior += hits.bytes;
   }
   let through = stats.scans[driver]!;
@@ -310,13 +272,18 @@ function* stagedPositions(
         c >= rel.offset && c < end
           ? (_, j) => inner.get(c - rel.offset, j)
           : (i) => current.get(c, i),
+      (c) =>
+        c >= rel.offset && c < end
+          ? (_, j) => inner.bodies[c - rel.offset]?.[j]
+          : (i) => current.bodies[c]?.[i],
       stats,
     );
     if (!on) return null;
     const start = m.accrued;
     through += stats.scans[ordinal]!;
     const hash = edge?.hashJoin;
-    const table = hash && (yield* buildHash(hash, rel.offset, current, inner, running, stats));
+    const table =
+      hash && (yield* buildPositionHash(hash, current, 0, inner, rel.offset, running, stats));
     if (hash && !table) return null;
     if (table && bound) stats.prior -= inner.bytes;
     const right = extend(ordinal);
@@ -347,19 +314,20 @@ function* stagedPositions(
           for (const j of bucket) {
             if (shouldCooperate()) yield COOPERATE;
             m.guard();
-            m.charge(table.verify);
+            m.charge(table.verify(j));
             if (bound && table.equal(i, j)) candidates += buildRow + inner.extra(j);
           }
           if (!stats.phase(running, retained, candidates, next.n * row + next.payload)) return null;
         }
       } else if (probe) {
-        const value = current.get(probe.from, i);
         if (
           !(yield* probeSteps(
             stats,
             ordinal,
             probe,
-            value,
+            current,
+            probe.from,
+            i,
             inner,
             running,
             next.n * row + next.payload,

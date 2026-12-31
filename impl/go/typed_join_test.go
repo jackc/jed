@@ -320,8 +320,9 @@ func TestLeafTypedJoinMemory(t *testing.T) {
 // inside a bucket, an ON recheck, a repeated sort key and a cursor pull.
 func TestLeafTypedJoinCeiling(t *testing.T) {
 	s := laneSession(t, "join-prefix.jed", []string{
-		"CREATE TABLE t(id i32 PRIMARY KEY,k i32,tag text)",
-		"INSERT INTO t SELECT g, nullif(g%4,0),CASE WHEN g%5=0 THEN NULL WHEN g%2=0 THEN '東京' ELSE 'a' END FROM generate_series(1,11) g",
+		"CREATE TABLE t(id i32 PRIMARY KEY,k i32,tag text,body bytea)",
+		"INSERT INTO t SELECT g, nullif(g%4,0),CASE WHEN g%5=0 THEN NULL WHEN g%2=0 THEN '東京' ELSE 'a' END," +
+			"CASE WHEN g%7=0 THEN NULL WHEN g%2=0 THEN '\\x'::bytea ELSE '\\xff000080ff'::bytea END FROM generate_series(1,11) g",
 	})
 	const high = 1 << 22
 	const cte = "WITH c AS MATERIALIZED (SELECT id,k,tag FROM t) "
@@ -330,6 +331,7 @@ func TestLeafTypedJoinCeiling(t *testing.T) {
 	for _, sql := range []string{
 		direct,
 		"SELECT count(*),sum(a.id+b.id) FROM t a JOIN t b ON a.k=b.k AND a.tag=b.tag",
+		"SELECT count(*),sum(a.id+b.id) FROM t a JOIN t b ON a.body=b.body AND a.k=b.k AND a.tag=b.tag",
 		cte + "SELECT a.id,b.id FROM c a JOIN c b ON a.k=b.k AND a.id<>b.id WHERE a.id>3 AND a.id<b.id ORDER BY a.tag,b.tag LIMIT 4",
 		cte + "SELECT count(*),count(b.id) FROM c a LEFT JOIN t b ON a.k=b.k AND a.id<>b.id WHERE a.id>2",
 		"SELECT a.k,count(*),sum(b.id) FROM t a JOIN t b ON a.k=b.k GROUP BY a.k ORDER BY sum(b.id),a.k",

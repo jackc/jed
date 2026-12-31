@@ -1285,6 +1285,11 @@ guarded at once:
 | A recursive CTE's `UNION` | each row of the non-recursive term and of every iteration, before its duplicate check | every column |
 | A window's `PARTITION BY`, once per shared partition/sort group with one | each input row | the partition keys |
 
+For a grouping set, use the resolved key positions, including repetitions.
+An executor may share a decoded value or a lookup between identical positions.
+It still charges the logical tuple, so changing the input path or spilling
+cannot change its cost.
+
 `UNION ALL` and a recursive CTE's `UNION ALL` build no table and charge nothing. A set operation
 charges every row of its left operand, then every row of its right, before it combines them, on a
 meter that starts from the two operands' cost so its guard sees the statement's total; its trailing
