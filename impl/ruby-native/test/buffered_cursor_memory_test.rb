@@ -10,6 +10,9 @@ module NativeBufferedCursorMemoryTests
 
   def assert(value, message) = (raise(message) unless value)
 
+  # A cursor settles what it holds for the rows of a run together.
+  def held(cursor, account) = (cursor.cost; account.used)
+
   def error(code)
     yield
     raise "expected #{code}"
@@ -65,7 +68,7 @@ module NativeBufferedCursorMemoryTests
         expected.each_with_index do |row, index|
           actual = cursor.next
           account ||= execution.instance_variable_get(:@query_memory)
-          assert(actual == row && account && account.used == remaining[index], 'collation decoration lost a suspended buffered owner')
+          assert(actual == row && account && held(cursor, account) == remaining[index], 'collation decoration lost a suspended buffered owner')
           text = actual[text_index]
           assert(!text || (text.is_a?(JedNative::CollatedText) && text.collation_label.name == 'unicode' && text.collation_label.table.equal?(environment.collations['unicode'])), 'buffered transfer changed loaded collation metadata')
         end
@@ -183,8 +186,8 @@ module NativeBufferedCursorMemoryTests
       assert(cursor.next == expected[0], 'buffered cursor lost its captured budget')
       account = execution.instance_variable_get(:@query_memory)
       assert(account && account.limit == 873 && account.peak == 873, 'WITH omitted its buffered result admission')
-      assert(account.used == 194, 'first buffered row was not released before yield')
-      assert(cursor.next == expected[1] && account.used == 96, 'second buffered row was not released')
+      assert(held(cursor, account) == 194, 'first buffered row was not released before yield')
+      assert(cursor.next == expected[1] && held(cursor, account) == 96, 'second buffered row was not released')
       cursor.close
       assert(account.used.zero?, 'early close retained unread buffered rows')
       assert(cursor.instance_variable_get(:@engine).nil? && database.instance_variable_get(:@pins).empty?, 'early close retained the cursor snapshot')
@@ -213,8 +216,8 @@ module NativeBufferedCursorMemoryTests
         execution = cursor.instance_variable_get(:@engine)
         assert(cursor.next == [1], 'buffered query yielded the wrong first row')
         account = execution.instance_variable_get(:@query_memory)
-        assert(account && account.used == 64, 'buffered query lost its live account or failed to transfer a row')
-        assert(cursor.next == [2] && account.used.zero?, 'buffered query did not release its final row')
+        assert(account && held(cursor, account) == 64, 'buffered query lost its live account or failed to transfer a row')
+        assert(cursor.next == [2] && held(cursor, account).zero?, 'buffered query did not release its final row')
         cursor.close
         assert(session.query(query).rows == [[1], [2]], 'collector double-counted a buffered result')
       end

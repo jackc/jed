@@ -16,7 +16,7 @@ module JedNative
     end
     # Takes rows that are already projected. Each is paid for as it is delivered: one unit when `priced`,
     # which stops before the row a ceiling refuses, or what `prices` says, which are known to fit. A row
-    # leaves only while `spare` units are left after it. `release` gives up what the statement holds for one.
+    # leaves only while `spare` units are left after it. `release` gives up what the statement holds for some.
     def append(rows, priced: false, prices: nil, spare: 1, release: nil)
       index = 0
       while index < rows.length
@@ -199,7 +199,7 @@ module JedNative
       # A buffered row transfers out of the engine before a collecting host admits its copy.
       if @query_memory && owner
         even = MemorySchedule::ROW + relation.columns.length * MemorySchedule::VALUE if relation.columns.all? { |column| JoinFootprint::SIZELESS.include?(column[:type]) }
-        release = ->(row) { query_memory_release(owner, even || query_memory_row_bytes(row, relation.columns, mask)) }
+        release = ->(taken) { query_memory_release(owner, even ? taken.length * even : taken.sum { |row| query_memory_row_bytes(row, relation.columns, mask) }) }
       end
       return relation.tap { output.append(rows) } unless release
       output.append(rows.shift(CursorOutput::BATCH), release: release) until rows.empty?
@@ -314,13 +314,14 @@ module JedNative
       @engine ? @engine.cost : @final_cost
     end
 
-    # Pays for the rows taken since the last payment. Whoever reads the meter of the cursor or its session
-    # calls this first.
+    # Pays for the rows taken since the last payment, and gives up what the statement held for them. Whoever
+    # reads the meter of the cursor or its session calls this first.
     def settle
       ready = @ready
       return unless ready&.paid && ready.paid < ready.position
       taken = ready.position - ready.paid
-      @engine.debit(ready.prices.equal?(CursorOutput::ONE_EACH) ? taken : ready.prices[ready.paid, taken].sum)
+      @engine.debit(ready.prices.equal?(CursorOutput::ONE_EACH) ? taken : ready.prices[ready.paid, taken].sum) if ready.prices
+      ready.release&.call(ready.rows[ready.paid, taken])
       ready.paid = ready.position
     end
 
@@ -343,20 +344,25 @@ module JedNative
     # resumed for each. What `prices` says is owed for a row once it is taken: under a lifetime ceiling, whose
     # rest other statements of the session may spend meanwhile, it is paid at once. Otherwise the rows are
     # known to fit, and it is paid with the other rows taken since, of which the first `paid` have been.
-    # `held`: a host that keeps the rows pays memory for them.
+    # `held`: a host that keeps the rows pays memory for them. `release` gives up the statement's own hold.
     ReadyRows = Struct.new(:rows, :columns, :prices, :spare, :position, :paid, :held, :release)
 
     def accept_rows(rows, columns, prices, spare, release)
       held = @engine.instance_variable_get(:@query_memory) ? true : false
-      if @captured_plan || @collecting && held
+      if @collecting && held && !@captured_plan && (bytes = @engine.query_memory_rows_bytes(rows, columns)) <= @engine.query_memory_room
+        # All of them are taken before the executor goes on.
+        release&.call(rows)
+        @engine.query_memory_add(@collection_owner ||= @engine.query_memory_owner, bytes)
+        held = release = nil
+      elsif @captured_plan || @collecting && held
         return rows.each_with_index do |row, index|
           @engine.debit(prices[index]) if prices
-          release&.call(row)
+          release&.call([row])
           accept_row(row, columns)
         end
       end
       describe(columns) unless @row_type
-      Fiber.yield(ReadyRows.new(rows, columns, prices || nil, spare, 0, (0 if prices && !@engine.lifetime_max_cost.positive?), held, release))
+      Fiber.yield(ReadyRows.new(rows, columns, prices || nil, spare, 0, (0 if release || prices && !@engine.lifetime_max_cost.positive?), held, release))
     end
 
     def describe(columns)
@@ -383,8 +389,10 @@ module JedNative
       end
       @engine.pay_delivered(ready.prices[position], ready.spare) if ready.prices && !ready.paid
       row = ready.rows[position]
-      ready.release&.call(row)
-      collect(row, ready.columns) if @collecting && ready.held
+      if @collecting && ready.held
+        settle
+        collect(row, ready.columns)
+      end
       detach(row)
     rescue Error
       close
