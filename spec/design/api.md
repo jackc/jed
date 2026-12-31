@@ -1134,9 +1134,10 @@ An anonymous record (a `ROW(…)` expression) does not type a parameter (`42P18`
 other argument fixes: `array_length($1, 1)` is `42804`, as in PostgreSQL (functions.md §9.1).
 
 **Binding is two-phase / all-or-nothing**, like `INSERT`/`UPDATE`: every supplied value is
-coerced to its inferred type up front (out-of-range → `22003`, wrong family → `42804`, NULL
-into a NOT NULL target → `23502`, bad `bytea`/`uuid` text → `22P02`) **before any row is
-touched**, so a bad binding fails deterministically with no partial work. A supplied **text**
+coerced to its inferred type up front (out-of-range → `22003`, wrong family → `42804`, bad
+`bytea`/`uuid` text → `22P02`) **before any row is touched**, so a bad binding fails
+deterministically with no partial work. A NULL binds to every type: a NOT NULL target raises `23502`
+when a row is written, as in PostgreSQL. A supplied **text**
 value is first checked as PostgreSQL checks a text-format parameter's encoding: it must be valid
 UTF-8 without a NUL byte ([types.md §11](types.md)), else `22021` naming the first bad sequence
 (`invalid byte sequence for encoding "UTF8": 0xff`), so no such value is ever compared, stored, or

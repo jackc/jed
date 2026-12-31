@@ -48,25 +48,25 @@ sql = "INSERT INTO t VALUES (501, 'from the client')"
 [[step]]
 actor = "b"
 command = "backup"
-form = "pages"
+form = "page_identical"
 path = "client_pi"
 
 [[step]]
 actor = "b"
 command = "backup"
-form = "compact"
+form = "compacted"
 path = "client_c"
 
 [[step]]
 actor = "a"
 command = "backup"
-form = "pages"
+form = "page_identical"
 path = "owner_pi"
 
 [[step]]
 actor = "a"
 command = "backup"
-form = "compact"
+form = "compacted"
 path = "owner_c"
 
 [[step]]

@@ -783,8 +783,8 @@ A **comparison atom** is one of:
   boolean position is boolean), so `WHERE live` implies `live = true` and back.
 
 The prover constant families, each ordered within itself: integer literals (by value), `text` (byte
-order — `C`), `decimal` (by value), `date`, `timestamp`, `timestamptz`, `boolean` (`false < true`),
-`uuid` (byte order). An integer and a decimal are also ordered against each other, by value: jed
+order — `C`), `decimal` (by value), `date`, `time`, `timestamp`, `timestamptz`, `boolean`
+(`false < true`), `uuid` (byte order). An integer and a decimal are also ordered against each other, by value: jed
 compares an integer column with a decimal constant directly, and keeps a predicate's integer literal
 on a decimal column as written, so `price > 2.5` implies `price > 0` and `amt > 30.5` implies
 `amt > 0`. No other pair of families is ordered (jed has no implicit `date`/`timestamp` comparison,
