@@ -28,11 +28,24 @@ module JedNative
 
     private
 
-    # Replaces an instant by the wall time in the session's zone, or that by its instant, for one unit.
-    def zoned(code, to:)
+    # Replaces an instant by the wall time in the session's zone or a named one, or that by its instant,
+    # for one unit.
+    def zoned(code, to:, zone: nil)
       raise Unsupported unless @calls
       line("#{@work} += 1")
-      line("#{code} = #{engine_call("#{to == :wall ? 'wall_micros' : 'instant_micros'}(#{code})")}")
+      line("#{code} = #{engine_call("#{to == :wall ? 'wall_micros' : 'instant_micros'}(#{[code, *zone].join(', ')})")}")
+    end
+
+    # AT TIME ZONE with a constant zone.
+    def at_time_zone(expression, depth)
+      zone, source = expression.args
+      raise Unsupported unless zone.kind == :literal && zone.type == 'text' && zone.value.is_a?(String) && %w[timestamp timestamptz].include?(source.type)
+      operand = loaded(source, depth + 1)
+      name = strict(operand) do |result|
+        finite(operand.code, MICROS)
+        assign(result, operand.code).tap { |code| zoned(code, to: source.type == 'timestamptz' ? :wall : :instant, zone: constant(zone.value)) }
+      end
+      Value.new(code: name, form: :integer, scale: 0, nullable: operand.nullable)
     end
 
     def finite(code, range) = line("return if #{code} < #{constant(range[0])} || #{code} > #{constant(range[1])}")
@@ -41,9 +54,10 @@ module JedNative
     def datetime_arithmetic(expression, depth)
       operator, (left, right) = expression.value, expression.args
       raise Unsupported unless %w[+ -].include?(operator)
-      left, right = right, left if operator == '+' && !%w[date timestamp].include?(left.type)
-      raise Unsupported unless %w[date timestamp].include?(left.type)
-      return interval_shift(operator, left, right, depth) if right.type == 'interval' && expression.type == 'timestamp'
+      instants = %w[date timestamp timestamptz]
+      left, right = right, left if operator == '+' && !instants.include?(left.type)
+      raise Unsupported unless instants.include?(left.type)
+      return interval_shift(operator, left, right, depth) if right.type == 'interval' && %w[timestamp timestamptz].include?(expression.type)
       dates = right.type == 'date' && operator == '-' && expression.type == 'i32'
       raise Unsupported unless left.type == 'date' && (dates || INTEGER_DIGITS.key?(right.type) && expression.type == 'date')
       day, other = loaded(left, depth + 1), loaded(right, depth + 1)
@@ -59,6 +73,7 @@ module JedNative
       base = loaded(left, depth + 1)
       unit, factor = interval_product(right, depth + 1)
       operands = [base, factor].compact
+      by_wall = left.type == 'timestamptz'
       name = strict(*operands) do |result|
         start = left.type == 'date' ? "#{base.code} * #{DAY}" : base.code
         code = assign(result, start)
@@ -69,11 +84,15 @@ module JedNative
             step = local("#{factor.code} * #{constant(amount)}")
             line("return if #{step} > #{EXACT} || #{step} < -#{EXACT}")
             in_range(step, 'i32') if size == DAY
-            line("#{code} #{operator}= #{step}#{" * #{DAY}" if size == DAY}")
-          else
-            line("#{code} #{operator}= #{constant(amount * size)}")
           end
+          # Days are added to the wall time, and none cost nothing.
+          line("if #{step} != 0") if by_wall && size == DAY && factor
+          zoned(code, to: :wall) if by_wall && size == DAY
+          line("#{code} #{operator}= #{factor ? "#{step}#{" * #{DAY}" if size == DAY}" : constant(amount * size)}")
           finite(code, MICROS)
+          next unless by_wall && size == DAY
+          line("#{code} = #{engine_call("instant_micros(#{code})")}")
+          line('end') if factor
         end
         code
       end

@@ -288,8 +288,8 @@ counts the rows that reach it and the counts are multiplied at the end of the ru
 on the size of a value is added up row by row. A program supports integer, decimal and f64 arithmetic, integer
 and decimal casts, comparisons of one type, IN lists, BETWEEN, three-valued logic, CASE, COALESCE, NULLIF, ROUND
 to a fixed scale, LIKE with a simple pattern, the common text functions, and dates and timestamps with whole days
-or intervals without months (`column_datetimes.rb`). It asks the engine for the wall time of a timestamptz, so
-a program holds no zone. It also computes the f64 functions that Ruby has, and
+or intervals without months (`column_datetimes.rb`). It asks the engine for the wall time of a timestamptz, by
+the session's zone or by a constant one of AT TIME ZONE, so a program holds no session zone. It also computes the f64 functions that Ruby has, and
 casts numbers, Booleans, dates and timestamps to text. Text leaves a program with the collation label that the
 evaluator would give it. Branches whose decimals differ in scale assign the engine's `Decimal`, which a
 whole-table sum takes too.

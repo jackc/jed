@@ -100,7 +100,9 @@ module JedNative
       return Float::NAN if nan || positive && negative
       return positive ? Float::INFINITY : -Float::INFINITY if positive || negative
       Types.out_of_range(expression.type) if total.infinite?
-      expression.value == 'sum' ? total : Types.binary('/', total, count.to_f, type: expression.type)
+      # Unlike the operator, an average may round to zero.
+      return total if expression.value == 'sum'
+      expression.type == 'f32' ? [total / count].pack('e').unpack1('e') : total / count
     end
 
     def extreme_state(name, &work)

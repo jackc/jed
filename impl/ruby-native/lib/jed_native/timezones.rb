@@ -156,20 +156,20 @@ module JedNative
       raise Error.new('22023', "time zone \"#{name}\" not recognized")
     end
 
+    MAX_RESOLVED = 16
+
     def resolve_timezone(name = nil)
+      name ||= timezone
+      @zones ||= {}
+      return @zones[name] if @zones.key?(name)
       @environment ||= Environment.new
-      return session_zone unless name
-      TimeZoneData.fixed(name) || @environment.timezones[name] || @environment.timezones.find { |key, _| key.casecmp?(name) }&.last || (raise Error.new('22023', "time zone #{name} is not recognized"))
+      zone = TimeZoneData.fixed(name) || @environment.timezones[name] || @environment.timezones.find { |key, _| key.casecmp?(name) }&.last || (raise Error.new('22023', "time zone #{name} is not recognized"))
+      @zones.shift if @zones.length >= MAX_RESOLVED
+      @zones[name] = zone
     end
-    def session_zone
-      return @session_zone if @session_zone_name.equal?(timezone)
-      zone = resolve_timezone(timezone)
-      @session_zone_name = timezone
-      @session_zone = zone
-    end
-    # The same conversions as `Conversion` has, for a compiled program.
-    def wall_micros(micros) = session_zone.instant_to_local(micros)
-    def instant_micros(micros) = session_zone.local_to_instant(micros)
+    # The conversions of a compiled program, by the session's zone or by a named one.
+    def wall_micros(micros, zone = nil) = resolve_timezone(zone).instant_to_local(micros)
+    def instant_micros(micros, zone = nil) = resolve_timezone(zone).local_to_instant(micros)
     def timezone_at(micros) = resolve_timezone.offset_at(micros.div(1_000_000))
     def local_to_instant(micros) = resolve_timezone.local_to_instant(micros)
 

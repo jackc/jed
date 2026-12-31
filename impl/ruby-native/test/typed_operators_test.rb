@@ -390,6 +390,8 @@ module NativeTypedOperatorsTests
     "SELECT id, date_trunc('millennium', tz)::text, extract(epoch FROM at)::text FROM z",
     "SELECT date_trunc('quarter', tz) AS q, count(*), min(tz) FROM z GROUP BY 1 ORDER BY 1",
     "SELECT count(*) FROM z WHERE tz::date > '2021-06-01' AND extract(minute FROM tz) < 40",
+    "SELECT id, tz AT TIME ZONE 'America/New_York', at AT TIME ZONE 'Australia/Lord_Howe', date_trunc('day', tz AT TIME ZONE '+05:30') FROM z",
+    "SELECT id, tz + interval '1 day', tz - interval '36 hours', interval '2 days 5 minutes' * (id % 3) + tz, tz + interval '1 month' FROM z",
     'SELECT id, f::text, (id % 2 = 0)::text, (id / 4.0)::text FROM z', 'SELECT id, f / (id % 9 + 1), abs(f), floor(f), ceil(f) FROM z',
     'SELECT id, sqrt(f), ln(f), exp(f), log10(f) FROM z WHERE f > 0 AND f < 300', 'SELECT id, sqrt(f) FROM z', 'SELECT id, 1 / f FROM z', 'SELECT id, exp(f) FROM z'
   ].freeze
@@ -423,6 +425,7 @@ module NativeTypedOperatorsTests
   JedNative::Engine.prepend(Rows)
 
   PROGRAMS = [
+    "SELECT date_trunc('day', tz AT TIME ZONE 'America/New_York'), tz - interval '7 days', tz + (id % 3) * interval '1 day' FROM z WHERE id < 900",
     "SELECT date_trunc('day', tz), date_trunc('month', tz), extract(hour FROM tz), tz::text, tz::date, at::timestamptz FROM z WHERE id < 900",
     'SELECT f::text, at::text, (id / 4.0)::text, sqrt(abs(f)), exp(f / 100), ln(abs(f) + 1), floor(f), f / 2.0::f64 FROM z WHERE id < 900'
   ].freeze

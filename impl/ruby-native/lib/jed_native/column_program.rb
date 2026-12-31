@@ -707,7 +707,7 @@ module JedNative
       owe
       return like(expression, depth) if ['like', 'not like'].include?(operator)
       return concatenate(expression, depth) if operator == '||' && expression.type == 'text'
-      return datetime_arithmetic(expression, depth) if expression.args.any? { |argument| %w[date timestamp].include?(argument.type) } && !COMPARISONS.key?(operator)
+      return datetime_arithmetic(expression, depth) if expression.args.any? { |argument| %w[date timestamp timestamptz].include?(argument.type) } && !COMPARISONS.key?(operator)
       if FLIPPED.key?(operator) && (side = expression.args.index { |argument| argument.kind == :initplan && argument.type == 'decimal' })
         return scalar_comparison(side == 1 ? operator : FLIPPED[operator], loaded(expression.args[1 - side], depth + 1, leaving: expression.args[1 - side].type == 'decimal'), expression.args[side])
       end
@@ -1034,6 +1034,7 @@ module JedNative
       return character_count(arguments.first, depth) if CHARACTER_COUNTS.include?(name) && arguments.length == 1
       return date_part(expression, depth) if name == 'extract'
       return date_trunc(expression, depth) if name == 'date_trunc'
+      return at_time_zone(expression, depth) if name == 'timezone' && arguments.length == 2
       return text_call(name, arguments, depth) if TEXT_FUNCTIONS.include?(name) && arguments.first.type == 'text'
       type = expression.type
       return round(arguments, depth) if name == 'round' && type == 'decimal' && arguments.first.type == 'decimal'

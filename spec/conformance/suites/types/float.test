@@ -168,3 +168,18 @@ SELECT CAST(f32 '0.1' AS f64)
 # the full key surface is exercised in types/float_key.test) ---
 statement ok
 CREATE TABLE okpk (k f64 PRIMARY KEY)
+
+# An average that rounds to zero is not an underflow, as it is for the division operator.
+statement ok
+CREATE TABLE tiny (id i32 PRIMARY KEY, d f64)
+
+statement ok
+INSERT INTO tiny VALUES (1, 5e-324), (2, 0)
+
+query R nosort
+SELECT avg(d) FROM tiny
+----
+0
+
+statement error 22003
+SELECT d / 2 FROM tiny WHERE id = 1
