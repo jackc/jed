@@ -399,3 +399,49 @@ SELECT lt.id, s2.g FROM lt RIGHT JOIN LATERAL (SELECT 1 AS k) s ON lt.id = s.k, 
 ----
 1
 2
+
+# --- An unqualified name is the LATERAL item's own column before it is one of the relations beside it ---
+
+# ... also where the relation beside it is a derived table, or an enclosing query has the name too.
+# cost: 44
+query II nosort
+SELECT d.id, q.n FROM (SELECT * FROM lt) d, LATERAL (SELECT n FROM lt WHERE id > 2) q ORDER BY 1
+----
+1
+3
+2
+3
+3
+3
+
+# So a RIGHT or FULL JOIN whose left side has the same names is no reference to that side.
+# cost: 50
+query II nosort
+SELECT d.id, q.n FROM (SELECT * FROM lt) d RIGHT JOIN LATERAL (SELECT n FROM lt WHERE id > 1) q ON d.n = q.n ORDER BY 1, 2
+----
+2
+0
+3
+3
+
+# cost: 56
+query II nosort
+SELECT lt.id, q.id FROM lt FULL JOIN LATERAL (SELECT id FROM lc WHERE id < 3) q ON lt.id = q.id ORDER BY 1
+----
+1
+1
+2
+2
+3
+NULL
+
+# cost: 106
+query II nosort
+SELECT o.id, (SELECT sum(q.id * 10 + q.k) FROM lt x, LATERAL (SELECT lc.id, n AS k FROM lc WHERE lc.id = o.id) q) FROM lt o ORDER BY 1
+----
+1
+35
+2
+65
+3
+95

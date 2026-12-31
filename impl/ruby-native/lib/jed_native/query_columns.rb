@@ -95,12 +95,11 @@ module JedNative
       end
       scope = []
       (query[:from] || []).each_with_index do |source, index|
-        visible = source[:lateral] || %i[function join_group].include?(source[:kind]) ? scope + outer : outer
-        component = query_source_columns(source, ctes, visible, analyzer)
+        component = query_source_columns(source, ctes, from_item_scope(source, scope, outer), analyzer)
         (query[:joins] || []).select { |join| (join[:from_index] || 0) == index }.each do |join|
           joined = join[:relation]
-          visible = joined[:lateral] || %i[function join_group].include?(joined[:kind]) ? component + scope + outer : outer
-          right = query_joined_columns(joined, component, join[:kind], scope) { query_source_columns(joined, ctes, visible, analyzer) }
+          visible = from_item_scope(joined, lateral_left(component, join[:kind]) + scope, outer)
+          right = query_source_columns(joined, ctes, visible, analyzer)
           component = query_join_columns(component, right, join)
         end
         scope.concat(component)
@@ -108,27 +107,21 @@ module JedNative
       scope + outer
     end
 
-    # The columns the block resolves for a join's right side, which reads its left side only
-    # under INNER and LEFT.
-    def query_joined_columns(source, left, kind, prefix)
-      validate_query_lateral_join(source, left, kind, prefix)
-      yield
-    rescue Error => error
-      # A column that the left side lacks is a reference to that side all the same.
-      refused = %i[right full right_outer full_outer].include?(kind) && error.sqlstate == '42703' && error.subject
-      raise unless refused && left.any? { |column| column[:table] == error.subject }
-      raise lateral_join_error
+    # What an item of FROM sees: the enclosing queries, and the relations before it if it is LATERAL
+    # or a function. A parenthesized join sees them for such items of its own alone, so there they
+    # are marked, and its other items and its conditions read a fenced scope (grammar.md).
+    def from_item_scope(source, siblings, outer)
+      return siblings.map { |column| column.merge(lateral_only: true) } + outer if source[:kind] == :join_group
+      return fenced_scope(outer) unless source[:lateral] || source[:kind] == :function
+      (siblings + outer).map { |column| column[:lateral_only] ? column.except(:lateral_only) : column }
     end
 
-    def validate_query_lateral_join(source, left, kind, prefix)
-      return unless %i[right full right_outer full_outer].include?(kind)
-      previous = @join_group_outer
-      # Earlier comma items participate in ambiguity checks but are outside
-      # this join's nullable left input, just as in materialize_from.
-      @join_group_outer = (previous || []) + [[prefix, []]] unless prefix.empty?
-      raise lateral_join_error if lateral_source_dependency?(source, left)
-    ensure
-      @join_group_outer = previous if %i[right full right_outer full_outer].include?(kind)
+    def fenced_scope(outer) = outer.reject { |column| column[:lateral_only] }
+
+    # The left side of a join as its right side sees it: only INNER and LEFT let a LATERAL item read it.
+    def lateral_left(columns, kind)
+      return columns unless %i[right full right_outer full_outer].include?(kind)
+      columns.map { |column| column.merge(lateral_refused: true) }
     end
 
     # Match the executor's USING layout: merged names first, other visible

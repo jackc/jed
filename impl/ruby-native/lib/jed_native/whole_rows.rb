@@ -55,6 +55,7 @@ module JedNative
         unless positions.empty?
           depth = positions.map { |i| scope[i][:binding_scope] || @scope_depth }.max
           columns = positions.filter_map { |i| scope[i] if (scope[i][:binding_scope] || @scope_depth) == depth }
+          refuse_left_side(columns)
           @correlated = true if columns.any? { |column| column[:binding_external] }
           return columns.first[:type] if columns.length == 1 && columns.first[:function_label]
           raise Error.new('0A000', 'nullable whole row needs a NOT NULL column') if columns.any? { |column| column[:whole_nullable] } && columns.none? { |column| column[:whole_not_null] }

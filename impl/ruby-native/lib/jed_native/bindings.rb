@@ -119,14 +119,15 @@ module JedNative
 
     # The caller supplies only the enclosing scope's metadata. Marking these
     # columns lets a scalar-subquery planner distinguish genuine outer reads
-    # from references to the subquery's own relations and nested subqueries.
+    # from references to the subquery's own relations and nested subqueries. A level below zero, which
+    # the planner gives, tells the enclosing scopes apart.
     def query_columns(node = @statement, outer = [], parameter_types: nil)
       @types = parameter_types.dup if parameter_types
       @types = Array.new(@count, UNKNOWN) if @types.empty? && @count.positive?
       @correlated = false
       @validate_names = true
       @expression_types = {}.compare_by_identity
-      statement(node, outer.map { |column| column.merge(binding_external: true, binding_scope: -1) })
+      statement(node, outer.map { |column| column.merge(binding_external: true, binding_scope: [column[:binding_scope] || -1, -1].min) })
     end
 
     # The scope of a query's expressions, the type of one in a scope, and a query's output.
@@ -429,19 +430,19 @@ module JedNative
       end
       @metadata_depth = stack_depth + 1
       scope, labels = [], []
-      # A LATERAL body sees its FROM siblings at this level's depth, so its own columns shadow them.
-      sibling = ->(columns) { columns.map { |column| column[:binding_scope] ? column : column.merge(binding_scope: @scope_depth) } }
+      # A LATERAL body sees its FROM siblings at this level's depth, so its own columns shadow them. The
+      # columns of a derived table come with the depth of its body.
+      sibling = ->(columns) { columns.map { |column| column.merge(binding_scope: @scope_depth) } }
       (node[:from] || []).each_with_index do |source, index|
-        visible = source[:lateral] || %i[function join_group].include?(source[:kind]) ? sibling.call(scope) + outer : outer
-        component = relation(source, visible)
+        component = relation(source, @engine.send(:from_item_scope, source, sibling.call(scope), outer))
         add_relation_labels(source, labels)
         (node[:joins] || []).select { |join| (join[:from_index] || 0) == index }.each do |join|
           joined = join[:relation]
-          visible = joined[:lateral] || %i[function join_group].include?(joined[:kind]) ? sibling.call(component + scope) + outer : outer
-          right = @engine.send(:query_joined_columns, joined, component, join[:kind], scope) { relation(joined, visible) }
+          siblings = sibling.call(@engine.send(:lateral_left, component, join[:kind]) + scope)
+          right = relation(joined, @engine.send(:from_item_scope, joined, siblings, outer))
           add_relation_labels(joined, labels)
           if join[:on]
-            columns = sibling.call(component + right) + outer
+            columns = sibling.call(component + right) + @engine.send(:fenced_scope, outer)
             type = expression(join[:on], columns, 'boolean')
             if known?(type) && !%w[boolean null].include?(type)
               # An operator inside that takes no such operands is reported first.
@@ -456,6 +457,11 @@ module JedNative
       scope
     ensure
       @metadata_depth = stack_depth
+    end
+
+    # A LATERAL item to the right of a RIGHT or FULL JOIN cannot name the join's left side.
+    def refuse_left_side(columns)
+      raise @engine.send(:lateral_join_error) if columns.any? { |column| column[:lateral_refused] }
     end
 
     # A repeated name is refused before a join condition reads through it.
@@ -544,10 +550,12 @@ module JedNative
         if matches.length > 1
           depth = matches.map { |column| column[:binding_scope] || @scope_depth }.max
           matches = matches.select { |column| (column[:binding_scope] || @scope_depth) == depth }
-          # The planner decides whether two output columns of one name differ.
-          if @validate_names && matches.length > 1 && !matches.all? { |column| column[:output] } && matches.map { |column| [column[:name], column[:table]] }.uniq.length > 1
-            raise Error.new('42702', "ambiguous column #{node[:name]}")
-          end
+        end
+        # Of two matches the relation written first decides: the scope lists it last.
+        refuse_left_side(matches.last(1))
+        # The planner decides whether two output columns of one name differ.
+        if @validate_names && matches.length > 1 && !matches.all? { |column| column[:output] } && matches.map { |column| [column[:name], column[:table]] }.uniq.length > 1
+          raise Error.new('42702', "ambiguous column #{node[:name]}")
         end
         # A relation hides one of the same name outside, with the columns only that one has.
         if node[:table] && matches.first&.dig(:binding_external)
@@ -556,6 +564,7 @@ module JedNative
         end
         if matches.empty? && @validate_names
           named = node[:table] ? scope.select { |column| column[:table] == node[:table] } : []
+          refuse_left_side(named)
           outside = node[:table] if !named.empty? && named.all? { |column| column[:binding_external] }
           raise Error.new(node[:table] && named.empty? ? '42P01' : '42703', "unknown column #{node[:name]}", subject: outside)
         end
@@ -749,7 +758,8 @@ module JedNative
       expression(left, scope, rt) if left[:kind] == :array && rt == 'text[]'
       expression(right, scope, lt) if right[:kind] == :array && lt == 'text[]'
       return 'boolean' if COMPARISONS.include?(op) && [left, right].any? { |arg| null_literal?(arg) }
-      unless known?(lt) || known?(rt)
+      # A column without a type is one that does not exist, which a later pass reports.
+      unless known?(lt) || known?(rt) || [left, right].any? { |arg| arg[:kind] == :column }
         lt = expression(left, scope, wanted || 'i64')
         rt = expression(right, scope, wanted || 'i64')
       end

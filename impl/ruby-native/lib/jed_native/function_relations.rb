@@ -38,6 +38,7 @@ module JedNative
           depth = matches.map { |column| column[:binding_scope] || @scope_depth }.max
           matches.select! { |column| (column[:binding_scope] || @scope_depth) == depth }
           raise Error.new('42702', 'ambiguous function relation') if matches.length > 1
+          refuse_left_side(matches)
           @correlated = true if matches.first[:binding_external]
           return matches.first[:type]
         end

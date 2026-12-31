@@ -534,3 +534,44 @@ SELECT x.id, a.id, b.id, s.v FROM c AS x, a RIGHT JOIN (b JOIN LATERAL (SELECT x
 # group is refused, even through an INNER join inside the group.
 statement error 42P10
 SELECT 1 FROM a RIGHT JOIN (b JOIN (c JOIN LATERAL (SELECT a.x) s ON true) ON true) ON true
+
+# The group's ON clauses and its non-LATERAL items stay outside the left relations' reach when a LATERAL
+# item of the same group reads them.
+statement error 42P01
+SELECT 1 FROM a JOIN ((SELECT y FROM b WHERE a.x = 10) q JOIN LATERAL (SELECT a.x AS k) r ON true) ON true
+
+statement error 42703
+SELECT 1 FROM a JOIN ((SELECT y FROM b WHERE x = 10) q JOIN LATERAL (SELECT a.x AS k) r ON true) ON true
+
+statement error 42P01
+SELECT 1 FROM a JOIN (b JOIN LATERAL (SELECT a.x AS k) r ON a.x = 10) ON true
+
+statement error 42703
+SELECT 1 FROM a JOIN (b JOIN LATERAL (SELECT a.x AS k) r ON x = 10) ON true
+
+# ... at any depth inside such an item.
+statement error 42P01
+SELECT 1 FROM a JOIN ((SELECT id FROM b WHERE EXISTS (SELECT 1 FROM c WHERE c.id = a.id)) q CROSS JOIN generate_series(1, a.id) g) ON true
+
+# A name that they cannot see there is the enclosing query's: x is a.x of the outermost row, not i.x.
+# cost: 148
+query II nosort
+SELECT a.id, (SELECT count(*) FROM a i JOIN (c JOIN LATERAL (SELECT i.x AS k) r ON x = 10) ON true) FROM a ORDER BY 1
+----
+1
+6
+2
+0
+3
+0
+
+# cost: 118
+query II nosort
+SELECT a.id, (SELECT count(*) FROM a i JOIN ((SELECT id FROM c WHERE x = 10) q JOIN LATERAL (SELECT i.x AS k) r ON true) ON true) FROM a ORDER BY 1
+----
+1
+6
+2
+0
+3
+0

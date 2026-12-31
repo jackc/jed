@@ -63,7 +63,17 @@ module JedNative
       @engine.send(:expression_nodes, expression).any? { |node| node.extra.is_a?(Hash) && node.extra[:native_subplan] && node.extra[:correlated] }
     end
 
-    def outer_columns = @engine.planning_outer.flat_map(&:first)
+    # The columns of the enclosing queries, the nearest first. Each comes with its level, since a
+    # nearer column hides a farther one of its name. The relations before a parenthesized join share the
+    # level of its own.
+    def outer_columns(levels = @engine.planning_outer.map(&:first))
+      depth = 0
+      levels.reverse.flat_map do |columns|
+        depth -= 1 unless depth.negative? && columns.first&.dig(:lateral_only)
+        columns.map { |column| column.merge(binding_scope: depth) }
+      end
+    end
+
     def query_columns(statement) = @engine.send(:query_metadata, statement, outer_columns)[:columns]
 
     def plan_values(statement)
@@ -156,13 +166,11 @@ module JedNative
     # slots `*` expands to.
     def plan_from(plan, statement)
       chain = from_chain(statement)
-      # The items before a parenthesized join share its namespace.
-      prefix = statement[:native_join_lateral] ? @engine.planning_outer.last.first : []
       scope, star, segment_star, segment = [], [], [], 0
       labels = []
       chain.each_with_index do |(source, kind, join), index|
         sources = chain.first(index)
-        relation = plan_relation(source, scope, prefix, right_side: %i[right full].include?(kind), first: index.zero?)
+        relation = plan_relation(source, scope, right_side: %i[right full].include?(kind), first: index.zero?)
         # An unaliased parenthesized join has no label; its members keep theirs.
         named = source[:kind] == :join_group && !source[:alias] ? relation.columns.map { |column| column[:table] }.uniq : [relation.label]
         repeated = labels & named.compact
@@ -190,7 +198,7 @@ module JedNative
           segment_star += shown
           if join[:on]
             visible = scope.each_with_index.map { |column, slot| slot < segment ? column.merge(name: nil, table: nil) : column }
-            on = simplify_join_equalities(compile_filter(join[:on], visible), scope)
+            on = @engine.planning_scope(outer: item_outer(nil)) { simplify_join_equalities(compile_filter(join[:on], visible), scope) }
           end
         else
           segment_star, on = merge_using(names, scope, segment_star, shown, relation, kind)
@@ -234,12 +242,13 @@ module JedNative
     def slot_node(slot) = { kind: :column, native_ordinal: slot }
 
     # `scope` is the columns of the relations before it.
-    def plan_relation(source, scope, prefix, right_side:, first:)
+    def plan_relation(source, scope, right_side:, first:)
       common = source[:kind] == :table && !source[:database] ? @engine.planning_ctes[source[:name]] : nil
       joined = source[:kind] == :join_group && !source[:alias]
-      columns = @engine.send(:query_joined_columns, source, scope, right_side ? :right : :inner, prefix) do
-        joined ? [] : relation_columns(source, scope)
-      end
+      # The right side of a RIGHT or FULL JOIN is planned without its left side, which it cannot name.
+      refused = right_side && lateral_item?(source)
+      columns = relation_columns(source, refused ? @engine.send(:lateral_left, scope, :right) : scope) if refused || !joined
+      columns = [] if joined
       name = source[:name]
       base = { source: source, name: name, label: source[:alias] || name, columns: columns, offset: 0, lateral: false }
       case source[:kind]
@@ -258,7 +267,7 @@ module JedNative
         query = query.merge(native_relation: true) if query[:kind] == :values && %i[with order_by limit offset].all? { |clause| [nil, []].include?(query[clause]) }
         body = plan_lateral_body(query, source, scope) if !first && !right_side && lateral_item?(source)
         relation = Relation.new(**base, kind: :derived, name: source[:alias], lateral: !body.nil?,
-                                        **(body || plan_body(query, ctes: @engine.planning_ctes, outer: @engine.planning_outer)))
+                                        **(body || plan_body(query, ctes: @engine.planning_ctes, outer: item_outer(source))))
         relation.columns = relation.body.group_columns if joined
         relation
       else plan_function(source, scope, base, lateral: !first && !right_side)
@@ -275,15 +284,27 @@ module JedNative
     # reads no outer row. The rows of an enclosing query count too, except for a
     # parenthesized join.
     def plan_lateral_body(query, source, scope)
-      query = query.merge(native_join_lateral: true) if source[:kind] == :join_group
-      planned = plan_body(query, ctes: @engine.planning_ctes, outer: @engine.planning_outer + [[scope.dup, []]])
+      scope = scope.map { |column| column.merge(lateral_only: true) } if source[:kind] == :join_group
+      planned = plan_body(query, ctes: @engine.planning_ctes, outer: item_outer(source) + [[scope.dup, []]])
       planned if reads_outer?(planned[:body], exact: source[:kind] == :join_group)
+    end
+
+    # The scopes around this query as an item of its FROM sees them, or its join conditions for nil. In
+    # a parenthesized join, those that only LATERAL items may name keep their level without their names.
+    def item_outer(source)
+      return @engine.planning_outer if source && source[:kind] == :join_group
+      fenced = source.nil? || !lateral_item?(source)
+      @engine.planning_outer.map do |columns, row|
+        next [columns, row] unless columns.first&.dig(:lateral_only)
+        [columns.map { |column| fenced ? column.merge(name: nil, table: nil) : column.except(:lateral_only) }, row]
+      end
     end
 
     def relation_columns(source, scope)
       analyzer = ParameterBindings.new(@engine, nil)
       ctes = @engine.planning_ctes.transform_values(&:columns)
-      visible = lateral_item?(source) ? outer_columns + scope : outer_columns
+      visible = outer_columns(@engine.planning_outer.map(&:first) + [scope])
+      visible = @engine.send(:from_item_scope, source, visible.take(scope.length), visible.drop(scope.length))
       @engine.send(:query_source_columns, source, ctes, visible, analyzer)
     end
 
@@ -309,7 +330,7 @@ module JedNative
     def plan_function(source, scope, base, lateral:)
       call = source[:expr] || source[:call] || source
       raise Error.new('42883', 'function row does not exist', position: SourcePosition.of(call), hint: ErrorPositions::FUNCTION_HINT) if call[:kind] == :row
-      outer = lateral ? @engine.planning_outer + [[scope, []]] : @engine.planning_outer
+      outer = lateral ? item_outer(source) + [[scope, []]] : item_outer(source)
       arguments, signature = @engine.planning_scope(outer: outer) do
         nodes = call[:kind] == :json_table ? [call[:context], *(call[:passing] || []).map { |binding| binding[:expr] }] : call[:args] || []
         @engine.send(:refuse_aggregate, nodes, [], 'aggregate functions are not allowed in functions in FROM')

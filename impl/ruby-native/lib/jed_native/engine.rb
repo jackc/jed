@@ -603,44 +603,6 @@ module JedNative
       result
     end
 
-    def lateral_source_dependency?(source, columns)
-      if source[:kind] == :join_group
-        (source[:from] + source[:joins].map { |item| item[:relation] }).any? { |item| lateral_source_dependency?(item, columns) }
-      elsif source[:lateral] && source[:query]
-        begin
-          source_uses_columns?(source[:query], columns)
-        rescue Error => error
-          # Several outer columns can share the name of a local slot.
-          # Only the scoped binder can decide that ambiguity.
-          raise unless error.sqlstate == '42702'
-          prefix = (@join_group_outer || []).flat_map(&:first)
-          query_metadata(source[:query], @outer.flat_map(&:first) + prefix + columns)[:correlated]
-        end
-      elsif source[:lateral] || %i[function call srf json_table].include?(source[:kind])
-        source_uses_columns?(source[:query] || source[:expr] || source.reject { |key, _| key.to_s.start_with?('native_') }, columns)
-      else
-        false
-      end
-    end
-
-    def source_uses_columns?(node, columns)
-      case node
-      when Array then node.any? { |item| source_uses_columns?(item, columns) }
-      when Hash
-        if node[:kind] == :column
-          unless node[:table]
-            prefix = (@join_group_outer || []).flat_map(&:first)
-            matches = (prefix + columns).select { |column| column[:name] == node[:name] && !column[:qualified_only] }
-            raise Error.new('42702', "ambiguous column #{node[:name]}") if matches.length > 1
-          end
-          columns.any? { |column| column[:name] == node[:name] && (!node[:table] || column[:table] == node[:table]) }
-        else
-          node.values.any? { |value| source_uses_columns?(value, columns) }
-        end
-      else false
-      end
-    end
-
     def expand_stars(projections, columns)
       if columns.empty? && projections.any? { |projection| projection.dig(:expr, :kind) == :star }
         raise Error.new('42601', 'SELECT * with no tables specified is not valid')

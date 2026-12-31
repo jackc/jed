@@ -126,6 +126,7 @@ module JedNative
         expression = { kind: :star, table: relation }
         @relation_fields[item] = item.merge(expr: expression) if @relation_fields
       end
+      refuse_left_side(star_columns(expression, scope)) if expression[:kind] == :star && expression[:table]
       return expression unless expression[:kind] == :star && @relation_fields && (group || expression[:table])
       columns = star_columns(expression, scope)
       if columns.empty?
