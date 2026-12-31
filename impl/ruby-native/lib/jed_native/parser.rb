@@ -30,6 +30,7 @@ module JedNative
       '?' => 40, '?|' => 40, '?&' => 40, '#-' => 40, '@?' => 40, '@@' => 40,
       '+' => 50, '-' => 50, '*' => 60, '/' => 60, '%' => 60, '^' => 62
     }.freeze
+    POSTFIXES = ['::', 'collate', '[', '.'].freeze
     TYPE_ALIASES = {
       'smallint' => 'i16', 'int2' => 'i16', 'int' => 'i32', 'integer' => 'i32', 'int4' => 'i32',
       'bigint' => 'i64', 'int8' => 'i64', 'numeric' => 'decimal', 'bool' => 'boolean',
@@ -214,13 +215,19 @@ module JedNative
       raise Error.new(sqlstate, message, position: @places && @places[@index - 1])
     end
 
+    # The depth counter of cost.md §7.
+    def deepen(depth)
+      @depth = depth
+      @depth_peak = [@depth_peak || 0, depth].max
+      raise Error.new('54001', 'statement too complex: nesting depth exceeds 256') if depth > MAX_EXPR_DEPTH
+    end
+
     def nested
-      @depth += 1
-      @depth_peak = [@depth_peak || 0, @depth].max
-      raise Error.new('54001', 'statement too complex: nesting depth exceeds 256') if @depth > MAX_EXPR_DEPTH
+      base = @depth
+      deepen(base + 1)
       yield
     ensure
-      @depth -= 1
+      @depth = base
     end
 
     def separated
@@ -531,19 +538,23 @@ module JedNative
              else
                select_query
              end
-      chain_depth = 0
+      base = @depth
+      rung, chain = nil, 0
       while %w[union intersect except].any? { |word| at?(word) }
         precedence = at?('intersect') ? 2 : 1
         break if precedence < minimum
         op = advance.value
         all = accept('all')
         accept('distinct') unless all
-        right = nested { set_expression(precedence + 1) }
+        chain = 0 unless precedence == rung
+        rung = precedence
+        deepen(base + (chain += 1))
+        right = set_expression(precedence + 1)
         left = { kind: :set_operation, op: op, all: all, left: left, right: right }
-        chain_depth += 1
-        complexity!(chain_depth)
       end
       left
+    ensure
+      @depth = base if base
     end
 
     def select_query
@@ -857,11 +868,6 @@ module JedNative
       end
     end
 
-    def complexity!(extra)
-      @depth_peak = [@depth_peak || 0, @depth + extra].max
-      raise Error.new('54001', 'statement too complex: nesting depth exceeds 256') if @depth + extra > MAX_EXPR_DEPTH
-    end
-
     def literal(value, type, untyped = false)
       { kind: :literal, value: value, type: type, untyped: untyped }
     end
@@ -882,56 +888,71 @@ module JedNative
       value
     end
 
-    def expression(minimum = 0)
-      nested do
-        start = @index
-        left = prefix(minimum)
-        chain = 0
-        compared = false
-        loop do
-          if minimum <= 30 && (at?('is') || at?('between') || at?('in') || at?('like') || at?('ilike') || similar_to?(0) ||
-                                (at?('not') && (%w[in between like ilike].any? { |word| at?(word, 1) } || similar_to?(1))))
-            if compared && (compared == :distinct || !boolean_test?)
-              # IS that begins no predicate is a label.
-              break if at?('is') && %w[not null distinct json true false unknown].none? { |word| at?(word, 1) }
-              advance if at?('is')
-              syntax('comparison predicates cannot be chained')
-            end
-            @left_tokens = @index - start
-            at = @index
-            left = placed(predicate(left), at)
-            compared = left[:kind] == :binary && left[:op].end_with?('distinct from') ? :distinct : true
-          elsif minimum <= 65 && at?('at') && at?('time', 1) && at?('zone', 2)
-            at = @index
-            @index += 3
-            right = expression(66)
-            left = placed({ kind: :call, name: 'timezone', args: [right, left], at_time_zone: true }, at)
-          else
-            op = current.kind == :word || current.kind == :symbol ? current.value : nil
-            precedence = PRECEDENCE[op]
-            precedence ||= 40 if generic_operator?
-            break unless precedence && precedence >= minimum
-            syntax('comparison operators cannot be chained') if precedence == 30 && compared
-            compared = precedence == 30 if precedence <= 30
-            at = @index
-            advance
-            if %w[= <> != < <= > >=].include?(op) && %w[any some all].any? { |word| at?(word) }
-              quantifier = advance.value
-              expect('(')
-              right = query_start? ? { kind: :subquery, query: at?('with') ? with_statement : query } : expression
-              expect(')')
-              left = { kind: :quantified, op: op, left: left, right: right, quantifier: quantifier == 'some' ? 'any' : quantifier }
-              placed(left, at)
-            else
-              right = expression(precedence + 1)
-              left = placed({ kind: :binary, op: op, left: left, right: right }, at)
-            end
+    # A whole expression is one level; an operand, which binds at least as
+    # tightly as `minimum`, adds none.
+    def expression(minimum = 0) = minimum.zero? ? nested { operators(0) } : operators(minimum)
+
+    # Each operator of a chain at one precedence adds a level, and a chain of
+    # tighter ones before it has ended.
+    def operators(minimum)
+      base = @depth
+      start = @index
+      left = prefix(minimum)
+      @depth = base
+      rung, chain = nil, 0
+      compared = false
+      loop do
+        if minimum <= 30 && (at?('is') || at?('between') || at?('in') || at?('like') || at?('ilike') || similar_to?(0) ||
+                              (at?('not') && (%w[in between like ilike].any? { |word| at?(word, 1) } || similar_to?(1))))
+          if compared && (compared == :distinct || !boolean_test?)
+            # IS that begins no predicate is a label.
+            break if at?('is') && %w[not null distinct json true false unknown].none? { |word| at?(word, 1) }
+            advance if at?('is')
+            syntax('comparison predicates cannot be chained')
           end
-          chain += 1
-          complexity!(chain)
+          @left_tokens = @index - start
+          chain = rung == 30 ? chain + 1 : 0
+          rung = 30
+          deepen(base + chain)
+          at = @index
+          left = placed(predicate(left), at)
+          compared = left[:kind] == :binary && left[:op].end_with?('distinct from') ? :distinct : true
+        elsif minimum <= 65 && at?('at') && at?('time', 1) && at?('zone', 2)
+          at = @index
+          @index += 3
+          chain = 0 unless rung == 65
+          rung = 65
+          deepen(base + (chain += 1))
+          right = expression(66)
+          left = placed({ kind: :call, name: 'timezone', args: [right, left], at_time_zone: true }, at)
+        else
+          op = current.kind == :word || current.kind == :symbol ? current.value : nil
+          precedence = PRECEDENCE[op]
+          precedence ||= 40 if generic_operator?
+          break unless precedence && precedence >= minimum
+          syntax('comparison operators cannot be chained') if precedence == 30 && compared
+          compared = precedence == 30 if precedence <= 30
+          chain = rung == precedence ? chain + 1 : (precedence == 30 ? 0 : 1)
+          rung = precedence
+          deepen(base + chain)
+          at = @index
+          advance
+          if %w[= <> != < <= > >=].include?(op) && %w[any some all].any? { |word| at?(word) }
+            quantifier = advance.value
+            expect('(')
+            right = query_start? ? { kind: :subquery, query: nested { at?('with') ? with_statement : query } } : expression
+            expect(')')
+            left = { kind: :quantified, op: op, left: left, right: right, quantifier: quantifier == 'some' ? 'any' : quantifier }
+            placed(left, at)
+          else
+            right = expression(precedence + 1)
+            left = placed({ kind: :binary, op: op, left: left, right: right }, at)
+          end
         end
-        left
       end
+      left
+    ensure
+      @depth = base
     end
 
     def boolean_test?
@@ -972,8 +993,7 @@ module JedNative
       if accept('in')
         expect('(')
         if query_start?
-          right = { kind: :subquery, query: at?('with') ? with_statement : query }
-          node = { kind: :in, expr: left, query: right[:query], negated: negated }
+          node = { kind: :in, expr: left, query: nested { at?('with') ? with_statement : query }, negated: negated }
         else
           left_tokens = @left_tokens || 1
           values = separated { expression(31) }
@@ -1019,7 +1039,7 @@ module JedNative
     def prefix(minimum)
       start = @index
       if generic_operator?
-        return placed({ kind: :unary, op: advance.value, expr: expression(41) }, start)
+        return placed({ kind: :unary, op: advance.value, expr: nested { expression(41) } }, start)
       end
       # NOT is looser than a comparison, so in an operand of one it is a name (grammar.ebnf not_expr).
       if (at?('-') || at?('not') && minimum <= 25) && !at?('.', 1)
@@ -1029,7 +1049,10 @@ module JedNative
           syntax('a signed number has no elements')
         end
         number = %i[integer decimal].include?(current.kind)
-        value = expression(op == 'not' ? 25 : 70)
+        value = if op == 'not' then nested { expression(25) }
+                elsif number && !at?('::', 1) then expression(70)
+                else nested { expression(70) }
+                end
         if op == '-' && value[:kind] == :literal && %w[i32 i64 decimal].include?(value[:type])
           if value[:type] == 'decimal' && !value[:integer_magnitude]
             text = value[:value]
@@ -1045,9 +1068,10 @@ module JedNative
       # Only a parenthesized base, and a field of one, has fields (grammar.ebnf postfix).
       fields = at?('(')
       value = primary
-      chain = 0
       loop do
         break syntax('field access needs a parenthesized base') if at?('.') && !fields
+        break unless POSTFIXES.include?(current.value) && at?(current.value)
+        deepen(@depth + 1)
         fields = at?('.')
         at = @index
         if accept('::')
@@ -1066,7 +1090,7 @@ module JedNative
             break unless accept('[')
           end
           value = { kind: :subscript, expr: value, specs: specs }
-        elsif at?('.')
+        else
           syntax('a row field base needs an enclosing pair of parentheses') if SourcePosition.unenclosed_row?(value)
           advance
           if accept('*')
@@ -1075,11 +1099,7 @@ module JedNative
             @field_tokens << [@column_tokens.last.last, @index] if @positions && value[:kind] == :column && !value[:table]
             value = { kind: :field, expr: value, name: identifier }
           end
-        else
-          break
         end
-        chain += 1
-        complexity!(chain)
       end
       value
     end
@@ -1310,8 +1330,7 @@ module JedNative
     # whole value (grammar.md §16).
     def value_slot
       if %i[integer decimal string].include?(current.kind) && (at?(',', 1) || at?(')', 1))
-        complexity!(1)
-        return primary
+        return nested { primary }
       end
       return expression unless at?('default') && (token(1).kind == :eof || [',', ')', ';', 'from', 'where', 'returning', 'when'].any? { |stop| at?(stop, 1) })
       start = @index
