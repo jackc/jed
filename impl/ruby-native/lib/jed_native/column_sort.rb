@@ -127,8 +127,8 @@ module JedNative
       # of the key expressions by their place in the order. `thins` says that the sort drops rows.
       def initialize(payload, row, forms, room, thins)
         @payload, @row, @room, @thins = payload, row, room, thins
-        @forms = forms.select { |_, form| %i[text decimal].include?(form) }
-        @scanned = @total = 0
+        @forms = forms.select { |_, form| %i[text decimal late].include?(form) }
+        @scanned = @total = @passed = 0
         @sizes = []
       end
 
@@ -147,11 +147,12 @@ module JedNative
         sizes = catch(JoinFrames::DECLINED) { @payload.each(JoinFrames::ScanFrame.new(batch, 0, slots.length, slots, 0), @row) }
         throw(:wide, :full) if sizes.nil?
         sizes = Array.new(slots.length, sizes) unless sizes.is_a?(Array)
+        @passed += sizes.sum
         @forms.each do |place, form|
           index = -1
           keys[place].last(slots.length).each do |value|
             index += 1
-            sizes[index] += form == :text ? value.bytesize : ColumnProgram.groups(value.abs) * MemorySchedule::DECIMAL_GROUP unless value.nil? || value == 0
+            sizes[index] += form == :text ? value.bytesize : form == :late ? LogicalMemory.payload(value) : ColumnProgram.payload(value) unless value.nil?
           end
         end
         @total += sizes.sum
@@ -168,6 +169,24 @@ module JedNative
         @level = if order.length == count then @total
                  else even? ? order.length * @row : order.sum { |number| @sizes[number] }
                  end
+      end
+    end
+
+    # The same where the statement may spill (memory.md §6.6). The rows that pass the filter are a copy, a row
+    # takes its sort keys along, and all of those rows are held twice as they leave the sort. `keys` are what a
+    # row has more than the copy, and `budget` is what stays in memory.
+    class SpooledFootprint < StagedFootprint
+      def initialize(payload, row, forms, room, keys, budget)
+        super(payload, row, forms, room, true)
+        @keys, @budget = keys * MemorySchedule::VALUE, budget
+      end
+
+      def finish(count, order)
+        super
+        throw(:wide, :full) if @most > @budget
+        @passed = count * @row if even?
+        @most = [@scanned + @passed - count * @keys, 2 * @total].max
+        throw(:wide, :full) if @most > @room
       end
     end
 
@@ -389,16 +408,18 @@ module JedNative
       end
     end
 
-    # For a block that reads its input before it sorts, or :unknown where that may go to scratch.
+    # For a block that reads its input before it sorts, or :unknown where only the rows would tell.
     def staged_footprint(plan)
-      return :unknown if spills_block?(plan)
       places = plan.order_expressions.each_index.map { |index| plan.order.index { |slot| slot.slot == plan.order_base + index } }
       return :unknown if places.include?(nil)
       definitions = plan.relations.first.stored[:columns]
       forms = places.zip(plan.order_expressions).to_h { |place, expression| [place, ColumnForms.of_type(expression.type)] }
-      StagedFootprint.new(JoinFootprint::Payload.new(definitions, touched_ordinals(plan, 0)),
-                          MemorySchedule::ROW + (definitions.length + forms.length) * MemorySchedule::VALUE, forms,
-                          query_memory_room, !plan.physical.top_k.nil? || !plan.distinct_on.nil?)
+      payload = JoinFootprint::Payload.new(definitions, touched_ordinals(plan, 0))
+      row = MemorySchedule::ROW + (definitions.length + forms.length) * MemorySchedule::VALUE
+      return StagedFootprint.new(payload, row, forms, query_memory_room, !plan.physical.top_k.nil? || !plan.distinct_on.nil?) unless spills_block?(plan)
+      columnar = plan.instance_variable_get(:@native_sort_plan)
+      keys = columnar.key_forms.each_with_index.map { |form, place| [place, columnar.late.key?(place) ? :late : form] }
+      SpooledFootprint.new(payload, row + keys.length * MemorySchedule::VALUE, [*forms, *keys], query_memory_room, forms.length + keys.length, work_mem)
     end
 
     def footprint_owner(footprint)

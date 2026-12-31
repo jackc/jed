@@ -32,7 +32,7 @@ module NativeCompiledColumnsTests
   # Counts how the groups of one table were made.
   module Grouped
     TALLY = Hash.new(0)
-    %i[column_groups held_groups staged_groups value_set_groups column_distinct fused_groups buffer_fold].each do |lane|
+    %i[column_groups held_groups staged_groups value_set_groups column_distinct column_sort fused_groups buffer_fold].each do |lane|
       define_method(lane) { |*arguments| super(*arguments).tap { |done| TALLY[lane] += 1 if done } }
     end
   end
@@ -242,6 +242,7 @@ module NativeCompiledColumnsTests
     column_groups: ['SELECT c, sum(e), max(a) FROM t WHERE id > 40 GROUP BY c', 'SELECT s, min(long), max(d) FROM t GROUP BY s',
                     'SELECT d, flag, sum(d), min(c) FROM t GROUP BY d, flag', 'SELECT c, avg(d * 1.5) FROM t WHERE s < 40 GROUP BY c'],
     held_groups: ['SELECT s, sum(free), min(free) FROM t GROUP BY s', 'SELECT flag, sum(free), avg(a), max(c) FROM t WHERE a > 0 GROUP BY flag'],
+    column_sort: ['SELECT DISTINCT ON (c) c, a, d FROM t ORDER BY c, d DESC, id', 'SELECT DISTINCT ON (a % 5) c, id FROM t WHERE s < 40 ORDER BY a % 5, c DESC, id'],
     fused_groups: ['SELECT k, min(name), sum(m) FROM (SELECT a % 5 AS k, c AS name, d AS m FROM t) x GROUP BY k'],
     buffer_fold: ['WITH x AS MATERIALIZED (SELECT id, d FROM t) SELECT id, avg(d), sum(d) FROM x GROUP BY id']
   }.freeze

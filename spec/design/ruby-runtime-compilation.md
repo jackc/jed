@@ -365,7 +365,9 @@ that would spill, or that query memory or a ceiling would stop, goes to them. Un
 of different sizes are measured as they are held (`SortFootprint`). With a LIMIT the heap of the row operators
 is then replayed over the ranks of the held rows, which tells which of them entered and what was held beside
 them. The program only skips rows that would not have entered. A sort by computed keys reads all of its input
-first: its peak is the larger of the whole scan and the kept rows with their keys (`StagedFootprint`).
+first: its peak is the larger of the whole scan and the kept rows with their keys (`StagedFootprint`). DISTINCT
+ON in a statement that may spill copies the rows that pass and holds them twice with their keys
+(`SpooledFootprint`).
 
 **Windows by pass** (`typed_windows.rb`). Each definition sorts the rows once, by partition, order and
 arrival packed as above, and marks where partitions and groups of peers start. A function is then one pass
