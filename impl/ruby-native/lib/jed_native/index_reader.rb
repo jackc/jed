@@ -145,8 +145,8 @@ module JedNative
       return unless node
       keys, children = node[:keys], node[:children]
       if children.empty?
-        first = lower ? keys.bsearch_index { |key| key >= lower } || keys.length : 0
-        last = upper ? keys.bsearch_index { |key| key >= upper } || keys.length : keys.length
+        first = lower ? KeySearch.from(keys, lower) : 0
+        last = upper ? KeySearch.from(keys, upper, first) : keys.length
         yield keys, first, last if first < last
         return
       end
@@ -159,8 +159,8 @@ module JedNative
 
     # The first and last child that a range reaches.
     def overlap(separators, lower, upper)
-      [lower ? separators.bsearch_index { |key| key > lower } || separators.length : 0,
-       upper ? separators.bsearch_index { |key| key >= upper } || separators.length : separators.length]
+      [lower ? KeySearch.after(separators, lower) : 0,
+       upper ? KeySearch.from(separators, upper) : separators.length]
     end
 
     # Finds the row that each index key ends with. Those of one leaf are found together. `lead` is how much
@@ -183,8 +183,8 @@ module JedNative
     end
 
     def slot_of(storage_key)
-      slot = @leaf_keys.bsearch_index { |key| key >= storage_key }
-      slot if slot && @leaf_keys[slot] == storage_key
+      slot = KeySearch.from(@leaf_keys, storage_key)
+      slot if @leaf_keys[slot] == storage_key
     end
   end
 

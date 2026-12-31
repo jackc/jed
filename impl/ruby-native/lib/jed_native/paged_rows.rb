@@ -573,13 +573,13 @@ module JedNative
         next unless node
         if node[:children].empty?
           keys = node[:keys]
-          first = lower ? keys.bsearch_index { |key| key >= lower } || keys.length : 0
-          last = upper ? keys.bsearch_index { |key| key >= upper } || keys.length : keys.length
+          first = lower ? KeySearch.from(keys, lower) : 0
+          last = upper ? KeySearch.from(keys, upper, first) : keys.length
           slots = reverse ? (last - 1).downto(first) : (first...last).each
           slots.each { |slot| block.call([keys[slot], row_at(node, slot)]) }
         else
-          first = lower ? node[:keys].bsearch_index { |key| key > lower } || node[:keys].length : 0
-          last = upper ? node[:keys].bsearch_index { |key| key >= upper } || node[:keys].length : node[:children].length - 1
+          first = lower ? KeySearch.after(node[:keys], lower) : 0
+          last = upper ? KeySearch.from(node[:keys], upper) : node[:children].length - 1
           children = reverse ? last.downto(first) : (first..last).each
           children.each { |slot| walk.call(node[:children][slot]) }
         end
@@ -593,12 +593,12 @@ module JedNative
       walk = lambda do |node|
         keys = node[:keys]
         if node[:children].empty?
-          first = lower ? keys.bsearch_index { |key| key >= lower } || keys.length : 0
-          last = upper ? keys.bsearch_index { |key| key >= upper } || keys.length : keys.length
+          first = lower ? KeySearch.from(keys, lower) : 0
+          last = upper ? KeySearch.from(keys, upper, first) : keys.length
           yield node, first, last if first < last
         else
-          first = lower ? keys.bsearch_index { |key| key > lower } || keys.length : 0
-          last = upper ? keys.bsearch_index { |key| key >= upper } || keys.length : node[:children].length - 1
+          first = lower ? KeySearch.after(keys, lower) : 0
+          last = upper ? KeySearch.from(keys, upper) : node[:children].length - 1
           (first..last).each { |slot| walk.call(node[:children][slot]) }
         end
       end
@@ -627,7 +627,7 @@ module JedNative
     def leaf_of(key)
       node = @tree
       while node && !node[:children].empty?
-        index = node[:keys].bsearch_index { |boundary| boundary > key } || node[:keys].length
+        index = KeySearch.after(node[:keys], key)
         node = node[:children][index]
       end
       node
@@ -637,8 +637,8 @@ module JedNative
       node = leaf_of(key)
       return [nil, nil] unless node
       keys = node[:keys]
-      slot = keys.bsearch_index { |stored| stored >= key }
-      slot && keys[slot] == key ? [node, slot] : [nil, nil]
+      slot = KeySearch.from(keys, key)
+      slot < keys.length && keys[slot] == key ? [node, slot] : [nil, nil]
     end
 
     # The overflow pages and decompression slabs of some rows, or of all.
@@ -680,8 +680,8 @@ module JedNative
         return totals
       end
       keys = node[:keys]
-      first = lower ? keys.bsearch_index { |key| leaf ? key >= lower : key > lower } || keys.length : 0
-      last = upper ? keys.bsearch_index { |key| key >= upper } || keys.length : keys.length
+      first = lower ? leaf ? KeySearch.from(keys, lower) : KeySearch.after(keys, lower) : 0
+      last = upper ? KeySearch.from(keys, upper, first) : keys.length
       if leaf
         # One row is counted alone; the leaf's own count pays only for more.
         return totals if last - first > 1 && node.large_units.empty?

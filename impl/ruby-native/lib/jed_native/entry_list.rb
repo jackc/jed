@@ -1,6 +1,32 @@
 # frozen_string_literal: true
 
 module JedNative
+  # Searches of ascending keys. A loop over `<=>` takes half the time of bsearch with a block, which calls
+  # back for each step and compares Strings through Comparable.
+  module KeySearch
+    module_function
+
+    # The first slot from `low` on whose key is not below `key`, or the length.
+    def from(keys, key, low = 0)
+      high = keys.length
+      while low < high
+        middle = (low + high) >> 1
+        (keys[middle] <=> key) < 0 ? low = middle + 1 : high = middle
+      end
+      low
+    end
+
+    # The first slot whose key is above `key`, or the length.
+    def after(keys, key)
+      low, high = 0, keys.length
+      while low < high
+        middle = (low + high) >> 1
+        (keys[middle] <=> key) > 0 ? high = middle : low = middle + 1
+      end
+      low
+    end
+  end
+
   # A resident table's rows, or an index's entries, by key: sorted keys and their rows in short runs.
   # A list never changes. An edit copies the runs it touches and shares the others, so that a write
   # costs the same in a table of any size.
@@ -78,11 +104,13 @@ module JedNative
     # Yields each run that holds a part of [lower, upper) with the part's first slot and its end.
     def each_run(lower = nil, upper = nil, &) = each_window(lower, upper, false, &)
 
+    # The run that holds `key` if any does, or nil past the last one.
+    def run_of(key) = @runs[run_from(key)]
+
     # The row stored under a key, or nil.
     def point(key)
-      return if @runs.empty? || key > @runs.last.keys.last
-      run = @runs.bsearch { |stored| stored.keys.last >= key }
-      slot = run.keys.bsearch_index { |stored| stored >= key }
+      run = run_of(key) or return
+      slot = KeySearch.from(run.keys, key)
       run.rows[slot] if run.keys[slot] == key
     end
 
@@ -128,7 +156,7 @@ module JedNative
       length = @length
       while position < edits.length
         key = edits[position][0]
-        index = @runs.bsearch_index { |run| run.keys.last >= key } || @runs.length - 1
+        index = [run_from(key), @runs.length - 1].min
         runs.concat(@runs[taken...index])
         boundary = @runs[index + 1] && @runs[index].keys.last
         stop = boundary ? edits.bsearch_index { |edit| edit[0] > boundary } || edits.length : edits.length
@@ -145,16 +173,29 @@ module JedNative
 
     # Yields each run that holds a part of [lower, upper) with the part's first slot and its end.
     def each_window(lower, upper, reverse)
-      first = lower ? @runs.bsearch_index { |run| run.keys.last >= lower } || @runs.length : 0
-      last = upper ? @runs.bsearch_index { |run| run.keys.last >= upper } || @runs.length - 1 : @runs.length - 1
+      first = lower ? run_from(lower) : 0
+      last = @runs.length - 1
+      last = [run_from(upper, first), last].min if upper
       index = reverse ? last : first
       while index.between?(first, last)
         run = @runs[index]
-        slot = lower && index == first ? run.keys.bsearch_index { |key| key >= lower } : 0
-        limit = upper && index == last ? run.keys.bsearch_index { |key| key >= upper } || run.length : run.length
+        slot = lower && index == first ? KeySearch.from(run.keys, lower) : 0
+        limit = upper && index == last ? KeySearch.from(run.keys, upper, slot) : run.length
         yield run, slot, limit if slot < limit
         index += reverse ? -1 : 1
       end
+    end
+
+    # The first run from `low` on that ends at `key` or after it, or the number of runs. Most ranges end in
+    # the run they start in.
+    def run_from(key, low = 0)
+      high = @runs.length
+      return low if low.positive? && low < high && (@runs[low].keys.last <=> key) >= 0
+      while low < high
+        middle = (low + high) >> 1
+        (@runs[middle].keys.last <=> key) < 0 ? low = middle + 1 : high = middle
+      end
+      low
     end
 
     def edited_run(run, edits, position, stop)
@@ -162,7 +203,7 @@ module JedNative
       keys, rows = run.keys.dup, run.rows.dup
       while position < stop
         key, row = edits[position]
-        slot = keys.bsearch_index { |stored| stored >= key } || keys.length
+        slot = KeySearch.from(keys, key)
         if keys[slot] == key
           row ? rows[slot] = row : (keys.delete_at(slot); rows.delete_at(slot))
           keys[slot] = key if row
@@ -180,7 +221,7 @@ module JedNative
       keys, rows = [], []
       from = 0
       edits.each do |key, row|
-        slot = run.keys.bsearch_index { |stored| stored >= key } || run.length
+        slot = KeySearch.from(run.keys, key)
         keys.concat(run.keys[from...slot])
         rows.concat(run.rows[from...slot])
         from = run.keys[slot] == key ? slot + 1 : slot

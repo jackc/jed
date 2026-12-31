@@ -136,8 +136,8 @@ module JedNative
           next unless node
           if node[:children].empty?
             keys = node[:keys]
-            first = lower ? keys.bsearch_index { |key| key >= lower } || keys.length : 0
-            last = upper ? keys.bsearch_index { |key| key >= upper } || keys.length : keys.length
+            first = lower ? KeySearch.from(keys, lower) : 0
+            last = upper ? KeySearch.from(keys, upper, first) : keys.length
             slots = reverse ? (last - 1).downto(first) : (first...last).each
             rows = metadata[:paged_rows]
             slots.each do |slot|
@@ -145,8 +145,8 @@ module JedNative
               output << [keys[slot], row]
             end
           else
-            first = lower ? node[:keys].bsearch_index { |key| key > lower } || node[:keys].length : 0
-            last = upper ? node[:keys].bsearch_index { |key| key >= upper } || node[:keys].length : node[:children].length - 1
+            first = lower ? KeySearch.after(node[:keys], lower) : 0
+            last = upper ? KeySearch.from(node[:keys], upper) : node[:children].length - 1
             children = reverse ? last.downto(first) : (first..last).each
             children.each { |index| walk.call(node[:children][index]) }
           end

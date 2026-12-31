@@ -468,8 +468,8 @@ module JedNative
           slot = key - @low
           return slot if @keys[slot] == key
         end
-        slot = @keys.bsearch_index { |stored| stored >= key }
-        slot if slot && @keys[slot] == key
+        slot = KeySearch.from(@keys, key)
+        slot if @keys[slot] == key
       end
 
       # Makes the batch that would hold `key` the current one.
@@ -489,7 +489,7 @@ module JedNative
       def holder(key)
         bytes = @bytes ? @codec.encode_int(@bytes, key) : @codec.uuid_to_bytes(key)
         return @rows.leaf_of(bytes) if @rows.is_a?(PagedRows)
-        @stored[:native_primary_entries].runs.bsearch { |run| run.keys.last >= bytes }
+        @stored[:native_primary_entries].run_of(bytes)
       end
     end
 
