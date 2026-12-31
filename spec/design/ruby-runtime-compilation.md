@@ -332,7 +332,8 @@ tells which rows pass the filter.
 **Streamed blocks** (`column_stream.rb`). A computed projection or a LIMIT owes for each row as it leaves.
 Its program also records what was owed at each output row, so a cursor pays for exactly the rows it has
 passed. A run is prepared ahead and committed only if all of it fits: at a trap or a ceiling the rows of
-that run are processed one by one. With a LIMIT the first run is as long as the LIMIT, and later runs double
+that run are processed one by one. So are the first rows under a limit till the subqueries among the
+projections have run. With a LIMIT the first run is as long as the LIMIT, and later runs double
 up to 256 rows. A scan from the end takes its runs from the end of each batch, with their values turned
 round. An OFFSET qualifies only when every output is a bare column, since the rows it drops are not projected.
 
@@ -484,6 +485,9 @@ What the texts and decimals of a leaf or run hold is kept with its columns, at 8
 position like the values. The rows that one left row finds count for the peak only near the end of a stage: before that,
 rows that were joined later hold more. Only the last frame is therefore gone through row by row, from its end until
 no row before can have been at more. A sort with a small LIMIT measures the rows that stay once they are known.
+Computed sort keys count beside every joined row, by what the keys owe. A fold in a statement that may spill
+measures the least or greatest text or decimal of each group, which may have been larger before. The widest
+value seen bounds that, and the join starts over in the row lanes where the bound could have been the peak.
 In a statement that may spill, the notes of the rows that a RIGHT
 or FULL join has matched count as well, and chains of lookups stay with the row lanes. Counts and sums over
 lookups by primary key have a join of their own there, which holds no joined rows (memory.md §6.6). The fold by

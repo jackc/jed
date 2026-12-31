@@ -51,8 +51,9 @@ module JedNative
     end
 
     def leave(_frame) = nil
+    def widest = 0
 
-    def fold_peak(rows, _keys, states, entries)
+    def fold_peak(rows, _keys, states, entries, _shrunk)
       output = rows.sum { |row| LogicalMemory.row_bytes(row) }
       inputs = @order.drop(1).map { |index| @scanned[index] }
       # Totals that shrink may have been larger before.

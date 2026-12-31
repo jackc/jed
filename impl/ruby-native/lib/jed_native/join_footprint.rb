@@ -148,6 +148,8 @@ module JedNative
     end
 
     attr_reader :plan, :stages, :kept
+    # The slots of texts and decimals of which each group keeps one.
+    attr_writer :watched
 
     # The same for another run of the join, which shares what only depends on the plan.
     def again(account, budget) = dup.open(account, budget)
@@ -157,6 +159,7 @@ module JedNative
       @scanned = @plan.relations.each_index.to_h { |index| [index, 0] }
       @tables = Array.new(@order.length - 1, 0)
       @driver = @kept = @left = 0
+      @watched, @widest = [], nil
       self
     end
     protected :open
@@ -211,8 +214,12 @@ module JedNative
     # The rows that leave the join, after the WHERE that is left.
     def leave(frame)
       @left += frame.length
+      @widest = @watched.zip(@widest || @watched.map { 0 }).map { |slot, widest| [widest, *frame.sizes(slot).max].max } unless @watched.empty?
       @kept += frame.length * row(@plan.input_width) + @stages.last.total(frame)
     end
+
+    # The most that one row held in the watched slots, each by itself.
+    def widest = @widest.to_a.sum
 
     # What each of the rows `at` some positions of a frame that leaves takes up.
     def sizes(frame, at)
@@ -269,19 +276,21 @@ module JedNative
     end
 
     # The most held at once where the joined rows, each with `keys` computed keys, are grouped to `rows`.
-    # Within `budget` that takes the `states` of the groups and the rows of their `entries` as well.
-    def fold_peak(rows, keys, states, entries)
+    # Within `budget` that takes the `states` of the groups and the rows of their `entries` as well. States that
+    # may have `shrunk` by so much must not have mattered.
+    def fold_peak(rows, keys, states, entries, shrunk)
       # The inputs that were held before are given back when the join has ended.
       most, level = peak, @kept - @computed.each_key.sum { |index| @scanned[index] }
       output = rows.sum { |row| LogicalMemory.row_bytes(row) }
       computed = @left * keys * MemorySchedule::VALUE
       if @budget
         # Values that shrink may have been larger before.
-        JoinFrames.decline if [@kept + computed, states + rows.length * SLACK, entries, output].max > @budget
+        JoinFrames.decline if [@kept + computed, states + shrunk + rows.length * SLACK, entries, output].max > @budget
         most = [most, level + @kept + computed].max unless keys.zero?
         level += states + entries
       end
       most = [most, level + computed + output].max
+      JoinFrames.decline if @budget && shrunk.positive? && level + computed + shrunk > most
       JoinFrames.decline if most > @room
       most
     end

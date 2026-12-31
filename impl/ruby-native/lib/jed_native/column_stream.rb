@@ -12,16 +12,16 @@ module JedNative
     # Rows of the scan that were read.
     attr_reader :read
 
-    def initialize(engine, plan, columnar, output, inputs)
-      @engine, @plan, @columnar, @output, @inputs = engine, plan, columnar, output, inputs
+    # Under a limit `inputs` is nil till the `waiting` subqueries have run, each for the first row that asks for it.
+    def initialize(engine, plan, columnar, output, inputs, waiting = [])
+      @engine, @plan, @columnar, @output, @inputs, @waiting = engine, plan, columnar, output, inputs, waiting
       @skip = plan.offset || 0
       @window = plan.limit && @skip + plan.limit
       @limited = engine.cost_limited?
-      @absent = inputs.include?(nil)
       @reverse = plan.physical.reverse?
       @read = @passed = 0
       # A LIMIT is mostly met early.
-      @step = @window ? @window.clamp(1, RUN) : RUN
+      @step = waiting.any? ? 1 : @window ? @window.clamp(1, RUN) : RUN
     end
 
     # Reads the batches of one range. False once the LIMIT is met.
@@ -29,6 +29,7 @@ module JedNative
       source.each do |batch, first, last|
         kernel, values = program(batch)
         while first < last
+          kernel, values = program(batch) if kernel.nil? && @waiting.any? && begin?
           count = [@step, last - first].min
           @step = [@step * 2, RUN].min
           start = @reverse ? last - count : first
@@ -42,10 +43,18 @@ module JedNative
 
     private
 
+    # Whether the subqueries have run and the program can go on from here.
+    def begin?
+      return false unless @waiting.all? { |subquery| @engine.subquery_ran?(subquery) }
+      @waiting = []
+      @inputs = @engine.column_inputs(@columnar)
+    end
+
     def program(batch)
+      return if @inputs.nil?
       columns = @columnar.layout(false).ordinals.map { |ordinal| batch.column(ordinal) }
       return if columns.include?(nil)
-      dense = !@absent && columns.all?(&:dense)
+      dense = !@inputs.include?(nil) && columns.all?(&:dense)
       [@columnar.kernel(dense), @columnar.layout(dense).ordinals.map { |ordinal| batch.column(ordinal).values }]
     end
 
@@ -132,9 +141,11 @@ module JedNative
       return if ranges.any?(&:point?)
       ranges = ranges.reverse if plan.physical.reverse?
       sources = ranges.map { |range| ColumnSource.open(stored, [range], reverse: plan.physical.reverse?) }
+      return if sources.include?(nil)
       inputs = column_inputs(columnar)
-      return if inputs.nil? || sources.include?(nil)
-      stream = ColumnStream.new(self, plan, columnar, output, inputs)
+      waiting = inputs ? [] : subqueries_to_run(columnar)
+      return if inputs.nil? && waiting.empty?
+      stream = ColumnStream.new(self, plan, columnar, output, inputs, waiting)
       ranges.each_with_index do |range, index|
         charge_primary_range(stored, range, touched_ordinals(plan, 0))
         read = stream.read

@@ -191,6 +191,7 @@ module JedNative
       join_attempt(plan, plan.residual_filter && (measured || filter_waits?(plan)) ? :measured : :fold) do |join, frames, footprint|
         state = join.state
         groups = PlanColumns::ColumnGroups.new(join.keys.length) if join.grouped?
+        footprint.watched = shrinking_folds(plan).map { |call| call.args.first.value } if footprint && @spilling
         inputs = join.bulk? ? [] : column_inputs(join) || JoinFrames.decline
         run = JoinRun.new(self, join, JoinSource.new(frames, footprint), inputs, state: state, units: 0, width: plan.aggregates.length, groups: groups)
         case run.call(fits: groups && group_allowance(join, groups))
@@ -207,11 +208,15 @@ module JedNative
       end
     end
 
-    # Whether the size of what a fold holds follows from its joined rows and its groups. In scratch the
-    # least or greatest text so far is measured, which may shrink.
+    # Whether the size of what a fold holds follows from its joined rows and its groups.
     def measured_fold?(plan)
       plan.group_expressions.all? { |key| JoinFootprint::SIZELESS.include?(key.type) } &&
-        !(@spilling && plan.aggregates.any? { |call| %w[min max].include?(call.value) && !JoinFootprint::SIZELESS.include?(call.args.first.type) })
+        (!@spilling || shrinking_folds(plan).then { |calls| calls.empty? || calls.all? { |call| call.args.first.kind == :column } && grouped_probes(plan).nil? })
+    end
+
+    # In scratch the least or greatest text or decimal so far is measured, which may shrink.
+    def shrinking_folds(plan)
+      plan.aggregates.select { |call| %w[min max].include?(call.value) && !JoinFootprint::SIZELESS.include?(call.args.first.type) }
     end
 
     # The rows of the groups, once the account has held what the row lanes would: the joined rows with their
@@ -221,12 +226,13 @@ module JedNative
              else [join.folds.map { |fold| fold_result(fold, run.state) }]
              end
       if @spilling
+        shrunk = footprint.widest * (groups ? groups.length : 1)
         states = MemorySchedule::ENTRY + group_state_bytes(join, run) unless groups
         states ||= groups.bytes(join.keys.map(&:type)) + Array.new(groups.length) { |group| group_state_bytes(join, run, group) }.sum
         keys = rows.sum { |row| LogicalMemory.row_bytes(row.first(join.keys.to_a.length)) }
       end
       owner = query_memory_owner
-      query_memory_add(owner, footprint.fold_peak(rows, plan.group_expressions.length, states, keys))
+      query_memory_add(owner, footprint.fold_peak(rows, plan.group_expressions.length, states, keys, shrunk))
       query_memory_release(owner)
       footprint.close
       rows.each_with_object(stage_rows) { |row, output| output << row }
@@ -267,7 +273,7 @@ module JedNative
       keep = plan.physical.top_k
       # Without a LIMIT the rows may have to go to scratch, which only their account tells.
       return if !typed_operators? || plan.order.any?(&:collation) || @spilling && !keep && !@query_memory
-      return if @query_memory && !plan.order_expressions.empty?
+      return if @query_memory && !measured_sort?(plan)
       rows = projected = nil
       done = join_attempt(plan, :sort) do |join, frames, footprint|
         reader = JoinedRowReader.new(self, plan, join.definitions)
@@ -285,8 +291,11 @@ module JedNative
         end
         JoinFrames.decline if order == :full
         if footprint
-          kept = sizes ? sizes.sum(order) : reader.reserved(KeyOrder.gather(taken.rows, order), footprint) if keep && !@spilling
-          account_sort(plan, footprint, seen * plan.order.length * MemorySchedule::VALUE + keys, kept)
+          if keep && !@spilling
+            kept = sizes ? sizes.sum(order) : reader.reserved(KeyOrder.gather(taken.rows, order), footprint)
+            kept += computed_key_bytes(plan, order.length) { taken.key_payload(order) }
+          end
+          account_sort(plan, footprint, seen, keys, kept)
         end
         projected = reader.projected?
         rows = reader.finished(KeyOrder.gather(taken.rows, row_window(plan, order)))
@@ -299,15 +308,28 @@ module JedNative
       true
     end
 
-    # Holds what the row lanes would for a sort after the join: `kept` for the rows that it leaves, or all
-    # rows without a LIMIT. A statement that may spill copies them with their `keys`, once for the sort and
-    # once as they come from it (`sort_spooled`).
-    def account_sort(plan, footprint, keys, kept)
-      most, keyed = footprint.peak, footprint.kept + keys
-      JoinFrames.decline if @spilling && (keyed > work_mem || !query_memory_room?(2 * keyed))
+    # Whether the bytes of the computed keys of a sort follow from what all keys owe.
+    def measured_sort?(plan)
+      plan.order_expressions.length == plan.order.length || plan.order_expressions.all? { |key| JoinFootprint::SIZELESS.include?(key.type) }
+    end
+
+    # What the computed keys of `count` rows take up beside them. The block tells the payload of all their keys.
+    def computed_key_bytes(plan, count)
+      return 0 if plan.order_expressions.empty?
+      count * plan.order_expressions.length * MemorySchedule::VALUE + (plan.order_expressions.length == plan.order.length ? yield : 0)
+    end
+
+    # Holds what the row lanes would for a sort after the join of `seen` rows, whose computed keys follow
+    # their values and whose keys have a `payload`: `kept` for the rows that it leaves, or all rows without a
+    # LIMIT. A statement that may spill copies them with all keys, once for the sort and once as they come
+    # from it (`sort_spooled`).
+    def account_sort(plan, footprint, seen, payload, kept)
+      rows = footprint.kept + computed_key_bytes(plan, seen) { payload }
+      most, keyed = [footprint.peak, rows].max, rows + seen * plan.order.length * MemorySchedule::VALUE + payload
+      JoinFrames.decline if !query_memory_room?(most) || @spilling && (keyed > work_mem || !query_memory_room?(2 * keyed))
       owner = query_memory_owner
       query_memory_add(owner, most)
-      query_memory_release(owner, @spilling ? most : most - (kept || footprint.kept))
+      query_memory_release(owner, @spilling ? most : most - (kept || rows))
       footprint.close
       return unless @spilling
       query_memory_add(owner, 2 * keyed)

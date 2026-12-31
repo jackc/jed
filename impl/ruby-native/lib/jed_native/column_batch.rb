@@ -66,10 +66,13 @@ module JedNative
     def size(value)
       if value.nil? then 0
       elsif @form == :text then value.instance_of?(StoredReference) ? value.bytes : value.bytesize
-      elsif @form == :decimal then value.zero? ? 0 : ColumnProgram.groups(value.abs) * MemorySchedule::DECIMAL_GROUP
+      elsif @form == :decimal then BatchColumn.decimal_payload(value)
       else @form == :engine ? LogicalMemory.payload(value) : 0
       end
     end
+
+    # What a decimal holds beside its slot, by its coefficient.
+    def self.decimal_payload(value) = value.nil? || value.zero? ? 0 : ColumnProgram.groups(value.abs) * MemorySchedule::DECIMAL_GROUP
 
     # A dictionary's values are spelled out when something asks for them.
     def values = @values ||= @codes.map { |code| @entries[code] }.freeze

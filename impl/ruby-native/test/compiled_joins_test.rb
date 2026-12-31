@@ -343,6 +343,22 @@ module NativeCompiledJoinsTests
     'SELECT t.id, u.c FROM t JOIN u ON t.a = u.id WHERE t.b > (SELECT sum(v) FROM pairs WHERE k = u.a) ORDER BY t.id'
   ].freeze
 
+  # Joins that hold more than their joined rows: computed sort keys, and texts of which each group keeps one.
+  MEASURED_JOINS = [
+    [:sort, 'SELECT t.id, u.c FROM t JOIN u ON t.a = u.id ORDER BY t.b + u.wide, t.id LIMIT 9'],
+    [:sort, 'SELECT t.c, u.d FROM t LEFT JOIN u ON t.a = u.id ORDER BY t.b % 7 DESC, u.d * 2 LIMIT 30 OFFSET 4'],
+    [:sort, 'SELECT t.id, t.d - u.d FROM t JOIN u ON t.a = u.id ORDER BY t.d - u.d'],
+    [:fold, 'SELECT u.flag, min(t.c), max(u.c), max(t.d), count(*) FROM t JOIN u ON t.a = u.id GROUP BY u.flag'],
+    [:fold, 'SELECT min(t.c), max(t.c) FROM t LEFT JOIN u ON t.a = u.id']
+  ].freeze
+
+  # Subqueries among the projections, the last of which some rows do not ask for.
+  PROJECTED = [
+    'SELECT t.id, t.a IN (SELECT a FROM u) FROM t',
+    'SELECT t.id, t.c NOT IN (SELECT c FROM u WHERE c IS NOT NULL) FROM t WHERE t.a > 3 LIMIT 150',
+    'SELECT t.id, CASE WHEN t.id > 40 THEN t.a IN (SELECT a FROM u WHERE wide > 20) END FROM t'
+  ].freeze
+
   SETS = [
     'SELECT a, c FROM t UNION SELECT a, c FROM u',
     'SELECT a FROM t UNION ALL SELECT a FROM u ORDER BY 1 LIMIT 20',
@@ -394,7 +410,7 @@ module NativeCompiledJoinsTests
     random = Random.new(7)
     stores do |database, store|
       next unless store == only
-      (QUERIES + KEYED_LOOPS + COMPUTED_INPUTS + SORTS + PROBED_GROUPS + PICKED_GROUPS + JOINED_GROUPS + FREE_DECIMALS.map(&:last) + SEMI_JOINS + CORRELATED + CORRELATED_JOINS + FILTERED + FILTERED_JOINS + SETS + FAILING).each_with_index do |sql, index|
+      (QUERIES + KEYED_LOOPS + COMPUTED_INPUTS + SORTS + MEASURED_JOINS.map(&:last) + PROJECTED + PROBED_GROUPS + PICKED_GROUPS + JOINED_GROUPS + FREE_DECIMALS.map(&:last) + SEMI_JOINS + CORRELATED + CORRELATED_JOINS + FILTERED + FILTERED_JOINS + SETS + FAILING).each_with_index do |sql, index|
         next unless index % parts == part
         cost = same_answers(database, sql, {})[-2]
         [cost, cost + 1, 1 + random.rand(cost), 1 + random.rand(cost)].each { |ceiling| same_answers(database, sql, max_cost: ceiling) }
@@ -461,7 +477,7 @@ module NativeCompiledJoinsTests
   def joins_account_for_their_rows
     stores do |database, store|
       [[:fold, QUERIES[1]], [:fold, QUERIES[3]], [:project, QUERIES[4]], [:fold, QUERIES[7]], [:sort, QUERIES[16]], [:rows, QUERIES[17]], [:rows, QUERIES[18]], [:sort, SORTS[4]], [:sort, SORTS[5]],
-       *PROBED_GROUPS.map { |sql| [:fold, sql] }, *PICKED_GROUPS.map { |sql| [:measured, sql] }].each do |role, sql|
+       *MEASURED_JOINS, *PROBED_GROUPS.map { |sql| [:fold, sql] }, *PICKED_GROUPS.map { |sql| [:measured, sql] }].each do |role, sql|
         Observed::TALLY.clear
         outcome(database, sql, On.merge(max_query_memory_bytes: 10_000_000))
         assert(Observed::TALLY[role] == 1, "#{store} ran #{sql} under a memory limit as #{Observed::TALLY}")
@@ -504,6 +520,13 @@ module NativeCompiledJoinsTests
           Observed::TALLY.clear
           outcome(database, sql, On.merge(options))
           assert(Observed::TALLY.except(:skipped) == { role => 1 }, "#{store} ran #{sql} with #{options} as #{Observed::TALLY}")
+        end
+      end
+      PROJECTED.each do |sql|
+        [{ max_cost: 10_000_000 }, { max_query_memory_bytes: 10_000_000 }].each do |options|
+          Lookups::TALLY.clear
+          outcome(database, sql, On.merge(options))
+          assert(Lookups::TALLY == { members: 1 }, "#{store} looked up #{sql} with #{options} as #{Lookups::TALLY}")
         end
       end
       SORTS.first(4).each do |sql|

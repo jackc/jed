@@ -243,6 +243,15 @@ module JedNative
         end
       end
 
+      # What the keys of the rows `numbers` hold beside their slots.
+      def key_payload(numbers)
+        @keys.each_with_index.sum do |values, index|
+          form = @columnar.key_forms[index]
+          next 0 unless form.nil? || form == :text || form == :decimal
+          values.values_at(*numbers).sum { |value| form == :decimal ? BatchColumn.decimal_payload(value) : value.nil? ? 0 : LogicalMemory.payload(value) }
+        end
+      end
+
       # Whether a row ever took the place of another.
       def replaced? = @replaced
 
