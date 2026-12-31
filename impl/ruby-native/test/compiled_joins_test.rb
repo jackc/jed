@@ -368,10 +368,13 @@ module NativeCompiledJoinsTests
     actual
   end
 
-  def limits_fall_where_they_did
+  # `part` of `parts` of the queries, on one store.
+  def limits_fall_where_they_did(only, part, parts)
     random = Random.new(7)
-    stores do |database, _|
-      (QUERIES + KEYED_LOOPS + COMPUTED_INPUTS + SORTS + PROBED_GROUPS + PICKED_GROUPS + JOINED_GROUPS + FREE_DECIMALS.map(&:last) + SEMI_JOINS + CORRELATED + CORRELATED_JOINS + FILTERED + FILTERED_JOINS + SETS + FAILING).each do |sql|
+    stores do |database, store|
+      next unless store == only
+      (QUERIES + KEYED_LOOPS + COMPUTED_INPUTS + SORTS + PROBED_GROUPS + PICKED_GROUPS + JOINED_GROUPS + FREE_DECIMALS.map(&:last) + SEMI_JOINS + CORRELATED + CORRELATED_JOINS + FILTERED + FILTERED_JOINS + SETS + FAILING).each_with_index do |sql, index|
+        next unless index % parts == part
         cost = same_answers(database, sql, {})[-2]
         [cost, cost + 1, 1 + random.rand(cost), 1 + random.rand(cost)].each { |ceiling| same_answers(database, sql, max_cost: ceiling) }
         peak = same_answers(database, sql, max_query_memory_bytes: 10_000_000)[-3]
@@ -512,9 +515,9 @@ module NativeCompiledJoinsTests
     columns_fold_whole
     as_many_joined_rows_as_a_leaf_has
     declined_joins_are_given_up
-    limits_fall_where_they_did
-    puts 'ruby-native compiled joins: lanes, limits, spilling and fallback passed'
+    puts 'ruby-native compiled joins: lanes, accounts, spilling and fallback passed'
   end
 end
 
-NativeCompiledJoinsTests.run
+# compiled_join_limits_test.rb runs the long part, limits_fall_where_they_did.
+NativeCompiledJoinsTests.run if $PROGRAM_NAME == __FILE__
