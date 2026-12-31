@@ -452,7 +452,7 @@ module NativeCompiledJoinsTests
         outcome(database, sql, On.merge(max_query_memory_bytes: 10_000_000))
         assert(Kept::TALLY[:kept] > Kept::TALLY[:read], "#{store} kept the scans of #{sql} under a memory limit as #{Kept::TALLY}")
       end
-      CORRELATED[1, 7].each do |sql|
+      (CORRELATED[1, 7] + CORRELATED.values_at(8, 9, 11, 13)).each do |sql|
         Bodies::TALLY.clear
         outcome(database, sql, On.merge(max_query_memory_bytes: 10_000_000))
         assert(Bodies::TALLY[:program] > 20, "#{store} ran the bodies of #{sql} under a memory limit by #{Bodies::TALLY}")

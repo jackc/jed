@@ -39,11 +39,15 @@ module JedNative
     def payload(first, count)
       return (first...first + count).sum { |slot| LogicalMemory.payload(values[slot]) } if @form == :engine
       return 0 unless @form == :text || @form == :decimal
-      values[first, count].sum do |value|
-        if value.nil? then 0
-        elsif @form == :text then value.instance_of?(StoredReference) ? value.bytes : value.bytesize
-        else value.zero? ? 0 : ColumnProgram.groups(value.abs) * MemorySchedule::DECIMAL_GROUP
-        end
+      values[first, count].sum { |value| size(value) }
+    end
+
+    # The same of one value.
+    def size(value)
+      if value.nil? then 0
+      elsif @form == :text then value.instance_of?(StoredReference) ? value.bytes : value.bytesize
+      elsif @form == :decimal then value.zero? ? 0 : ColumnProgram.groups(value.abs) * MemorySchedule::DECIMAL_GROUP
+      else @form == :engine ? LogicalMemory.payload(value) : 0
       end
     end
 

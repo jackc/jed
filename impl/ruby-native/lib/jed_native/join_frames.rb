@@ -195,6 +195,19 @@ module JedNative
         slots ? found_values(ordinal, slots) : @values[ordinal] ||= found_values(ordinal, (0...length))
       end
 
+      # The bytes that the value of a column takes in each row beside its slot.
+      def sizes(ordinal)
+        batch = column = values = nil
+        Array.new(length) do |index|
+          unless @batches[index].equal?(batch)
+            batch = @batches[index]
+            column = batch.column(ordinal) or JoinFrames.decline
+            values = column.values
+          end
+          column.size(values[@slots[index]])
+        end
+      end
+
       private
 
       # The engine's values of the rows `slots`. Those in a row from one leaf are read together.

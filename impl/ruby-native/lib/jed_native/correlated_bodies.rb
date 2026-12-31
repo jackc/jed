@@ -69,7 +69,7 @@ module JedNative
       @slots = @outputs.map(&:value) if @outputs.all? { |expression| expression.kind == :column }
       @asked = @failures = 0
       @reads = Recall.reads(engine, plan)
-      @footprint = BodyFootprint.open(plan, access, @exact) if @width && plan.relations.first.base?
+      @footprint = (@width ? BodyFootprint : RowsFootprint).open(plan, access, @exact) if !staged && plan.relations.first.base?
       # Bare columns need no program.
       @bare = (staged || !plan.aggregate) && @filter.nil? && !@slots.nil?
     end
@@ -190,6 +190,7 @@ module JedNative
     # Orders the rows of a projection, and pays for them with what reading them owes.
     def leave(engine, rows, owed)
       return stages(engine, rows, owed) if @staged
+      found = rows.length
       if @plan.sorted?
         keep, width = @plan.physical.top_k, @plan.projections.length
         owed += rows.length * engine.order_units(keep) * CostSchedule::ORDER_WORK
@@ -200,6 +201,11 @@ module JedNative
         end
         chosen = engine.row_window(@plan, KeyOrder.permutation(keys, keep))
         rows = chosen.map { |number| rows[number].first(width) }
+      end
+      if engine.accounts_memory?
+        taken = engine.query_memory_rows_bytes(rows, @plan.columns)
+        @held = @footprint.most(found, rows.length, taken, engine.spill_available? && engine.work_mem, engine.query_memory_free)
+        JoinFrames.decline unless engine.query_memory_room?(@held)
       end
       settle(engine, owed + rows.length)
       rows
@@ -237,11 +243,91 @@ module JedNative
       finish(engine, Array.new(@width, entries || 0), owed)
     end
 
+    # The bytes of the rows that a body finds.
+    class FoundRows
+      # Whether the last answer had no bounds.
+      attr_reader :exact
+
+      def initialize(plan, scans:)
+        @scans = scans
+        relation, touched = plan.relations.first, plan.touched.first
+        @row = MemorySchedule::ROW + relation.width * MemorySchedule::VALUE
+        @sized = relation.columns.each_index.select { |slot| touched[slot] && !JoinFootprint::SIZELESS.include?(relation.columns[slot][:type]) }
+      end
+
+      # A scan may gather its rows as well when it can meet a ceiling.
+      def known?(engine) = !@scans || !engine.cost_limited?
+
+      def begin = @found = @largest = 0
+
+      def read(side, first, last)
+        return unless measures?
+        @found += (last - first) * @row
+        return if @sized.empty?
+        columns = @sized.map do |slot|
+          next side.sizes(slot) if side.is_a?(JoinFrames::FoundRows)
+          side.values(slot, (first...last).to_a).map { |value| value.nil? ? 0 : LogicalMemory.payload(value) }
+        end
+        sizes = columns.length == 1 ? columns[0] : columns.transpose.map(&:sum)
+        @found += sizes.sum
+        @largest = [@largest, sizes.max].max
+      end
+
+      private
+
+      # The most of two bounds. Between them it does not matter below `free`, what the statement has held
+      # before beside what it holds now, and is declined above it.
+      def bounded(least, most, free)
+        @exact = most == least
+        JoinFrames.decline unless @exact || most <= free
+        most
+      end
+    end
+
+    # What a block holds at once that projects the rows it finds, and may sort them. Rows found through an
+    # index are gathered first. Those that pass the filter wait beside the finished ones, as whole rows, or
+    # as the values that leave where a scan is not sorted. Constants need no row.
+    class RowsFootprint < FoundRows
+      def self.open(plan, access, exact)
+        projections = plan.projections
+        constant = projections.all? { |expression| expression.kind == :literal }
+        return if exact || plan.offset || plan.sorted? && constant
+        return unless constant || projections.all? { |expression| expression.kind == :column } && projections.map(&:value).uniq.length == projections.length
+        new(plan, constant, access.kind == :secondary)
+      end
+
+      def initialize(plan, constant, gathers)
+        super(plan, scans: !gathers)
+        @constant, @gathers, @sorted, @filtered = constant, gathers, plan.sorted?, !plan.residual_filter.nil?
+      end
+
+      # `kept` rows passed the filter, `left` of them leave, and those take `taken` bytes.
+      def most(kept, left, taken, budget, free)
+        @exact = true
+        return taken if @constant
+        return 2 * taken - left * MemorySchedule::ROW unless @gathers || @sorted
+        most = @filtered || left < kept ? [@found, left * (@row + @largest)].min : @found
+        least = @filtered || left < kept ? left * @row : @found
+        JoinFrames.decline if budget && @found + most + taken > budget
+        if @gathers then least, most = [least, most].map { |rows| [@found, rows + taken].max }
+        else
+          # A row that is replaced goes once the next one is there.
+          most = [most + taken, left < kept ? (left + 1) * (@row + @largest) : 0].max
+          least = [least + taken, left < kept ? (left + 1) * @row : 0].max
+        end
+        bounded(least, most, free)
+      end
+
+      private
+
+      def measures? = @gathers || @sorted
+    end
+
     # What the block of a fold without groups holds at once. One that folds a range of the table, or the
     # entries of an index, holds its group and then the row it makes of it. One that looks rows up through an
     # index gathers them first, and keeps those that pass the filter, which are copied in a statement that
     # may spill.
-    class BodyFootprint
+    class BodyFootprint < FoundRows
       # What the state of a fold may take in such a statement, and the group beside its folds.
       STATE, GROUP = 256, 128
 
@@ -254,35 +340,12 @@ module JedNative
       end
 
       def initialize(plan, scans:, gathers:)
-        @scans = scans
-        relation, touched = plan.relations.first, plan.touched.first
-        @row = MemorySchedule::ROW + relation.width * MemorySchedule::VALUE
-        @sized = relation.columns.each_index.select { |slot| touched[slot] && !JoinFootprint::SIZELESS.include?(relation.columns[slot][:type]) }
+        super(plan, scans: scans)
         @gathers, @filtered, @states = gathers, !plan.residual_filter.nil?, GROUP + plan.aggregates.length * STATE
       end
 
-      # A scan may gather its rows as well when it can meet a ceiling.
-      def known?(engine) = !@scans || !engine.cost_limited?
-
-      # Whether the last answer had no bounds.
-      attr_reader :exact
-
-      def begin = @found = @largest = 0
-
-      def read(side, first, last)
-        return unless @gathers
-        @found += (last - first) * @row
-        return if @sized.empty?
-        slots = (first...last).to_a
-        sizes = Array.new(slots.length, 0)
-        @sized.each { |slot| side.values(slot, slots).each_with_index { |value, index| sizes[index] += LogicalMemory.payload(value) unless value.nil? } }
-        @found += sizes.sum
-        @largest = [@largest, sizes.max].max
-      end
-
       # `budget` is what one owner holds before it moves to scratch, if any does. The answer has bounds where
-      # the sizes of the kept rows or of the states would tell. Between them it does not matter below `free`,
-      # what the statement has held before beside what it holds now, and is declined above it.
+      # the sizes of the kept rows or of the states would tell.
       def most(kept, results, row, budget, free)
         group = LogicalMemory.row_bytes(results)
         finished = group + LogicalMemory.row_bytes(row)
@@ -296,11 +359,12 @@ module JedNative
         else
           least, most = [least, most].map { |rows| [@found, rows + group].max }
         end
-        least, most = [least, finished].max, [most, finished].max
-        @exact = most == least
-        JoinFrames.decline unless @exact || most <= free
-        most
+        bounded([least, finished].max, [most, finished].max, free)
       end
+
+      private
+
+      def measures? = @gathers
     end
 
     # The filter, projections and folds of a body as a column program.

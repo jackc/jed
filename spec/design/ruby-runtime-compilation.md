@@ -499,7 +499,7 @@ order, groups, `HAVING` or `DISTINCT`, the program finds up to 1024 rows and the
 stages of the block take them from memory. What a run owes is added up and paid at once. A
 run that would reach a ceiling, or meets an error, pays nothing, and the block runs instead. So do bodies that
 read an index in its order. Under a query-memory limit only bodies that fold plain columns without groups run
-here. The most that the block would hold follows from the number and size of the rows it would gather, and is
+here, and those whose rows are plain columns or constants, also sorted. The most that the block would hold follows from the number and size of the rows it would gather, and is
 reserved for a moment. Where only its bounds are known, the body runs if the peak covers them. The program is made once eight rows
 have asked for it. Within a statement up to 1024 small answers are kept by the values that the body read from
 the rows around it. An equal row pays what the first one did. This ends when, past the first 1024
