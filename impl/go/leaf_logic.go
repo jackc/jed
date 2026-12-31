@@ -153,7 +153,7 @@ func (program *typedExpressions) predicate(e *rExpr, types []colType, mask []boo
 			if e.collation != nil || e.insensitive {
 				return nil
 			}
-			a := compilePrefixAtom(e, -1, env)
+			a := compileLikeAtom(e, -1, env)
 			x := program.bindText(e.lhs, types, env)
 			if a == nil || x == nil {
 				return nil
@@ -348,7 +348,7 @@ func (p *leafFilter) selectRows(l *paxLeaf, first, rows int, match *[32]byte) (i
 		kept, _ := c.selectRows(first, rows, p.selection, nil, match)
 		return kept, int64(rows) * p.selection.charge, true
 	}
-	if x := p.logic.bytes; x != nil && x.input == nil && (x.second != nil || x.atom.kind == atomLikePrefix) {
+	if x := p.logic.bytes; x != nil && x.input == nil && (x.second != nil || x.atom.kind == atomLikePrefix || x.atom.kind == atomLikeContains) {
 		r := &l.regions[x.atom.col]
 		if r.codes == nil {
 			kept, extra := x.selectPlain(r, first, rows, match)

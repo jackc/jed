@@ -1,0 +1,99 @@
+# frozen_string_literal: true
+
+# Vary one input or handoff at a time, keeping the aggregate consumer
+# constant. Expected results come from fixture IDs, including missing
+# positions and the first qualifying hit of a duplicate key.
+module BenchJoinInputs
+  module_function
+
+  # Use the actual medium tracker query and data, including the predicate
+  # on the comment body and the top ten result. The checksum is from the
+  # PostgreSQL workload run. Only the timing ceiling differs.
+  def tracker_control(entries)
+    name = "issues_thread_text"
+    query = entries.find { |entry| entry.fetch("name") == name }.merge("iterations" => 100_000)
+    Case.new(query: query, method: "Nested Loop", strategy: "index", probes: 72, matches: 165,
+             fold: "group", groups: 34, checksum: "4b75fd83a0c35e13", pair: name,
+             access: "scan/index", hits: 836)
+  end
+
+  def add_boundaries(result)
+    large = fixture("large", 4096, true, type: "text", extra_columns: true)
+    indexed = fixture("fetch", 128, true, type: "text")
+    join = "s JOIN d ON d.k=s.k"
+    rows = expected("large", "inner", 4096)
+    projected = "SELECT s.v+d.w AS x FROM #{join}"
+    boundary(result, "computed", large, "(#{projected}) z", rows, arg: "x", projected: true)
+    boundary(result, "input_derived", large, "(SELECT k,v FROM s) #{join}", rows)
+    %w[inline materialized].each do |form|
+      prefix = "WITH src AS #{'NOT ' if form == 'inline'}MATERIALIZED (SELECT k,v FROM s) "
+      boundary(result, "input_#{form}", large, "src #{join}", rows, prefix: prefix,
+               materialized: form == "materialized" ? 4096 : nil)
+    end
+    boundary(result, "right_materialized", large, "s JOIN src d ON d.k=s.k", rows,
+             prefix: "WITH src AS MATERIALIZED (SELECT k,w FROM d) ", materialized: 96)
+    selected = rows.select { |row| row.bucket < 4 }
+    boundary(result, "pre_where", large, "(SELECT k,v FROM s WHERE b<4) #{join}", selected, probes: 2048)
+    %w[x f a].each { |c| boundary(result, "carry_#{c}", large, join, rows, count: c) }
+    boundary(result, "where_pk", large, "#{join} WHERE s.id<=512", expected("large", "inner", 512), probes: 512)
+    # The optimizer reverses the inputs. The bounded side builds 32 keys.
+    seq = large.dup.insert(4, "CREATE INDEX by_seq ON s(seq)")
+    hits = (1..4096).step(128).flat_map { |id| [1, 49].map { |i| match(id, [i], false) } }
+    boundary(result, "index_secondary", seq, "#{join} WHERE s.seq=1", hits,
+             probes: 96, access: "scan/index", hits: 32)
+
+    inner = expected("fetch", "inner", 128)
+    positive = inner.select { |row| row.terms.last&.positive? }
+    left = "s LEFT JOIN d ON d.k=s.k"
+    surviving = (1..128).flat_map do |id|
+      k = id % 64
+      ids = k.between?(1, 48) ? [k, k + 48].select { |i| i > 7 && i % 11 != 0 } : []
+      (ids.empty? ? [nil] : ids).map { |i| match(id, [i], false) }
+    end
+    empty = (1..128).map { |id| match(id, [nil], false) }
+    {"hit" => ["#{join} WHERE d.w>0", positive], "hit_noop" => ["#{join} WHERE d.id>=1", inner],
+     "left_on" => ["#{left} AND d.w>0", surviving], "left_reject" => ["#{left} AND d.w>5000", empty]}
+      .each do |name, (from, matches)|
+      boundary(result, "index_#{name}", indexed, from, matches, probes: 128, method: "Nested Loop",
+               strategy: "index", access: "scan/index", hits: inner.size)
+    end
+
+    # With a duplicate the second candidate can rescue a rejected
+    # first. With a singleton the comparison changes 48 decisions.
+    single = fixture("large", 4096, true, type: "text", extra_columns: true, target_rows: 48)
+    {"hash" => large, "single" => single, "index" => indexed}.each do |shape, setup|
+      strategy = shape == "index" ? "index" : "hash"
+      probes = strategy == "index" ? 128 : 4096
+      EXISTENCE.each do |kind|
+        anti = kind == "anti"
+        matches = (1..probes).filter_map do |id|
+          k = id % 64
+          found = k.between?(1, 48) && (shape != "single" || id != k)
+          match(id, [], false) if found != anti
+        end
+        from = "s WHERE #{'NOT ' if anti}EXISTS (SELECT 1 FROM d WHERE d.k=s.k AND d.id<>s.id)"
+        boundary(result, "#{shape}_#{kind}", setup, from, matches, probes: probes, strategy: strategy,
+                 method: "#{strategy.capitalize} #{kind.capitalize} Join", arg: "s.v+1")
+      end
+    end
+  end
+
+  def boundary(result, name, setup, from, rows, probes: 4096, method: "Hash Join", strategy: "hash",
+               arg: "s.v+d.w", prefix: "", count: nil, projected: false, materialized: nil, access: nil, hits: nil)
+    values = answer(rows, false, false, false).first
+    values.insert(1, rows.size) if count
+    extra = count ? "count(s.#{count})," : ""
+    stem = "join_boundary_#{name}"
+    {"sql" => "(#{arg})*3", "lane" => "lane_scale(#{arg},3)"}.each do |side, expr|
+      id = "#{stem}_#{side}"
+      sql = "#{prefix}SELECT (sum(#{expr}))::i64,#{extra}count(*) FROM #{from}"
+      query = {"name" => id, "kind" => "query", "dataset" => "scratch", "seed" => 30,
+               "warmup" => 2, "iterations" => 100_000, "unordered_rows" => true,
+               "expect_rows_per_iter" => 1, "setup_sql" => setup, "sql" => sql}
+      result[id] = Case.new(query: query, method: method, strategy: strategy, probes: probes,
+                            matches: rows.size, fold: "aggregate", groups: 1, checksum: checksum([values]),
+                            pair: "#{stem}_sql", projected: projected, materialized_input: materialized,
+                            access: access, hits: hits)
+    end
+  end
+end

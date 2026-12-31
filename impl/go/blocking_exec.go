@@ -180,11 +180,13 @@ func blockingFilter(rows *rowSpool, p *selectPlan, env *evalEnv, m *costMeter, o
 
 func (db *engine) scanBlockingRel(p *selectPlan, i int, env *evalEnv, m *costMeter, own *blockingOwner) (*rowSpool, error) {
 	r := p.rels[i]
-	cteJoin := r.cte != nil && db.typedJoinEligible(p, m) && !p.whereContradiction() && len(env.outer) == 0 && len(env.ctes.outers[*r.cte]) == 0
-	if cteJoin || (p.isAgg || p.distinct) && len(p.rels) == 1 && (r.cte != nil || r.derived != nil) {
+	typedJoin := own.chain != nil || db.typedJoinEligible(p, m)
+	projectedJoin := (r.derived != nil || r.cte != nil) && typedJoin && !p.whereContradiction() &&
+		len(env.outer) == 0 && (r.cte == nil || len(env.ctes.outers[*r.cte]) == 0)
+	if projectedJoin || (p.isAgg || p.distinct) && len(p.rels) == 1 && (r.cte != nil || r.derived != nil) {
 		var input *typedReader
 		var err error
-		if cteJoin {
+		if projectedJoin {
 			input, err = db.readTypedInput(p, i, env, m)
 		} else {
 			input, err = db.readTyped(p, env, m)
@@ -198,10 +200,13 @@ func (db *engine) scanBlockingRel(p *selectPlan, i int, env *evalEnv, m *costMet
 			if out.keepTyped(input) {
 				// A metered WHERE pass or key decoration can expand rows. Keep
 				// exactly the payloads charged to this reference's spool.
-				if cteJoin || m.queryMemoryActive() || len(p.groupExprs) != 0 {
+				if projectedJoin || m.queryMemoryActive() || len(p.groupExprs) != 0 {
 					input.source = input.source.maskedView(p.relMasks[i])
 				}
-				if cteJoin {
+				if projectedJoin && own.chain != nil {
+					input.compactJoinInput()
+				}
+				if projectedJoin && r.cte != nil {
 					db.laneTools().typed.joinCTEInputs++
 				}
 				return out, nil
@@ -214,6 +219,16 @@ func (db *engine) scanBlockingRel(p *selectPlan, i int, env *evalEnv, m *costMet
 	}
 	if sb := p.phys.relBounds[i]; len(p.rels) > 1 && sb != nil && sb.index != nil && sb.index.endpoint == nil && !p.whereContradiction() {
 		out := own.spool()
+		if typedJoin && r.colCount <= maxTypedSlots {
+			store := db.lkpStoreScoped(r.db, r.tableName)
+			slots := make([]colType, r.colCount)
+			var dst indexColumns
+			if bindJoinSlots(slots, store.colTypes, p.relMasks[i]) && dst.bind(p, i, env, slots, out, &typedReader{}) && dst.initColumns() {
+				err := db.gatherIndex(p, i, sb.index, nil, env, m, nil, out.push, &dst)
+				db.explainActual.scan(i, out.count, out.count)
+				return out, err
+			}
+		}
 		return out, db.gatherJoinSpool(p, i, sb.index, nil, env, m, out)
 	}
 	if ib := p.aggregateRange(); ib != nil {
@@ -250,7 +265,7 @@ func (db *engine) scanBlockingBase(p *selectPlan, i int, env *evalEnv, m *costMe
 	store := db.lkpStoreScoped(r.db, r.tableName)
 	mask := p.relMasks[i]
 	_, pushed := p.pushedFilter(i)
-	leaf := db.typedBlockingScan(p, store, mask, env, m, out, pushed != nil, chain)
+	leaf := db.typedBlockingScan(p, store, mask, env, m, out, pushed, chain)
 	if requireTyped && out.native == nil {
 		return nil, nil
 	}
@@ -359,21 +374,27 @@ type spillHashTable struct {
 func (db *engine) buildSpillHashTable(hash *hashJoinPlan, buildOffset, probeOffset int, rows *rowSpool, m *costMeter, own *blockingOwner) (*spillHashTable, error) {
 	leftIndices, types := joinKeyParts(hash, probeOffset, false)
 	rightIndices, _ := joinKeyParts(hash, buildOffset, true)
-	entries := own.hashRows()
+	t := &spillHashTable{db: db, entries: own.hashRows(), leftIndices: leftIndices, types: types}
 	err := rows.each(func(row storedRow) error {
 		if err := m.PollStep(); err != nil {
 			return err
 		}
-		key, present, err := hashJoinRowKey(row, rightIndices, types, costs.HashBuild, m)
-		if err != nil || !present {
-			return err
-		}
-		return entries.push(hashJoinFNV1a(key), storedRow{ByteaValue(key), CompositeValue(row)})
+		return t.add(row, rightIndices, m)
 	})
 	if err != nil {
 		return nil, err
 	}
-	return &spillHashTable{db: db, entries: entries, leftIndices: leftIndices, types: types}, nil
+	return t, nil
+}
+
+// The table takes ownership of row. Keep duplicates in build order even
+// when a consumer will stop after the first qualifying match.
+func (t *spillHashTable) add(row storedRow, indices []int, m *costMeter) error {
+	key, present, err := hashJoinRowKey(row, indices, t.types, costs.HashBuild, m)
+	if err != nil || !present {
+		return err
+	}
+	return t.entries.push(hashJoinFNV1a(key), storedRow{ByteaValue(key), CompositeValue(row)})
 }
 
 // close discards the table (the step completed).
@@ -387,29 +408,31 @@ func (t *spillHashTable) close() {
 // probe charges every collision check before the caller evaluates ON.
 func (t *spillHashTable) probe(left storedRow, m *costMeter) (*rowSpool, error) {
 	matches := newRowSpool(t.db)
-	key, present, err := hashJoinRowKey(left, t.leftIndices, t.types, costs.HashProbe, m)
-	if err != nil {
+	if err := t.eachMatch(left, m, matches.push); err != nil {
 		matches.close()
 		return nil, err
 	}
-	if present {
-		err = t.entries.each(hashJoinFNV1a(key), func(entry storedRow) error {
-			stored := []byte(entry[0].str())
-			if err := m.Step(); err != nil {
-				return err
-			}
-			m.Charge(costs.HashProbe * hashJoinWork(int64(min(len(stored), len(key)))))
-			if bytes.Equal(stored, key) {
-				return matches.push(*entry[1].composite())
-			}
-			return nil
-		})
-		if err != nil {
-			matches.close()
-			return nil, err
-		}
-	}
 	return matches, nil
+}
+
+// Ordinary joins collect all matches. EXISTS can test their residual
+// one at a time without ever materializing an entire probe's fan-out.
+func (t *spillHashTable) eachMatch(left storedRow, m *costMeter, visit func(storedRow) error) error {
+	key, present, err := hashJoinRowKey(left, t.leftIndices, t.types, costs.HashProbe, m)
+	if err != nil || !present {
+		return err
+	}
+	return t.entries.each(hashJoinFNV1a(key), func(entry storedRow) error {
+		stored := []byte(entry[0].str())
+		if err := m.Step(); err != nil {
+			return err
+		}
+		m.Charge(costs.HashProbe * hashJoinWork(int64(min(len(stored), len(key)))))
+		if bytes.Equal(stored, key) {
+			return visit(*entry[1].composite())
+		}
+		return nil
+	})
 }
 
 // execBoundedBlocking is the bounded-spill lane. Its spill structures reserve without the meter in

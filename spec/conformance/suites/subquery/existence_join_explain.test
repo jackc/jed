@@ -101,16 +101,34 @@ filter=exists(<subquery>); Hash Semi Join; output=[#0]
 Scan p
 Full scan; touched=1
 
-# A predicate that still needs the current parent cannot enter the build.
+# A second correlation needs the matching rows in each hash bucket.
 query ITT nosort
 EXPLAIN (COSTS FALSE) SELECT p.id FROM p WHERE EXISTS (SELECT 1 FROM c WHERE c.k=p.id AND c.id<p.id)
 ----
 0
 Filter
-conjuncts=1
+conjuncts=1; Hash Semi Join
 1
 Scan p
 Full scan; touched=1
+
+# Candidate storage and long rejected runs are both bounded. A failed
+# statement must leave the next execution with fresh state.
+# work_mem: 0
+# max_query_memory_bytes: 256
+statement error 54P05
+SELECT count(*) FROM p WHERE EXISTS (SELECT 1 FROM c WHERE c.k=p.id AND c.id<p.id)
+
+# max_cost: 1400
+statement error 54P01
+SELECT count(*) FROM p WHERE EXISTS (SELECT 1 FROM c WHERE c.k=p.id AND c.id<p.id)
+
+# max_cost: 2400
+# max_query_memory_bytes: 32768
+query I nosort
+SELECT count(*) FROM p WHERE EXISTS (SELECT 1 FROM c WHERE c.k=p.id AND c.id<p.id)
+----
+0
 
 # Retain economical PK probes, and avoid building ahead of a small LIMIT.
 query ITT nosort

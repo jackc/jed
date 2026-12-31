@@ -296,6 +296,31 @@ export function bindTextTest(e: RExpr, params: Value[]) {
   if (pattern === undefined || pattern.length > 0xffff) return null;
   if (e.kind === "like") {
     if (e.insensitive) return null;
+    // A validated UTF-8 span contains this literal iff its encoding
+    // occurs byte-for-byte. Bound the needle to cap the work per byte.
+    if (pattern.startsWith("%") && pattern.endsWith("%") && pattern.length > 2) {
+      const literal = pattern.slice(1, -1);
+      if (!/[%_\\]/.test(literal)) {
+        const bytes = encoder.encode(literal);
+        if (bytes.length > 64) return null;
+        return {
+          col: col.index,
+          unit,
+          width: 0,
+          test(x: TextSlot) {
+            if (x.missing) return 2;
+            const last = x.end - bytes.length;
+            for (let i = x.start; i <= last; i++) {
+              if (x.buf[i] !== bytes[0]) continue;
+              let j = 1;
+              while (j < bytes.length && x.buf[i + j] === bytes[j]) j++;
+              if (j === bytes.length) return Number(!e.negated);
+            }
+            return Number(e.negated);
+          },
+        };
+      }
+    }
     const prefix = likePrefix(pattern);
     if (prefix === null) return null;
     const bytes = encoder.encode(prefix);

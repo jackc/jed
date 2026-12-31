@@ -26,42 +26,51 @@ type typedLoop struct {
 	probes, kept, scanCost, onCost int64
 }
 
-// Bind the logical slots once, independently of physical order. An
-// unused slot retains its ordinal and needs no payload reader.
-func (db *engine) loopTypes(p *selectPlan) []colType {
-	types := make([]colType, 0, logicalJoinRowWidth(p))
+// An unused slot retains its ordinal and needs no payload reader.
+// A touched slot only needs a representation here. Consumers check
+// their own comparison and arithmetic requirements separately.
+func bindJoinSlots(dst, src []colType, mask []bool) bool {
+	if len(src) != len(dst) || len(mask) != len(dst) {
+		return false
+	}
+	for j, used := range mask {
+		if !used {
+			dst[j].Scalar = scalarNone
+		} else if _, ok := typedValueLayout(&src[j]); !ok {
+			return false
+		} else {
+			dst[j] = src[j]
+		}
+	}
+	return true
+}
+
+// Bind the logical slots once, independently of physical order.
+func (db *engine) loopTypes(p *selectPlan, env *evalEnv, eager bool) []colType {
+	types := make([]colType, logicalJoinRowWidth(p))
 	for ri, rel := range p.rels {
-		if rel.derived != nil || rel.srf != nil || rel.cte != nil || rel.lateral || p.phys.relBounds[ri].needsEagerScan() {
+		bound := p.phys.relBounds[ri]
+		if rel.srf != nil || rel.lateral || bound.needsEagerScan() && (eager || bound.index == nil || bound.index.endpoint != nil) {
 			return nil
 		}
-		sb := p.phys.relINLBounds[ri]
-		store := db.lkpStoreScoped(rel.db, rel.tableName)
-		if store == nil || len(store.colTypes) != rel.colCount || len(p.relMasks[ri]) != rel.colCount {
-			return nil
+		var input []colType
+		if rel.derived != nil || rel.cte != nil {
+			if eager || p.phys.relINLBounds[ri] != nil {
+				return nil
+			}
+			input, _, _ = db.typedSource(&rel, &env.ctes)
+		} else if store := db.lkpStoreScoped(rel.db, rel.tableName); store != nil {
+			input = store.colTypes
 		}
-		for j, used := range p.relMasks[ri] {
-			t := &store.colTypes[j]
-			class, ok := typedValueLayout(t)
-			if used && !ok {
-				return nil
-			}
-			switch {
-			case !used:
-				types = append(types, colType{Scalar: scalarNone})
-			case class == layoutVarbytes, leafIntegerLayout(t):
-				types = append(types, *t)
-			case (sb == nil || sb.index == nil) && (leafFloatType(t) || leafBool(t)):
-				types = append(types, *t)
-			default:
-				return nil
-			}
+		if !bindJoinSlots(types[rel.offset:rel.offset+rel.colCount], input, p.relMasks[ri]) {
+			return nil
 		}
 	}
 	return types
 }
 
 func (db *engine) bindLoopStep(p *selectPlan, env *evalEnv, types []colType, base, inner int, onIndices []int, eager bool) *typedLoop {
-	matches := bindMatches(p, env, types, onIndices)
+	matches := bindMatchPredicate(p, env, types, onIndices)
 	if matches == nil {
 		return nil
 	}
@@ -69,25 +78,17 @@ func (db *engine) bindLoopStep(p *selectPlan, env *evalEnv, types []colType, bas
 	x := &typedLoop{typedMatches: matches, plan: p, env: env, base: base, inner: inner, eager: eager, onIndices: onIndices, emitLeft: emitLeft}
 	sb := p.phys.relINLBounds[inner]
 	if sb != nil {
-		if _, pushed := p.pushedFilter(inner); pushed != nil || !x.bindSeek(sb) {
+		if !x.bindSeek(sb) {
 			return nil
 		}
 		r := p.rels[inner]
-		x.hits.source = &typedRelation{types: types[r.offset : r.offset+r.colCount]}
 		probe := newRowSpool(db)
-		x.dst = indexColumns{spool: probe, width: x.hits.source.rowBytes(), first: make([]batchColumn, r.colCount)}
+		if !x.dst.bind(p, inner, env, types[r.offset:r.offset+r.colCount], probe, &x.hits) {
+			return nil
+		}
 		if eager {
 			probe.spill = nil
 			x.dst.eager = probe.charge
-		}
-		if !initBlockColumns(x.dst.first, x.hits.source.types, true, nil) {
-			return nil
-		}
-		for j, col := range x.dst.first {
-			if col.class == layoutVarbytes {
-				x.dst.payload = append(x.dst.payload, indexPayload{column: j})
-				x.dst.first[j].resetText(0)
-			}
 		}
 	}
 	return x
@@ -145,7 +146,7 @@ func (x *typedLoop) bindSeek(sb *scanBound) bool {
 		return false
 	}
 	for _, slot := range x.slots {
-		if slot < 0 || slot+x.base >= len(x.input.columns) || !x.touched[slot+x.base] {
+		if slot < 0 || slot+x.base >= len(x.touched) || !x.touched[slot+x.base] {
 			return false
 		}
 	}
@@ -188,6 +189,17 @@ func (x *typedLoop) point(m *costMeter) error {
 	if err != nil {
 		return err
 	}
+	if dst.filter != nil {
+		keep, err := dst.testHit(node, slot, nil, nil, m)
+		if err != nil {
+			return err
+		}
+		if !keep {
+			db.paths.add("scan/column", 1, 0, -1)
+			db.explainActual.rejected(x.inner, 1)
+			return nil
+		}
+	}
 	size := dst.width + extra
 	if err := dst.spool.charge.reserve(m, size); err != nil {
 		return err
@@ -211,7 +223,7 @@ func (x *typedLoop) point(m *costMeter) error {
 	cols, at := dst.appendSlot()
 	dst.storePayload(cols, at)
 	for j, used := range mask {
-		if used && cols[j].class != layoutVarbytes {
+		if used && cols[j].class != layoutVarbytes && cols[j].class != layoutDecimal {
 			v, err := node.colAtResolved(slot, j)
 			if err != nil {
 				return err
@@ -233,7 +245,9 @@ func (x *typedLoop) seek(left *typedBlock, at int, m *costMeter) error {
 	s.count, s.bytes, s.writer = 0, 0, nil
 	x.hits.count, x.hits.retained = 0, 0
 	for _, p := range x.dst.payload {
-		clear(x.dst.first[p.column].text[:min(x.hits.source.n, typedBatchRows)])
+		if text := x.dst.first[p.column].text; text != nil {
+			clear(text[:min(x.hits.source.n, typedBatchRows)])
+		}
 	}
 	clear(x.hits.source.blocks)
 	x.hits.source.n, x.hits.source.blocks = 0, x.hits.source.blocks[:0]
@@ -253,6 +267,23 @@ func (x *typedLoop) seek(left *typedBlock, at int, m *costMeter) error {
 // Populate only the columns read by ON or by the downstream consumer.
 func (x *typedLoop) fillLeft(b *typedBlock, at, rows int) {
 	x.input.rows = rows
+	// In a depth-first index chain the parent already placed the
+	// prefix at slot zero. Only the terminal edge can widen it.
+	if len(b.columns) > 0 && &b.columns[0] == &x.input.columns[0] {
+		if rows > 1 {
+			for j := range b.columns {
+				if x.touched[j] {
+					c := &b.columns[j]
+					c.nulls[0] &= 0x80
+					clear(c.nulls[1:])
+					for i := 1; i < rows; i++ {
+						c.copySlot(i, c, 0)
+					}
+				}
+			}
+		}
+		return
+	}
 	for j := range b.columns {
 		dst := x.base + j
 		if x.touched[dst] {

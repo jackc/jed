@@ -578,6 +578,19 @@ including host effects. Preserve existing dedicated reductions and
 early exit. Exercise these boundaries in the
 [join matrix](benchmarks.md#join-output-and-aggregate-inputs).
 
+**Composing join inputs.** Apply the same binding rules on both sides
+of a join. A bounded scan, an indexed lookup and a projected or owned
+input supply the selected positions and the slots needed at that step.
+Apply a pushed lookup predicate once to the hits before testing ON and
+before deciding whether to supply a missing right position. Count all
+visits, including rejected hits. Keep a post-join filter after NULL
+extension. A computed projection may gather its operands from different
+sides of a join. Keep its checked arithmetic, NULLs, charges and place
+in expression evaluation. Carrying a slot for a validity test alone
+does not require a comparison or arithmetic kernel for its layout.
+A retained match vector is subject to the same admission and spill
+rules as its join even if no complete rows are reconstructed.
+
 **Multiway join output.** A prefix of the chosen physical join order
 is itself an input to the next join. Bind each demanded slot by its
 original relation and column, independently of its physical position.

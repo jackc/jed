@@ -183,7 +183,7 @@ impl Mixed {
             })
     }
 
-    fn payload_len(&self, c: usize) -> Option<i64> {
+    pub(in crate::executor::pipeline) fn payload_len(&self, c: usize) -> Option<i64> {
         Some(match self.lanes[c] {
             Lane::Body(slot) => self.bodies[slot].bytes.len() as i64,
             Lane::Text(slot) => self.text[slot].data.len() as i64,
@@ -206,6 +206,25 @@ impl Mixed {
             column.values[self.starts[b] + i]?,
             column.slot.scale as i32,
         ))
+    }
+
+    pub(in crate::executor::pipeline) fn body(
+        &self,
+        c: usize,
+        b: usize,
+        i: usize,
+        len: i64,
+    ) -> &[u8] {
+        let row = self.starts[b] + i;
+        match self.lanes[c] {
+            Lane::Body(slot) => {
+                let source = &self.bodies[slot];
+                let start = source.starts[row];
+                &source.bytes[start..start + len as usize]
+            }
+            Lane::Text(slot) => self.text[slot].get(row, Some(len)).unwrap().as_bytes(),
+            _ => unreachable!("bound byte column"),
+        }
     }
 
     pub(in crate::executor::pipeline) fn value(
@@ -373,6 +392,7 @@ pub(in crate::executor::pipeline) fn mixed_cte(
     bound: KeyBound,
     mut meter: Meter,
     engine: &Engine,
+    sample: Option<&mut owned::ProjectionSample>,
 ) -> Result<Option<(CteBuffer, i64)>> {
     let Some(types) = projected_types(plan) else {
         return Ok(None);
@@ -623,7 +643,9 @@ pub(in crate::executor::pipeline) fn mixed_cte(
             Ok(p.left > 0)
         },
     )?;
-    engine.observe_path("project/typed", scanned as i64, 0, -1);
+    if sample.is_none() {
+        engine.observe_path("project/typed", scanned as i64, 0, -1);
+    }
     if declined {
         engine.observe_path("fallback/project", -1, -1, -1);
         meter.rewind(mark);
@@ -632,7 +654,14 @@ pub(in crate::executor::pipeline) fn mixed_cte(
     if gather {
         meter.release_query(extra * data.len as i64 + gathered_payload)
     }
-    if let Some(p) = engine.explain_actual.borrow_mut().as_mut() {
+    if let Some(sample) = sample {
+        *sample = owned::ProjectionSample {
+            scan,
+            filter,
+            total: meter.accrued,
+            counts: (scanned, kept, data.len),
+        };
+    } else if let Some(p) = engine.explain_actual.borrow_mut().as_mut() {
         p.begin_frame();
         p.block(plan, scan, filter, meter.accrued, (scanned, kept, data.len));
         p.end_frame();

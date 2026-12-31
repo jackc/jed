@@ -345,7 +345,29 @@ tuple. Short text keys keep the two reordered fixtures on their expected
 orders. The secondary index on (k,w) still uses fetched access for
 variable-width keys under the integer covering rule. The index-only
 existence probes need no projected inner value. The 46 inputs add 966
-cases for a total of **2,524 per core**.
+cases for a total of 2,524 controls per core.
+
+Vary the input side separately from the consumer. Compare SQL and
+callback versions of 21 additional shapes. Exercise a computed join
+projection, a filtered derived input, aliases and inline or materialized
+inputs on either physical side, and validity tests on floating-point,
+Boolean and decimal columns. Check a primary-key interval, a selective
+secondary build and filtered indexed inner and left joins, including
+a right side with no passing hits. Exercise first-match hash and index
+probes with a second correlated comparison. Test both duplicate and
+singleton buckets so dropping a comparison or retaining only the first
+candidate changes an answer. Require the same plan, charge, cardinality,
+typed handoff and scan checks for these 42 cases.
+
+Finally generate the medium issue-tracker fixture locally and run
+the unchanged `issues_thread_text` query, with the iteration ceiling
+raised for calibration. Its 72 lookups visit 836 comments, of which
+165 reach 34 groups before the top ten. Check the PostgreSQL checksum
+and the path through the real filtered index probes to the grouped
+consumer. Use a temporary database and retain only the ordinary
+benchmark manifests, timings and profiles. This brings the total
+to **2,567 cases per core**. Exercise long duplicate runs, resource
+errors, fresh executions and forced spill in the shared corpus.
 
 ### Registered engine kernels and host callbacks
 

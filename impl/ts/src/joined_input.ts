@@ -3,7 +3,7 @@
 // gather the demanded slots for one aggregate window at a time.
 import { SpillSet } from "./blocking.ts";
 import { cancellationCheckpoint } from "./cancel.ts";
-import type { ColType } from "./catalog.ts";
+import { scalarColType, type ColType } from "./catalog.ts";
 import type { Meter } from "./cost.ts";
 import { COSTS, MEMORY_ENTRY, MEMORY_VALUE } from "./costs.ts";
 import {
@@ -13,11 +13,13 @@ import {
   prefixSuccessor,
   terminatedWidth,
 } from "./encoding.ts";
-import { engineError } from "./errors.ts";
+import { EngineError, engineError } from "./errors.ts";
 import { operatorCost } from "./eval.ts";
 import { COOPERATE, shouldCooperate, type Steps } from "./execution.ts";
 import {
   bindCoveredInteger,
+  buildIndexBound,
+  buildKeyBound,
   byteKey,
   type IndexEqCol,
   type PkEqCol,
@@ -36,10 +38,20 @@ import {
   payloadBytesOf,
   sealBytes,
 } from "./integer_cte.ts";
-import { INTEGER_BATCH, integerColumn, IntegerInputs, NULL_INTEGER } from "./integer_pipeline.ts";
+import {
+  INTEGER_BATCH,
+  integerColumn,
+  integerPredicate,
+  IntegerInputs,
+  NULL_INTEGER,
+} from "./integer_pipeline.ts";
+import { bindCheckedSlot, checkedSlotType, ProjectedColumns } from "./integer_window.ts";
 import { type IndexProbe, type JoinCounts, prefixPositions } from "./join_steps.ts";
+import { bindJoinSource, type JoinProducer } from "./join_source.ts";
 import { hashJoinWork } from "./key_meter.ts";
-import { keyChunker, storedLeaf, unboundedBound, type PNode } from "./pmap.ts";
+import { hostValueOf, intEntryValue } from "./host_type.ts";
+import { intValue, nullValue, textValue, type Value } from "./value.ts";
+import { colIsNull, keyChunker, storedLeaf, unboundedBound, type PNode } from "./pmap.ts";
 import {
   bodyReader,
   Budget,
@@ -48,17 +60,18 @@ import {
   Input,
   joinBodyColumn,
   joinBodyKey,
+  joinValidity,
   read,
   width,
 } from "./resident.ts";
 import { joinOn, postJoinFilter, pushedFilter, whereContradiction } from "./rewrite.ts";
 import { callsHostKernel } from "./session.ts";
 import type { Snapshot } from "./snapshot.ts";
-import { TextSlot } from "./pipeline_text.ts";
+import { bindPredicate, TextSlot } from "./pipeline_text.ts";
 import { ByteGroupSlot } from "./typed_group_keys.ts";
 import { inRange, isInteger, isText, isVarbytesCarrier } from "./types.ts";
 
-type Context = Pick<EvalEnv, "ctes" | "outer" | "params" | "existenceSets">;
+type Context = Pick<EvalEnv, "ctes" | "outer" | "params" | "existenceSets"> & { env?: EvalEnv };
 type Lookup = (rel: PlanRel) => Snapshot;
 type Positions = {
   n: number;
@@ -72,6 +85,8 @@ export type JoinedColumns = {
   mask: boolean[];
   types: ColType[];
   payloads?: (ByteLane | undefined)[];
+  validity?: boolean[];
+  payload: number;
   length: number;
   cost: bigint;
   open(): Steps<boolean>;
@@ -103,31 +118,38 @@ function indexReader(
   inner: number,
   lookup: Lookup,
   stats: JoinCounts,
+  ctx: Context,
 ): IndexProbe | null {
-  const access = plan.phys.relINLBounds[inner];
-  if (!access || pushedFilter(plan, inner).local) return null;
+  const dynamic = plan.phys.relINLBounds[inner];
+  const access = dynamic ?? plan.phys.relBounds[inner];
+  if (!access) return null;
   const pk = access.kind === "pk" ? access.pk : null;
   const ib = access.kind === "index" ? access.index : null;
   const bound = pk ?? ib;
   if (
     !bound ||
-    bound.range ||
-    bound.eqCols.length !== 1 ||
     ib?.endpoint ||
-    (pk && (pk.memberCount !== 1 || pk.eqCols[0]!.ranges.length))
+    (dynamic &&
+      (bound.range ||
+        bound.eqCols.length !== 1 ||
+        (pk && (pk.memberCount !== 1 || pk.eqCols[0]!.ranges.length))))
   )
     return null;
-  const eq = bound.eqCols[0]!;
-  const src = eq.srcs[0];
-  if (eq.srcs.length !== 1 || src?.kind !== "column") return null;
-  const encode = indexKey(eq, stats.types[src.index]!);
-  if (!encode) return null;
+  const eq = bound.eqCols[0];
+  const src = eq?.srcs[0];
+  const from = src?.kind === "column" ? src.index : -1;
+  const encode =
+    dynamic && eq && eq.srcs.length === 1 && from >= 0 ? indexKey(eq, stats.types[from]!) : null;
+  if (dynamic && !encode) return null;
+  const interval = !dynamic && ib && buildIndexBound(ib, ctx.params, ctx.outer, []);
+  if (!dynamic && !interval) return null;
   const rel = plan.rels[inner]!;
   const snap = lookup(rel);
   const store = snap.store(rel.tableName);
   const mask = plan.relMasks[inner]!;
   const types = store.columnTypes();
   const cols = mask.flatMap((used, c) => (used && integerColumn(types[c]) ? [c] : []));
+  const validity = mask.flatMap((used, c) => (used && joinValidity(types[c]!) ? [c] : []));
   const inputs = new IntegerInputs(types, null, []);
   const bodies = bodyReader(types, mask);
   const index = ib && snap.indexStore(ib.nameKey);
@@ -135,6 +157,23 @@ function indexReader(
   const readers = cover
     ? cols.map((c) => bindCoveredInteger(cover, { ...ib!, foldColumn: c }))
     : cols.map((c) => inputs.column(c));
+  const filter = pushedFilter(plan, inner).local;
+  const work = { units: 0n, decimal: 0, textBytes: 0 };
+  const test =
+    filter &&
+    bindPredicate(filter, bodies?.text ?? [], work, (e) => {
+      const pred = integerPredicate(e);
+      if (!pred || !cols.includes(pred.lhs.index)) return null;
+      const read = readers[cols.indexOf(pred.lhs.index)]!;
+      return (node, i) => {
+        const v = read(node!, i);
+        const raw = v === null ? NULL_INTEGER : Number(v);
+        if (raw !== NULL_INTEGER && !Number.isSafeInteger(raw)) return null;
+        work.units += pred.cost;
+        return pred.test(raw);
+      };
+    });
+  if (filter && !test) return null;
   const size = store.leafKeyLen();
   const fetch = index && !cover ? store.indexSlots() : undefined;
   const key = keyChunker(false);
@@ -151,22 +190,17 @@ function indexReader(
     running: number,
     joined: number,
     start: number,
+    size: number,
   ) {
-    let bytes = (hits.n + 1) * row - start;
-    let size = 0;
-    if (bodies) {
-      // Packed spans expose their storage tags to the readers below.
-      // A decoded body can still owe overflow or compression work under
-      // the file encoding rules, even in a memory-only database.
-      if (!storedLeaf(leaf, j)) {
-        const units = { pages: 0, decompress: 0 };
-        store.laneScanUnits(leaf, j, mask, units);
-        if (units.pages || units.decompress) return false;
-      }
-      size = bodies.read(leaf, j);
-      if (size < 0) return false;
-      bytes += hits.payload + size;
+    stats.examined[inner]!++;
+    if (size < 0) return false;
+    if (test) {
+      work.units = 0n;
+      const keep = test(leaf, j);
+      m.charge(work.units);
+      if (!keep) return keep !== null;
     }
+    const bytes = (hits.n + 1) * row - start + hits.payload + size;
     if (!stats.phase(running, joined, bytes)) return false;
     for (let k = 0; k < cols.length; k++) {
       const raw = readers[k]!(leaf, j);
@@ -174,9 +208,29 @@ function indexReader(
       if (v !== NULL_INTEGER && !Number.isSafeInteger(v)) return false;
       hits.cols[cols[k]!]![hits.n] = v;
     }
+    for (const c of validity) hits.cols[c]![hits.n] = colIsNull(leaf, j, c) ? NULL_INTEGER : 1;
     bodies?.append(hits, size);
     hits.n++;
     return true;
+  }
+  function* fetched(
+    hits: Input,
+    leaf: PNode,
+    j: number,
+    running: number,
+    joined: number,
+    start: number,
+  ): Steps<boolean> {
+    let size = bodies!.read(leaf, j);
+    if (size < 0 || !storedLeaf(leaf, j)) {
+      const units = { pages: 0, decompress: 0 };
+      store.laneScanUnits(leaf, j, mask, units);
+      m.charge(
+        COSTS.pageRead * BigInt(units.pages) + COSTS.valueDecompress * BigInt(units.decompress),
+      );
+      if (size < 0) size = yield* bodies!.resolve(leaf, j);
+    }
+    return append(hits, leaf, j, running, joined, start, size);
   }
   function* probeHits(
     input: Input,
@@ -186,22 +240,28 @@ function indexReader(
     running: number,
     joined: number,
   ): Steps<boolean> {
-    const encoded = encode!(input, slot, pos);
-    if (!encoded) return true;
+    const encoded = encode?.(input, slot, pos);
+    if (!interval && !encoded) return true;
     // Only this probe's new candidates occupy its spool.
     const start = hits.bytes;
     if (pk) {
+      if (!encoded) return false;
       const hit = yield* store.pointSlotSteps(encoded);
       m.charge(BigInt(hit.nodes) * COSTS.pageRead + descent);
       if (!hit.leaf) return true;
       m.guard();
       m.charge(COSTS.storageRowRead);
-      return append(hits, hit.leaf, hit.index, running, joined, start);
+      return bodies
+        ? yield* fetched(hits, hit.leaf, hit.index, running, joined, start)
+        : append(hits, hit.leaf, hit.index, running, joined, start, 0);
     }
-    const prefix = keyOrderPresentSlot(ib!.eqCols[0]!.order, encoded);
-    const range = { lo: prefix, loInc: true, hi: prefixSuccessor(prefix), hiInc: false };
+    const prefix = encoded ? keyOrderPresentSlot(ib!.eqCols[0]!.order, encoded) : null;
+    const range = interval
+      ? interval.bound
+      : { lo: prefix!, loInc: true, hi: prefixSuccessor(prefix!), hiInc: false };
+    const prefixLen = interval ? interval.prefixLen : prefix!.length;
     m.charge(BigInt(index!.overlapNodeCount(range)) * COSTS.pageRead);
-    const minimum = prefix.length + ib!.suffix.length + size;
+    const minimum = prefixLen + ib!.suffix.length + size;
     const cursor = index!.scanRowsStepsIter(range, false);
     try {
       for (;;) {
@@ -215,11 +275,15 @@ function indexReader(
           if (fetch) {
             const suffix =
               node.packed?.indexSuffix?.(j, size, minimum) ??
-              gatherKey(key(node, j), prefix.length, ib!.suffix, size);
+              gatherKey(key(node, j), prefixLen, ib!.suffix, size);
             if (!suffix) throw engineError("data_corrupted", "invalid index entry");
             const found = yield* fetch(suffix);
-            if (!append(hits, found.leaf, found.index, running, joined, start)) return false;
-          } else if (!append(hits, node, j, running, joined, start)) return false;
+            if (bodies) {
+              if (!(yield* fetched(hits, found.leaf, found.index, running, joined, start)))
+                return false;
+            } else if (!append(hits, found.leaf, found.index, running, joined, start, 0))
+              return false;
+          } else if (!append(hits, node, j, running, joined, start, 0)) return false;
         }
       }
     } finally {
@@ -227,7 +291,7 @@ function indexReader(
     }
   }
   return {
-    from: src.index,
+    from,
     variable: !!bodies,
     access: pk ? "scan/point" : cover ? "scan/covering" : "scan/index",
     seek: probeHits,
@@ -285,7 +349,6 @@ function* loopPositions(
       if (!(yield* seek.seek(probe, from, i, hits, running, joined))) return null;
       if (inner) stats.second += m.accrued - before;
       else stats.first += m.accrued - before;
-      stats.examined[inner] += hits.n - base;
       stats.emitted[inner] += hits.n - base;
     }
     const count = hits.n - base;
@@ -399,8 +462,47 @@ function existenceKeys(
   };
 }
 
-// A single, key-only existence join is a selection, never a list of
-// pairs. Open the build only when the first outer position reaches it.
+// Supply just the correlation slots to the ordinary first-match probe.
+// Reuse this binding for all candidates and never materialize the
+// selected outer rows, their aggregate operands or the joined pairs.
+function correlationFrame(types: ColType[], input: Input, inner: SelectPlan) {
+  const mask = types.map(() => false);
+  collectTouched(inner.filter!, 1, mask);
+  const slots: Value[] = [];
+  const decode = new TextDecoder("utf-8", { ignoreBOM: true });
+  const readers: ((position: number) => void)[] = [];
+  for (const [c, t] of types.entries()) {
+    if (!mask[c]) continue;
+    if (t.kind !== "scalar") return null;
+    if (integerColumn(t))
+      readers.push((i) => {
+        const v = input.get(c, i);
+        slots[c] =
+          v === NULL_INTEGER
+            ? nullValue()
+            : t.host
+              ? intEntryValue(t.host, BigInt(v))
+              : intValue(BigInt(v));
+      });
+    else if (joinBodyColumn(t))
+      readers.push((i) => {
+        const v = input.bodies[c]?.[i];
+        slots[c] = !v
+          ? nullValue()
+          : t.host
+            ? hostValueOf(t.host, v.bytes.slice())
+            : textValue(decode.decode(v.bytes));
+      });
+    else return null;
+  }
+  return (i: number) => {
+    for (const read of readers) read(i);
+    return slots;
+  };
+}
+
+// A single existence join is a selection, never a list of pairs.
+// Open the build only when the first outer position reaches it.
 function* existencePositions(
   plan: SelectPlan,
   ctx: Context,
@@ -411,14 +513,13 @@ function* existencePositions(
   const term = filter?.kind === "not" ? filter.operand : filter;
   if (term?.kind !== "subquery" || !term.existence) return null;
   const join = term.existence;
-  if (
-    join.filter ||
-    join.inner.rels.length !== 1 ||
-    (join.kind === "index" && (!join.only || join.index.endpoint))
-  )
-    return null;
+  if (join.inner.rels.length !== 1 || (join.kind === "index" && join.index.endpoint)) return null;
   const rel = join.inner.rels[0]!;
   if (rel.cte !== undefined || rel.srf || rel.lateral || rel.derived) return null;
+  const candidates = join.kind === "hash" ? !!(join.candidate || join.filter) : !join.only;
+  // A non-trapping host predicate can move into the build or probe,
+  // but a later projection or memory handover must never call it twice.
+  if (candidates && (!ctx.env || callsHostKernel(join.inner.filter!))) return null;
   const m = stats.meter;
   const base = plan.rels[0]!;
   const input = yield* read(
@@ -433,19 +534,24 @@ function* existencePositions(
   );
   if (!input) return null;
   stats.first = m.accrued;
+  const frame = candidates && correlationFrame(stats.types, input, join.inner);
+  if (candidates && !frame) return null;
+  const local = ctx.env && { ...ctx.env, outer: ctx.outer, existenceSets: ctx.existenceSets };
   const store = lookup(rel).store(rel.tableName);
   const mask = join.inner.relMasks[0]!;
   const keys =
-    join.kind === "hash" ? existenceKeys(join.components, store.columnTypes(), input, stats) : null;
+    !frame && join.kind === "hash"
+      ? existenceKeys(join.components, store.columnTypes(), input, stats)
+      : null;
   const encode =
     join.kind === "index" ? indexKey(join.index.eqCols[0]!, stats.types[join.outerKey]!) : null;
-  if (join.kind === "hash") {
+  if (!frame && join.kind === "hash") {
     if (!keys || mask.some((v, c) => v && !join.components.some((k) => k.build === c))) return null;
-  } else if (!encode) return null;
+  } else if (!frame && !encode) return null;
   const anti = term.negated !== (filter?.kind === "not");
   const left: number[] = [];
   const row = width(base.colCount);
-  const seen = join.kind === "hash" ? new SpillSet(0, null, m.stateCharge()) : null;
+  const seen = !frame && join.kind === "hash" ? new SpillSet(0, null, m.stateCharge()) : null;
   const tree = join.kind === "index" ? lookup(rel).indexStore(join.index.nameKey) : null;
   if (seen && join.kind === "hash") {
     if (!ctx.existenceSets || ctx.existenceSets[join.slot]) return null;
@@ -459,7 +565,9 @@ function* existencePositions(
     if (not) m.chargeGuard(not);
     m.charge(COSTS.operatorEval);
     let found = false;
-    if (join.kind === "index") {
+    if (frame) {
+      found = yield* local!.exec.probeExistenceSteps(join, frame(i), local!, m);
+    } else if (join.kind === "index") {
       const body = encode!(input, join.outerKey, i);
       if (body) {
         const prefix = keyOrderPresentSlot(join.index.eqCols[0]!.order, body);
@@ -536,6 +644,86 @@ function* existencePositions(
   };
 }
 
+// A blocking projection precedes the aggregate's first transition.
+// Materialize its checked expressions once in projection order. Bare
+// aliases continue borrowing match positions and require no value copy.
+function joinProjection(plan: SelectPlan, columns: ColType[], touched: boolean[]) {
+  const input = new ProjectedColumns();
+  const types: ColType[] = [];
+  const slots: number[] = [];
+  const results: (Float64Array | undefined)[] = [];
+  const needs = columns.map(() => false);
+  const tasks: { c: number; op: NonNullable<ReturnType<typeof bindCheckedSlot>> }[] = [];
+  for (const [c, expr] of plan.projections.entries()) {
+    if (expr.kind === "column") {
+      if (!touched[expr.index]) return null;
+      slots.push(expr.index);
+      types.push(columns[expr.index]!);
+    } else {
+      const result = checkedSlotType(expr);
+      const op = result && bindCheckedSlot(expr, columns, input);
+      if (!op || !result) return null;
+      collectTouched(expr, 0, needs);
+      slots.push(-1);
+      types.push(scalarColType(result));
+      tasks.push({ c, op });
+    }
+  }
+  const read = needs.flatMap((v, c) => (v ? [c] : []));
+  if (read.some((c) => !touched[c])) return null;
+  for (const c of read) input.columns[c] = new Float64Array(INTEGER_BATCH);
+  function* compute(matches: Positions, meter: Meter): Steps<boolean> {
+    if (!tasks.length) return true;
+    input.rows = Uint8Array.from({ length: INTEGER_BATCH }, (_, i) => i);
+    const unit = tasks.reduce((n, t) => n + t.op.cost, 0n);
+    for (const { c } of tasks) results[c] = new Float64Array(matches.n);
+    for (let first = 0; first < matches.n; first += INTEGER_BATCH) {
+      const count = Math.min(matches.n - first, INTEGER_BATCH);
+      if (shouldCooperate(count)) yield COOPERATE;
+      meter.guard();
+      for (const c of read) {
+        const values = input.columns[c]!;
+        for (let j = 0; j < count; j++) values[j] = matches.get(first + j, c);
+      }
+      for (let j = 0; j < count; j++) {
+        for (const { c, op } of tasks) {
+          let value: number | bigint | null;
+          try {
+            value = op.read(j);
+          } catch (error) {
+            if (!(error instanceof EngineError)) throw error;
+            // No effectful operation has started. Leave traps and wide
+            // output to the ordinary checked projection.
+            return false;
+          }
+          if (value !== null && !Number.isSafeInteger(Number(value))) return false;
+          results[c]![first + j] = value === null ? NULL_INTEGER : Number(value);
+        }
+      }
+      meter.charge(unit * BigInt(count));
+    }
+    return true;
+  }
+  return { types, slots, results, compute };
+}
+
+// Only direct COUNT(column) consumes a validity slot. A sibling
+// expression, predicate or group key still requires the actual value.
+function countedOnly(plan: SelectPlan, width: number) {
+  const counted = new Array<boolean>(width).fill(false);
+  const needed = counted.slice();
+  if (plan.filter) collectTouched(plan.filter, 0, needed);
+  for (const edge of plan.joins) if (edge.on) collectTouched(edge.on, 0, needed);
+  for (const key of plan.groupKeys) needed[key] = true;
+  for (const e of plan.groupExprs) collectTouched(e, 0, needed);
+  for (const agg of plan.aggSpecs) {
+    if (agg.filter) collectTouched(agg.filter, 0, needed);
+    if (agg.plan === "count" && agg.operand?.kind === "column") counted[agg.operand.index] = true;
+    else if (agg.operand) collectTouched(agg.operand, 0, needed);
+  }
+  return counted.map((v, c) => v && !needed[c]);
+}
+
 // Bind the logical slots first. A consumer can refuse an unsupported
 // expression before opening either scan or spending any join work.
 export function bindJoinedColumns(
@@ -544,6 +732,7 @@ export function bindJoinedColumns(
   lookup: Lookup,
   work: number,
   m: Meter,
+  produce: JoinProducer,
 ): JoinedColumns | null {
   const n = plan.rels.length;
   const exists = plan.phys.existenceJoins;
@@ -558,9 +747,7 @@ export function bindJoinedColumns(
     plan.hasWindow ||
     plan.distinct ||
     plan.distinctOn ||
-    plan.rels.some(
-      (r, i) => r.derived || r.srf || r.cte !== undefined || r.lateral || plan.phys.relBounds[i],
-    )
+    plan.rels.some((r) => r.srf || r.lateral)
   )
     return null;
   if (
@@ -575,7 +762,22 @@ export function bindJoinedColumns(
   )
     return null;
   const store = (i: number) => lookup(plan.rels[i]!).store(plan.rels[i]!.tableName);
-  const columns = plan.rels.flatMap((_, i) => store(i).columnTypes());
+  const columns: ColType[] = [];
+  const stats: JoinCounts = Object.assign(new Budget(work, m, n), {
+    types: columns,
+    access: new Array<string>(n).fill("scan/column"),
+    scans: new Array<bigint>(n).fill(0n),
+    steps: [],
+    buildRows: 0,
+  });
+  for (const [i, rel] of plan.rels.entries()) {
+    const types =
+      rel.derived || rel.cte !== undefined
+        ? bindJoinSource(plan, i, ctx, produce, stats)
+        : store(i).columnTypes();
+    if (!types || types.length !== rel.colCount) return null;
+    columns.push(...types);
+  }
   const touched = plan.relMasks.flat();
   if (touched.filter(Boolean).length > 32) return null;
   // A payload may have a custom equality rule. Require a bytewise
@@ -589,14 +791,21 @@ export function bindJoinedColumns(
     if (join.kind === "index") keys[join.outerKey] = true;
     else for (const key of join.components) keys[key.probe] = true;
   }
+  let validity: boolean[] | undefined;
   for (const [c, t] of columns.entries()) {
     if (!touched[c]) {
       if (keys[c]) return null;
       continue;
     }
-    if (!integerColumn(t) && !(keys[c] ? joinBodyKey(t) : joinBodyColumn(t))) return null;
+    if (!integerColumn(t) && !(keys[c] ? joinBodyKey(t) : joinBodyColumn(t))) {
+      if (!plan.isAgg || !joinValidity(t) || keys[c]) return null;
+      validity ??= countedOnly(plan, columns.length).map(
+        (ok, i) => ok && joinValidity(columns[i]!),
+      );
+      if (!validity[c]) return null;
+    }
   }
-  const slots: number[] = [];
+  const projection = !plan.isAgg && joinProjection(plan, columns, touched);
   // A projected value refers to the immediate logical slot, independent
   // of the optimizer's choice of probe side.
   if (!plan.isAgg) {
@@ -604,29 +813,39 @@ export function bindJoinedColumns(
       plan.order.length ||
       plan.limit !== null ||
       plan.offset !== null ||
-      !plan.projections.length
+      !plan.projections.length ||
+      !projection
     )
       return null;
-    for (const expr of plan.projections) {
-      if (expr.kind !== "column" || !touched[expr.index]) return null;
-      slots.push(expr.index);
-    }
   }
+  const slots = projection ? projection.slots : [];
   const driver = physicalRelOrdinal(plan, 0);
-  const stats: JoinCounts = Object.assign(new Budget(work, m, n), {
-    types: columns,
-    scans: new Array<bigint>(n).fill(0n),
-    steps: [],
-    buildRows: 0,
-  });
   const probes: (IndexProbe | null)[] = new Array(n).fill(null);
   for (let i = 0; i < n; i++) {
-    if (!plan.phys.relINLBounds[i]) continue;
-    probes[i] = indexReader(plan, i, lookup, stats);
-    if (i === driver || !probes[i] || !touched[probes[i]!.from]) return null;
+    const bound = plan.phys.relBounds[i];
+    if (plan.phys.relINLBounds[i]) {
+      probes[i] = indexReader(plan, i, lookup, stats, ctx);
+      if (i === driver || !probes[i] || !touched[probes[i]!.from]) return null;
+    } else if (bound?.kind === "pk") {
+      const range = buildKeyBound(bound.pk, ctx.params, ctx.outer, []);
+      if (!range) return null;
+      stats.bounds ??= [];
+      stats.bounds[i] = range;
+    } else if (bound?.kind === "index") {
+      const index = indexReader(plan, i, lookup, stats, ctx);
+      if (!index) return null;
+      stats.access[i] = index.access;
+      stats.sources ??= [];
+      stats.sources[i] = function* (prior) {
+        const source = new Input(plan.rels[i]!.colCount);
+        if (!(yield* index.seek(source, 0, 0, source, prior, 0))) return null;
+        stats.emitted[i] = source.n;
+        return source;
+      };
+    } else if (bound) return null;
   }
   let positions: Positions;
-  const types = plan.isAgg ? columns : slots.map((c) => columns[c]!);
+  const types = projection ? projection.types : columns;
   const mask = plan.isAgg ? touched : slots.map(() => true);
   const bodies = new Map<number, ByteLane>();
   const payloads = types.map((t, c) => {
@@ -648,6 +867,8 @@ export function bindJoinedColumns(
     types,
     mask,
     payloads: bodies.size ? payloads : undefined,
+    validity,
+    payload: 0,
     length: 0,
     cost: 0n,
     *open() {
@@ -672,9 +893,13 @@ export function bindJoinedColumns(
           for (let i = first; i < end; i++) lane.payload += lane.at!(i)?.bytes.length ?? 0;
         }
       }
-      if (!plan.isAgg) {
+      this.payload = projection
+        ? payloadBytesOf(this.payloads)
+        : matches.filtered - matches.n * width(types.length);
+      if (projection) {
         const result = width(slots.length) * matches.n + payloadBytesOf(this.payloads);
         if (!stats.phase(matches.filtered, result)) return false;
+        if (!(yield* projection.compute(matches, m))) return false;
         m.charge(BigInt(matches.n) * COSTS.rowProduced);
       }
       if (n <= 2) {
@@ -708,6 +933,10 @@ export function bindJoinedColumns(
         const values = out[c];
         if (!mask[c] || !values) continue;
         const source = slots[c] ?? c;
+        if (source < 0 && projection) {
+          values.set(projection.results[c]!.subarray(first, first + count));
+          continue;
+        }
         const at = this.payloads?.[c]?.at;
         if (at)
           for (let i = 0; i < count; i++) values[i] = at(first + i) ? first + i : NULL_INTEGER;

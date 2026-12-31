@@ -2383,6 +2383,15 @@ including escapes, custom key images, array shape and range bounds.
 The set may compute that length without allocating an encoded copy.
 The owning Filter accrues this work directly, including during profiling.
 
+For a hash existence join with an additional correlated predicate,
+use the ordinary hash join's framed key and bucket verification charges
+for each candidate visited. On an exact match charge the candidate
+predicate as evaluated, through the first TRUE. The key equalities
+need no additional expression charge. Charge the build's local terms
+once per inner input and the index alternative's combined residual only
+on fetched candidates. Keep the existing cancellation and cost
+checkpoints, including within long runs of rejected candidates.
+
 **Indexed existence joins.** Charge the [streaming probe](planner.md#333-indexed-existence-joins)
 to the Filter. An empty bound costs no I/O. Charge one secondary tree
 height in `page_read` per search, then checkpoint and charge one

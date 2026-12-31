@@ -76,6 +76,42 @@ test("host planner facts: hostTrapClass", () => {
   }
 });
 
+test("a wide join projection does not replay a non-trapping host predicate", () => {
+  let calls = 0;
+  const b = Environment.builder();
+  b.registerFunction({
+    name: "tracked",
+    argTypes: ["i64"],
+    result: "i64",
+    volatility: "immutable",
+    traps: false,
+    kernel: (_ctx, args) => {
+      calls++;
+      return args[0]!;
+    },
+  });
+  const s = createMemoryDatabase({ environment: b.build() }).session();
+  s.setMaxCost(1_000_000n);
+  s.setLifetimeMaxCost(10_000_000n);
+  s.execute("CREATE TABLE a (id i64 PRIMARY KEY, k i64)");
+  s.execute("CREATE TABLE b (id i64 PRIMARY KEY, k i64)");
+  s.execute("INSERT INTO a SELECT x, x%2 FROM generate_series(1,32) AS s(x)");
+  s.execute("INSERT INTO b VALUES (100, 1), (101, 0)");
+  s.execute("ANALYZE a");
+  s.execute("ANALYZE b");
+
+  // The sum's input exceeds the compact integer representation only
+  // after all probes have been evaluated. Count actual host invocations.
+  const sql = `SELECT SUM(v) FROM (
+    SELECT a.id + 9007199254740992 AS v FROM a
+    WHERE EXISTS (SELECT 1 FROM b WHERE a.k=b.k AND a.id<>b.id AND tracked(b.id)>0)
+  ) AS t`;
+  const plan = rowsOf(s, `EXPLAIN (VERBOSE) ${sql}`);
+  assert.ok(plan.some((r) => r[2]?.kind === "text" && r[2].text.includes("Hash Semi Join")));
+  rowsOf(s, sql);
+  assert.equal(calls, 2, "one call per build row");
+});
+
 // scanFilterHas reports whether EXPLAIN (VERBOSE) of sql shows a scan of rel whose pushed filter
 // contains call.
 function scanFilterHas(s: Session, sql: string, rel: string, call: string): boolean {

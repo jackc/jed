@@ -859,7 +859,13 @@ and probe. Add one such sum of hash probe blocks per invocation.
 If the residual has statistical support (below), estimate passing rows
 with its ordinary relation-aware selectivity on N. Otherwise budget
 all N. The scan and filter still visit every inner row.
-The exact-key set needs no candidate recheck. The EXISTS node and any
+The exact-key set needs no candidate recheck. When an additional
+correlated comparison requires candidate rows, estimate one candidate
+per probe as a first-match approximation. Add the candidate predicate's
+operator count and hash probe blocks for the framed key (sum all
+estimated component widths plus four bytes per component, then round
+once) per invocation. Apply this both for ranking and reporting. Index
+probes use the existing residual estimate on all non-key terms. The EXISTS node and any
 NOT stay in the enclosing filter. At selection use the outer scan's
 estimated rows read. In the selected plan use the existing expression
 invocation count and charge the build once when it is positive. Keep

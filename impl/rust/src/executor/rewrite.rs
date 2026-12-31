@@ -968,6 +968,12 @@ fn map_pushdown_safe(e: &RExpr, column: &dyn Fn(usize) -> Option<RExpr>) -> Opti
     let boxed = |e: &RExpr| map_pushdown_safe(e, column).map(Box::new);
     Some(match e {
         RExpr::Column(i) => column(*i)?,
+        // A proven existence-join candidate comparison carries its own
+        // outer binding. Rebase only the local slots.
+        RExpr::OuterColumn { level, index } => RExpr::OuterColumn {
+            level: *level,
+            index: *index,
+        },
         RExpr::Param(i) => RExpr::Param(*i),
         RExpr::And(l, r, _) => RExpr::And(boxed(l)?, boxed(r)?, None),
         RExpr::Or(l, r, _) => RExpr::Or(boxed(l)?, boxed(r)?, None),

@@ -98,6 +98,7 @@ export function bindAggregateInput(
   selected?: (i: number, block: ProjectedColumns["columns"], rows: Uint8Array, n: number) => void,
   selectedInput = false,
   joined?: PayloadColumns,
+  validity?: boolean[],
 ) {
   const leaf = producers[0] ?? plan;
   const ci = leaf.rels[0]!.cte;
@@ -114,6 +115,10 @@ export function bindAggregateInput(
   let base = 0;
   for (const [c, used] of mask.entries()) {
     if (!used) continue;
+    if (validity?.[c]) {
+      source.columns[c] = new Float64Array(INTEGER_BATCH);
+      continue;
+    }
     if (data || joined?.[c]) {
       if (data) {
         const col = columns![c]!;

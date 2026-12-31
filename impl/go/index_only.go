@@ -594,6 +594,127 @@ type indexColumns struct {
 	width   int64
 	first   []batchColumn // reusable first block for successive inner probes
 	payload []indexPayload
+	filter  *indexSelection
+}
+
+// A range driver and a sibling lookup differ only in who supplied the
+// seek values. Bind their hit columns and local predicate identically.
+func (dst *indexColumns) bind(p *selectPlan, ordinal int, env *evalEnv, types []colType, spool *rowSpool, reader *typedReader) bool {
+	if _, pushed := p.pushedFilter(ordinal); pushed != nil {
+		x := &indexSelection{env: env, expr: pushed}
+		x.nativeInputs, x.borrowInputs = true, true
+		x.on = x.predicate(pushed, types, p.relMasks[ordinal], env, true, &x.bound)
+		if x.on == nil {
+			return false
+		}
+		dst.filter = x
+	}
+	spool.startTyped(reader, types)
+	dst.spool, dst.width = spool, reader.source.rowBytes()
+	return true
+}
+
+// Wait until the complete chain has bound before reserving probe blocks.
+func (dst *indexColumns) initColumns() bool {
+	types := dst.spool.native.source.types
+	dst.first = make([]batchColumn, len(types))
+	if !initBlockColumns(dst.first, types, true, nil) {
+		return false
+	}
+	for j, col := range dst.first {
+		if col.class == layoutVarbytes || col.class == layoutDecimal {
+			dst.payload = append(dst.payload, indexPayload{column: j})
+		}
+		if col.class == layoutVarbytes {
+			dst.first[j].resetText(0)
+		}
+	}
+	if x := dst.filter; x != nil {
+		for j := range dst.payload {
+			p := &dst.payload[j]
+			x.staged[p.column] = &p.value
+		}
+		if test := x.on.bytes; test != nil && test.atom.col >= 0 && x.staged[test.atom.col] != nil {
+			x.literal = x.staged[test.atom.col]
+			return true
+		}
+		x.mask = make([]bool, len(types))
+		x.input = typedBlock{rows: 1, columns: make([]batchColumn, len(types))}
+		for _, in := range x.inputs {
+			j := in.column
+			if !initTypedColumns(x.input.columns[j:j+1], types[j:j+1]) {
+				return false
+			}
+			x.mask[j] = true
+		}
+	}
+	return true
+}
+
+// A pushed lookup test precedes admission and ON. Only gather the
+// predicate inputs. Variable values already resolved to measure the
+// hit are reused for accepted rows and for a possible spill.
+type indexSelection struct {
+	typedMatches
+	staged  [maxTypedSlots]*Value
+	literal *Value
+	mask    []bool
+	env     *evalEnv
+	expr    *rExpr
+}
+
+func (dst *indexColumns) testHit(node *pnode, slot int, key []byte, parts []integerKeyPart, m *costMeter) (bool, error) {
+	x := dst.filter
+	if err := m.Guard(); err != nil {
+		return false, err
+	}
+	// The leaf test already accepts a span. Compare a single byte
+	// operand in place, avoiding a copy of every rejected body.
+	if v := x.literal; v != nil {
+		var data []byte
+		if !v.IsNull() {
+			data = []byte(v.str())
+		}
+		result := x.on.bytes.compare(data, v.IsNull())
+		m.Charge(x.on.charge + result.extra)
+		x.env.exec.paths.add("filter/typed", 1, 0, -1)
+		return result.yes, nil
+	}
+	for _, in := range x.inputs {
+		x.input.columns[in.column].nulls[0] = 0
+	}
+	if parts != nil {
+		if !decodeCovered(key, parts, x.mask, nil, x.input.columns, 0) {
+			return false, newError(DataCorrupted, "invalid covering index entry")
+		}
+	} else {
+		for _, in := range x.inputs {
+			j := in.column
+			c := &x.input.columns[j]
+			if v := x.staged[j]; v != nil {
+				c.put(0, *v)
+			} else {
+				v, err := node.colAtResolved(slot, j)
+				if err != nil {
+					return false, err
+				}
+				c.put(0, v)
+			}
+		}
+	}
+	keep, units, ok := x.selection()
+	if !ok {
+		x.env.exec.paths.add("fallback/filter", 1, 0, 0)
+		x.env.exec.paths.add("filter/row", 1, 1, -1)
+		row := make(storedRow, len(x.mask))
+		for _, in := range x.inputs {
+			row[in.column] = x.input.columns[in.column].value(0)
+		}
+		return x.expr.evalFilter(row, x.env, m)
+	}
+	m.Charge(units)
+	x.env.exec.paths.add("filter/typed", 1, 0, -1)
+	return keep[0] != 0, nil
 }
 
 // A fetched probe must know the actual logical width before admitting
@@ -789,11 +910,27 @@ func (db *engine) gatherIndex(plan *selectPlan, ri int, ib *indexBoundPlan, left
 		var at int
 		var extra int64
 		var staged []indexPayload
+		tested := false
+		if db.paths != nil {
+			visited++
+		}
 		if dst != nil && dst.spool.native != nil {
 			var err error
 			extra, err = dst.stagePayload(node, slot)
 			if err != nil {
 				return false, err
+			}
+			if dst.filter != nil {
+				m.Charge(read + costs.StorageRowRead)
+				tested = true
+				keep, err := dst.testHit(node, slot, key, parts, m)
+				if err != nil {
+					return false, err
+				}
+				if !keep {
+					rejected++
+					return true, nil
+				}
 			}
 			ok, err := dst.spool.admitTyped(dst.width + extra)
 			if err != nil {
@@ -811,7 +948,6 @@ func (db *engine) gatherIndex(plan *selectPlan, ri int, ib *indexBoundPlan, left
 		}
 		row := scratch
 		if db.paths != nil {
-			visited++
 			if cols == nil && (parts != nil || direct) {
 				materialized++
 			}
@@ -825,10 +961,19 @@ func (db *engine) gatherIndex(plan *selectPlan, ri int, ib *indexBoundPlan, left
 			if cols != nil {
 				dst.storePayload(cols, at)
 				for c, want := range touched {
-					if want && cols[c].class != layoutVarbytes {
+					if !want || cols[c].class == layoutVarbytes || cols[c].class == layoutDecimal {
+						continue
+					}
+					if layoutClasses[cols[c].class].integer {
 						v := NullValue()
 						if word, ok := node.indexInteger(slot, c); ok {
 							v = IntValue(word)
+						}
+						cols[c].put(at, v)
+					} else {
+						v, err := node.colAtResolved(slot, c)
+						if err != nil {
+							return false, err
 						}
 						cols[c].put(at, v)
 					}
@@ -855,7 +1000,9 @@ func (db *engine) gatherIndex(plan *selectPlan, ri int, ib *indexBoundPlan, left
 				}
 			}
 		}
-		m.Charge(read + costs.StorageRowRead)
+		if !tested {
+			m.Charge(read + costs.StorageRowRead)
+		}
 		if dst != nil {
 			if err := dst.eager.reserve(m, dst.width+extra); err != nil {
 				return false, err
@@ -864,7 +1011,7 @@ func (db *engine) gatherIndex(plan *selectPlan, ri int, ib *indexBoundPlan, left
 				return true, nil
 			}
 		}
-		if pushed != nil {
+		if pushed != nil && !tested {
 			keep, err := pushed.evalFilter(row, env, m)
 			if err != nil {
 				return false, err

@@ -5,6 +5,7 @@ use super::*;
 
 mod multi;
 mod probes;
+pub(super) use probes::interval;
 
 const COLUMNS: usize = 64;
 
@@ -14,12 +15,14 @@ struct Slots {
     types: Vec<ColType>,
     slots: Vec<Option<BoundSlot>>,
     sources: Vec<usize>,
+    input_width: usize,
+    expressions: Vec<IntegerProjection>,
     // Logical source ordinals, before aliases or physical reordering.
     bodies: Vec<usize>,
 }
 
 impl Slots {
-    fn bind(source: &SelectPlan, db: &Engine) -> Option<Self> {
+    fn bind(source: &SelectPlan, env: &EvalEnv) -> Option<Self> {
         if source.rels.is_empty()
             || source.where_contradiction()
             || source.has_window
@@ -27,11 +30,9 @@ impl Slots {
             || source.distinct_on != 0
             || source.phys.join_pk_ordered
             || source.phys.nearest.is_some()
-            || source.phys.rel_bounds.iter().any(Option::is_some)
-            || source
-                .rels
-                .iter()
-                .any(|r| r.srf.is_some() || r.derived.is_some() || r.cte.is_some() || r.lateral)
+            || source.phys.index_order.is_some()
+            || source.phys.pk_reverse
+            || source.rels.iter().any(|r| r.srf.is_some() || r.lateral)
         {
             return None;
         }
@@ -40,17 +41,80 @@ impl Slots {
         }
         let mut input = Vec::new();
         let mut bodies = Vec::new();
+        let mut validity = Vec::new();
         for (i, r) in source.rels.iter().enumerate() {
-            let store = db.store_scoped(r.db.as_deref(), &r.table_name);
-            for (c, ty) in store.col_types().iter().enumerate() {
+            let projected;
+            let types = if let Some(ci) = r.cte
+                && env.ctes.modes[ci] == CteMode::Materialize
+            {
+                let CteBuffer::Integers(data) = env.ctes.buffers[ci] else {
+                    return None;
+                };
+                data.types.as_slice()
+            } else if let Some(QueryPlan::Select(query)) = r.derived.as_deref() {
+                if query.is_agg
+                    || !simple(query)
+                    || !scan_base(query)
+                    || !query.phys.existence_filters.is_empty()
+                {
+                    return None;
+                }
+                projected = chain::projected_types(query)?;
+                &projected
+            } else if r.cte.is_some() || r.derived.is_some() {
+                return None;
+            } else {
+                env.exec
+                    .store_scoped(r.db.as_deref(), &r.table_name)
+                    .col_types()
+            };
+            if types.len() != r.col_count {
+                return None;
+            }
+            for (c, ty) in types.iter().enumerate() {
                 if source.rel_masks[i][c] {
-                    if Payload::bind(ty).is_some() {
+                    if let Some(role) = Payload::carried(ty) {
+                        if matches!(role, Payload::Validity { .. }) {
+                            validity.push(input.len());
+                        }
                         bodies.push(input.len());
-                    } else {
-                        integer_slot(ty)?;
                     }
                 }
                 input.push(ty.clone());
+            }
+        }
+        // A validity lane is sufficient only when no comparison, group,
+        // filter, projection or other aggregate needs the actual value.
+        if !validity.is_empty() {
+            if !source.is_agg {
+                return None;
+            }
+            let mut values = vec![false; input.len()];
+            for &c in &source.group_keys {
+                if c < values.len() {
+                    values[c] = true;
+                }
+            }
+            for e in source
+                .group_exprs
+                .iter()
+                .chain(source.filter.get())
+                .chain(source.joins.iter().flat_map(|j| j.on.iter()))
+            {
+                collect_touched(e, 0, &mut values);
+            }
+            for s in &source.agg_specs {
+                if let Some(f) = &s.filter {
+                    collect_touched(f, 0, &mut values);
+                }
+                if let Some(e) = &s.operand
+                    && !(s.plan == AggPlan::Count && matches!(e, RExpr::Column(_)))
+                {
+                    collect_touched(e, 0, &mut values);
+                }
+            }
+            if validity.iter().any(|&c| values[c]) {
+                return None;
             }
         }
         // A custom key may use different equality from the stored body.
@@ -75,7 +139,7 @@ impl Slots {
             }
         }
         let bind = |c: usize, slot| {
-            if Payload::bind(&input[c]).is_some() {
+            if Payload::carried(&input[c]).is_some() {
                 BoundSlot::Payload(slot)
             } else {
                 BoundSlot::Word(slot)
@@ -85,6 +149,8 @@ impl Slots {
             types: Vec::new(),
             slots: Vec::new(),
             sources: Vec::new(),
+            input_width: input.len(),
+            expressions: Vec::new(),
             bodies,
         };
         if source.is_agg {
@@ -117,8 +183,19 @@ impl Slots {
             {
                 return None;
             }
-            for p in &source.projections {
-                let RExpr::Column(c) = *p else { return None };
+            for (p, ty) in source.projections.iter().zip(&source.column_types) {
+                let RExpr::Column(c) = *p else {
+                    let ResolvedType::Int(ty) = ty else {
+                        return None;
+                    };
+                    let expr = IntegerProjection::bind(p, &input)?;
+                    let slot = output.sources.len();
+                    output.sources.push(input.len() + output.expressions.len());
+                    output.expressions.push(expr);
+                    output.slots.push(Some(BoundSlot::Word(slot)));
+                    output.types.push(ColType::Scalar(*ty));
+                    continue;
+                };
                 let slot = output
                     .sources
                     .iter()
@@ -149,21 +226,27 @@ impl Slots {
             for start in (0..src.len()).step_by(INTEGER_BATCH) {
                 m.poll()?;
                 for row in start..src.len().min(start + INTEGER_BATCH) {
-                    sizes[i] += src.body(c, row).map_or(0, |bytes| bytes.len() as i64);
+                    sizes[i] += src.span(c, row).map_or(0, Span::size);
                 }
             }
         }
         Ok(sizes)
     }
 
-    fn fill(&self, source: &Source, start: usize, len: usize, columns: &mut [Cell]) {
+    fn fill(&self, projected: &Output, start: usize, len: usize, columns: &mut [Cell]) {
+        let source = &projected.produced;
         let (out, _) = columns.as_chunks_mut::<INTEGER_BATCH>();
         for (&c, out) in self.sources.iter().zip(out) {
+            if c >= self.input_width {
+                let data = &projected.computed[c - self.input_width];
+                out[..len].copy_from_slice(&data[start..start + len]);
+                continue;
+            }
             // Only the consumer window needs a length lane. Empty
             // bodies contribute Some(0), missing positions contribute None.
             if self.bodies.binary_search(&c).is_ok() {
                 for (i, cell) in out[..len].iter_mut().enumerate() {
-                    *cell = source.body(c, start + i).map(|bytes| bytes.len() as i64);
+                    *cell = source.span(c, start + i).map(Span::size);
                 }
                 continue;
             }
@@ -190,6 +273,139 @@ impl Slots {
     }
 }
 
+fn record_input(
+    db: &Engine,
+    path: &'static str,
+    rows: usize,
+    projection: Option<&owned::ProjectionSample>,
+) {
+    let scanned = if let Some(sample) = projection {
+        db.observe_path("project/typed", sample.counts.0 as i64, 0, -1);
+        sample.counts.0
+    } else {
+        rows
+    };
+    db.observe_path(path, scanned as i64, 0, -1);
+}
+
+// Inline projections use the same writer as materialized CTEs. Transfer
+// the admitted result to the join under its own touched mask. An owned
+// reader keeps the CTE live and pays for its independent scan instead.
+pub(super) fn blocks(
+    plan: &SelectPlan,
+    ri: usize,
+    env: &EvalEnv,
+    m: &mut Meter,
+    budget: &mut Budget,
+    prior: i64,
+    mut data: Input,
+) -> Result<Option<Input>> {
+    let rel = &plan.rels[ri];
+    let mask = &plan.rel_masks[ri];
+    let derived;
+    let buffer = if let Some(ci) = rel.cte
+        && env.ctes.modes[ci] == CteMode::Materialize
+    {
+        env.ctes.buffers[ci]
+    } else {
+        let mut sample = Box::new(owned::ProjectionSample::default());
+        let outer = rel.cte.map_or(env.outer, |i| env.ctes.outers[i]);
+        let Some((result, cost)) = env.exec.project_blocks(
+            rel.derived.as_ref().unwrap(),
+            outer,
+            env.params,
+            env.ctes,
+            false,
+            Some(&mut sample),
+        )?
+        else {
+            return Ok(None);
+        };
+        m.charge_nested(cost);
+        m.release_query(result.bytes(&m.query));
+        data.projection = Some(sample);
+        derived = result;
+        &derived
+    };
+    let CteBuffer::Integers(d) = buffer else {
+        return Ok(None);
+    };
+    let Some(filter) = Tests::local(plan.pushed_local_filter(ri), &d.types) else {
+        return Ok(None);
+    };
+    let mixed = d.mixed.as_ref();
+    let mut bodies = Vec::new();
+    let mut words = Vec::new();
+    let mut size = d.len as i64 * d.row_bytes;
+    for (c, ty) in d.types.iter().enumerate() {
+        if !mask[c] {
+            continue;
+        }
+        if let Some(role) = Payload::carried(ty) {
+            let Some(columns) = mixed else {
+                return Ok(None);
+            };
+            size += columns.payload_len(c).unwrap_or(0);
+            bodies.push((c, role));
+        } else {
+            words.push(c);
+        }
+    }
+    if !budget.phase_with(m, prior, &[size]) {
+        return Ok(None);
+    }
+    for (b, block) in d.blocks.iter().enumerate() {
+        let count = block[0].len();
+        m.checkpoint()?;
+        if data.projection.is_none() {
+            m.charge(count as i64 * COSTS.cte_scan_row);
+        }
+        for &c in &words {
+            data.cols[c].extend_from_slice(&block[c]);
+        }
+        if let Some(source) = mixed {
+            for i in 0..count {
+                for &(c, kind) in &bodies {
+                    let span = block[c][i].map(|len| {
+                        if let Payload::Validity { fixed } = kind {
+                            return Span::Present(if fixed { 0 } else { len });
+                        }
+                        let bytes = source.body(c, b, i, len);
+                        let work = match kind {
+                            Payload::Text => std::str::from_utf8(bytes)
+                                .expect("validated text")
+                                .chars()
+                                .count(),
+                            _ => bytes.len(),
+                        };
+                        Span::Bytes {
+                            bytes: Rc::from(bytes),
+                            work: work as i64,
+                        }
+                    });
+                    data.push_body(c, span);
+                }
+                data.n += 1;
+            }
+        } else {
+            data.n += count;
+        }
+    }
+    data.scanned = data.n;
+    if !filter.0.is_empty() {
+        let mut n = 0;
+        for i in 0..data.n {
+            m.checkpoint()?;
+            if filter.passes(m, |c| (&data, c, i))? {
+                data.retain_at(n, i);
+                n += 1;
+            }
+        }
+        data.truncate(n);
+    }
+    Ok(Some(data))
+}
+
 enum Source {
     Pairs(Produced),
     Multi(multi::Joined),
@@ -210,9 +426,13 @@ impl Source {
         }
     }
 
-    fn body(&self, c: usize, row: usize) -> Option<&[u8]> {
+    fn span(&self, c: usize, row: usize) -> Option<&Span> {
         let (input, col, at) = self.position(c, row);
-        Some(&input.body(col, at)?.bytes)
+        input.body(col, at)
+    }
+
+    fn body(&self, c: usize, row: usize) -> Option<&[u8]> {
+        Some(self.span(c, row)?.data().0)
     }
 
     fn len(&self) -> usize {
@@ -249,6 +469,8 @@ impl Window<'_> {
 
 struct Output {
     produced: Source,
+    computed: Vec<Vec<Cell>>,
+    project_cost: i64,
     joined_rows: usize,
     filter_cost: i64,
     held: i64,
@@ -259,7 +481,9 @@ impl Output {
     fn record(&self, plan: &SelectPlan, db: &Engine, profile: bool) {
         let src = match &self.produced {
             Source::Pairs(src) => src,
-            Source::Multi(src) => return src.record(plan, db, profile, self.filter_cost),
+            Source::Multi(src) => {
+                return src.record(plan, db, profile, self.filter_cost, self.project_cost);
+            }
         };
         let inputs = &src.pairs.inputs;
         let driver = optimize::physical_rel_ordinal(plan, 0);
@@ -270,12 +494,13 @@ impl Output {
         db.observe_join(hash, src.dynamic.is_some() || existence.is_some(), probes);
         for i in 0..plan.rels.len() {
             let ri = optimize::physical_rel_ordinal(plan, i);
-            let path = if i == 0 {
-                "scan/column"
-            } else {
-                src.dynamic.unwrap_or("scan/column")
-            };
-            db.observe_path(path, inputs[ri].scanned as i64, 0, -1);
+            let path = inputs[ri].path.unwrap_or("scan/column");
+            record_input(
+                db,
+                path,
+                inputs[ri].scanned,
+                inputs[ri].projection.as_deref(),
+            );
         }
         if plan.has_post_join_filter() {
             db.observe_path("filter/typed", self.joined_rows as i64, 0, 0);
@@ -287,22 +512,21 @@ impl Output {
             return;
         }
         if let Some(p) = db.explain_actual.borrow_mut().as_mut() {
-            let extra = if plan.is_agg {
-                0
-            } else {
-                n as i64 * COSTS.row_produced
-            };
+            let extra = self.project_cost;
             if !plan.is_agg {
                 p.begin_frame();
             }
             for i in 0..plan.rels.len() {
                 let ri = optimize::physical_rel_ordinal(plan, i);
                 let input = &inputs[ri];
+                if let Some(child) = &input.projection {
+                    child.record(&plan.rels[ri], p);
+                }
                 let sample = p.record(select_actual_rel_node(&plan.rels[ri]), src.scans[ri]);
                 if i == 1 && src.dynamic.is_some() {
                     // Dynamic columns keep only accepted pairs. The logical
                     // scan delivers every candidate before ON rejection.
-                    sample.scan(input.scanned);
+                    sample.rows(input.scanned, input.scanned - input.rejected);
                     sample.loops = probes as i64;
                 } else {
                     sample.rows(input.scanned, input.n);
@@ -396,6 +620,7 @@ fn produce(
         return Ok(None);
     }
     let sizes = slots.payload(&src, m)?;
+    let mut computed = Vec::new();
     let held = if plan.is_agg {
         kept
     } else {
@@ -408,15 +633,46 @@ fn produce(
             }
             b.held = kept + projected;
         }
-        for start in (0..n).step_by(INTEGER_BATCH) {
+        // Finish checked projections into their admitted output slots
+        // before the first aggregate callback. A trap must reach the
+        // ordered evaluator without replaying a callback.
+        let unit = COSTS.row_produced
+            + slots
+                .expressions
+                .iter()
+                .map(IntegerProjection::cost)
+                .sum::<i64>();
+        computed = slots
+            .expressions
+            .iter()
+            .map(|_| Vec::with_capacity(n as usize))
+            .collect();
+        for start in (0..n as usize).step_by(INTEGER_BATCH) {
             m.checkpoint()?;
-            m.charge((n - start).min(INTEGER_BATCH as i64) * COSTS.row_produced);
+            let end = (start + INTEGER_BATCH).min(n as usize);
+            for (expr, out) in slots.expressions.iter().zip(&mut computed) {
+                for i in start..end {
+                    let Ok(value) = expr.eval(|operand| match operand {
+                        IntegerInput::Literal(x) => Some(x),
+                        IntegerInput::Column(c, _) => {
+                            let (src, col, row) = src.position(c, i);
+                            src.get(col, row)
+                        }
+                    }) else {
+                        return Ok(None);
+                    };
+                    out.push(value);
+                }
+            }
+            m.charge((end - start) as i64 * unit);
         }
         projected
     };
     m.release_query(b.held - held);
     Ok(Some(Output {
         produced: src,
+        computed,
+        project_cost: m.accrued - filter_cost,
         joined_rows,
         filter_cost,
         held,
@@ -468,7 +724,7 @@ pub(in crate::executor) fn aggregate_join(
     {
         return Ok(None);
     }
-    let Some(slots) = Slots::bind(source, env.exec) else {
+    let Some(slots) = Slots::bind(source, env) else {
         return Ok(None);
     };
     // Preserve direct integer reductions and streaming grouped PK probes.
@@ -530,7 +786,7 @@ pub(in crate::executor) fn aggregate_join(
     for start in (0..n).step_by(INTEGER_BATCH) {
         let len = (n - start).min(INTEGER_BATCH);
         meter.checkpoint()?;
-        slots.fill(&out.produced, start, len, &mut values);
+        slots.fill(&out, start, len, &mut values);
         let mut columns = [&[][..]; COLUMNS];
         for (column, cells) in columns
             .iter_mut()
@@ -564,7 +820,7 @@ pub(in crate::executor) fn project_join(
     if plan.is_agg {
         return Ok(None);
     }
-    let Some(slots) = Slots::bind(plan, env.exec) else {
+    let Some(slots) = Slots::bind(plan, env) else {
         return Ok(None);
     };
     let mut m = env.exec.session.new_meter();
@@ -590,7 +846,7 @@ pub(in crate::executor) fn project_join(
         let len = (n - start).min(INTEGER_BATCH);
         m.poll()?;
         let mut columns = vec![None; slots.sources.len() * INTEGER_BATCH];
-        slots.fill(&out.produced, start, len, &mut columns);
+        slots.fill(&out, start, len, &mut columns);
         if let Some(data) = &mut mixed {
             data.append_joined(start, len, |slot, row| {
                 out.produced.body(slots.sources[slot], row)

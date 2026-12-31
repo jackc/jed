@@ -730,6 +730,12 @@ no projected rows, duplicate lists or NULL markers. Release resident
 reservations and close scratch on completion, error or early close.
 Create new state on each execution including prepared re-execution.
 
+A hash existence join needing a candidate predicate uses the ordinary
+spillable hash join buckets in place of the set, including the usual
+entry, framed key and masked row reservations for every retained
+candidate. The same statement lifetime and cleanup rules apply.
+Consume one candidate at a time without collecting a per-probe list.
+
 An [indexed existence join](planner.md#333-indexed-existence-joins)
 holds only the current scan position, candidate and optional target
 for the lifetime of a probe. Use ordinary streaming scan and expression

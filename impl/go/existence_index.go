@@ -1,8 +1,8 @@
 package jed
 
-// Specialize the selected secondary access only when its prefix proves
-// the entire correlation. The remaining WHERE can run on local rows.
-func (db *engine) indexExistenceCandidate(j *existenceJoin, body *selectPlan, driver scopeRel) *existenceJoin {
+// The selected prefix must prove the equality. Evaluate all other
+// terms in authored order at each candidate, stopping on the first hit.
+func (db *engine) indexExistenceCandidate(j *existenceJoin, body *selectPlan, driver scopeRel, residual *rExpr) *existenceJoin {
 	bound := body.phys.relBounds[0]
 	if len(j.inner) != 1 || bound == nil || bound.index == nil {
 		return nil
@@ -15,7 +15,7 @@ func (db *engine) indexExistenceCandidate(j *existenceJoin, body *selectPlan, dr
 	if src.kind != reOuterColumn || src.level != 1 || src.index != j.outer[0] {
 		return nil
 	}
-	indexed := &existenceJoin{inner: j.inner, outer: j.outer, local: j.local, index: ib}
+	indexed := &existenceJoin{inner: j.inner, outer: j.outer, local: residual, candidate: j.candidate, index: ib}
 	if len(body.rels) == 2 {
 		indexed.target = db.existenceTarget(body, driver)
 		if indexed.target == nil {
@@ -149,6 +149,9 @@ func (j *existenceJoin) probeIndex(body *selectPlan, row storedRow, env *evalEnv
 	}
 	local := *env
 	local.outer, local.hostBatch = nil, nil
+	if j.candidate != nil {
+		local.outer = []storedRow{row}
+	}
 	_, _, err := index.rows.foldScan(b, index.leafSrc(), func(leaf *pnode, i int) error {
 		if err := m.Step(); err != nil {
 			return err

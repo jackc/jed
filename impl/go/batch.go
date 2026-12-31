@@ -1911,6 +1911,16 @@ func (db *engine) projectColumnar(plan *selectPlan, env *evalEnv, meter *costMet
 			}
 			db.paths.add("scan/point", int64(rowCount), built, -1)
 		} else if dest != nil {
+			// A scan projecting directly into a derived input or CTE is
+			// both the physical read and the projection. A scratch filter
+			// can reconstruct only part of a row, with no reliable count.
+			built := int64(0)
+			if scratch != nil {
+				built = -1
+			} else if plan.filter != nil {
+				db.paths.add("filter/typed", int64(rowCount), 0, -1)
+			}
+			db.paths.add("scan/column", int64(rowCount), built, -1)
 			db.paths.add("project/typed", int64(rowCount), 0, -1)
 		} else {
 			db.paths.add("project/column", int64(rowCount), -1, -1)

@@ -253,6 +253,7 @@ export function executionStopped(error: unknown): boolean {
 // MeterMark is a Meter's state at the start of a lane attempt that may be discarded (cost.md §6.1).
 export type MeterMark = {
   accrued: bigint;
+  nested: bigint;
   lifetime: bigint | undefined;
   scalarBytes: bigint;
   queryUsed: number;
@@ -455,6 +456,7 @@ export class Meter {
   mark(): MeterMark {
     return {
       accrued: this.accrued,
+      nested: this.nested,
       lifetime: this.lifetime?.total,
       scalarBytes: this.scalarBytes.used,
       queryUsed: this.query.used,
@@ -466,6 +468,7 @@ export class Meter {
   // has closed everything the attempt produced, so its own releases ran first.
   rewind(mark: MeterMark): void {
     this.accrued = mark.accrued;
+    this.nested = mark.nested;
     if (this.lifetime !== undefined && mark.lifetime !== undefined)
       this.lifetime.total = mark.lifetime;
     this.scalarBytes.used = mark.scalarBytes;

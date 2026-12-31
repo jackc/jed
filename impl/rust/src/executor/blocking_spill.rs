@@ -1,7 +1,8 @@
 //! Phase-preserving blocking execution over repeatable, bounded scratch spools.
 mod grouped_join;
 use super::*;
-use crate::spill_buffer::{HashRows, RowSpool, StateMap};
+use crate::spill_buffer::{HashRows, HashRowsReader, RowSpool, StateMap};
+use std::borrow::Cow;
 
 impl SelectPlan {
     // Position and row traversal must agree on the lifetime of each prefix.
@@ -64,7 +65,7 @@ impl Engine {
             crate::cost::StateCharge::new(self.session.query_account()),
         )
     }
-    fn blocking_hash_rows(&self) -> HashRows {
+    pub(super) fn blocking_hash_rows(&self) -> HashRows {
         HashRows::new(
             self.session.work_mem,
             self.spill.clone(),
@@ -2064,6 +2065,61 @@ fn unpack_acc(spec: &AggSpec, state: &[Value], zone: &crate::timezone::ZoneRef) 
     acc
 }
 
+// Share the framed key, admission and candidate order with semi and anti
+// joins. The consumer can stop after a match without retaining a probe list.
+impl HashRows {
+    pub(super) fn push_join(&mut self, key: Vec<u8>, row: Row) -> Result<()> {
+        self.push(
+            hash_join_fnv1a(&key),
+            vec![Value::Bytea(key), Value::Composite(row)],
+        )
+    }
+
+    pub(super) fn visit_join(
+        &self,
+        key: &[u8],
+        meter: &mut Meter,
+        mut stop: impl FnMut(Cow<'_, Row>, &mut Meter) -> Result<bool>,
+    ) -> Result<bool> {
+        let mut entries = self.reader(hash_join_fnv1a(key))?;
+        // Borrow resident candidates directly. A spilled candidate
+        // transfers its decoded row to an ordinary join on a match.
+        let mut visit = |stored_key: &[u8], row: Cow<'_, Row>| {
+            meter.checkpoint()?;
+            let bytes = stored_key.len().min(key.len());
+            meter.charge(COSTS.hash_probe * hash_join_work(bytes as i64));
+            if stored_key == key {
+                stop(row, meter)
+            } else {
+                Ok(false)
+            }
+        };
+        if let HashRowsReader::Memory { rows, .. } = entries {
+            for entry in rows.iter() {
+                let [Value::Bytea(stored), Value::Composite(row)] = entry.as_slice() else {
+                    unreachable!()
+                };
+                if visit(stored, Cow::Borrowed(row))? {
+                    return Ok(true);
+                }
+            }
+        } else {
+            while let Some(mut entry) = entries.next()? {
+                let Value::Composite(row) = entry.pop().unwrap() else {
+                    unreachable!()
+                };
+                let Value::Bytea(stored) = &entry[0] else {
+                    unreachable!()
+                };
+                if visit(stored, Cow::Owned(row))? {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+}
+
 struct SpillHashTable {
     entries: HashRows,
     left_indices: Vec<usize>,
@@ -2092,10 +2148,7 @@ impl SpillHashTable {
             if let Some(key) =
                 hash_join_row_key(&row, &right_indices, &types, COSTS.hash_build, meter)?
             {
-                entries.push(
-                    hash_join_fnv1a(&key),
-                    vec![Value::Bytea(key), Value::Composite(row)],
-                )?;
+                entries.push_join(key, row)?;
             }
         }
         Ok(Self {
@@ -2120,21 +2173,10 @@ impl SpillHashTable {
             COSTS.hash_probe,
             meter,
         )? {
-            let mut entries = self.entries.reader(hash_join_fnv1a(&key))?;
-            while let Some(mut entry) = entries.next()? {
-                let Value::Bytea(stored_key) = &entry[0] else {
-                    unreachable!()
-                };
-                meter.checkpoint()?;
-                let bytes = stored_key.len().min(key.len());
-                meter.charge(COSTS.hash_probe * hash_join_work(bytes as i64));
-                if *stored_key == key {
-                    let Value::Composite(row) = entry.pop().unwrap() else {
-                        unreachable!()
-                    };
-                    matches.push(row)?;
-                }
-            }
+            self.entries.visit_join(&key, meter, |row, _| {
+                matches.push(row.into_owned())?;
+                Ok(false)
+            })?;
         }
         Ok(matches)
     }

@@ -151,7 +151,7 @@ func TestLeafTextCeilings(t *testing.T) {
 	laneCheckUnderBudgets(t, s, grouped)
 }
 
-// Compare the compiled prefix against the ordinary matcher, including
+// Compare compiled literal fragments against the ordinary matcher, including
 // literal wildcards and the boundary between escapes and the suffix.
 func TestLeafTextPrefix(t *testing.T) {
 	col := &rExpr{kind: reColumn}
@@ -163,12 +163,19 @@ func TestLeafTextPrefix(t *testing.T) {
 	like := func(pattern string) *rExpr {
 		return &rExpr{kind: reLike, lhs: col, rhs: &rExpr{kind: reConstText, cText: pattern}}
 	}
-	for _, pattern := range []string{"%", "abc%%", `a\%%`, `a\_%`, `a\\%`, `\東%`, `東\%\_%%`, "😀%"} {
+	for _, pattern := range []string{
+		"%", "abc%%", `a\%%`, `a\_%`, `a\\%`, `\東%`, `東\%\_%%`, "😀%",
+		"%b%", "%%京%%", `%\%%`, `%\_%`, `%\\%`, "%😀%", "%%",
+	} {
 		e := like(pattern)
 		for _, e.negated = range []bool{false, true} {
 			p := bind(e)
-			if p == nil || p.bytes == nil || p.bytes.atom.kind != atomLikePrefix {
-				t.Fatalf("declined prefix %q", pattern)
+			wantKind := atomLikePrefix
+			if len(pattern) > 1 && pattern[0] == '%' {
+				wantKind = atomLikeContains
+			}
+			if p == nil || p.bytes == nil || p.bytes.atom.kind != wantKind {
+				t.Fatalf("declined fragment %q", pattern)
 			}
 			for _, s := range []string{"", "a", "abc", "abcd", "a%z", "a_", `a\b`, "東京", "東%_", "😀x"} {
 				want, err := likeMatch(s, pattern)

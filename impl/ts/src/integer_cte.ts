@@ -580,6 +580,11 @@ export function* integerBlocksSteps(
       }
       inputs.release();
       meter.charge(total);
+      if (meter.paths) {
+        meter.paths.record("scan/column", scanned, 0);
+        if (predicate) meter.paths.record("filter/typed", scanned, 0);
+        meter.paths.record("project/typed", scanned, 0);
+      }
       if (costs) {
         costs.scan += COSTS.storageRowRead * BigInt(scanned);
         costs.stages[0]!.input += scanned;

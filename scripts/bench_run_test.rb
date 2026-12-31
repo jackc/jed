@@ -28,7 +28,8 @@ check(BenchRun.time_ms("100") == 100, "time budget")
 # extensions, and finally the positions accepted by the group stage.
 inputs = BenchJoinInputs.cases
 test = inputs.fetch("join_cover_residual_group_filtered_direct_lane")
-plan = [[0, 4, 0, 0, "Aggregate", "", [4, 176]], [1, 176, 0, 0, "Nested Loop", "", [176, 320]]]
+plan = [[0, 4, 0, 0, "Aggregate", "", [4, 176]], [1, 176, 0, 0, "Nested Loop", "", [176, 320]],
+        [2, 128, 0, 0, "Scan s", "", [128, 128]], [2, 192, 0, 0, "Scan d", "", [192, 192]]]
 events = [["scan/covering", 126, 192, 0, -1], ["scan/column", 1, 128, 0, -1], ["join/index", 1, 128, -1, -1],
           ["join/typed", 1, 176, 0, -1], ["group/typed", 1, 176, 0, -1]]
 failure = ->(paths) { BenchJoinInputs.failure(test, {test.pair => plan}, plan, paths) }
@@ -77,7 +78,8 @@ owned = inputs.fetch("join_payload_hash_left_whole_filtered_materialized_lane")
 check(owned.checksum == inputs.fetch("join_payload_fetch_left_whole_filtered_inline_sql").checksum,
       "fetch or CTE changed the expected answer")
 nodes = [[0, 1, 0, 0, "Aggregate", "", [1, 224]], [1, 224, 0, 0, "CTE p", "materialized", [224]],
-         [2, 224, 0, 0, "Hash Join", "", [224, 224]]]
+         [2, 224, 0, 0, "Hash Join", "", [224, 224]],
+         [3, 128, 0, 0, "Scan s", "", [128, 128]], [3, 96, 0, 0, "Scan d", "", [96, 96]]]
 paths = [["scan/column", 2, 224, 0, -1], ["join/hash", 1, 128, -1, -1], ["join/typed", 1, 224, 0, -1],
          ["aggregate/typed", 1, 224, 0, -1], ["project/typed", 1, 224, 0, -1]]
 reason = -> { BenchJoinInputs.failure(owned, {owned.pair => nodes}, nodes, paths) }
@@ -95,13 +97,22 @@ check(keyed.checksum == inputs.fetch("join_key_raw_left_group_filtered_inline_la
 check(inputs.fetch("join_key_cover_inner_whole_plain_direct_sql").access == "scan/index",
       "mistook a variable-key fetch for an integer covering read")
 compound = inputs.fetch("join_key_compound_inner_whole_plain_direct_sql")
-nodes = [[0, 1, 0, 0, "Aggregate", "", [1, 192]], [1, 192, 0, 0, "Hash Join", "inner; keys=2; on:conjuncts=2", [192, 224]]]
+nodes = [[0, 1, 0, 0, "Aggregate", "", [1, 192]], [1, 192, 0, 0, "Hash Join", "inner; keys=2; on:conjuncts=2", [192, 224]],
+         [2, 128, 0, 0, "Scan s", "", [128, 128]], [2, 96, 0, 0, "Scan d", "", [96, 96]]]
 paths = [["scan/column", 2, 224, 0, -1], ["join/hash", 1, 128, -1, -1], ["join/typed", 1, 192, 0, -1],
          ["aggregate/typed", 1, 192, 0, -1]]
 reason = -> { BenchJoinInputs.failure(compound, {compound.pair => nodes}, nodes, paths) }
 check(!reason.call, "complete mixed equality key")
-nodes.last[5] = "inner; keys=1; on:conjuncts=2"
+nodes[1][5] = "inner; keys=1; on:conjuncts=2"
 check(reason.call, "accepted an incomplete mixed equality key")
+boundaries = inputs.select { |name, _| name.start_with?("join_boundary_") }
+check(boundaries.size == 42, "incomplete join boundary matrix")
+boundaries.each_value { |entry| check(entry.checksum == inputs.fetch(entry.pair).checksum, "SQL/callback mismatch") }
+check(inputs.fetch("join_boundary_single_semi_sql").matches == 3024, "ignored rejected candidates")
+check(inputs.fetch("join_boundary_hash_semi_sql").matches == 3072, "lost the second candidate")
+check(inputs.fetch("join_boundary_index_left_reject_sql").matches == 128, "missing NULL extensions")
+check(inputs.fetch("join_boundary_input_materialized_sql").materialized_input == 4096, "lost the owned input")
+
 %w[0 -1 0.5 3600001 junk].each { |s| rejected("--time-ms") { BenchRun.time_ms(s) } }
 corpus = TomlRB.load_file("bench/corpus/benchmarks.toml")
 cases = corpus.fetch("bench")

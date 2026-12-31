@@ -144,10 +144,11 @@ type spanAtomKind uint8
 const (
 	// atomNullTest: col IS [NOT] NULL over a non-composite column.
 	atomNullTest spanAtomKind = iota
-	// Byte equality, C text ordering, or a literal LIKE prefix.
+	// Byte equality, C text ordering, or a literal LIKE fragment.
 	atomBytesEq
 	atomBytesOrder
 	atomLikePrefix
+	atomLikeContains
 	// atomArrayOp: array containment / overlap against a constant array.
 	atomArrayOp
 )
@@ -174,7 +175,7 @@ type spanAtom struct {
 	expr    *rExpr
 	col     int
 	kind    spanAtomKind
-	negated bool     // atomNullTest, atomBytesEq, atomLikePrefix
+	negated bool     // atomNullTest, atomBytesEq, LIKE
 	cmp     binaryOp // atomBytesOrder, normalized to column on the left
 	// k is the constant payload or literal prefix. kWidth is the varlen_compare width
 	// (code points or bytes), zero for LIKE. For atomArrayOp, kElems holds
@@ -316,6 +317,9 @@ func (a *spanAtom) matchesText(payload []byte) bool {
 	if a.kind == atomLikePrefix {
 		return bytes.HasPrefix(payload, a.k) != a.negated
 	}
+	if a.kind == atomLikeContains {
+		return bytes.Contains(payload, a.k) != a.negated
+	}
 	order := bytes.Compare(payload, a.k)
 	switch a.cmp {
 	case opLt:
@@ -373,7 +377,7 @@ func (a *spanAtom) evalSpan(n *pnode, i int, m *costMeter) (keep, ok bool, err e
 		m.Charge(a.base)
 		return false, true, nil
 	}
-	if a.kind == atomBytesEq || a.kind == atomBytesOrder || a.kind == atomLikePrefix {
+	if a.kind == atomBytesEq || a.kind == atomBytesOrder || a.kind == atomLikePrefix || a.kind == atomLikeContains {
 		payload, ok := a.inlineBytes(span)
 		if !ok {
 			return false, false, nil
@@ -382,7 +386,7 @@ func (a *spanAtom) evalSpan(n *pnode, i int, m *costMeter) (keep, ok bool, err e
 			return false, false, err
 		}
 		m.Charge(a.base)
-		if a.kind != atomLikePrefix {
+		if a.kind == atomBytesEq || a.kind == atomBytesOrder {
 			m.Charge(a.lengthCost(payload))
 		}
 		if err := m.Guard(); err != nil {
@@ -688,7 +692,7 @@ func compileSpanAtom(e *rExpr, colTypes []colType, mask []bool, env *evalEnv) *s
 		if !isScalar(t) || t.Host != nil || !t.Scalar.IsText() || !t.Scalar.isClass(layoutVarbytes) {
 			return nil
 		}
-		return compilePrefixAtom(e, col, env)
+		return compileLikeAtom(e, col, env)
 	case reCompare:
 		op := e.op
 		col, other := 0, (*rExpr)(nil)
@@ -815,17 +819,23 @@ func compileSpanAtom(e *rExpr, colTypes []colType, mask []bool, env *evalEnv) *s
 	return nil
 }
 
-func compilePrefixAtom(e *rExpr, col int, env *evalEnv) *spanAtom {
+func compileLikeAtom(e *rExpr, col int, env *evalEnv) *spanAtom {
 	k, charge, ok := constantOperand(e.rhs, env)
 	if !ok || k.kind != ValText {
 		return nil
 	}
-	prefix, ok := likePrefix(k.str())
+	// A leading run of wildcards admits any start. The literal and
+	// subject are valid UTF-8, so a byte match always starts on a rune.
+	pattern, kind := k.str(), atomLikePrefix
+	for len(pattern) > 1 && pattern[0] == '%' {
+		pattern, kind = pattern[1:], atomLikeContains
+	}
+	literal, ok := likePrefix(pattern)
 	if !ok {
 		return nil
 	}
 	return &spanAtom{
-		expr: e, col: col, kind: atomLikePrefix, text: true, k: prefix,
+		expr: e, col: col, kind: kind, text: true, k: literal,
 		negated: e.negated, base: costs.OperatorEval + charge,
 	}
 }

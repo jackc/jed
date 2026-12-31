@@ -29,9 +29,42 @@ pub(super) fn existence(
     let Some(join) = &inner.phys.existence else {
         return Ok(None);
     };
-    let Some(c) = join.column_source(inner) else {
-        return Ok(None);
-    };
+    let key = join.column_source(inner);
+    // A residual can reference different slots from the seek. Reuse one
+    // binding frame with only those outer operands, independent of the
+    // number of aggregate inputs and of duplicate inner candidates.
+    let mut args = Vec::new();
+    let mut bindings = Vec::new();
+    if key.is_none() {
+        let [rel] = plan.rels.as_slice() else {
+            return Ok(None);
+        };
+        // A checked projection or the consumer's memory admission can
+        // still decline after probing. Leave host predicates to the final
+        // executor, which uses the same hash build or indexed first match.
+        if rel.derived.is_some()
+            || rel.cte.is_some()
+            || inner.rels.len() != 1
+            || calls_host_function(inner)
+        {
+            return Ok(None);
+        }
+        let types = env
+            .exec
+            .store_scoped(rel.db.as_deref(), &rel.table_name)
+            .col_types();
+        let mut used = vec![false; types.len()];
+        collect_touched(inner.filter.get().unwrap(), 1, &mut used);
+        for (c, &needed) in used.iter().enumerate() {
+            if needed {
+                if integer_slot(&types[c]).is_none() && Payload::bind(&types[c]).is_none() {
+                    return Ok(None);
+                }
+                bindings.push((c, &types[c]));
+                args.resize(c + 1, Value::Null);
+            }
+        }
+    }
     let Some(input) = read(plan, 0, env, m, b, 0, None)? else {
         return Ok(None);
     };
@@ -47,7 +80,26 @@ pub(super) fn existence(
             m.guard()?;
         }
         m.charge(COSTS.operator_eval);
-        let found = join.probe_column(inner, input.key(c, i), env, m)?;
+        let found = if let Some(c) = key {
+            join.probe_column(inner, input.key(c, i), env, m)?
+        } else {
+            for &(c, ty) in &bindings {
+                args[c] = match (input.key(c, i), ty) {
+                    (ColumnKey::Null, _) => Value::Null,
+                    (ColumnKey::Word(v), ColType::Host(h)) => {
+                        crate::host_type::host_int_value_of(&h.entry, v)
+                    }
+                    (ColumnKey::Word(v), _) => Value::Int(v),
+                    (ColumnKey::Body(bytes), ColType::Host(h)) => {
+                        crate::host_type::host_value_of(&h.entry, bytes.to_vec())
+                    }
+                    (ColumnKey::Body(bytes), _) => {
+                        Value::Text(String::from_utf8(bytes.to_vec()).expect("validated text"))
+                    }
+                };
+            }
+            join.probe(inner, &args, env, m)?
+        };
         hits += i64::from(found);
         if found != anti {
             retained += width(input.cols.len()) + input.extra(i);
@@ -57,7 +109,7 @@ pub(super) fn existence(
             positions.push((i, usize::MAX));
         }
     }
-    if join.is_indexed() {
+    if join.is_indexed() && key.is_some() {
         env.exec.observe_path("scan/covering", hits, 0, -1);
     }
     let pairs = Matches {
@@ -78,6 +130,7 @@ pub(super) fn existence(
 enum Seek<'a> {
     Primary(ScalarType),
     Secondary(&'a IndexBound),
+    Range(&'a IndexBound, Option<(KeyBound, usize)>),
 }
 
 impl<'a> Seek<'a> {
@@ -117,6 +170,7 @@ impl<'a> Seek<'a> {
 pub(super) struct Lookup<'a> {
     pub(super) key: usize,
     seek: Seek<'a>,
+    filter: Tests,
     table: &'a TableStore,
     mask: &'a [bool],
     index: Option<&'a TableStore>,
@@ -127,12 +181,47 @@ pub(super) struct Lookup<'a> {
 }
 
 pub(super) fn cover(plan: &SelectPlan, inner: usize, db: &Engine) -> Option<IntegerCover> {
-    let ScanBound::Index(ib) = plan.phys.rel_inl_bounds[inner].as_ref()? else {
+    let ScanBound::Index(ib) = plan.phys.rel_inl_bounds[inner]
+        .as_ref()
+        .or(plan.phys.rel_bounds[inner].as_ref())?
+    else {
         return None;
     };
     let rel = &plan.rels[inner];
     let table = db.table_scoped(rel.db.as_deref(), &rel.table_name)?;
     IntegerCover::new(table, &ib.name_key, &plan.rel_masks[inner])
+}
+
+// A static secondary interval and a per-position probe feed the same
+// reader. Only the source of the interval and its equality prefix differ.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::executor::pipeline::resident) fn interval(
+    plan: &SelectPlan,
+    ri: usize,
+    ib: &IndexBound,
+    env: &EvalEnv,
+    m: &mut Meter,
+    b: &mut Budget,
+    prior: i64,
+    mut input: Input,
+) -> Result<Option<Input>> {
+    let cover = cover(plan, ri, env.exec);
+    let range = build_index_bound(ib, env.params, env.outer, &[]);
+    let Some(mut reader) = Lookup::new(
+        plan,
+        ri,
+        env.exec,
+        cover.as_ref(),
+        Seek::Range(ib, range),
+        0,
+    ) else {
+        return Ok(None);
+    };
+    if reader.append(ColumnKey::Null, &mut input, m, b, prior)? {
+        Ok(Some(input))
+    } else {
+        Ok(None)
+    }
 }
 
 impl<'a> Lookup<'a> {
@@ -143,9 +232,17 @@ impl<'a> Lookup<'a> {
         cover: Option<&'a IntegerCover>,
     ) -> Option<Self> {
         let (seek, key) = Seek::bind(plan.phys.rel_inl_bounds[inner].as_ref()?)?;
-        if plan.pushed_filter(inner).is_some() {
-            return None;
-        }
+        Self::new(plan, inner, db, cover, seek, key)
+    }
+
+    fn new(
+        plan: &'a SelectPlan,
+        inner: usize,
+        db: &'a Engine,
+        cover: Option<&'a IntegerCover>,
+        seek: Seek<'a>,
+        key: usize,
+    ) -> Option<Self> {
         let rel = &plan.rels[inner];
         let snapshot = db.relation_snap(rel.db.as_deref(), &rel.table_name);
         let table = snapshot.store(&rel.table_name);
@@ -156,7 +253,7 @@ impl<'a> Lookup<'a> {
             if !mask[c] {
                 continue;
             }
-            if let Some(slot) = Payload::bind(ty) {
+            if let Some(slot) = Payload::carried(ty) {
                 if cover.is_some() {
                     return None;
                 }
@@ -166,14 +263,20 @@ impl<'a> Lookup<'a> {
             }
         }
         let index = match seek {
-            Seek::Secondary(ib) => Some(snapshot.index_store(&ib.name_key)),
+            Seek::Secondary(ib) | Seek::Range(ib, _) => Some(snapshot.index_store(&ib.name_key)),
             _ => None,
         };
-        let operands =
-            cover.map(|cover| columns.iter().map(|&(c, _)| cover.operand(c, 1)).collect());
+        let present = usize::from(matches!(seek, Seek::Secondary(_)));
+        let operands = cover.map(|cover| {
+            columns
+                .iter()
+                .map(|&(c, _)| cover.operand(c, present))
+                .collect()
+        });
         Some(Self {
             key,
             seek,
+            filter: Tests::local(plan.pushed_local_filter(inner), table.col_types())?,
             table,
             mask,
             index,
@@ -200,7 +303,8 @@ impl<'a> Lookup<'a> {
         b: &mut Budget,
         prior: i64,
     ) -> Result<bool> {
-        let seek = &self.seek;
+        right.path = Some(self.path());
+        let seek = &mut self.seek;
         let table = self.table;
         let slots = &mut self.slots;
         let columns = &self.columns;
@@ -238,8 +342,13 @@ impl<'a> Lookup<'a> {
                     right.cols[c].push(node.integer_at(at, c, ty));
                 }
             }
-            right.n += 1;
             right.scanned += 1;
+            if !self.filter.0.is_empty() && !self.filter.passes(m, |c| (&*right, c, right.n))? {
+                right.truncate(right.n);
+                right.rejected += 1;
+            } else {
+                right.n += 1;
+            }
             Ok(true)
         };
         match seek {
@@ -252,10 +361,18 @@ impl<'a> Lookup<'a> {
                     }
                 }
             }
-            Seek::Secondary(ib) => {
-                if let Some(bound) = ib.eq_cols[0].column_prefix(x) {
+            Seek::Secondary(ib) | Seek::Range(ib, _) => {
+                let ib = *ib;
+                let interval = if let Seek::Range(_, range) = seek {
+                    range.take()
+                } else {
+                    ib.eq_cols[0].column_prefix(x).map(|bound| {
+                        let prefix = bound.lo.as_ref().unwrap().len();
+                        (bound, prefix)
+                    })
+                };
+                if let Some((bound, prefix)) = interval {
                     let index = self.index.unwrap();
-                    let prefix = bound.lo.as_ref().unwrap().len();
                     let mut key = Vec::new();
                     m.charge_block(index.overlap_node_count(&bound), 0);
                     index.store_scan(bound, false).fold_prefix(
@@ -324,6 +441,7 @@ pub(super) fn loops(
     for ri in 0..2 {
         if ri == inner && dynamic.is_some() {
             inputs[ri].cols = vec![vec![]; rel.col_count];
+            inputs[ri].path = dynamic.as_ref().map(Lookup::path);
         } else {
             let start = m.accrued;
             let Some(input) = read(plan, ri, env, m, b, prior, None)? else {

@@ -1127,6 +1127,7 @@ export function* typedChainSteps(
         // filter are excluded by joinedAggregateSteps.
         !!joined,
         joined?.payloads,
+        joined?.validity,
       )
     : null;
   if (views && !view) return null;
@@ -1414,7 +1415,7 @@ export function* typedChainSteps(
       )
     )
       return false;
-    const filtered = width * kept + (payloads?.bytes.filtered ?? 0);
+    const filtered = width * kept + (joined ? joined.payload : (payloads?.bytes.filtered ?? 0));
     const extended = filtered + kept * plan.groupExprs.length * MEMORY_VALUE + decoratedPayload;
     const state = groups.size * entry + groups.retained + variableBytes;
     // A consumer can fail before the first output is finalized. Until
@@ -1865,7 +1866,7 @@ export function* typedChainSteps(
   if (joined && view && ordered) {
     if (!(yield* joined.open())) return null;
     joined.release();
-    const bytes = payloadBytesOf(joined.payloads);
+    const bytes = joined.payload;
     original = joined.length * width + bytes;
     // A direct join supplies only survivors. Its admission already
     // counted every body at the correct match multiplicity.

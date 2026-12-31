@@ -8,7 +8,7 @@ use crate::estimator_constants::{
     UNIT_HASH_BUILD, UNIT_HASH_PROBE, UNIT_INDEX_FETCH, UNIT_OPERATOR_EVAL, UNIT_PAGE_READ,
     UNIT_STORAGE_ROW_READ,
 };
-use crate::spill_buffer::StateMap;
+use crate::spill_buffer::{HashRows, StateMap};
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -33,11 +33,25 @@ pub(super) struct ExistenceJoin {
 enum Method {
     Hash {
         probe_work: i64,
-        distinct: RefCell<Option<StateMap>>,
+        predicate_work: i64,
+        table: Table,
     },
     Index {
         only: bool,
     },
+}
+
+enum Table {
+    Keys(RefCell<Option<StateMap>>),
+    Rows {
+        predicate: Box<RExpr>,
+        entries: RefCell<Option<Candidates>>,
+    },
+}
+
+struct Candidates {
+    rows: HashRows,
+    probe: Vec<u8>,
 }
 
 struct FirstMatch<'a> {
@@ -47,19 +61,25 @@ struct FirstMatch<'a> {
     selectivity: Selectivity,
 }
 
-fn correlation(term: &RExpr) -> Option<(usize, usize)> {
+// Only a bare cross-scope comparison may depend on the current probe.
+// Preserve operand order and the resolved kernel in the residual.
+fn correlation(term: &RExpr) -> Option<(CmpOp, usize, usize)> {
     let RExpr::Compare {
-        op: CmpOp::Eq,
+        op,
         lhs,
         rhs,
+        collation,
         ..
     } = term
     else {
         return None;
     };
+    if *op != CmpOp::Eq && collation.is_some() {
+        return None;
+    }
     match (lhs.as_ref(), rhs.as_ref()) {
         (RExpr::Column(i), RExpr::OuterColumn { level: 1, index: o })
-        | (RExpr::OuterColumn { level: 1, index: o }, RExpr::Column(i)) => Some((*i, *o)),
+        | (RExpr::OuterColumn { level: 1, index: o }, RExpr::Column(i)) => Some((*op, *i, *o)),
         _ => None,
     }
 }
@@ -146,25 +166,40 @@ impl Engine {
         }
         let mut keys = Vec::new();
         let mut residual = None;
+        let mut candidate = None;
+        let mut local = None;
+        let mut locals = Vec::new();
         for term in terms {
-            if let Some((i, o)) = correlation(term) {
+            if let Some((op, i, o)) = correlation(term) {
                 let ty = &scope.table.columns.get(i)?.ty;
-                if !optimize::hash_join_key_pair(ty, &outer.table.columns.get(o)?.ty) {
+                let outer_ty = &outer.table.columns.get(o)?.ty;
+                if op == CmpOp::Eq {
+                    if !optimize::hash_join_key_pair(ty, outer_ty) {
+                        return None;
+                    }
+                    keys.push(Key {
+                        inner: i,
+                        outer: o,
+                        ty: ty.clone(),
+                    });
+                    continue;
+                }
+                if inner.rels.len() != 1 {
                     return None;
                 }
-                keys.push(Key {
-                    inner: i,
-                    outer: o,
-                    ty: ty.clone(),
-                });
-            } else if pushdown_safe(term) {
-                residual = Some(rewrite::and_conjunct(
-                    residual,
+                candidate = Some(rewrite::and_conjunct(
+                    candidate,
                     rewrite::clone_pushdown_safe(term),
                 ));
+            } else if pushdown_safe(term) {
+                locals.push(term);
             } else {
                 return None;
             }
+            residual = Some(rewrite::and_conjunct(
+                residual,
+                rewrite::clone_pushdown_safe(term),
+            ));
         }
         if keys.is_empty() {
             return None;
@@ -175,20 +210,33 @@ impl Engine {
             _ => None,
         };
         if inner.rels.len() == 1 && probes >= 8 {
+            let filter = if candidate.is_some() {
+                for term in locals {
+                    local = Some(rewrite::and_conjunct(
+                        local,
+                        rewrite::clone_pushdown_safe(term),
+                    ));
+                }
+                local.as_ref()
+            } else {
+                residual.as_ref()
+            };
+            let mut framed = 0;
             let mut probe_work = 0;
             for key in &keys {
                 let width = self.estimate_hash_width(inner, key.inner, &key.ty);
+                framed = sat_add(framed, sat_add(width, 4));
                 probe_work = sat_add(probe_work, hash_join_work(width));
             }
             let mut build = estimate_selected_scan(None, None, &scope, self);
             build.add_unit(
                 UNIT_OPERATOR_EVAL,
-                sat_mul(build.rows, estimator_operator_nodes(residual.as_ref())),
+                sat_mul(build.rows, estimator_operator_nodes(filter)),
             );
             // A structural default cannot distinguish an early match
             // from a late one. Retain the full build and ordinary scan
             // comparison unless the residual has statistical support.
-            let support = self.existence_selectivity(residual.as_ref(), &scope);
+            let support = self.existence_selectivity(filter, &scope);
             let passing = support
                 .as_ref()
                 .map_or(build.rows, |sel| estimate_rows(sel, build.rows));
@@ -202,7 +250,20 @@ impl Engine {
             } else {
                 sat_mul(probes, self.estimate_select_plan_cost(inner))
             };
-            if hash_estimate(&build, probes, probe_work).cost() < repeated {
+            let predicate_work = estimator_operator_nodes(candidate.as_ref());
+            if candidate.is_some() {
+                probe_work = sat_add(probe_work, hash_join_work(framed));
+            }
+            if hash_estimate(&build, probes, probe_work, predicate_work).cost() < repeated {
+                let table = if let Some(predicate) = candidate {
+                    residual = local;
+                    Table::Rows {
+                        predicate: Box::new(predicate),
+                        entries: RefCell::new(None),
+                    }
+                } else {
+                    Table::Keys(RefCell::new(None))
+                };
                 return Some(ExistenceJoin {
                     anti,
                     keys,
@@ -210,7 +271,8 @@ impl Engine {
                     work: build,
                     method: Method::Hash {
                         probe_work,
-                        distinct: RefCell::new(None),
+                        predicate_work,
+                        table,
                     },
                 });
             }
@@ -416,9 +478,15 @@ fn target_probe(inner: &SelectPlan) -> Option<(&PkBound, &RExpr)> {
     Some((pk, on))
 }
 
-fn hash_estimate(build: &PlanEstimate, invocations: i64, probe_work: i64) -> PlanEstimate {
+fn hash_estimate(
+    build: &PlanEstimate,
+    invocations: i64,
+    probe_work: i64,
+    predicate_work: i64,
+) -> PlanEstimate {
     let mut cost = build.clone();
     cost.add_unit(UNIT_HASH_PROBE, sat_mul(invocations, probe_work));
+    cost.add_unit(UNIT_OPERATOR_EVAL, sat_mul(invocations, predicate_work));
     cost
 }
 
@@ -443,7 +511,11 @@ impl ExistenceJoin {
             return PlanEstimate::empty(0);
         }
         match self.method {
-            Method::Hash { probe_work, .. } => hash_estimate(&self.work, invocations, probe_work),
+            Method::Hash {
+                probe_work,
+                predicate_work,
+                ..
+            } => hash_estimate(&self.work, invocations, probe_work, predicate_work),
             Method::Index { .. } => self.work.repeated(invocations),
         }
     }
@@ -510,13 +582,30 @@ impl ExistenceJoin {
             scanned?;
             return Ok(set);
         }
+        self.scan(inner, env, m, |row, m| {
+            self.access(&mut set, |i| &row[i], true, m)?;
+            Ok(())
+        })?;
+        Ok(set)
+    }
+
+    fn scan(
+        &self,
+        inner: &SelectPlan,
+        env: &EvalEnv,
+        m: &mut Meter,
+        mut insert: impl FnMut(&Row, &mut Meter) -> Result<()>,
+    ) -> Result<()> {
+        let rel = &inner.rels[0];
+        let store = env.exec.store_scoped(rel.db.as_deref(), &rel.table_name);
+        let mask = &inner.rel_masks[0];
+        let bound = KeyBound::unbounded();
         let local = EvalEnv {
             host_batch: None,
             outer: &[],
             ..*env
         };
-        // The set copies each distinct key. Reuse one row for the residual and
-        // key slots, without reconstructing storage keys or untouched columns.
+        // The build owns only accepted values. Keep untouched columns NULL.
         let touched: Vec<_> = (0..mask.len()).filter(|&c| mask[c]).collect();
         let mut row = vec![Value::Null; mask.len()];
         let (_, _, scanned) = store.fold_scan_masked(&bound, &mut |leaf, slot| {
@@ -530,11 +619,9 @@ impl ExistenceJoin {
             {
                 return Ok(());
             }
-            self.access(&mut set, |i| &row[i], true, m)?;
-            Ok(())
+            insert(&row, m)
         });
-        scanned?;
-        Ok(set)
+        scanned
     }
 
     /// Bind a single stored column key. Residual and chained probes
@@ -553,7 +640,14 @@ impl ExistenceJoin {
             || rel.srf.is_some()
             || rel.derived.is_some()
             || rel.cte.is_some()
-            || matches!(self.method, Method::Index { only: false })
+            || matches!(
+                self.method,
+                Method::Index { only: false }
+                    | Method::Hash {
+                        table: Table::Rows { .. },
+                        ..
+                    }
+            )
         {
             return None;
         }
@@ -594,7 +688,10 @@ impl ExistenceJoin {
         m: &mut Meter,
     ) -> Result<bool> {
         match &self.method {
-            Method::Hash { distinct, .. } => {
+            Method::Hash {
+                table: Table::Keys(distinct),
+                ..
+            } => {
                 let value = match (x, &self.keys[0].ty) {
                     (ColumnKey::Null, _) => Value::Null,
                     (ColumnKey::Word(v), Type::Host(h)) => {
@@ -610,6 +707,7 @@ impl ExistenceJoin {
                 };
                 self.probe_set(inner, distinct, |_| &value, env, m)
             }
+            Method::Hash { .. } => unreachable!("column probe needs only the key"),
             Method::Index { .. } => {
                 let Some(ScanBound::Index(index)) = &inner.phys.rel_bounds[0] else {
                     unreachable!()
@@ -648,6 +746,11 @@ impl ExistenceJoin {
         } else {
             row
         };
+        let local = EvalEnv {
+            outer: &[row],
+            host_batch: None,
+            ..*env
+        };
         match &self.method {
             Method::Index { only } => {
                 let Some(ScanBound::Index(index)) = &inner.phys.rel_bounds[0] else {
@@ -656,9 +759,50 @@ impl ExistenceJoin {
                 let Some(range) = build_index_bound(index, env.params, &[row], &[]) else {
                     return Ok(false);
                 };
-                self.first_match(inner, range, *only, env, m)
+                self.first_match(inner, range, *only, &local, m)
             }
-            Method::Hash { distinct, .. } => self.probe_set(inner, distinct, |i| &row[i], env, m),
+            Method::Hash {
+                table: Table::Keys(distinct),
+                ..
+            } => self.probe_set(inner, distinct, |i| &row[i], env, m),
+            Method::Hash {
+                table: Table::Rows { predicate, entries },
+                ..
+            } => {
+                let mut table = entries.borrow_mut();
+                if table.is_none() {
+                    let rel = &inner.rels[0];
+                    let store = env.exec.store_scoped(rel.db.as_deref(), &rel.table_name);
+                    let (pages, slabs) =
+                        store.overlap_scan_units(&KeyBound::unbounded(), &inner.rel_masks[0])?;
+                    m.charge_fetch_block(pages, slabs, 0);
+                    let mut rows = env.exec.blocking_hash_rows();
+                    let types = self.keys.iter().map(|k| &k.ty).collect::<Vec<_>>();
+                    let indices = self.keys.iter().map(|k| k.inner).collect::<Vec<_>>();
+                    self.scan(inner, env, m, |r, m| {
+                        if let Some(key) =
+                            hash_join_row_key(r, &indices, &types, COSTS.hash_build, m)?
+                        {
+                            m.cost_first(rows.push_join(key, r.clone()))?;
+                        }
+                        Ok(())
+                    })?;
+                    *table = Some(Candidates {
+                        rows,
+                        probe: Vec::new(),
+                    });
+                }
+                let Candidates { rows, probe } = table.as_mut().unwrap();
+                let values = self.keys.iter().map(|k| (&k.ty, &row[k.outer]));
+                let present = hash_join_frame(values, probe, COSTS.hash_probe, m)?;
+                let hit = present
+                    && rows.visit_join(probe, m, |r, m| predicate.eval_filter(&r, &local, m))?;
+                // A large variable key belongs to the current probe only.
+                if probe.capacity() > 1024 {
+                    *probe = Vec::new();
+                }
+                Ok(hit)
+            }
         }
     }
 
@@ -702,7 +846,6 @@ impl ExistenceJoin {
             )
         });
         let local = EvalEnv {
-            outer: &[],
             host_batch: None,
             ..*env
         };
@@ -795,8 +938,20 @@ fn has_existence(mut expr: &RExpr) -> bool {
 impl SelectPlan {
     pub(super) fn release_existence_sets(&self) {
         for join in &self.phys.existence_filters {
-            if let Method::Hash { distinct, .. } = &join.method {
-                distinct.take();
+            match &join.method {
+                Method::Hash {
+                    table: Table::Keys(distinct),
+                    ..
+                } => {
+                    distinct.take();
+                }
+                Method::Hash {
+                    table: Table::Rows { entries, .. },
+                    ..
+                } => {
+                    entries.take();
+                }
+                Method::Index { .. } => {}
             }
         }
     }

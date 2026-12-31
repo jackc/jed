@@ -161,7 +161,7 @@ func (r *typedReader) selectedAt(pos int) bool {
 	return r.selected[pos/typedBatchRows][i/64]&(uint64(1)<<(63-i%64)) != 0
 }
 
-func (db *engine) typedBlockingScan(p *selectPlan, store *tableStore, mask []bool, env *evalEnv, m *costMeter, out *rowSpool, pushed, chain bool) leafFold {
+func (db *engine) typedBlockingScan(p *selectPlan, store *tableStore, mask []bool, env *evalEnv, m *costMeter, out *rowSpool, pushed *rExpr, chain bool) leafFold {
 	if len(store.colTypes) > maxTypedSlots {
 		return nil
 	}
@@ -202,7 +202,7 @@ func (db *engine) typedBlockingScan(p *selectPlan, store *tableStore, mask []boo
 			}
 			return nil
 		}
-		if !pushed && (j >= len(mask) || mask[j]) {
+		if j >= len(mask) || mask[j] {
 			x := inputs.input(j, class)
 			inputs.batch.columns[x.slot].host = store.colTypes[j].Host
 			if class == layoutDecimal {
@@ -221,10 +221,19 @@ func (db *engine) typedBlockingScan(p *selectPlan, store *tableStore, mask []boo
 		}
 	}
 	out.startTyped(reader, types)
-	if pushed || binary {
-		// Leave the typed spool active, but skip the packed leaf copy.
-		// scanBlockingBase evaluates the filter in order and appends survivors.
+	if binary {
 		return nil
+	}
+	var filter *leafPredicate
+	if pushed != nil {
+		// Bind the scan test against the same columns the join will
+		// consume. Unsupported tests retain the ordinary ordered scan.
+		inputs.nativeInputs = true
+		var bound int64
+		filter = inputs.predicate(pushed, types, mask, env, true, &bound)
+		if filter == nil {
+			return nil
+		}
 	}
 	// A resident scan charges the owning spool, so a grouped hash build
 	// can release its input as soon as the hash table owns the rows.
@@ -247,7 +256,35 @@ func (db *engine) typedBlockingScan(p *selectPlan, store *tableStore, mask []boo
 				rows = 1
 			}
 			inputs.load(n.packed.dirs, start, rows)
+			var keep [4]uint64
+			if filter != nil {
+				pb := predicateBatch{native: &inputs.batch, rows: rows}
+				selectionWords(&keep, nil, rows, false)
+				keep = filter.eval(&pb, &keep, rows).yes
+				cost := pb.charge + inputs.batch.extra
+				if pb.failed || m.pendingTrips(cost+int64(rows)*costs.StorageRowRead) {
+					return start - first, nil
+				}
+				// A window that might spill belongs to the ordered reader
+				// before we publish either the predicate or its charge.
+				size := int64(selectedCount(&keep)) * out.native.source.rowBytes()
+				for _, slot := range payload {
+					size += inputs.batch.columns[slot].selectedPayload(rows, &keep)
+				}
+				if out.spill != nil && out.budget > 0 && size > int64(out.budget-out.bytes) ||
+					m.queryMemoryActive() && size > m.query.limit-*m.query.used {
+					return start - first, nil
+				}
+				db.paths.add("filter/typed", int64(rows), 0, -1)
+				m.Charge(cost)
+			}
 			for i := range rows {
+				if filter != nil && keep[i/64]&(uint64(1)<<(63-i%64)) == 0 {
+					if eagerCharge {
+						m.chargeStepsBeforeCheckpoint(1, costs.StorageRowRead)
+					}
+					continue
+				}
 				size := out.native.source.rowBytes()
 				for _, slot := range payload {
 					size += inputs.batch.columns[slot].payloadBytes(i)
@@ -376,7 +413,10 @@ func bindHashOutput(p *selectPlan, env *evalEnv, m *costMeter, own *blockingOwne
 	var matches *typedMatches
 	if (out.native != nil || out.pairs != nil) && on != nil && len(combinedTypes) <= maxTypedSlots &&
 		!slices.ContainsFunc(combinedTypes, func(t colType) bool { return retainedBinary(&t) && !typedHostSpan(&t) }) {
-		matches = bindMatches(p, env, combinedTypes, step.onIndices)
+		matches = bindMatchPredicate(p, env, combinedTypes, step.onIndices)
+		if matches != nil && !matches.initMatchBlock(combinedTypes) {
+			return nil
+		}
 	}
 	return matches
 }
@@ -738,9 +778,9 @@ type typedMatches struct {
 	onInputs, touched [maxTypedSlots]bool
 }
 
-func bindMatches(p *selectPlan, env *evalEnv, types []colType, onIndices []int) *typedMatches {
+func bindMatchPredicate(p *selectPlan, env *evalEnv, types []colType, onIndices []int) *typedMatches {
 	x := &typedMatches{}
-	x.nativeInputs = true
+	x.nativeInputs, x.borrowInputs = true, true
 	mask := p.joinMask()
 	for _, k := range onIndices {
 		on := p.joinOn(k)
@@ -759,11 +799,21 @@ func bindMatches(p *selectPlan, env *evalEnv, types []colType, onIndices []int) 
 		x.on = test
 	}
 	x.bound += x.branchBound
+	for i := range types {
+		x.touched[i] = i >= len(mask) || mask[i]
+	}
+	for _, in := range x.inputs {
+		x.onInputs[in.column] = true
+	}
+	return x
+}
+
+func (x *typedMatches) initMatchBlock(types []colType) bool {
 	x.input.columns = make([]batchColumn, len(types))
 	for i, t := range types {
 		// Unused slots are NULL in every input row. Keep that width
 		// for output and spill without gathering the same NULLs again.
-		if i < len(mask) && !mask[i] {
+		if !x.touched[i] {
 			c := &x.input.columns[i]
 			for j := range c.nulls {
 				c.nulls[j] = 0xff
@@ -771,17 +821,13 @@ func bindMatches(p *selectPlan, env *evalEnv, types []colType, onIndices []int) 
 			continue
 		}
 		if !initTypedColumns(x.input.columns[i:i+1], types[i:i+1]) {
-			return nil
+			return false
 		}
-		x.touched[i] = true
 		if t.DecSlot != 0 || x.input.columns[i].class == layoutVarbytes {
 			x.payload = append(x.payload, i)
 		}
 	}
-	for _, in := range x.inputs {
-		x.onInputs[in.column] = true
-	}
-	return x
+	return true
 }
 
 // Position output needs only ON's columns. Aggregate output also

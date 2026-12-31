@@ -1,5 +1,7 @@
 # frozen_string_literal: true
 
+require_relative "bench_join_boundaries"
+
 # Join producers supply the same logical slots to each consumer. The
 # expected multiset comes from the fixture arithmetic, independent of SQL
 # planning, join strategy, output order and the three implementations.
@@ -7,7 +9,7 @@ module BenchJoinInputs
   module_function
 
   Case = Struct.new(:query, :method, :strategy, :probes, :matches, :fold, :groups, :checksum, :pair,
-                    :projected, :owned, :access, :hits, :steps, :components, keyword_init: true)
+                    :projected, :owned, :access, :hits, :steps, :components, :materialized_input, keyword_init: true)
   Match = Struct.new(:bucket, :terms, :bodies, :key)
   FORMS = %w[direct derived inline materialized].freeze
   ORDINARY = %w[inner left residual].freeze
@@ -111,7 +113,8 @@ module BenchJoinInputs
       "WHEN 3 THEN '#{values[2]}' ELSE #{body} END::#{type}"
   end
 
-  def fixture(source, probes, payload, type: nil, point: false, compound: false, compact: false)
+  def fixture(source, probes, payload, type: nil, point: false, compound: false, compact: false,
+              extra_columns: false, target_rows: nil)
     key = source == "host" ? "ord16" : "i32"
     outer = "nullif(g%64,0)"
     inner = "CASE WHEN g<=96 THEN (g-1)%48+1 ELSE g END"
@@ -131,7 +134,11 @@ module BenchJoinInputs
       outer = "('#'||(#{outer})::text)::ord16"
       inner = "('#'||(#{inner})::text)::ord16"
     end
-    rows = %w[pk cover fetch].include?(source) ? 4096 : 96
+    rows = target_rows || (%w[pk cover fetch].include?(source) ? 4096 : 96)
+    if extra_columns
+      extra = ", seq i32, x f64, f bool, a numeric(12,2)"
+      fields = ", g%128, g::f64, g%2=0, g::numeric(12,2)"
+    end
     if payload
       driver = ",CASE WHEN g%11=0 THEN NULL WHEN g%7=0 THEN '' ELSE '漢'||(g%3)::text END," \
                "CASE WHEN g%5=0 THEN NULL WHEN g%13=0 THEN '\\x'::rawbytes WHEN g%2=0 THEN '\\x00ff'::rawbytes ELSE '\\x00'::rawbytes END"
@@ -142,8 +149,8 @@ module BenchJoinInputs
     id_type = point ? type : "i32"
     id = point ? encoded_key(type, "g") : "g"
     setup = [
-      "CREATE TABLE s(id i32 PRIMARY KEY, k #{key}#{seg}, v i64, b i32#{', t text, r rawbytes' if payload})",
-      "INSERT INTO s SELECT g,#{outer}#{outer_seg},CASE WHEN g%7<>0 THEN (g-42)::i64 END,g%8#{driver} FROM generate_series(1,#{probes}) g",
+      "CREATE TABLE s(id i32 PRIMARY KEY, k #{key}#{seg}, v i64, b i32#{', t text, r rawbytes' if payload}#{extra})",
+      "INSERT INTO s SELECT g,#{outer}#{outer_seg},CASE WHEN g%7<>0 THEN (g-42)::i64 END,g%8#{driver}#{fields} FROM generate_series(1,#{probes}) g",
       "CREATE TABLE d(id #{id_type} PRIMARY KEY, k #{key}#{seg}, w i64#{', l label, m bytea' if payload})",
       "INSERT INTO d SELECT #{id},#{inner}#{inner_seg},CASE WHEN g%11<>0 THEN (g-7)::i64 END#{target} FROM generate_series(1,#{rows}) g"
     ]
@@ -280,7 +287,8 @@ module BenchJoinInputs
     add_sources(result, :integer)
     add_sources(result, :payload)
     add_sources(result, :key)
-    raise "incomplete join matrix" unless result.size == 2524
+    add_boundaries(result)
+    raise "incomplete join matrix" unless result.size == 2566
     result
   end
 
@@ -409,8 +417,7 @@ module BenchJoinInputs
     return "wrong prefix probes" unless strategies.to_h { |e| [e[0], e[1, 2]] } == expected
     typed = events.find { |e| e.first == "join/typed" }
     return "lost prefix matches" unless typed && typed[1, 3] == [joins.size, test.steps.sum(&:last), 0]
-    scanned = events.sum { |e| e.first.start_with?("scan/") ? e[2] : 0 }
-    "lost input rows" unless scanned == scans.sum { |n| n[6][1] }
+    nil
   end
 
   def failure(test, profiles, nodes, events)
@@ -426,7 +433,7 @@ module BenchJoinInputs
       end
     end
     owned = nodes.filter_map { |n| n[6][0] if n[4].start_with?("CTE ") && n[5] == "materialized" }
-    return "materialized cardinality" unless owned == (test.owned ? [test.matches] : [])
+    return "materialized cardinality" unless owned == (test.owned ? [test.matches] : Array(test.materialized_input))
     folds = nodes.filter_map { |n| n[6].take(2) if n[4] == "Aggregate" }
     return "logical fold counts" unless folds == [[test.groups, test.matches]]
 
@@ -439,7 +446,14 @@ module BenchJoinInputs
     end
     return "wrong inner access" if test.access && counts.dig(test.access, 0) != test.hits
     scans = counts.select { |path, _| path.start_with?("scan/") }
-    return "missing input scans" unless test.steps || scans.values.sum(&:first) >= test.probes
+    visits = scans.values.sum(&:first)
+    if test.steps || ["Hash Join", "Nested Loop"].include?(test.method)
+      expected = nodes.sum { |node| node[4].start_with?("Scan ") ? node[6][1] : 0 }
+      return "incomplete input scans" unless expected.positive? && visits == expected
+    else
+      # A semi or anti join's inner plan is hidden in the Filter.
+      return "missing input scans" if visits < test.probes
+    end
     return "rebuilt or unmeasured scan input" unless scans.values.all? { |_, rebuilt| rebuilt.zero? }
     return "incomplete projection" if test.projected && counts["project/typed"] != [test.matches, 0]
     return "fallback" if counts.keys.any? { |path| path.start_with?("fallback/") }

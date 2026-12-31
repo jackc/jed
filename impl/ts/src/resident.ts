@@ -32,12 +32,29 @@ import {
 } from "./integer_pipeline.ts";
 import { payloadBytes } from "./memsize.ts";
 import { TextSlot } from "./pipeline_text.ts";
-import { colAtNow, compareBytes, unboundedBound, type PNode } from "./pmap.ts";
+import {
+  colAtNow,
+  colIsNull,
+  compareBytes,
+  unboundedBound,
+  type KeyBound,
+  type PNode,
+} from "./pmap.ts";
+import { fixedInput, decimalPayload } from "./pipeline_decimal.ts";
 import { joinOn, postJoinFilter, pushedFilter, whereContradiction } from "./rewrite.ts";
+import { readLeafColumnSteps } from "./span_filter.ts";
 import type { Row, TableStore } from "./storage.ts";
 import { compareInteger } from "./typed_positions.ts";
 import { ByteGroupSlot } from "./typed_group_keys.ts";
-import { isBytesCarrier, isDecimal, isInteger, isText, isVarbytesCarrier } from "./types.ts";
+import {
+  isBool,
+  isFloat,
+  isBytesCarrier,
+  isDecimal,
+  isInteger,
+  isText,
+  isVarbytesCarrier,
+} from "./types.ts";
 import { type Value, intValue, nullValue } from "./value.ts";
 
 export function width(n: number) {
@@ -47,6 +64,10 @@ function value(x: number) {
   return x === NULL_INTEGER ? nullValue() : intValue(BigInt(x));
 }
 export class Budget {
+  // Consumers share the selected access, independently of whether it
+  // supplies a hash build, a probe driver or an intermediate input.
+  sources?: (((prior: number) => Steps<Input | null>) | undefined)[];
+  bounds?: (KeyBound | undefined)[];
   readonly examined: number[];
   readonly emitted: number[];
   joinedRows = 0;
@@ -160,19 +181,71 @@ export function joinBodyKey(t: ColType | undefined) {
   );
 }
 
+// Presence is a separate capability from comparison. A fixed decimal
+// also owes its logical coefficient bytes when retained.
+export function joinValidity(t: ColType) {
+  return (
+    t.kind === "scalar" &&
+    !t.host?.storedValid &&
+    (isFloat(t.scalar) || isBool(t.scalar) || (!!t.fixedDec && !t.host))
+  );
+}
+
 // Bind the same inline readers for scans, point lookups and fetched
-// index hits. Leave compressed or deferred work to the ordinary reader.
+// index hits. A validity slot never needs the actual numeric value.
 export function bodyReader(types: ColType[], mask: boolean[]) {
   const slots = types.flatMap<TextSlot | ByteGroupSlot>((t, c) => {
     if (!mask[c] || t.kind !== "scalar" || !joinBodyColumn(t)) return [];
     return t.host ? new ByteGroupSlot(c, t.host, t.hostWidth ?? 0) : new TextSlot(c);
   });
-  if (!slots.length) return null;
+  const coefficients = types.flatMap((t, c) =>
+    mask[c] && t.kind === "scalar" && t.fixedDec
+      ? [fixedInput(c, t.fixedDec.scale, t.fixedDec.width)]
+      : [],
+  );
+  if (!slots.length && !coefficients.length) return null;
+  function coefficientBytes(node: PNode, i: number) {
+    let size = 0;
+    for (const slot of coefficients) {
+      const x = slot?.read(node, i);
+      if (x === undefined) return -1;
+      if (x !== null) size += decimalPayload(x);
+    }
+    return size;
+  }
+  const encoder = new TextEncoder();
   return {
+    text: types.map((_, c) =>
+      slots.find((s): s is TextSlot => s.col === c && s instanceof TextSlot),
+    ),
     read(node: PNode, i: number) {
-      let size = 0;
+      let size = coefficientBytes(node, i);
+      if (size < 0) return -1;
       for (const slot of slots) {
         if (!slot.read(node, i)) return -1;
+        if (!slot.missing) size += slot.end - slot.start;
+      }
+      return size;
+    },
+    // A fetched candidate can contain a compressed or overflow body.
+    // Resolve only that cell, keeping the scan's original logical units.
+    *resolve(node: PNode, i: number): Steps<number> {
+      let size = coefficientBytes(node, i);
+      if (size < 0) return -1;
+      for (const slot of slots) {
+        if (!slot.read(node, i)) {
+          const value = yield* readLeafColumnSteps(node, i, slot.col);
+          if (value.kind === "text" && slot instanceof TextSlot) {
+            slot.buf = encoder.encode(value.text);
+            slot.start = 0;
+            slot.end = slot.buf.length;
+            if (!slot.validate()) return -1;
+          } else if (value.kind === "host" && value.body && slot instanceof ByteGroupSlot) {
+            slot.buf = value.body;
+            slot.start = 0;
+            slot.end = value.body.length;
+          } else return -1;
+        }
         if (!slot.missing) size += slot.end - slot.start;
       }
       return size;
@@ -203,12 +276,15 @@ export function* read(
 ): Steps<Input | null> {
   const rel = plan.rels[ri]!,
     m = b.meter;
+  const source = typed && b.sources?.[ri];
+  if (source) return yield* source(prior);
+  const range = typed && b.bounds?.[ri];
   if (
     rel.srf ||
     rel.lateral ||
     rel.derived ||
     plan.phys.relINLBounds[ri] ||
-    plan.phys.relBounds[ri]
+    (plan.phys.relBounds[ri] && !range)
   )
     return null;
   const mask = plan.relMasks[ri]!,
@@ -255,6 +331,14 @@ export function* read(
       variable = true;
       continue;
     }
+    if (typed && joinValidity(t)) {
+      variable ||= t.kind === "scalar" && !!t.fixedDec;
+      readers.push({
+        out: data.cols[c]!,
+        get: (node, i) => (colIsNull(node!, i, c) ? NULL_INTEGER : 1),
+      });
+      continue;
+    }
     if (!integerColumn(t) || (!typed && t.kind === "scalar" && t.host)) return null;
     readers.push({ out: data.cols[c]!, get: inputs.column(c) });
   }
@@ -262,7 +346,7 @@ export function* read(
   const row = width(rel.colCount);
   if (test && !integerColumn(types[test.lhs.index])) return null;
   const pred = test && inputs.column(test.lhs.index);
-  const bound = unboundedBound(),
+  const bound = range || unboundedBound(),
     u = yield* store.overlapScanUnitsSteps(bound, mask);
   if (bodies && (u.slabs || u.pages !== store.overlapNodeCount(bound))) return null;
   m.charge(

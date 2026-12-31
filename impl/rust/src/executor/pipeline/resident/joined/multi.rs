@@ -10,6 +10,8 @@ struct Scan {
     visited: usize,
     rows: usize,
     dynamic: Option<&'static str>,
+    path: Option<&'static str>,
+    projection: Option<Box<owned::ProjectionSample>>,
 }
 
 #[derive(Default)]
@@ -42,6 +44,7 @@ impl Joined {
         db: &Engine,
         profile_enabled: bool,
         filter_cost: i64,
+        extra: i64,
     ) {
         let n = self.input.n;
         let filtered = plan.has_post_join_filter();
@@ -53,24 +56,22 @@ impl Joined {
                 p.begin_frame();
             }
         }
-        let extra = if plan.is_agg {
-            0
-        } else {
-            n as i64 * COSTS.row_produced
-        };
         let mut cost = self.start;
         for depth in 0..plan.rels.len() {
             let ri = optimize::physical_rel_ordinal(plan, depth);
             let scan = &self.scans[ri];
             let indexed = scan.dynamic.is_some();
-            db.observe_path(
-                scan.dynamic.unwrap_or("scan/column"),
-                scan.visited as i64,
-                0,
-                -1,
+            record_input(
+                db,
+                scan.dynamic.or(scan.path).unwrap_or("scan/column"),
+                scan.visited,
+                scan.projection.as_deref(),
             );
             cost += scan.cost;
             if let Some(p) = &mut p {
+                if let Some(child) = &scan.projection {
+                    child.record(&plan.rels[ri], p);
+                }
                 let s = p.record(select_actual_rel_node(&plan.rels[ri]), scan.cost);
                 s.rows(scan.visited, scan.rows);
                 if indexed {
@@ -239,9 +240,11 @@ pub(super) fn produce(
             continue;
         }
         let start = m.accrued;
-        let Some(input) = read(plan, ri, env, m, b, total, None)? else {
+        let Some(mut input) = read(plan, ri, env, m, b, total, None)? else {
             return Ok(None);
         };
+        scan.projection = input.projection.take();
+        scan.path = input.path;
         scan.visited = input.scanned;
         scan.rows = input.n;
         scan.cost = m.accrued - start;
@@ -402,7 +405,7 @@ fn extend(
             }
             scan.cost += m.accrued - start;
             scan.rows += right.n;
-            scan.visited += right.n;
+            scan.visited = right.scanned;
             candidates = right.bytes();
         } else if let Some(keys) = &mut edge.keys {
             bucket.clear();
@@ -567,7 +570,7 @@ impl Joined {
             }
             let scan = &mut self.scans[edge.inner];
             scan.cost += m.accrued - start;
-            scan.visited += input.n;
+            scan.visited = input.scanned;
             scan.rows += input.n;
             live += input.bytes();
             pos[edge.inner] = 0;

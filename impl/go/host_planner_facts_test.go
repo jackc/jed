@@ -67,6 +67,37 @@ func TestHostTrapClass(t *testing.T) {
 	}
 }
 
+func TestHostPredicateOnWideJoinProjection(t *testing.T) {
+	t.Parallel()
+	calls := 0
+	f := NewHostFunction("tracked", []string{"i64"}, "i64", func(_ *HostContext, args []Value) (Value, error) {
+		calls++
+		return args[0], nil
+	}).WithVolatility(VolatilityImmutable).WithTraps(false)
+	s := dbExt(t, envWith(t, f),
+		"CREATE TABLE a (id i64 PRIMARY KEY, k i64)",
+		"CREATE TABLE b (id i64 PRIMARY KEY, k i64)",
+		"INSERT INTO a SELECT x, x%2 FROM generate_series(1,32) AS s(x)",
+		"INSERT INTO b VALUES (100, 1), (101, 0)",
+		"ANALYZE a",
+		"ANALYZE b",
+	)
+	if err := s.SetMaxCost(1_000_000); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetLifetimeMaxCost(10_000_000); err != nil {
+		t.Fatal(err)
+	}
+	sql := `SELECT SUM(v) FROM (
+		SELECT a.id + 9007199254740992 AS v FROM a
+		WHERE EXISTS (SELECT 1 FROM b WHERE a.k=b.k AND a.id<>b.id AND tracked(b.id)>0)
+	) AS t`
+	hostRows(t, s, sql)
+	if calls != 2 {
+		t.Fatalf("got %d calls, want one per hash build row", calls)
+	}
+}
+
 // scanFilterHas reports whether EXPLAIN (VERBOSE) of sql shows a scan of rel whose pushed filter
 // contains call.
 func scanFilterHas(t *testing.T, s *Session, sql, rel, call string) bool {

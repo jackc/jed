@@ -135,36 +135,51 @@ pub(super) fn hash_join_component_work(ty: &Type, value: &Value) -> Result<i64> 
 }
 
 pub(crate) fn hash_join_row_key(
-    row: &Row,
+    row: &[Value],
     indices: &[usize],
     types: &[&Type],
     unit: i64,
     meter: &mut Meter,
 ) -> Result<Option<Vec<u8>>> {
-    let mut parts = Vec::with_capacity(indices.len());
+    let mut frame = Vec::new();
+    let values = indices.iter().zip(types).map(|(&i, &ty)| (ty, &row[i]));
+    Ok(hash_join_frame(values, &mut frame, unit, meter)?.then_some(frame))
+}
+
+// Write each part straight to the destination frame. A NULL anywhere
+// suppresses matching but leaves the remaining components chargeable.
+pub(super) fn hash_join_frame<'a>(
+    values: impl Iterator<Item = (&'a Type, &'a Value)>,
+    frame: &mut Vec<u8>,
+    unit: i64,
+    meter: &mut Meter,
+) -> Result<bool> {
+    frame.clear();
     let mut present = true;
-    for (&index, ty) in indices.iter().zip(types) {
+    for (ty, value) in values {
         meter.checkpoint()?;
-        if matches!(row[index], Value::Null) {
+        if matches!(value, Value::Null) {
             meter.charge(unit);
             present = false;
-            parts.push(Vec::new());
             continue;
         }
-        let part = encode_typed_key(ty, &row[index], None)?;
-        meter.charge(unit * hash_join_work(part.len() as i64));
-        parts.push(part);
+        let start = frame.len();
+        frame.extend_from_slice(&[0; 4]);
+        match (ty, value) {
+            (Type::Scalar(t), Value::Int(x)) if t.is_integer() => {
+                crate::encoding::append_int(frame, *t, *x)
+            }
+            (Type::Scalar(t), Value::Text(s)) if t.is_text() => {
+                crate::encoding::append_terminated(frame, s.as_bytes())
+            }
+            _ => frame.extend_from_slice(&encode_typed_key(ty, value, None)?),
+        }
+        let len = frame.len() - start - 4;
+        meter.charge(unit * hash_join_work(len as i64));
+        let width = u32::try_from(len).expect("a row value fits the u32 key length contract");
+        frame[start..start + 4].copy_from_slice(&width.to_be_bytes());
     }
-    if !present {
-        return Ok(None);
-    }
-    let mut out = Vec::new();
-    for part in parts {
-        let len = u32::try_from(part.len()).expect("a row value fits the u32 key length contract");
-        out.extend_from_slice(&len.to_be_bytes());
-        out.extend_from_slice(&part);
-    }
-    Ok(Some(out))
+    Ok(present)
 }
 
 pub(crate) fn hash_join_fnv1a(key: &[u8]) -> u64 {

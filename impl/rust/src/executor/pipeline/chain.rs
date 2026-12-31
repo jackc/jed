@@ -124,7 +124,7 @@ fn column_demands(producers: &[&SelectPlan], plan: &SelectPlan) -> Vec<Vec<bool>
     masks
 }
 
-fn projected_types(plan: &SelectPlan) -> Option<Vec<ColType>> {
+pub(super) fn projected_types(plan: &SelectPlan) -> Option<Vec<ColType>> {
     plan.column_types
         .iter()
         .map(|t| match t {

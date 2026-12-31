@@ -91,3 +91,73 @@ fn declared_traps_moves_a_conjunct() {
         assert_eq!(rows.len(), 2, "{name}: rows");
     }
 }
+
+#[test]
+fn declined_join_projection_does_not_replay_host_predicates() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = calls.clone();
+    let tracked = HostFunction::new(
+        "tracked",
+        vec![ScalarType::Int64],
+        ScalarType::Int64,
+        move |_ctx: &mut jed::HostContext<'_>, a: &[Value]| -> jed::Result<Value> {
+            counter.fetch_add(1, Ordering::Relaxed);
+            Ok(a[0].clone())
+        },
+    )
+    .volatility(Volatility::Immutable)
+    .traps(false);
+    let mut db = Database::create_memory(MemoryOptions {
+        environment: Environment::builder()
+            .register_function(tracked)
+            .unwrap()
+            .build(),
+        ..Default::default()
+    })
+    .unwrap()
+    .session(SessionOptions::default())
+    .unwrap();
+    db.set_max_cost(crate::Limit::At(1_000_000)).unwrap();
+    db.set_lifetime_max_cost(crate::Limit::At(10_000_000))
+        .unwrap();
+    for sql in [
+        "CREATE TABLE a (id i64 PRIMARY KEY, k i64)",
+        "CREATE TABLE b (id i64 PRIMARY KEY, k i64)",
+        "INSERT INTO a SELECT x, x%2 FROM generate_series(1,32) AS s(x)",
+        "INSERT INTO b VALUES (100, 1), (101, 0)",
+        "ANALYZE a",
+        "ANALYZE b",
+    ] {
+        db.query_outcome(sql, &[]).unwrap();
+    }
+    // The checked projection overflows after completing the probes. The
+    // ordered evaluator must be the only caller of the host kernel.
+    let sql = "SELECT SUM(v) FROM (
+        SELECT a.id + 9223372036854775807 AS v FROM a
+        WHERE EXISTS (SELECT 1 FROM b WHERE a.k=b.k AND a.id<>b.id AND tracked(b.id)>0)
+    ) AS t";
+    let check = |db: &mut Session, method: &str, expected: usize| {
+        assert!(
+            query(db, &format!("EXPLAIN (VERBOSE) {sql}"))
+                .iter()
+                .any(|r| matches!(&r[2], Value::Text(t) if t.contains(method))),
+            "expected {method}"
+        );
+        assert_eq!(db.query_outcome(sql, &[]).err().unwrap().code(), "22003");
+        assert_eq!(calls.swap(0, Ordering::Relaxed), expected, "{method}");
+    };
+    check(&mut db, "Hash Semi Join", 2); // once per build row
+    for stmt in [
+        "DELETE FROM a WHERE id > 1",
+        "INSERT INTO b SELECT x + 100, x FROM generate_series(2,256) AS s(x)",
+        "CREATE INDEX bk ON b(k)",
+        "ANALYZE a",
+        "ANALYZE b",
+    ] {
+        db.query_outcome(stmt, &[]).unwrap();
+    }
+    check(&mut db, "Index Semi Join", 1); // once for the single index hit
+}

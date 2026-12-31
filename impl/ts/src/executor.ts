@@ -6145,8 +6145,12 @@ export class Engine {
             const cost = join.kind === "index" ? repeatPlanEstimate(join.probe, invocations) : join.build;
             for (let i = 0; i < ESTIMATOR_UNIT_COUNT; i++)
               addPlanUnit(dst, i, cost.units[i]!);
-            if (join.kind === "hash")
+            if (join.kind === "hash") {
               addPlanUnit(dst, UNIT_HASH_PROBE, saturatingEstimateMultiply(invocations, join.work));
+              if (join.candidate)
+                addPlanUnit(dst, UNIT_OPERATOR_EVAL,
+                  saturatingEstimateMultiply(invocations, estimatorOperatorNodes(join.candidate)));
+            }
           }
           return;
         }
@@ -6533,9 +6537,9 @@ export class Engine {
       const right = this.estimatePlanRelScope(inner.rels[0]!);
       if (!right) continue;
       const keys = existenceKeys(inner.filter, left, right);
-      if (!keys) continue;
+      if (!keys || (keys.candidate && inner.rels.length !== 1)) continue;
       let join: ExistenceJoin | null = keys.components.length === 1
-        ? this.indexedExistenceJoin(inner, right, keys.components[0]!, keys.filter, anti)
+        ? this.indexedExistenceJoin(inner, right, keys.components[0]!, keys.residual, anti)
         : null;
       if (inner.rels.length === 1 && sp.limit === null && sp.offset === null) {
         probes ??= this.estimateSelectedScan(left, sp.phys.relBounds[0]!, sp.filter).rows;
@@ -6544,12 +6548,21 @@ export class Engine {
           const selectivity = existenceFilterSelectivity(keys.filter, right, this);
           const passing = selectivity ? estimateSelectivity(selectivity, build.rows) : build.rows;
           let work = 0n;
-          for (const key of keys.components)
-            work = saturatingEstimateAdd(work, hashJoinWork(this.estimateHashWidth(inner, key.build, key.type)));
+          let frame = 0n;
+          for (const key of keys.components) {
+            const width = this.estimateHashWidth(inner, key.build, key.type);
+            work = saturatingEstimateAdd(work, hashJoinWork(width));
+            frame = saturatingEstimateAdd(frame, 4n + width);
+          }
           addPlanUnit(build, UNIT_HASH_BUILD, saturatingEstimateMultiply(passing, work));
           addPlanUnit(build, UNIT_OPERATOR_EVAL,
             saturatingEstimateMultiply(build.rows, estimatorOperatorNodes(keys.filter)));
           const hash = clonePlanEstimate(build);
+          if (keys.candidate) {
+            work = saturatingEstimateAdd(work, hashJoinWork(frame));
+            addPlanUnit(hash, UNIT_OPERATOR_EVAL,
+              saturatingEstimateMultiply(probes, estimatorOperatorNodes(keys.candidate)));
+          }
           addPlanUnit(hash, UNIT_HASH_PROBE, saturatingEstimateMultiply(probes, work));
           const indexed = selectivity ? join?.probe : null;
           const correlated = repeatPlanEstimate(indexed ?? this.estimateQueryPlan(inner, null).root, probes);
@@ -25802,6 +25815,7 @@ export class Engine {
       try {
         const joined = bindJoinedColumns(
           plan, env, (rel) => this.relationSnap(rel.db, rel.tableName), work, meter,
+          (body, frame) => this.integerCteSteps(body, frame, params, ctx),
         );
         if (joined && (yield* joined.open())) {
           const data = yield* sealJoinSteps(joined);
@@ -38574,11 +38588,7 @@ export class Engine {
           if (shouldCooperate()) yield COOPERATE;
           const key = hashJoinRowKey(row, buildIndices, types, COSTS.hashBuild, meter);
           if (key === null) continue;
-          table.append(
-            hashJoinFnv1a(key).toString(),
-            [byteaValue(key), ...row],
-            MEMORY_ENTRY + MEMORY_ROW + 2 * MEMORY_VALUE + key.length + keyBytes(row),
-          );
+          appendHashCandidate(table, key, row);
         }
         return table;
       }.bind(this);
@@ -38602,10 +38612,7 @@ export class Engine {
         if (key === null) return matches;
         for (const entry of table.get(hashJoinFnv1a(key).toString())) {
           if (shouldCooperate()) yield COOPERATE;
-          const stored = (entry[0]! as { body: Uint8Array }).body;
-          meter.guard();
-          meter.charge(COSTS.hashProbe * hashJoinWork(Math.min(stored.length, key.length)));
-          if (bytesEq(stored, key)) matches.push(entry.slice(1));
+          if (matchesHashCandidate(entry, key, meter)) matches.push(entry.slice(1));
         }
         return matches;
       }.bind(this);
@@ -39387,7 +39394,10 @@ export class Engine {
       const rows = stats.emitted[r]!;
       const input = stats.examined[r]!;
       const step = stats.steps[i - 1];
-      paths?.record(dynamic ? step!.access : "scan/column", input, 0);
+      stats.projections?.[r]?.();
+      // A block reader's producer already counted each storage visit.
+      if (!plan.rels[r]!.derived && plan.rels[r]!.cte === undefined)
+        paths?.record(dynamic ? step!.access : stats.access[r]!, input, 0);
       if (this.explainActualProfile)
         this.recordExplainActual(
           selectActualRelNode(plan.rels[r]!),
@@ -39396,7 +39406,7 @@ export class Engine {
         );
     }
     if (plan.rels.length === 1) {
-      paths?.record(
+      if (stats.buildRows) paths?.record(
         stats.steps[0]!.method === "join/hash" ? "scan/column" : "scan/covering",
         stats.buildRows,
         0,
@@ -39473,9 +39483,10 @@ export class Engine {
         : 0
       : work;
     const ctx = {
+      env,
       params: env.params,
       ctes: env.ctes,
-      existenceSets: [] as SpillSet[],
+      existenceSets: [] as NonNullable<EvalEnv["existenceSets"]>,
       outer: child && edge.cte !== undefined ? env.ctes.outers[edge.cte]! : env.outer,
     };
     let accepted = false;
@@ -39486,6 +39497,7 @@ export class Engine {
         (rel) => this.relationSnap(rel.db, rel.tableName),
         sourceWork,
         meter,
+        (body, frame) => this.integerCteSteps(body, frame, env.params, env.ctes),
       );
       if (!joined) return null;
       // The dedicated ungrouped hash reduction reads integer slots.
@@ -40890,8 +40902,10 @@ export class Engine {
     const sets = env.existenceSets!;
     let seen = sets[join.slot];
     if (!seen) {
-      seen = new SpillSet(this.session.workMem, this.spillSink, m.stateCharge());
-      sets[join.slot] = seen;
+      seen = join.candidate
+        ? new SpillMultiMap(this.session.workMem, this.spillSink, m.stateCharge())
+        : new SpillSet(this.session.workMem, this.spillSink, m.stateCharge());
+      const table = sets[join.slot] = seen;
       const rel = join.inner.rels[0]!;
       const store = this.relationSnap(rel.db, rel.tableName).store(rel.tableName);
       const mask = join.inner.relMasks[0]!;
@@ -40900,8 +40914,8 @@ export class Engine {
       const localEnv: EvalEnv = { ...env, outer: [], hostBatch: undefined, existenceSets: undefined };
       const units = yield* store.overlapScanUnitsSteps(bound, mask);
       m.charge(COSTS.pageRead * BigInt(units.pages) + COSTS.valueDecompress * BigInt(units.slabs));
-      // SpillSet owns just the string key. Reuse the input row and the
-      // tuple that measures its memory reservation across the build.
+      // The set owns just a key. A bucket instead owns each masked row
+      // in scan order. Either way we can reuse the build scratch.
       const input = new Array<Value>(mask.length).fill(nullValue());
       const tuple: Value[] = [];
       const columns: number[] = [];
@@ -40918,10 +40932,34 @@ export class Engine {
             const keep = evalFilterMaybeSteps(join.filter, input, localEnv, m);
             if (!(isPendingEval(keep) ? yield* keep : keep)) continue;
           }
-          const key = yield* existenceKey(join, input, tuple, m);
-          if (key !== null) m.costFirst(() => seen.insert(key, tuple));
+          if (table instanceof SpillMultiMap) {
+            const key = hashJoinRowKey(input, join.buildColumns, join.types, COSTS.hashBuild, m);
+            if (key !== null) m.costFirst(() => appendHashCandidate(table, key, input));
+          } else {
+            const key = yield* existenceKey(join, input, tuple, m);
+            if (key !== null) m.costFirst(() => table.insert(key, tuple));
+          }
         }
       });
+    }
+    if (seen instanceof SpillMultiMap) {
+      let probe = row;
+      for (const c of join.probeColumns) {
+        const v = probe[c]!;
+        if (v.kind !== "unfetched") continue;
+        if (probe === row) probe = row.slice();
+        probe[c] = yield* resolveUnfetchedSelfSteps(v.ref);
+      }
+      const key = hashJoinRowKey(probe, join.probeColumns, join.types, COSTS.hashProbe, m);
+      if (key === null) return false;
+      const local = { ...env, outer: [probe], hostBatch: undefined, existenceSets: undefined };
+      for (const entry of seen.get(hashJoinFnv1a(key).toString())) {
+        if (shouldCooperate()) yield COOPERATE;
+        if (!matchesHashCandidate(entry, key, m)) continue;
+        const keep = evalFilterMaybeSteps(join.candidate!, entry.slice(1), local, m);
+        if (isPendingEval(keep) ? yield* keep : keep) return true;
+      }
+      return false;
     }
     const probe = yield* existenceKey(join, row, null, m);
     return probe !== null && seen.has(probe);
@@ -40971,7 +41009,7 @@ export class Engine {
           if (!key) throw engineError("data_corrupted", "invalid index entry");
           let input = yield* existencePoint(store, key, inner.relMasks[0]!, false, m);
           if (!input) throw engineError("data_corrupted", "an index entry references a stored row");
-          local ??= { ...env, outer: [], hostBatch: undefined, existenceSets: undefined };
+          local ??= { ...env, outer: [row], hostBatch: undefined, existenceSets: undefined };
           if (target && lookup) {
             const point = buildCompletePkPoint(target.pk, env.params, [], input);
             if (point.kind !== "key") continue;
@@ -50927,6 +50965,23 @@ function chargeNestedPair(meter: Meter): void {
 }
 
 type HashJoinEntry = { key: Uint8Array; row: number };
+// Ordinary and first-match joins use identical spill records, frame
+// checks and charges. Only the caller decides when a bucket is done.
+function appendHashCandidate(table: SpillMultiMap, key: Uint8Array, row: Row) {
+  table.append(
+    hashJoinFnv1a(key).toString(),
+    [byteaValue(key), ...row],
+    MEMORY_ENTRY + MEMORY_ROW + 2 * MEMORY_VALUE + key.length + keyBytes(row),
+  );
+}
+
+function matchesHashCandidate(entry: Row, key: Uint8Array, meter: Meter) {
+  const stored = (entry[0]! as { body: Uint8Array }).body;
+  meter.guard();
+  meter.charge(COSTS.hashProbe * hashJoinWork(Math.min(stored.length, key.length)));
+  return bytesEq(stored, key);
+}
+
 type HashJoinHash = (key: Uint8Array) => bigint;
 
 // HashJoinTable is lookup-only: each bucket retains right/build row indices in input order, probes
@@ -54758,6 +54813,10 @@ type HashExistenceJoin = {
   kind: "hash";
   components: ExistenceKey[];
   filter: RExpr | null;
+  candidate: RExpr | null;
+  buildColumns: number[];
+  probeColumns: number[];
+  types: Type[];
   inner: SelectPlan;
   anti: boolean;
   slot: number;
@@ -54880,30 +54939,46 @@ function* existencePoint(
   return yield* store.resolveColumnsSteps(row, mask);
 }
 
-// Only an immediate outer reference opposite a local column can be a key.
-// Preserve every other safe, uncorrelated conjunct in evaluation order.
+// An equality supplies a key. A second, uncollated comparison can
+// test an individual candidate. Preserve the combined non-key order
+// for first-match index probes, which do not prefilter a build.
 function existenceKeys(filter: RExpr, left: ScopeRel, right: ScopeRel) {
   const terms: RExpr[] = [];
   estimatorFlattenBoolean(filter, "and", terms);
   if (terms.length > 64) return null;
   const components: ExistenceKey[] = [];
   let residual: RExpr | null = null;
+  let local: RExpr | null = null;
+  let candidate: RExpr | null = null;
   for (const term of terms) {
-    if (term.kind === "compare" && term.op === "eq") {
+    if (term.kind === "compare") {
       let { lhs, rhs } = term;
       if (lhs.kind === "outerColumn") [lhs, rhs] = [rhs, lhs];
       if (lhs.kind === "column" && rhs.kind === "outerColumn" && rhs.level === 1) {
         const type = right.table.columns[lhs.index]?.type;
         const probe = left.table.columns[rhs.index]?.type;
-        if (!type || !probe || !hashJoinKeyPair(type, probe)) return null;
-        components.push({ build: lhs.index, probe: rhs.index, type, fixed: typePeelWidth(type) });
+        if (!type || !probe) return null;
+        if (term.op === "eq") {
+          if (!hashJoinKeyPair(type, probe)) return null;
+          components.push({ build: lhs.index, probe: rhs.index, type, fixed: typePeelWidth(type) });
+          continue;
+        }
+        if (term.collation !== null || !["ne", "lt", "le", "gt", "ge"].includes(term.op)) return null;
+        candidate = candidate ? { kind: "and", lhs: candidate, rhs: term } : term;
+        residual = residual ? { kind: "and", lhs: residual, rhs: term } : term;
         continue;
       }
     }
     if (!pushdownSafe(term) || rexprReferencesOuter(term, 0)) return null;
+    local = local ? { kind: "and", lhs: local, rhs: term } : term;
     residual = residual ? { kind: "and", lhs: residual, rhs: term } : term;
   }
-  return components.length ? { components, filter: residual } : null;
+  return components.length ? {
+    components, filter: local, candidate, residual,
+    buildColumns: components.map(k => k.build),
+    probeColumns: components.map(k => k.probe),
+    types: components.map(k => k.type),
+  } : null;
 }
 
 // A structural fallback cannot distinguish early matches from rare ones.
@@ -58242,7 +58317,7 @@ export function extendCteCtx(
 // outer is empty at the top level; an outerColumn at frame `level` reads outer[outer.length-level].
 export type EvalEnv = {
   // Each execution owns its spill files and memory, shared by its filter evaluators.
-  existenceSets?: SpillSet[];
+  existenceSets?: (SpillSet | SpillMultiMap)[];
   params: Value[];
   outer: Row[];
   runSubquery(plan: QueryPlan, outer: Row[]): SelectResult;

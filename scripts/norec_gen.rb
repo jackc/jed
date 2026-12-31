@@ -10058,9 +10058,38 @@ def host_join_fold(out, probes, by_key, step)
     out << "# max_cost: 2000000" << "# max_query_memory_bytes: 4194304"
     q(out, "TIII", sql, totals)
   end
+  # Move a bounded driver and its arithmetic across a projection.
+  # A pushed inner predicate can reject all hits, preserving NULLs.
+  bound = probes.size / 2
+  contributions = probes.take(bound).flat_map do |_, k, v|
+    hits = by_key.fetch(k, []).select { |_, _, w| w && w > 0 }
+    hits.empty? ? [nil] : hits.map { |_, _, w| v + w if v }
+  end
+  values = contributions.compact
+  totals = [values.empty? ? "NULL" : (values.sum * 3).to_s, values.size.to_s, contributions.size.to_s]
+  body = "SELECT s.v+d.v AS x FROM probes s LEFT JOIN hits d ON d.k=s.k AND d.v>0 WHERE s.id<#{bound}"
+  ["SELECT sum(lane_scale(x,3)),count(x),count(*) FROM (#{body}) z",
+   "WITH a AS MATERIALIZED (SELECT k,v FROM probes WHERE id<#{bound}) " \
+   "SELECT sum(lane_scale(s.v+d.v,3)),count(s.v+d.v),count(*) FROM a s LEFT JOIN hits d ON d.k=s.k AND d.v>0",
+   "SELECT sum((s.v+d.v)*3),count(s.v+d.v),count(*)#{ROW_FOLD_FILTER} " \
+   "FROM probes s LEFT JOIN hits d ON d.k+0+0=s.k AND d.v>0 WHERE s.id+0<#{bound}"].each do |sql|
+    out << "# max_cost: 6000000" << "# max_query_memory_bytes: 4194304"
+    q(out, "TII", sql, totals)
+  end
   # Existence ignores multiplicity. The two selections partition the
   # probes including NULL keys. Check each against independent arithmetic.
   [true, false].each do |exists|
+    # A second correlation may reject the first candidate or the entire
+    # prefix. Wrapping the key disables both first-match strategies.
+    matching = probes.select do |_, k, v|
+      by_key.fetch(k, []).any? { |_, _, w| w && v && w > v } == exists
+    end
+    sums = matching.filter_map { |_, _, v| (v + 2) * 3 if v }
+    ["d.k=s.k", "d.k+0+0=s.k"].each do |eq|
+      tail = "FROM probes s WHERE #{'NOT ' unless exists}EXISTS (SELECT 1 FROM hits d WHERE #{eq} AND d.v>s.v)"
+      out << "# max_cost: 6000000" << "# max_query_memory_bytes: 4194304"
+      q(out, "TI", "SELECT sum(lane_scale(s.v+2,3)),count(*) #{tail}", [sums.empty? ? "NULL" : sums.sum.to_s, matching.size.to_s])
+    end
     selected = probes.select { |_, k, _| by_key.key?(k) == exists }
     sums = selected.filter_map { |_, _, v| (v + 2) * 3 if v }
     tail = "FROM probes s WHERE #{'NOT ' unless exists}EXISTS (SELECT 1 FROM hits d WHERE d.k=s.k)"

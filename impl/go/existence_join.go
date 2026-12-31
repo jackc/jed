@@ -6,6 +6,7 @@ package jed
 type existenceJoin struct {
 	anti         bool
 	local        *rExpr
+	candidate    *rExpr // correlated comparisons after exact-key lookup
 	inner, outer []int
 	parts        []hashJoinPart
 	work         planEstimate // one hash build, or one indexed invocation
@@ -16,6 +17,7 @@ type existenceJoin struct {
 	// Hash builds alone own execution state. Indexed joins may be shared
 	// by concurrent cursors on one prepared statement.
 	keys    *stateMap
+	buckets *spillHashTable
 	scratch []Value
 }
 
@@ -72,8 +74,9 @@ func (db *engine) existenceCandidate(sub *queryPlan, outer scopeRel, calls int64
 		return nil
 	}
 	join := &existenceJoin{}
+	var residual *rExpr
 	for _, term := range terms {
-		if term.kind == reCompare && term.op == opEq {
+		if term.kind == reCompare {
 			a, b := term.lhs, term.rhs
 			if a.kind == reOuterColumn {
 				a, b = b, a
@@ -81,6 +84,14 @@ func (db *engine) existenceCandidate(sub *queryPlan, outer scopeRel, calls int64
 			if a.kind == reColumn && b.kind == reOuterColumn && b.level == 1 {
 				if a.index >= len(inner.table.Columns) {
 					return nil
+				}
+				if term.op != opEq {
+					if len(body.rels) != 1 || term.collation != nil {
+						return nil
+					}
+					join.candidate = andConjunct(join.candidate, term)
+					residual = andConjunct(residual, term)
+					continue
 				}
 				ty := inner.table.Columns[a.index].Type
 				if !hashJoinKeyPair(ty, outer.table.Columns[b.index].Type) {
@@ -96,16 +107,19 @@ func (db *engine) existenceCandidate(sub *queryPlan, outer scopeRel, calls int64
 			return nil
 		}
 		join.local = andConjunct(join.local, term)
+		residual = andConjunct(residual, term)
 	}
 	if len(join.inner) == 0 {
 		return nil
 	}
-	indexed := db.indexExistenceCandidate(join, body, inner)
+	indexed := db.indexExistenceCandidate(join, body, inner, residual)
 	if len(body.rels) == 1 && calls >= 8 {
+		var frame int64
 		for _, column := range join.inner {
 			ty := inner.table.Columns[column].Type
 			join.parts = append(join.parts, hashJoinPart{ty: ty, fixed: ty.peelWidth()})
 			width := db.estimateHashWidth(body, column, ty)
+			frame = satEstimateAdd(frame, satEstimateAdd(4, width))
 			join.probeWork = satEstimateAdd(join.probeWork, hashJoinWork(width))
 		}
 		join.work = db.estimateSelectedScan(inner, nil, nil)
@@ -113,6 +127,9 @@ func (db *engine) existenceCandidate(sub *queryPlan, outer scopeRel, calls int64
 		passing, supported := db.existenceBuildRows(join.local, inner, n)
 		addPlanUnit(&join.work, estimatorUnitOperatorEval, satEstimateMul(n, estimatorOperatorNodes(join.local)))
 		addPlanUnit(&join.work, estimatorUnitHashBuild, satEstimateMul(passing, join.probeWork))
+		if join.candidate != nil {
+			join.probeWork = satEstimateAdd(join.probeWork, hashJoinWork(frame))
+		}
 		var probe planEstimate
 		if indexed != nil && supported {
 			// A repeated tree search has a cost even for a key-only miss.
@@ -161,6 +178,9 @@ func (j *existenceJoin) estimate(calls int64) planEstimate {
 	}
 	e := j.work
 	addPlanUnit(&e, estimatorUnitHashProbe, satEstimateMul(calls, j.probeWork))
+	if j.candidate != nil {
+		addPlanUnit(&e, estimatorUnitOperatorEval, satEstimateMul(calls, estimatorOperatorNodes(j.candidate)))
+	}
 	return e
 }
 
@@ -170,7 +190,8 @@ func (p *selectPlan) closeExistenceJoins() {
 			continue
 		}
 		j.keys.close()
-		j.keys, j.scratch = nil, nil
+		j.buckets.close()
+		j.keys, j.buckets, j.scratch = nil, nil, nil
 	}
 }
 
@@ -178,18 +199,41 @@ func (j *existenceJoin) probe(body *selectPlan, row storedRow, env *evalEnv, m *
 	if j.index != nil {
 		return j.probeIndex(body, row, env, m)
 	}
-	return j.probeHash(body, row, j.outer, env, m)
+	return j.probeHash(body, row, env, m)
 }
 
-func (j *existenceJoin) probeHash(body *selectPlan, row storedRow, slots []int, env *evalEnv, m *costMeter) (Value, error) {
-	if j.keys == nil {
-		j.keys = newStateMapCharged(env.exec, m.stateCharge())
-		j.scratch = make([]Value, len(j.inner))
+func (j *existenceJoin) probeHash(body *selectPlan, row storedRow, env *evalEnv, m *costMeter) (Value, error) {
+	if j.keys == nil && j.buckets == nil {
+		if j.candidate == nil {
+			j.keys = newStateMapCharged(env.exec, m.stateCharge())
+			j.scratch = make([]Value, len(j.inner))
+		} else {
+			types := make([]dataType, len(j.parts))
+			for i, part := range j.parts {
+				types[i] = part.ty
+			}
+			j.buckets = &spillHashTable{db: env.exec, entries: newHashRows(env.exec), leftIndices: j.outer, types: types}
+		}
 		if err := j.scan(body, env, m); err != nil {
 			return Value{}, err
 		}
 	}
-	present, err := j.key(row, slots, costs.HashProbe, m)
+	if j.buckets != nil {
+		local := *env
+		local.outer, local.hostBatch = []storedRow{row}, nil
+		err := j.buckets.eachMatch(row, m, func(candidate storedRow) error {
+			keep, err := j.candidate.evalFilter(candidate, &local, m)
+			if err != nil || !keep {
+				return err
+			}
+			return errStopWalk
+		})
+		if err == errStopWalk {
+			return BoolValue(true), nil
+		}
+		return BoolValue(false), err
+	}
+	present, err := j.key(row, j.outer, costs.HashProbe, m)
 	if err != nil || !present {
 		return BoolValue(false), err
 	}
@@ -197,8 +241,8 @@ func (j *existenceJoin) probeHash(body *selectPlan, row storedRow, slots []int, 
 	return BoolValue(found), err
 }
 
-// Build directly from the statement snapshot. The only retained data is
-// the ordinary spillable DISTINCT set. A hit needs no second comparison.
+// Build directly from the statement snapshot. A key-only probe can
+// discard duplicates. Candidate predicates need the masked build rows.
 func (j *existenceJoin) scan(body *selectPlan, env *evalEnv, m *costMeter) error {
 	rel, mask := body.rels[0], body.relMasks[0]
 	store := env.exec.lkpStoreScoped(rel.db, rel.tableName)
@@ -218,7 +262,9 @@ func (j *existenceJoin) scan(body *selectPlan, env *evalEnv, m *costMeter) error
 			return err
 		}
 		m.Charge(costs.StorageRowRead)
-		if _, err := store.readMasked(leaf, slot, mask, row); err != nil {
+		var err error
+		row, err = store.readMasked(leaf, slot, mask, row)
+		if err != nil {
 			return err
 		}
 		if j.local != nil {
@@ -226,6 +272,11 @@ func (j *existenceJoin) scan(body *selectPlan, env *evalEnv, m *costMeter) error
 			if err != nil || !keep {
 				return err
 			}
+		}
+		if j.buckets != nil {
+			err := j.buckets.add(row, j.inner, m)
+			row = nil
+			return m.costFirst(err)
 		}
 		present, err := j.key(row, j.inner, costs.HashBuild, m)
 		if err != nil || !present {

@@ -679,6 +679,12 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     passes on all three cores under both cost ceilings. The 966 new cases
     cover built-in and registered bytewise keys, including mixed tuples,
     indexed probes and reuse of a key as a payload.
+  - [x] Share hash and indexed [candidate lookup](spec/design/planner.md#332-existence-joins)
+    for safe first-match predicates. Carry filtered probes, bounded ranges,
+    projected and owned join inputs through typed reductions. Test the
+    [2,567-case join matrix](spec/design/benchmarks.md#join-output-and-aggregate-inputs)
+    under both cost ceilings, including the medium tracker. Exercise
+    high fan-out and forced spill in the shared corpus.
   - [ ] _follow-on:_ remaining index-driven streaming scans, streaming joins and join conditions,
     filters evaluated inside tree walks, filtered operands without a ready selection,
     spilled aggregate operands, remaining

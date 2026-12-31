@@ -405,6 +405,9 @@ func TestLeafTypedJoinChain(t *testing.T) {
 		"CREATE TABLE d(id i32 PRIMARY KEY,k i32,v i64,body bytea)",
 		"INSERT INTO d SELECT g,CASE WHEN g<=26 THEN g%13 ELSE g END,g::i64,CASE WHEN g=3 THEN repeat('a',9000)::bytea WHEN g%4<>0 THEN '\\x00ff'::bytea END FROM generate_series(1,2048) g",
 		"CREATE INDEX dim ON d(k,v)",
+		"CREATE TABLE f(id i32 PRIMARY KEY,k i32,x f64,flag boolean,amount numeric(12,2),body text)",
+		"INSERT INTO f SELECT g,CASE WHEN g<=32 THEN g%13 ELSE g END,nullif(g%5,2)::f64,CASE WHEN g%7<>0 THEN g%3=0 END,nullif(g%5,3)::numeric(12,2),CASE WHEN g%4<>0 THEN 'ξ'||g::text END FROM generate_series(1,2048) g",
+		"CREATE INDEX f_key ON f(k)", "ANALYZE f",
 		"ANALYZE a", "ANALYZE b", "ANALYZE d",
 	})
 	tools := s.engine.session.lane
@@ -431,6 +434,13 @@ func TestLeafTypedJoinChain(t *testing.T) {
 		"SELECT count(a.note),count(d.body) FROM a LEFT JOIN d ON d.id=a.k",
 		"SELECT count(a.note),count(b.body),count(c.body) FROM a JOIN d b ON a.k=b.k JOIN d c ON c.k=b.k",
 		"WITH p AS MATERIALIZED (SELECT a.note,b.note AS x,c.body FROM a LEFT JOIN b ON a.k=b.k LEFT JOIN d c ON c.id=b.id) SELECT count(note),count(x),count(body) FROM p",
+		// A filtered probe admits only survivors. Compare both the
+		// spill stream and the account peak when the first hits fail.
+		"SELECT count(a.note),count(d.body) FROM a LEFT JOIN d ON d.id=a.k AND d.id>2 WHERE a.id<=72",
+		"SELECT count(f.x),count(f.flag),count(f.amount),count(*) FROM a LEFT JOIN f ON f.k=a.k AND f.body LIKE '%ξ1%'",
+		"SELECT count(f.x),count(f.flag),count(f.amount) FROM f JOIN a ON f.k=a.k WHERE f.k=1",
+		"SELECT count(x),sum(x) FROM (SELECT a.v+b.v AS x FROM (SELECT v,k FROM a WHERE id<87) a JOIN b ON a.k=b.k) z",
+		"WITH src AS MATERIALIZED (SELECT a.id,a.k,a.v FROM a) SELECT count(b.body) FROM src a LEFT JOIN d b ON a.k=b.k WHERE a.v>3",
 	} {
 		for _, cfg := range []struct {
 			work  int

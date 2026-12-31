@@ -35,6 +35,8 @@ type Step = {
 
 export type JoinCounts = Budget & {
   types: ColType[];
+  access: string[];
+  projections?: (() => void)[];
   scans: bigint[];
   steps: Step[];
   buildRows: number;
@@ -101,7 +103,6 @@ function* probeSteps(
   const before = stats.meter.accrued;
   if (!(yield* probe.seek(input, slot, pos, hits, running, joined))) return false;
   stats.scans[ordinal]! += stats.meter.accrued - before;
-  stats.examined[ordinal]! += hits.n;
   stats.emitted[ordinal]! += hits.n;
   return true;
 }

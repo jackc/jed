@@ -9,6 +9,26 @@ type typedJoinChain struct {
 	reader *typedReader
 }
 
+// A projected input can borrow a sparse selection from a CTE. A loop
+// iterates every position in its blocks, so pack just the survivors into
+// the admitted spool. Byte spans stay borrowed from the original owner.
+func (r *typedReader) compactJoinInput() {
+	if r.count == r.source.n {
+		return
+	}
+	out := &typedRelation{types: r.source.types}
+	for pos := range r.source.n {
+		if r.selectedAt(pos) {
+			cols, at := out.appendSlot()
+			for j := range cols {
+				c, i := r.source.slot(pos, j)
+				cols[j].copySlot(at, c, i)
+			}
+		}
+	}
+	r.source, r.selected = out, nil
+}
+
 // The same binder handles binary loops, authored eager loops and
 // physical chains. Binary hash joins retain their positional reductions.
 func (db *engine) bindJoinChain(p *selectPlan, env *evalEnv, m *costMeter, project, eager bool) *typedJoinChain {
@@ -26,7 +46,7 @@ func (db *engine) bindJoinChain(p *selectPlan, env *evalEnv, m *costMeter, proje
 	} else if p.phys.hashJoin != nil || n > 2 && (len(p.phys.joinSteps) > 0 || len(p.phys.relationOrder) > 0) {
 		return nil
 	}
-	types := db.loopTypes(p)
+	types := db.loopTypes(p, env, eager)
 	if types == nil {
 		return nil
 	}
@@ -65,6 +85,30 @@ func (db *engine) bindJoinChain(p *selectPlan, env *evalEnv, m *costMeter, proje
 			return nil
 		}
 		chain.steps[i] = x
+	}
+	// Staged joins finish one edge before starting the next. Streaming
+	// joins extend the same prefix in place, one row at a time. One
+	// match window suffices for either, once all steps are eligible.
+	last := chain.steps[len(chain.steps)-1]
+	if !last.initMatchBlock(types) {
+		return nil
+	}
+	for _, x := range chain.steps {
+		if x.dst.spool != nil && !x.dst.initColumns() {
+			return nil
+		}
+		if x == last {
+			break
+		}
+		end := len(types)
+		if eager {
+			end = p.rels[x.inner].offset + p.rels[x.inner].colCount
+		}
+		x.input.columns = last.input.columns[:end]
+		x.payload = last.payload
+		for len(x.payload) > 0 && x.payload[len(x.payload)-1] >= end {
+			x.payload = x.payload[:len(x.payload)-1]
+		}
 	}
 	return chain
 }

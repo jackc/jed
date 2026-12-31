@@ -72,10 +72,26 @@ type Cell = Option<i64>;
 // staged prefixes and reused probes can share the same allocation.
 // Logical admission still includes the length at every position.
 #[derive(Clone)]
-struct Span {
-    bytes: Rc<[u8]>,
+enum Span {
     // Count text scalars once, independent of repeated uses in ON and WHERE.
-    work: i64,
+    Bytes { bytes: Rc<[u8]>, work: i64 },
+    // COUNT only needs the validity bit. Admitted positions still owe
+    // the logical width of their source, including decimal groups.
+    Present(i64),
+}
+impl Span {
+    fn size(&self) -> i64 {
+        match self {
+            Self::Bytes { bytes, .. } => bytes.len() as i64,
+            Self::Present(size) => *size,
+        }
+    }
+    fn data(&self) -> (&[u8], i64) {
+        let Self::Bytes { bytes, work } = self else {
+            unreachable!("validity-only slot used as a value")
+        };
+        (bytes, *work)
+    }
 }
 type Body = Option<Span>;
 
@@ -83,9 +99,20 @@ type Body = Option<Span>;
 enum Payload {
     Text,
     Bytes,
+    Validity { fixed: bool },
 }
 
 impl Payload {
+    // Slots::bind excludes all unsupported value demands first.
+    fn carried(ty: &ColType) -> Option<Self> {
+        if integer_slot(ty).is_some() {
+            None
+        } else {
+            Some(Self::bind(ty).unwrap_or(Self::Validity {
+                fixed: word_carrier(ty).is_some(),
+            }))
+        }
+    }
     fn bind(ty: &ColType) -> Option<Self> {
         match ty {
             ColType::Scalar(t) if t.is_text() => Some(Self::Text),
@@ -106,6 +133,9 @@ impl Payload {
 #[derive(Default)]
 struct Input {
     scanned: usize,
+    rejected: usize,
+    path: Option<&'static str>,
+    projection: Option<Box<owned::ProjectionSample>>,
     // The single non-integer key keeps its source value for output and
     // comparison work. Only the hash build retains framed keys.
     key_column: Option<usize>,
@@ -142,7 +172,7 @@ impl Input {
         }
         // The span already owns its length and nullability. Do not
         // carry a second word column through every joined prefix.
-        let size = body.as_ref().map_or(0, |v| v.bytes.len() as i64);
+        let size = body.as_ref().map_or(0, Span::size);
         self.sizes[self.n] += size;
         self.payload += size;
         self.bodies[c].push(body);
@@ -163,6 +193,23 @@ impl Input {
         }
         for &(c, kind) in slots {
             let span = match kind {
+                Payload::Validity { fixed } => {
+                    let value = if node.col_is_null(i, c) {
+                        None
+                    } else if fixed {
+                        Some(Span::Present(0))
+                    } else {
+                        let value = node.col_at_resolved(i, c)?;
+                        Some(Span::Present(crate::memsize::payload_bytes(&value)))
+                    };
+                    if keep {
+                        if !admit(self.payload + value.as_ref().map_or(0, Span::size)) {
+                            return Ok(false);
+                        }
+                        self.push_body(c, value);
+                    }
+                    continue;
+                }
                 Payload::Text => node.text_at(i, c).map(|v| v.map(text)),
                 Payload::Bytes => node.bytes_at(i, c, false).map(|v| v.map(binary)),
             };
@@ -193,7 +240,7 @@ impl Input {
             }
             self.push_body(
                 c,
-                body.map(|(bytes, work)| Span {
+                body.map(|(bytes, work)| Span::Bytes {
                     bytes: Rc::from(bytes),
                     work,
                 }),
@@ -248,7 +295,7 @@ impl Input {
     }
     fn key(&self, c: usize, i: usize) -> ColumnKey<'_> {
         if let Some(body) = self.body(c, i) {
-            ColumnKey::Body(&body.bytes)
+            ColumnKey::Body(body.data().0)
         } else {
             self.get(c, i).map_or(ColumnKey::Null, ColumnKey::Word)
         }
@@ -270,9 +317,9 @@ fn read(
     let rel = &plan.rels[ri];
     if rel.srf.is_some()
         || rel.lateral
-        || rel.derived.is_some()
+        || !budget.typed && rel.derived.is_some()
         || plan.phys.rel_inl_bounds[ri].is_some()
-        || plan.phys.rel_bounds[ri].is_some()
+        || !budget.typed && plan.phys.rel_bounds[ri].is_some()
     {
         return Ok(None);
     }
@@ -286,6 +333,23 @@ fn read(
         key_column,
         cols: vec![vec![]; rel.col_count],
         ..Input::default()
+    };
+    if budget.typed && (rel.cte.is_some() || rel.derived.is_some()) {
+        return joined::blocks(plan, ri, env, m, budget, prior, data);
+    }
+    let bound = match &plan.phys.rel_bounds[ri] {
+        None => KeyBound::unbounded(),
+        Some(ScanBound::Pk(bp)) if key_column.is_none() => {
+            let Some(bound) = build_key_bound(bp, env.params, env.outer, &[]) else {
+                return Ok(None);
+            };
+            data.path = Some("scan/range");
+            bound
+        }
+        Some(ScanBound::Index(ib)) if key_column.is_none() && ib.endpoint.is_none() => {
+            return joined::interval(plan, ri, ib, env, m, budget, prior, data);
+        }
+        _ => return Ok(None),
     };
     let row = width(rel.col_count);
     let mut needed = Vec::new();
@@ -334,7 +398,7 @@ fn read(
             continue;
         }
         if budget.typed
-            && let Some(slot) = Payload::bind(t)
+            && let Some(slot) = Payload::carried(t)
         {
             bodies.push((c, slot));
             continue;
@@ -348,7 +412,6 @@ fn read(
         }
         needed.push((c, carrier));
     }
-    let bound = KeyBound::unbounded();
     let (pages, slabs) = store.overlap_scan_units(&bound, mask)?;
     m.charge_fetch_block(pages, slabs, store.point_fetches(&bound));
     let unit = COSTS.storage_row_read + test.as_ref().map_or(0, |(_, t)| t.cost());
@@ -607,6 +670,7 @@ enum Test {
     And(i64),
     Words(CmpOp, i64, WordOperand, WordOperand),
     Bodies(CmpOp, i64, usize, usize),
+    Like(usize, String, bool),
 }
 
 // Bind operands and charges once per edge. Flatten in evaluation order:
@@ -631,11 +695,44 @@ impl Tests {
         Some(tests)
     }
 
+    fn local(expr: Option<&RExpr>, types: &[ColType]) -> Option<Self> {
+        let mut tests = Self::default();
+        if let Some(expr) = expr {
+            let mut used = vec![false; types.len()];
+            collect_touched(expr, 0, &mut used);
+            let mut bodies = Vec::new();
+            for (c, ty) in types.iter().enumerate() {
+                if used[c] && integer_slot(ty).is_none() {
+                    if !matches!(Payload::bind(ty), Some(Payload::Text)) {
+                        return None;
+                    }
+                    bodies.push(c);
+                }
+            }
+            tests.push(expr, &bodies)?;
+        }
+        Some(tests)
+    }
+
     fn push(&mut self, e: &RExpr, bodies: &[usize]) -> Option<()> {
         if let RExpr::And(l, r, None) = e {
             self.0.push(Test::And(operator_cost("and")));
             self.push(l, bodies)?;
             return self.push(r, bodies);
+        }
+        if let RExpr::Like {
+            lhs,
+            rhs,
+            negated,
+            insensitive: false,
+            ..
+        } = e
+            && let (RExpr::Column(c), RExpr::ConstText(pattern)) = (lhs.as_ref(), rhs.as_ref())
+            && bodies.binary_search(c).is_ok()
+            && pushdown_safe(e)
+        {
+            self.0.push(Test::Like(*c, pattern.clone(), *negated));
+            return Some(());
         }
         let RExpr::Compare {
             lhs,
@@ -695,15 +792,22 @@ impl Tests {
                     };
                     IntegerPredicate { op, rhs }.passes(word(l))
                 }
+                Test::Like(c, ref pattern, negated) => {
+                    m.charge(COSTS.operator_eval);
+                    let Some(x) = body(c) else { return Ok(false) };
+                    let text = std::str::from_utf8(x.data().0).expect("validated text");
+                    like_match(text, pattern)? != negated
+                }
                 Test::Bodies(op, cost, l, r) => {
                     m.charge(cost);
                     m.guard()?;
                     let (Some(x), Some(y)) = (body(l), body(r)) else {
                         return Ok(false);
                     };
-                    m.charge(COSTS.varlen_compare * (x.work.min(y.work).max(1) - 1));
+                    let (x, a) = x.data();
+                    let (y, b) = y.data();
+                    m.charge(COSTS.varlen_compare * (a.min(b).max(1) - 1));
                     m.guard()?;
-                    let (x, y) = (&*x.bytes, &*y.bytes);
                     match op {
                         CmpOp::Eq => x == y,
                         CmpOp::Ne => x != y,
@@ -826,7 +930,7 @@ impl<'a> HashColumns<'a> {
                 input.body(c, i).map(|body| {
                     let start = frame.len();
                     frame.extend_from_slice(&[0; 4]);
-                    crate::encoding::append_terminated(frame, &body.bytes);
+                    crate::encoding::append_terminated(frame, body.data().0);
                     let len = frame.len() - start - 4;
                     frame[start..start + 4].copy_from_slice(&(len as u32).to_be_bytes());
                     len
@@ -862,7 +966,7 @@ impl<'a> HashColumns<'a> {
                         + if ty.is_integer() {
                             0
                         } else {
-                            input.body(c, i).unwrap().bytes.len() as i64
+                            input.body(c, i).unwrap().size()
                         }
                 })
                 .sum::<i64>()

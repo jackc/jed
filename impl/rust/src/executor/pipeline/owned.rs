@@ -198,6 +198,27 @@ impl CteBuffer {
     }
 }
 
+// A speculative join publishes its producer only after the match spool
+// and aggregate have been admitted. Keep just the profile inputs until then.
+#[derive(Default)]
+pub(super) struct ProjectionSample {
+    pub scan: i64,
+    pub filter: i64,
+    pub total: i64,
+    pub counts: (usize, usize, usize),
+}
+
+impl ProjectionSample {
+    pub fn record(&self, rel: &PlanRel, profile: &mut ActualCostProfile) {
+        let Some(QueryPlan::Select(body)) = rel.derived.as_deref() else {
+            unreachable!()
+        };
+        profile.begin_frame();
+        profile.block(body, self.scan, self.filter, self.total, self.counts);
+        profile.end_frame();
+    }
+}
+
 impl Engine {
     // An init plan retains a scalar list in encounter order. Give it the
     // same reservation as the projected rows, without allocating those rows.
@@ -241,6 +262,18 @@ impl Engine {
         params: &[Value],
         ctx: CteCtx,
         visible: bool,
+    ) -> Result<Option<(CteBuffer, i64)>> {
+        self.project_blocks(query, outer, params, ctx, visible, None)
+    }
+
+    pub(in crate::executor::pipeline) fn project_blocks(
+        &self,
+        query: &QueryPlan,
+        outer: &[&[Value]],
+        params: &[Value],
+        ctx: CteCtx,
+        visible: bool,
+        sample: Option<&mut ProjectionSample>,
     ) -> Result<Option<(CteBuffer, i64)>> {
         let QueryPlan::Select(plan) = query else {
             return Ok(None);
@@ -309,7 +342,7 @@ impl Engine {
                 }
                 _ => return Ok(None),
             };
-            return chain::mixed_cte(plan, store, bound, self.session.new_meter(), self);
+            return chain::mixed_cte(plan, store, bound, self.session.new_meter(), self, sample);
         }
         let Some(cols) = plan
             .projections
@@ -567,7 +600,17 @@ impl Engine {
             meter.rewind(mark);
             return Ok(None);
         }
-        self.observe_path("project/typed", visited as i64, 0, -1);
+        if let Some(sample) = sample {
+            debug_assert!(sink.is_none());
+            *sample = ProjectionSample {
+                scan: scan_cost,
+                filter: filter_cost,
+                total: meter.accrued,
+                counts: (visited, kept, emitted),
+            };
+        } else {
+            self.observe_path("project/typed", visited as i64, 0, -1);
+        }
         meter.release_query(held - row_bytes * data.len as i64);
         if visible && let Some(p) = self.explain_actual.borrow_mut().as_mut() {
             p.begin_frame();

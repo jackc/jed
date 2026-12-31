@@ -529,9 +529,13 @@ correlated path outside the following proof.
 * Split at top-level AND in evaluation order (at most 64 inner terms).
   Take one or more equalities of bare columns between the local table
   and the immediately enclosing table in either orientation, each satisfying
-  the shared hash key proof above. The rest must be local, pass §3.5 and contain no outer
-  references. Rejoin those terms in order with left-deep AND. No other
-  outer references may affect the inner result.
+  the shared hash key proof above. For a single inner table also allow
+  a candidate predicate comparing a bare local column with a bare column
+  of the immediately enclosing table, in either orientation, using
+  `<>`, `<`, `<=`, `>` or `>=` without collation. The remaining terms
+  must be local, pass §3.5 and contain no outer references. Rejoin the
+  terms within each class in order with left-deep AND. No other outer
+  references may affect the inner result.
 * Let P be estimated rows read by the selected outer scan, before its
   residual filter. Require P ≥ 8. Compare the [estimated](estimator.md#existence-join-estimates)
   cost of one full inner scan, its local filter, a set build and P probes
@@ -552,6 +556,18 @@ component on either side cannot match. Return a two-valued boolean,
 negating it for the anti-join. Preserve outer duplicates. This rule
 does not change IN or NOT IN, which have different NULL semantics.
 No results or spill state survive statement execution.
+
+With a candidate predicate, a distinct key alone cannot establish
+existence. Use the ordinary spillable hash join's candidate storage
+instead. Preserve each qualifying inner row with its framed key, in
+scan order, including duplicates. After verifying the complete key,
+test the candidate predicate against that row and the current outer
+row. Stop on the first TRUE. FALSE and UNKNOWN advance to the next
+candidate. Preserve the same probe order and stop rule after spill.
+The index alternative in §3.3.3 instead keeps all non-key terms in
+authored order as its residual and can stop on the same proof. These
+rules let ordinary, semi and anti joins share match enumeration while
+each controls how many matches to consume.
 
 An unsafe inner predicate can make the difference observable. PostgreSQL
 may evaluate a division while scanning unmatched inner rows of a semi-join.
