@@ -332,14 +332,16 @@ module NativeTypedOperatorsTests
     'SELECT a, mode() WITHIN GROUP (ORDER BY flag), mode() WITHIN GROUP (ORDER BY flag DESC) FROM t GROUP BY a',
     'SELECT id, sum(free) OVER (PARTITION BY a ORDER BY id), avg(free) OVER (ORDER BY id) FROM t',
     'SELECT DISTINCT free, a / 2 FROM t',
-    'SELECT a, min(c) FROM (SELECT * FROM t) x WHERE a + 40 < 2 GROUP BY a'
+    'SELECT a, min(c) FROM (SELECT * FROM t) x WHERE a + 40 < 2 GROUP BY a',
+    # The scan owes its page only after the last row, so a subquery of the first row may spend the rest of a ceiling.
+    'SELECT a % 3, count(*) FROM t WHERE EXISTS (SELECT 1 FROM t WHERE id > 9000) GROUP BY a % 3'
   ].freeze
 
   def named_queries_answer_as_the_row_operators_do
     stores(260, true) do |database, _|
       NAMED.each do |sql|
         cost = same_answers(database, sql, :query, {})[1]
-        [cost, cost - 1, cost / 2].each { |ceiling| same_answers(database, sql, :query, max_cost: ceiling) }
+        [cost, cost - 1, cost / 2, 1, 2, 3].each { |ceiling| same_answers(database, sql, :query, max_cost: ceiling) }
         same_answers(database, sql, :query, work_mem: 256)
       end
     end
@@ -382,7 +384,7 @@ module NativeTypedOperatorsTests
           [resident, paged].product(UNTYPED).each do |database, sql|
             outcome, cost = same_answers(database, sql, :query, {})
             next unless outcome == :ok
-            [cost, cost - 1, cost / 2].each { |ceiling| same_answers(database, sql, :query, max_cost: ceiling) }
+            [cost, cost - 1, cost / 2, 1, 2, 3].each { |ceiling| same_answers(database, sql, :query, max_cost: ceiling) }
             [2_000, 60_000].each { |bytes| same_answers(database, sql, :execute, max_query_memory_bytes: bytes) }
             same_answers(database, sql, :query, work_mem: 256)
           end

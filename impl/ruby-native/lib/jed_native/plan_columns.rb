@@ -244,8 +244,10 @@ module JedNative
       attr_writer :groups
 
       # `units` are the pages and large values of the scan. `width` is what each kept row owes, and `read`
-      # what each row of the source does.
-      def initialize(engine, columnar, source, inputs, state:, units:, width: 0, read: 1, groups: nil)
+      # what each row of the source does. A run that has `begun` was tested before its first row, whose
+      # subqueries have been paid since.
+      def initialize(engine, columnar, source, inputs, state:, units:, width: 0, read: 1, groups: nil, begun: false)
+        @begun = begun
         @engine, @columnar, @source, @inputs = engine, columnar, source, inputs
         @state, @units, @width, @read, @groups = state, units, width, read, groups
         @limited = engine.cost_limited?
@@ -308,7 +310,9 @@ module JedNative
       private
 
       # Every 256 rows of the scan, whether what is owed reaches a ceiling.
-      def exhausted? = @limited && (@visited % FoldOrder::CHECKPOINT_ROWS).zero? && owed >= @engine.cost_headroom
+      def exhausted?
+        @limited && (@visited % FoldOrder::CHECKPOINT_ROWS).zero? && owed >= @engine.cost_headroom && !(@begun && @visited.zero?)
+      end
 
       # Whether the rows before the last checkpoint within `count` more reach a ceiling, which then count
       # as read. A batch folded whole passes several.
@@ -514,11 +518,12 @@ module JedNative
         spent, held = before == :scan ? [units + source.length] : before.call(units)
         return unless held || !@query_memory
         run_first_subqueries(plan.residual_filter, subqueries, row, spent, held.to_i) or return
+        begun = plan.aggregate
       end
       inputs = columnar.bulk? ? [] : column_inputs(columnar) or return
       state = columnar.state
       groups = ColumnGroups.new(columnar.keys.length) if columnar.grouped?
-      [ColumnRun.new(self, columnar, source, inputs, state: state, units: units, width: width, groups: groups), groups]
+      [ColumnRun.new(self, columnar, source, inputs, state: state, units: units, width: width, groups: groups, begun: begun), groups]
     end
 
     # The values that stay the same for every row, or nil when one needs a collation or fails.
