@@ -198,6 +198,7 @@ module JedNative
       bytes[-1] += 1
       bytes.pack('C*')
     end
+    public :prefix_successor
   end
   Engine.prepend(IndexScans)
 end

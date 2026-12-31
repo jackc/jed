@@ -553,7 +553,7 @@ module JedNative
     end
 
     # Types whose typed values are the engine's own.
-    ENGINE_TYPES = %w[i16 i32 i64 boolean text f64].freeze
+    ENGINE_TYPES = %w[i16 i32 i64 boolean text uuid f64].freeze
 
     # The result of a fold in each group.
     def fold_results(fold, state)

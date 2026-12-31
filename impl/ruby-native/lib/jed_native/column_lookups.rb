@@ -13,7 +13,7 @@ module JedNative
 
     # The most rows whose positions are kept beside them.
     MEMBERS = 1 << 18
-    KEY_TYPES = [*Types::INTEGER_BITS.keys, 'text', 'boolean'].freeze
+    KEY_TYPES = [*Types::INTEGER_BITS.keys, 'text', 'uuid', 'boolean'].freeze
 
     module_function
 

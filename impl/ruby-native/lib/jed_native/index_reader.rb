@@ -23,7 +23,7 @@ module JedNative
       @metadata = stored[:native_secondary_metadata].fetch(access.name)
       @entries = stored[:native_secondary_indexes].fetch(access.name) unless @paged
       @ordinals = large ? engine.flagged_columns(touched) : EMPTY
-      @width = touched.length
+      @codec, @width = stored[:native_secondary_codec], touched.length
       @cover = engine.covering_parts(stored, access.name, touched)
       height = stored.dig(:native_primary_metadata, :height) || 1
       @fetch = 1 + (@cover ? CostSchedule::INDEX_COVER : height + CostSchedule::INDEX_FETCH)
@@ -74,18 +74,20 @@ module JedNative
 
     private
 
-    # Equalities between integers alone, each on an ascending column, are encoded here.
+    # Equalities between integers or uuids alone, each on an ascending column, are encoded here. A uuid has
+    # no bias.
     KeyPart = Struct.new(:source, :tag, :bias, :pack, :sibling)
     PACKS = { 16 => 'Cn', 32 => 'CN', 64 => 'CQ>' }.freeze
 
     def describe_key
       return if @access.range || @access.interval_set?
       @parts = @access.equalities.each_with_index.map do |equality, position|
-        bits = Types::INTEGER_BITS[@metadata[:types][position]]
+        type = @metadata[:types][position]
+        bits = Types::INTEGER_BITS[type]
         source = equality.sources.first.expression
-        return @parts = nil unless bits && equality.sources.length == 1 && !@metadata[:orders][position][0] && %i[outer literal param].include?(source.kind)
+        return @parts = nil unless (bits || type == 'uuid') && equality.sources.length == 1 && !@metadata[:orders][position][0] && %i[outer literal param].include?(source.kind)
         sibling = source.value[1] if source.kind == :outer && source.extra.is_a?(Hash) && source.extra[:native_sibling]
-        KeyPart.new(source, @stored[:native_secondary_codec].ordered_slot_tags(*@metadata[:orders][position]).first, 1 << (bits - 1), PACKS.fetch(bits), sibling)
+        KeyPart.new(source, @codec.ordered_slot_tags(*@metadata[:orders][position]).first, (1 << (bits - 1) if bits), PACKS[bits], sibling)
       end
       @whole = @parts.length == @metadata[:types].length
     end
@@ -98,6 +100,12 @@ module JedNative
       @parts.each do |part|
         value = part.sibling ? left[part.sibling] : engine.evaluate(part.source, EMPTY)
         return :none if value.nil?
+        unless part.bias
+          return ranged(engine, left) unless value.is_a?(UUID)
+          lower << part.tag << @codec.uuid_to_bytes(value)
+          upper = engine.prefix_successor(lower)
+          next
+        end
         return ranged(engine, left) unless value.is_a?(Integer)
         body = value + part.bias
         return :none if body.negative? || body >= 2 * part.bias

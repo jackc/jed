@@ -217,14 +217,13 @@ module JedNative
       def count(engine) = @reader.count(engine, nil)
     end
 
-    # The row of a whole integer primary key.
+    # The row of a whole primary key.
     class PointLookup
       def self.open(engine, stored, access, touched)
-        return unless access.point? && access.key_count == 1 && !stored[:rows].empty?
+        return unless JoinSteps::PointReader.finds?(stored, access)
         equality = access.equalities.first
         source = equality.sources.first.expression
-        return unless equality.sources.length == 1 && equality.ranges.empty? && Types::INTEGER_BITS.key?(equality.type) && stored[:columns][equality.column][:type] == equality.type
-        return unless source.kind == :outer && Types::INTEGER_BITS.key?(source.type) && !ColumnForms.of(stored[:columns][equality.column]).nil?
+        return unless source.kind == :outer && JoinSteps::PointReader.comparable?(source.type, equality.type)
         new(engine, stored, source, touched)
       end
 
@@ -275,7 +274,7 @@ module JedNative
     MAX_ENTRIES, MAX_ROWS, MAX_BYTES = 1024, 4, 256
     # Runs without an answer at hand, for each that had one, after which it is not asked again.
     MISSES = 8
-    KEY_TYPES = %w[i16 i32 i64 boolean text date].freeze
+    KEY_TYPES = %w[i16 i32 i64 boolean text uuid date].freeze
 
     # What tells two runs of a body apart. nil when its table can change, or the values make no key.
     def self.reads(engine, plan)

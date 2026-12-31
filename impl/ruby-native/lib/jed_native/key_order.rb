@@ -19,6 +19,7 @@ module JedNative
       when nil then values
       when Integer then values if values.all? { |value| value.instance_of?(Integer) || value.nil? }
       when true, false then boolean_codes(values)
+      when UUID then ranks(values) if values.all? { |value| value.nil? || value.instance_of?(UUID) }
       when String then text_codes(values)
       when Float then float_codes(values)
       when Decimal then decimal_codes(values)
@@ -32,6 +33,7 @@ module JedNative
     # that `codes` takes.
     def key_units(values)
       case values.find { |value| !value.nil? }
+      when UUID then 0
       when String then values.sum { |value| value ? value.bytesize : 0 }
       when Decimal then values.sum { |value| LogicalMemory.payload(value) }
       else 0
@@ -41,6 +43,7 @@ module JedNative
     # The same for each value as a hash key.
     def hash_units(values)
       case values.find { |value| !value.nil? }
+      when UUID then 0
       when String then values.sum { |value| value ? ColumnProgram.hash_work(value.bytesize) : 0 }
       when Decimal then values.sum { |value| ColumnProgram.hash_work(LogicalMemory.payload(value)) }
       else 0
@@ -54,6 +57,7 @@ module JedNative
       when :boolean then boolean_codes(values)
       when :float then float_codes(values)
       when :text then text_codes(values)
+      when :uuid then ranks(values)
       end
     end
 

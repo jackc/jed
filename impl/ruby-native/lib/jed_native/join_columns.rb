@@ -672,16 +672,14 @@ module JedNative
       end
     end
 
-    # The slot whose value is the whole integer primary key a probe asks for, or nil.
+    # The slot whose value is the whole primary key a probe asks for, or nil.
     def point_probe(stored, access, definitions)
-      return unless access.point? && access.key_count == 1 && (stored[:rows].is_a?(ResidentRows) || stored[:rows].is_a?(PagedRows)) && !stored[:rows].empty?
+      return unless JoinSteps::PointReader.finds?(stored, access)
       equality = access.equalities.first
-      return unless equality.sources.length == 1 && equality.ranges.empty? && Types::INTEGER_BITS.key?(equality.type) && stored[:columns][equality.column][:type] == equality.type
-      return if ColumnForms.of(stored[:columns][equality.column]).nil?
       source = equality.sources.first.expression
       return unless sibling_column?(source)
       slot = source.value[1]
-      slot if Types::INTEGER_BITS.key?(definitions[slot][:type]) && ColumnForms.of(definitions[slot]) == :integer
+      slot if JoinSteps::PointReader.comparable?(definitions[slot][:type], equality.type)
     end
 
     # The slots of the rows on the left that an access reads.

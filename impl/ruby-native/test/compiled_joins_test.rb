@@ -65,6 +65,12 @@ module NativeCompiledJoinsTests
     end
     session.execute("INSERT INTO u VALUES #{(1..90).map { |id| "(#{id}, #{maybe[random.rand(60)]}, #{maybe[random.rand(120)]}, #{maybe[name[]]}, #{random.rand(90)}.25, #{maybe[random.rand(2).zero?]})" }.join(', ')}")
     session.execute("INSERT INTO pairs VALUES #{(0...80).map { |v| "(#{v % 20}, #{v})" }.join(', ')}")
+    session.execute('CREATE TABLE owners (id uuid PRIMARY KEY, name text)')
+    session.execute('CREATE TABLE things (id uuid PRIMARY KEY, owner uuid, other uuid, n i32)')
+    session.execute('CREATE INDEX ON things (owner)')
+    uuid = ->(number) { format("'%08x-0000-4000-8000-%012x'", number * 2_654_435_761 % (1 << 32), number) }
+    session.execute("INSERT INTO owners VALUES #{(1..60).map { |id| "(#{uuid[id]}, 'o#{id}')" }.join(', ')}")
+    session.execute("INSERT INTO things VALUES #{(1..320).map { |id| "(#{uuid[id + 40]}, #{maybe[uuid[id * 7 % 70]]}, #{maybe[uuid[id % 90]]}, #{id % 13})" }.join(', ')}")
     session.close
   end
 
@@ -119,7 +125,13 @@ module NativeCompiledJoinsTests
     'SELECT t.id, u.id FROM u JOIN t ON t.id = u.id WHERE u.id < 25 AND t.a > 5 AND t.a::f32 > 60',
     # Relations that an index finds as a whole.
     'SELECT t.id, u.id, u.c FROM u JOIN t ON t.b = u.wide WHERE u.a = 7',
-    'SELECT count(*), sum(t.b) FROM t LEFT JOIN u ON t.c = u.c AND u.a < 20'
+    'SELECT count(*), sum(t.b) FROM t LEFT JOIN u ON t.c = u.c AND u.a < 20',
+    # Keys that are uuids.
+    'SELECT o.name, count(*), sum(h.n), min(h.other) FROM things h JOIN owners o ON o.id = h.owner GROUP BY o.name',
+    'SELECT h.id, o.id, o.name FROM things h LEFT JOIN owners o ON o.id = h.other ORDER BY h.other DESC, h.id LIMIT 20',
+    'SELECT o.id, h.id FROM owners o FULL JOIN things h ON h.other = o.id AND h.owner <> o.id',
+    'SELECT owner, count(*), max(other) FROM things WHERE id > owner GROUP BY owner',
+    'SELECT DISTINCT owner FROM things UNION SELECT other FROM things'
   ].freeze
 
   SEMI_JOINS = [
@@ -140,7 +152,9 @@ module NativeCompiledJoinsTests
     # A subquery that fails when a row reaches it, and one that no row reaches.
     'SELECT count(*) FROM t WHERE t.a IN (SELECT 100 / (id - 7) FROM u)',
     'SELECT count(*) FROM t WHERE t.id < 0 AND t.a IN (SELECT 100 / (id - 7) FROM u)',
-    'SELECT count(*) FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.a = t.a AND 100 / (u.id - 7) > 1)'
+    'SELECT count(*) FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.a = t.a AND 100 / (u.id - 7) > 1)',
+    'SELECT count(*) FROM owners o WHERE EXISTS (SELECT 1 FROM things h WHERE h.other = o.id)',
+    'SELECT h.n FROM things h WHERE h.other NOT IN (SELECT id FROM owners)'
   ].freeze
 
   CORRELATED = [
@@ -160,6 +174,9 @@ module NativeCompiledJoinsTests
     'SELECT t.id, l.c FROM t CROSS JOIN LATERAL (SELECT u.c FROM u WHERE u.a = t.a AND u.d < 60) l WHERE t.id < 90',
     'SELECT count(*), sum(l.n) FROM t CROSS JOIN LATERAL (SELECT count(*) AS n FROM u WHERE u.a = t.a) l',
     'SELECT t.id, l.id FROM t LEFT JOIN LATERAL (SELECT u.id FROM u WHERE u.a = t.a ORDER BY u.d DESC, u.id LIMIT 1) l ON true WHERE t.id < 90',
+    # Rows found by a uuid.
+    'SELECT h.n, (SELECT o.name FROM owners o WHERE o.id = h.owner) FROM things h',
+    'SELECT o.name, (SELECT sum(h.n) FROM things h WHERE h.owner = o.id) FROM owners o',
     # Recursive terms that read only the rows added last.
     'WITH RECURSIVE n(i, s) AS (SELECT id, c FROM t WHERE id < 4 UNION ALL SELECT i + 4, s FROM n WHERE i < 60) SELECT i, s FROM n',
     'WITH RECURSIVE n(i) AS (SELECT 1 UNION SELECT (i * 3 + 1) % 50 FROM n) SELECT count(*), sum(i) FROM n'
@@ -226,7 +243,7 @@ module NativeCompiledJoinsTests
   def joins_run_by_column
     stores do |database, store|
       [[:fold, QUERIES[0]], [:fold, QUERIES[7]], [:fold, QUERIES[13]], [:project, QUERIES[4]], [:sort, QUERIES[16]], [:rows, QUERIES[17]], [:project, QUERIES[20]], [:sort, QUERIES[21]], [:rows, SEMI_JOINS[12]],
-       *%i[project fold].zip(QUERIES.last(2))].each do |role, sql|
+       *%i[project fold fold sort project].zip(QUERIES[-7, 5])].each do |role, sql|
         [{}, { max_cost: 10_000_000 }].each do |options|
           Observed::TALLY.clear
           outcome(database, sql, options, runs: 1)

@@ -6,10 +6,11 @@ module JedNative
   # is made only for a value no typed column holds (ruby-runtime-compilation.md "Column batches").
   #
   # The typed values of a column are immediate wherever Ruby allows: an integer, date, time or timestamp
-  # is its stored Integer, a decimal of a fixed scale its unscaled Integer, a Boolean true or false.
+  # is its stored Integer, a decimal of a fixed scale its unscaled Integer, a Boolean true or false. A uuid
+  # is the engine's own value.
   # NULL is nil. Every value is in storage-key order, and everything a batch answers is shared and frozen.
   class BatchColumn
-    # `form` is one of :integer, :decimal, :boolean, :float and :text. `dense` says that no value is NULL
+    # `form` is one of :integer, :decimal, :boolean, :float, :text and :uuid. `dense` says that no value is NULL
     # or left in storage. `codes` and `entries`, if set, are the dictionary the values came from.
     # `widest` is the most bytes a value of a text column has.
     attr_reader :form, :scale, :dense, :codes, :entries, :widest, :bytes
@@ -22,8 +23,13 @@ module JedNative
 
     def initialize(form, values, dense:, scale: nil, codes: nil, entries: nil, widest: 0)
       @form, @values, @dense, @scale, @codes, @entries, @widest = form, values, dense, scale, codes, entries, widest
-      @bytes = 8 * (values || codes).length * (codes ? 2 : 1) + (form == :text ? (entries || values).sum { |value| value.is_a?(String) ? 40 + value.bytesize : 40 } : 0)
+      @bytes = 8 * (values || codes).length * (codes ? 2 : 1)
+      @bytes += (entries || values).sum { |value| value.is_a?(String) ? 40 + value.bytesize : 40 } if form == :text
+      @bytes += values.length * UUID_BYTES if form == :uuid
     end
+
+    # What Ruby holds for one, whose text is too long to lie within the smallest object.
+    UUID_BYTES = 80
 
     # What `count` values from `first` hold beside their slots (memory.md §3).
     def payload(first, count)
@@ -61,6 +67,7 @@ module JedNative
       when 'boolean' then :boolean
       when 'f32', 'f64' then :float
       when 'text' then :text
+      when 'uuid' then :uuid
       when 'decimal' then :decimal if fixed_scale(column)
       end
     end
@@ -71,7 +78,7 @@ module JedNative
       when *INTEGER_TYPES then :integer
       when 'boolean' then :boolean
       when 'f64' then :float
-      when 'text', 'decimal' then type.to_sym
+      when 'text', 'decimal', 'uuid' then type.to_sym
       end
     end
 
@@ -137,6 +144,8 @@ module JedNative
           values = values.map { |value| value.nil? ? dense = nil : Types.storage_value(column[:type], value) }
         when 'f32', 'f64'
           return unless values.all? { |value| value.nil? || value.instance_of?(Float) }
+        when 'uuid'
+          return unless values.all? { |value| value.nil? || value.instance_of?(UUID) }
         end
         dense &&= !values.include?(nil)
       end
@@ -190,6 +199,7 @@ module JedNative
       raise Error.new('XX001', 'unexpected end of page data') if body.bytesize < count * width
       if form == :float
         return body.unpack("#{type == 'f32' ? 'g' : 'G'}#{count}")
+      elsif form == :uuid then return uuids(body, count)
       elsif form == :boolean
         return body.unpack("C#{count}").map! do |byte|
           raise Error.new('XX001', 'invalid boolean value') if byte > 1
@@ -204,6 +214,14 @@ module JedNative
         # Two words of a 16-byte decimal.
         high = body.unpack("Q>#{2 * count}")
         Array.new(count) { |slot| ((high[2 * slot] - BIAS64) << 64) + high[2 * slot + 1] }
+      end
+    end
+
+    def uuids(body, count)
+      digits = body.unpack1("H#{32 * count}")
+      Array.new(count) do |slot|
+        at = 32 * slot
+        UUID.new("#{digits[at, 8]}-#{digits[at + 8, 4]}-#{digits[at + 12, 4]}-#{digits[at + 16, 4]}-#{digits[at + 20, 12]}").freeze
       end
     end
 

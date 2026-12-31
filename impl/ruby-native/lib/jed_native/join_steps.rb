@@ -152,7 +152,7 @@ module JedNative
 
     # How a key column is priced and compared: `width` is the bytes of its encoding, nil for text, whose
     # encoding has two bytes more than the value.
-    WIDTHS = { 'i16' => 2, 'i32' => 4, 'i64' => 8, 'date' => 4, 'time' => 8, 'timestamp' => 8, 'timestamptz' => 8, 'boolean' => 1, 'text' => nil }.freeze
+    WIDTHS = { 'i16' => 2, 'i32' => 4, 'i64' => 8, 'date' => 4, 'time' => 8, 'timestamp' => 8, 'timestamptz' => 8, 'boolean' => 1, 'uuid' => 16, 'text' => nil }.freeze
     KeyColumn = Struct.new(:left, :right, :width) do
       # nil when the values of a side do not compare as they are held.
       def self.of(key, definitions)
@@ -397,12 +397,27 @@ module JedNative
         @stored, @rows = stored, stored[:rows]
         @definitions = stored[:columns]
         @ordinal = stored[:native_primary_metadata][:columns].first
-        bits = Types::INTEGER_BITS.fetch(@definitions[@ordinal][:type])
-        @least, @greatest = -(1 << (bits - 1)), (1 << (bits - 1)) - 1
-        @codec, @bytes = stored[:native_primary_codec], bits / 8
-        @batches = {}.compare_by_identity
-        @low, @high = 1, 0
+        if (bits = Types::INTEGER_BITS[@definitions[@ordinal][:type]])
+          @least, @greatest = -(1 << (bits - 1)), (1 << (bits - 1)) - 1
+          @bytes = bits / 8
+        else
+          # Every uuid lies between these.
+          @least, @greatest = '', 'g'
+        end
+        @codec, @batches = stored[:native_primary_codec], {}.compare_by_identity
+        @low, @high = @greatest, @least
       end
+
+      # Whether an access asks for one row by a whole primary key that is found here: an integer or a uuid.
+      def self.finds?(stored, access)
+        return false unless access.point? && access.key_count == 1 && (stored[:rows].is_a?(ResidentRows) || stored[:rows].is_a?(PagedRows)) && !stored[:rows].empty?
+        equality = access.equalities.first
+        type = equality.type
+        equality.sources.length == 1 && equality.ranges.empty? && comparable?(type, type) && stored[:columns][equality.column][:type] == type
+      end
+
+      # Whether a value of a type is held against such a key as it is.
+      def self.comparable?(type, key) = Types::INTEGER_BITS.key?(key) ? Types::INTEGER_BITS.key?(type) : key == 'uuid' && type == key
 
       # Adds the batch and slot of each key's row, and the position of the key. Answers how many of the
       # keys a stored one could equal, and the position of the last of them.
@@ -429,21 +444,23 @@ module JedNative
 
       private
 
-      # Keys without a gap are found by subtraction.
+      # Integers without a gap are found by subtraction.
       def find(key)
-        slot = key - @low
-        return slot if @keys[slot] == key
+        if @bytes
+          slot = key - @low
+          return slot if @keys[slot] == key
+        end
         slot = @keys.bsearch_index { |stored| stored >= key }
         slot if slot && @keys[slot] == key
       end
 
       # Makes the batch that would hold `key` the current one.
       def open(key)
-        holder = holder(key)
-        return @high = @low - 1 unless holder
+        @low, @high = @greatest, @least
+        holder = holder(key) or return
         @batch = (@batches[holder] ||= batch(holder))
         @keys = JoinFrames.typed(@batch, @ordinal).values
-        @low, @high = @keys.empty? ? [1, 0] : [@keys.first, @keys.last]
+        @low, @high = @keys.first, @keys.last unless @keys.empty?
       end
 
       def batch(holder)
@@ -452,7 +469,7 @@ module JedNative
       end
 
       def holder(key)
-        bytes = @codec.encode_int(@bytes, key)
+        bytes = @bytes ? @codec.encode_int(@bytes, key) : @codec.uuid_to_bytes(key)
         return @rows.leaf_of(bytes) if @rows.is_a?(PagedRows)
         @stored[:native_primary_entries].runs.bsearch { |run| run.keys.last >= bytes }
       end

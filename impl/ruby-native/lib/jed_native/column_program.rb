@@ -266,6 +266,7 @@ module JedNative
       when 'i16', 'i32', 'i64', *TEMPORAL then :integer
       when 'boolean' then :boolean
       when 'text' then :text
+      when 'uuid' then :uuid
       when 'f64' then :float
       when 'decimal' then :decimal
       else raise Unsupported

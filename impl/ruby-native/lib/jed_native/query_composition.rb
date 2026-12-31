@@ -122,7 +122,7 @@ module JedNative
 
     # Types whose values are equal exactly where Ruby's hashes hold them equal, and need no cast to
     # their own type.
-    SET_TYPES = %w[i16 i32 i64 boolean decimal text date time timestamp timestamptz].freeze
+    SET_TYPES = %w[i16 i32 i64 boolean decimal text uuid date time timestamp timestamptz].freeze
 
     # The combined rows of two arms that already have the types of the result, combined by Ruby's own
     # Array operations, whose first row of several equal ones is the one the rows below keep. nil when a

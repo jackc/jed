@@ -249,7 +249,7 @@ resident one. `column(ordinal)` answers a `BatchColumn`, or nil where the type h
 |---|---|---|
 | `:integer` | i16, i32, i64, date, time, timestamp, timestamptz | the storage integer |
 | `:decimal` | numeric(p, s) with p at most 38 | the coefficient at scale s |
-| `:boolean`, `:float`, `:text` | boolean, f64 and f32, text | the value |
+| `:boolean`, `:float`, `:text`, `:uuid` | boolean, f64 and f32, text, uuid | the value |
 
 `dense` says that no value is NULL and none is left in storage. A large text value stays a
 `StoredReference` until something reads it. A dictionary region also answers its `codes` and `entries`,
@@ -365,7 +365,7 @@ later step reads it. A step finds the rows of its relation for a whole frame:
 
 - A hash step keeps the first position of each key in a `Hash` of raw Integers or Strings, and chains the
   positions of equal keys in the order they were read. Without equal keys one `Hash#values_at` probes a frame.
-- A lookup by a whole integer primary key starts at the leaf or run that held the last row, where keys
+- A lookup by a whole primary key that is an integer or a uuid starts at the leaf or run that held the last row, where integers
   without a gap are found by subtraction.
 - A lookup of a range of the primary key reads the columns of that range, and keeps the last 1024 ranges by
   the values they depend on.
