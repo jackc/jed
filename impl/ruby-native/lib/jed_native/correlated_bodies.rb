@@ -3,44 +3,79 @@
 module JedNative
   # Runs the body of a correlated subquery for one enclosing row after another. A body over one base table
   # that filters, projects or folds without groups needs none of the setup of a block: its rows are looked
-  # up, one program runs over them (column_program.rb), and what they owe is paid at once. Anything else,
-  # and any run that meets an error or a ceiling, goes through the ordinary block (plan_execution.rb).
+  # up, one program runs over them (column_program.rb), and what they owe is paid at once. Where a block does
+  # more than that with its rows, such as grouping them, the program finds the rows and the later stages of
+  # the block take them from memory, if they are few. Anything else, and any run that meets an error or a
+  # ceiling, goes through the ordinary block (plan_execution.rb).
   class CorrelatedBody
     # The most rows a program takes in one call.
     RUN = FoldOrder::CHECKPOINT_ROWS
+    # No unit of cost reads more bytes than this.
+    PAGE = 8192
 
     # A block this can run, or nil.
     def self.open(engine, plan)
       return unless plan.is_a?(QueryPlan::SelectPlan) && plan.relations.length == 1 && !plan.contradiction?
-      return if plan.physical.ordered? || plan.distinct || plan.distinct_on || plan.having
-      if plan.sorted?
-        # A sort carries finished rows.
-        return if plan.aggregate || plan.order.any?(&:collation) || !engine.bare_projections?(plan)
-      elsif plan.limit || plan.offset then return
-      end
-      return unless plan.windows.empty? && plan.group_keys.empty? && plan.groupings.empty? && plan.physical.existence.empty?
-      return if plan.aggregate && (plan.group_sets != [[]] || plan.aggregates.empty? || !plan.aggregates.all? { |call| engine.lane_aggregate?(call) })
-      return if [plan.filter, *plan.projections, *plan.order_expressions, *plan.aggregates.flat_map(&:args)].compact.any? { |expression| ColumnProgram.uncalled?(expression) }
+      return if plan.physical.ordered? || !plan.physical.existence.empty?
+      staged = !whole?(engine, plan)
+      return if staged && !gathers?(engine, plan)
+      return if expressions(engine, plan).any? { |expression| ColumnProgram.uncalled?(expression) }
       lookup = Lookup.open(engine, plan) or return
-      body = new(engine, plan, lookup)
+      body = new(engine, plan, lookup, staged)
       body if body.runs?
     end
 
-    def initialize(engine, plan, lookup)
-      @plan, @lookup = plan, lookup
+    # Whether one program does all that the block does.
+    def self.whole?(engine, plan)
+      return false if plan.distinct || plan.distinct_on || plan.having
+      return false unless plan.windows.empty? && plan.group_keys.empty? && plan.groupings.empty?
+      # A sort carries finished rows.
+      return !plan.aggregate && plan.order.none?(&:collation) && engine.bare_projections?(plan) if plan.sorted?
+      return false if plan.limit || plan.offset
+      !plan.aggregate || plan.group_sets == [[]] && !plan.aggregates.empty? && plan.aggregates.all? { |call| engine.lane_aggregate?(call) }
+    end
+
+    # Whether the later stages can take its rows from memory, and can run again after an error.
+    def self.gathers?(engine, plan)
+      return false unless plan.relations.first.base?
+      access = plan.physical.accesses.first || PlanAccess::FULL
+      return false if access.count_only || access.fold_column || access.kind == :full && plan.relations.first.stored[:rows].length > RUN
+      return false if plan.distinct_on || plan.physical.nearest || !plan.windows.empty? || !(plan.aggregate || plan.sorted? || plan.distinct && plan.limit.nil?)
+      plan.aggregates.none? { |call| call.extra[:within_group] || call.extra[:host_aggregate] } &&
+        expressions(engine, plan).none? { |expression| engine.volatile_expression?(expression) }
+    end
+
+    # What a block evaluates for its rows and groups.
+    def self.expressions(engine, plan)
+      [plan.filter, plan.having, *plan.projections, *plan.order_expressions, *plan.group_expressions, *engine.fold_inputs(plan.aggregates)].compact
+    end
+
+    def initialize(engine, plan, lookup, staged)
+      @plan, @lookup, @staged = plan, lookup, staged
       access = plan.physical.accesses.first || PlanAccess::FULL
       # The rows an exact range finds are not tested again (plan_aggregates.rb).
       @counts, @folds_entries = access.count_only, access.fold_column
       @exact = @counts || @folds_entries
       @filter = plan.residual_filter unless @exact
-      @width = plan.aggregates.length if plan.aggregate
-      # The keys of a sort leave after the columns of a row.
-      @outputs = plan.sorted? ? plan.projections + engine.sort_key_expressions(plan) : plan.projections
+      @width = plan.aggregates.length if plan.aggregate && !staged
+      @outputs = if staged then input_columns(plan)
+                 # The keys of a sort leave after the columns of a row.
+                 elsif plan.sorted? then plan.projections + engine.sort_key_expressions(plan)
+                 else plan.projections
+                 end
       @slots = @outputs.map(&:value) if @outputs.all? { |expression| expression.kind == :column }
       @asked = @failures = 0
       @reads = Recall.reads(engine, plan)
       # Bare columns need no program.
-      @bare = !plan.aggregate && @filter.nil? && !@slots.nil?
+      @bare = (staged || !plan.aggregate) && @filter.nil? && !@slots.nil?
+    end
+
+    # A row of the relation, with NULL for each column that the block does not read.
+    def input_columns(plan)
+      touched = plan.touched.first
+      plan.relations.first.stored[:columns].each_with_index.map do |column, ordinal|
+        touched[ordinal] ? Expression.new(kind: :column, type: column[:type], value: ordinal) : Expression.new(kind: :literal, type: 'boolean', value: nil)
+      end
     end
 
     # The nodes whose values a run depends on (Recall).
@@ -65,7 +100,7 @@ module JedNative
       return true if @bare || @counts
       @asked += 1
       return false if @asked < WORTHWHILE && !engine.compiles_at_once?
-      @columnar ||= BodyProgram.new(engine, @plan, @filter, @outputs)
+      @columnar ||= BodyProgram.new(engine, @plan, @filter, @outputs, folds: !@width.nil?)
       ready = @columnar.ready?(engine) { true }
       @failures = MAX_FAILURES if @columnar.unsupported?
       ready
@@ -111,10 +146,11 @@ module JedNative
     # Yields the rows of the body in parts, and answers what reading them owes.
     def scan(engine)
       room = engine.cost_headroom if engine.cost_limited?
-      total = 0
+      total = found = 0
       @lookup.each(engine) do |side, first, last, owed|
         total += owed
         JoinFrames.decline if room && total >= room
+        JoinFrames.decline if @staged && ((found += last - first) > RUN || engine.spill_available? && total * PAGE > engine.work_mem)
         yield side, first, last if first < last
       end
       total
@@ -138,6 +174,7 @@ module JedNative
 
     # Orders the rows of a projection, and pays for them with what reading them owes.
     def leave(engine, rows, owed)
+      return stages(engine, rows, owed) if @staged
       if @plan.sorted?
         keep, width = @plan.physical.top_k, @plan.projections.length
         owed += rows.length * engine.order_units(keep) * CostSchedule::ORDER_WORK
@@ -151,6 +188,16 @@ module JedNative
       end
       settle(engine, owed + rows.length)
       rows
+    end
+
+    # What the later stages of the block make of its rows.
+    def stages(engine, rows, owed)
+      settle(engine, owed)
+      rows = engine.gathered_stages(@plan, rows)
+      JoinFrames.decline if engine.cost_limited? && engine.cost_headroom <= 0
+      rows
+    rescue Error
+      JoinFrames.decline
     end
 
     # The one row of a fold.
@@ -175,11 +222,11 @@ module JedNative
 
     # The filter, projections and folds of a body as a column program.
     class BodyProgram < PlanColumns::ColumnPlan
-      def initialize(engine, plan, filter, outputs)
+      def initialize(engine, plan, filter, outputs, folds:)
         relation = plan.relations.first
         prepare(engine, relation.base? ? relation.stored[:columns] : relation.columns, filter)
         @reads_outer = true
-        plan.aggregate ? describe_folds(engine, plan) : (@outputs, @openings = outputs, [])
+        folds ? describe_folds(engine, plan) : (@outputs, @openings = outputs, [])
       end
     end
 
@@ -279,7 +326,7 @@ module JedNative
     # What tells two runs of a body apart. nil when its table can change, or the values make no key.
     def self.reads(engine, plan)
       return if !plan.relations.first.base? || plan.filter && !engine.discard_safe?(plan.filter, outer: true)
-      nodes = [plan.filter, *plan.projections, *plan.order_expressions, *plan.aggregates].compact.flat_map { |expression| ColumnProgram.nodes(expression) }
+      nodes = CorrelatedBody.expressions(engine, plan).flat_map { |expression| ColumnProgram.nodes(expression) }
       reads = nodes.select { |node| node.kind == :outer }.uniq(&:value)
       reads if !reads.empty? && reads.all? { |read| KEY_TYPES.include?(read.type) }
     end
@@ -318,6 +365,17 @@ module JedNative
 
   module CorrelatedBodies
     def common_rows(relation) = @plan_run.common[relation.cte]&.rows
+
+    # The rows of a block whose input rows are at hand.
+    def gathered_stages(plan, rows)
+      spilling, @spilling = @spilling, false
+      output = SelectOutput.new(self, plan, false, block_code(plan))
+      rows = RowBuffer.new(self, rows: rows)
+      finish_stages(plan, plan.aggregate ? kept_groups(plan, grouped_rows(plan, rows)) : rows, output)
+      output.rows
+    ensure
+      @spilling = spilling
+    end
 
     # The rows of a correlated body for the row on top of the enclosing ones, or nil when its block has to run.
     def correlated_rows(plan)

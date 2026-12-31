@@ -569,7 +569,12 @@ module JedNative
         return emit_rows(plan, rows.rows, output)
       end
       return if project_join(plan, output)
-      rows = plan.aggregate ? kept_groups(plan, aggregate_rows(plan)) : filtered_rows(plan)
+      finish_stages(plan, plan.aggregate ? kept_groups(plan, aggregate_rows(plan)) : filtered_rows(plan), output)
+    end
+
+    # What a block does with its rows or groups.
+    def finish_stages(plan, rows, output)
+      profile = @plan_run.profile
       unless plan.windows.empty?
         profile&.at(:window)
         rows = windowed_rows(plan, rows)

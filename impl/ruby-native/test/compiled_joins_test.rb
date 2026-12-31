@@ -187,6 +187,13 @@ module NativeCompiledJoinsTests
     # Rows found by a uuid.
     'SELECT h.n, (SELECT o.name FROM owners o WHERE o.id = h.owner) FROM things h',
     'SELECT o.name, (SELECT sum(h.n) FROM things h WHERE h.owner = o.id) FROM owners o',
+    # What a program does not do itself: ordered aggregates, groups, HAVING, DISTINCT and a computed sort.
+    "SELECT t.id, (SELECT json_agg(json_build_object('c', u.c, 'd', u.d + t.d) ORDER BY u.d DESC, u.id) FROM u WHERE u.a = t.a) FROM t WHERE t.id < 90",
+    "SELECT t.id, (SELECT string_agg(u.c || t.c, ',' ORDER BY u.id) FILTER (WHERE u.wide > t.b) FROM u WHERE u.a = t.a AND u.d < 80) FROM t WHERE t.id < 90",
+    'SELECT t.id, (SELECT u.flag FROM u WHERE u.a >= t.a AND u.a < t.a + 9 GROUP BY u.flag ORDER BY count(*) DESC, u.flag LIMIT 1) FROM t WHERE t.id < 90',
+    'SELECT t.id, (SELECT count(DISTINCT u.c) FROM u WHERE u.a = t.a HAVING count(*) > t.a % 3) FROM t WHERE t.id < 90',
+    'SELECT t.id, ARRAY(SELECT DISTINCT u.wide % 7 FROM u WHERE u.a > t.a ORDER BY 1) FROM t WHERE t.id < 90',
+    'SELECT t.id, l.x FROM t CROSS JOIN LATERAL (SELECT u.d * 2 AS x FROM u WHERE u.a = t.a ORDER BY u.d - t.d, u.id LIMIT 2) l WHERE t.id < 90',
     # Recursive terms that read only the rows added last.
     'WITH RECURSIVE n(i, s) AS (SELECT id, c FROM t WHERE id < 4 UNION ALL SELECT i + 4, s FROM n WHERE i < 60) SELECT i, s FROM n',
     'WITH RECURSIVE n(i) AS (SELECT 1 UNION SELECT (i * 3 + 1) % 50 FROM n) SELECT count(*), sum(i) FROM n'

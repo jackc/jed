@@ -447,7 +447,9 @@ lanes, and under a ceiling an `IN` or a scalar subquery is read this way only if
 LATERAL that reads the row around it runs once for each of those rows. A body over one base table that
 filters, projects or folds without groups does so without the setup of a block. Its rows are found by the
 primary key, by the index reader above or by reading the table, and one column program runs over them. An
-`ORDER BY` with or without `LIMIT` sorts them as a block would. What a run owes is added up and paid at once. A
+`ORDER BY` with or without `LIMIT` sorts them as a block would. For other bodies, such as `json_agg` with an
+order, groups, `HAVING` or `DISTINCT`, the program finds up to 1024 rows and the later
+stages of the block take them from memory. What a run owes is added up and paid at once. A
 run that would reach a ceiling, or meets an error, pays nothing, and the block runs instead. So do all bodies
 under a query-memory limit, and those that read an index in its order. The program is made once eight rows
 have asked for it. Within a statement up to 1024 small answers are kept by the values that the body read from
