@@ -430,7 +430,7 @@ module JedNative
       return unless column
       row_fields(node, column[:type], scope)
       @assigned = node
-      expression(node, scope, %i[param binary array].include?(node[:kind]) || signed_param(node) ? column[:type] : nil)
+      expression(node, scope, %i[param binary array collate].include?(node[:kind]) || signed_param(node) ? column[:type] : nil)
     end
 
     # A row converted to a composite type gives each bare parameter in it the type of its field.
@@ -520,7 +520,7 @@ module JedNative
           context = expression(call[:context], outer, 'jsonb')
           path = expression(call[:path], outer, 'jsonpath')
           @engine.check_json_table(call, context, path)
-          (call[:passing] || []).each { |binding| expression(binding[:expr], outer) }
+          json_variables(call, outer)
           @engine.check_json_table_names(call)
           @engine.compile_json_table_columns(call[:columns])
           @engine.json_table_columns(call[:columns])
@@ -617,7 +617,7 @@ module JedNative
       when :json_value, :json_query, :json_exists
         expression(node[:context], scope, 'jsonb')
         expression(node[:path], scope, 'jsonpath')
-        (node[:passing] || []).each { |binding| expression(binding[:expr], scope) }
+        json_variables(node, scope)
         Types.normalize(node[:returning] || (node[:kind] == :json_exists ? 'boolean' : node[:kind] == :json_query ? 'jsonb' : 'text'))
       when :json_constructor
         expression(node[:expr], scope, 'text')
@@ -760,7 +760,7 @@ module JedNative
           [lt, rt].include?(wanted_type) && [[left, lt], [right, rt]].all? { |arg, type| [wanted_type, UNKNOWN].include?(type) || arg[:kind] == :literal && arg[:untyped] }
         end
         anchor ||= 'text'
-        [[left, lt], [right, rt]].each { |arg, type| expression(arg, scope, anchor) if arg[:kind] == :param || arg[:kind] == :array && !known?(type) }
+        [[left, lt], [right, rt]].each { |arg, type| expression(arg, scope, anchor) if arg[:kind] == :param || %i[array collate].include?(arg[:kind]) && !known?(type) }
         return anchor
       end
       # A bare parameter next to NULL has no numeric anchor. Wait for the
@@ -899,7 +899,7 @@ module JedNative
         return Functions.return_type(name, types)
       end
       return ScalarEdges.modulo(node) { |operation| expression(operation, scope, wanted) } if name == 'mod' && args.length == 2 && !node[:arg_names]
-      return json_path_function(node, name, args, scope) if node[:arg_names]&.any? && JsonPathFunctions.function?(name)
+      return json_function(node, name, args, scope) if node[:arg_names]&.any? && (JsonPathFunctions.function?(name) || JsonOperations::JSON_MUTATORS.include?(name))
       window_parameters(name, args, scope) if node[:over] && Functions::WINDOWS.include?(name)
       # Each argument of a hypothetical-set aggregate is compared with its sort key.
       if node[:within_group] && !node[:over]
@@ -993,14 +993,20 @@ module JedNative
       raise if @final || error.sqlstate != '42725'
     end
 
-    # The JSON path functions take named arguments, in any order.
-    def json_path_function(node, name, args, scope)
+    # The JSON path functions and those that change a document take named arguments, in any order.
+    def json_function(node, name, args, scope)
       slots = DEDICATED_ARGUMENTS.fetch(name)
+      names = JsonPathFunctions.function?(name) ? %w[target path vars silent] : FunctionCatalog::ARGUMENTS.fetch(name).first.first
       args.each_with_index do |arg, index|
         given = node[:arg_names][index]
-        expression(arg, scope, slots[given ? %w[target path vars silent].index(given) || 0 : index])
+        expression(arg, scope, slots[given ? names.index(given) || 0 : index])
       end
-      JsonPathFunctions.result_type(name)
+      JsonPathFunctions.function?(name) ? JsonPathFunctions.result_type(name) : 'jsonb'
+    end
+
+    # A parameter bound to a variable of a path is text, whatever another occurrence says of it.
+    def json_variables(node, scope)
+      (node[:passing] || []).each { |binding| expression(binding[:expr], scope, binding[:expr][:kind] == :param ? 'text' : nil) }
     end
 
     # Elements that nothing types are text, once no parameter can still type them.
