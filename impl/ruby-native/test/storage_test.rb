@@ -410,7 +410,7 @@ module RubyStorageTest
   end
 
   def self.run
-    tests = %i[golden_decode golden_encode stored_jsonpath durable_recovery locking storage_limit_and_serialization io_failure sql_reopen unique_ownership_reopen view_query_reopen view_catalog_reopen exclusion_reopen statistics_reopen temporal_containers_reopen collation_upgrade incremental_reclamation preallocation]
+    tests = %i[golden_decode golden_encode stored_jsonpath durable_recovery locking storage_limit_and_serialization io_failure sql_reopen unique_ownership_reopen view_query_reopen view_catalog_reopen exclusion_reopen statistics_reopen temporal_containers_reopen collation_upgrade default_collation incremental_reclamation preallocation]
     tests.each do |name|
       public_send(name)
       puts "ruby-native storage: #{name} passed"
@@ -494,6 +494,50 @@ module RubyStorageTest
       assert(db.query('select id from t order by name').rows == [[1], [3], [4], [5], [2]])
       db.close
       database.close
+    end
+  end
+
+  # A default collation is written by the call that sets it, and the file names a collation only while the schema does.
+  def self.default_collation
+    bundle = File.expand_path('../../../spec/collation/fixtures/unicode.jucd', __dir__)
+    environment = JedNative::Environment.new.load_unicode_data(File.binread(bundle))
+    assert(environment.loaded_collations.map(&:name) == %w[es unicode])
+    Dir.mktmpdir('ruby-native-default-collation') do |directory|
+      path = File.join(directory, 'default.jed')
+      JedNative.create(path, environment: environment) do |database|
+        assert(database.environment.equal?(environment) && database.default_collation == 'C' && database.collations == [])
+        error('42704') { database.set_default_collation('missing') }
+        version = database.version
+        database.set_default_collation('unicode')
+        assert(database.version == version + 1)
+        database.set_default_collation('unicode')
+        assert(database.version == version + 1)
+        database.execute("create table t (id i32 primary key, s text)")
+        database.execute("insert into t values (1, 'B'), (2, 'a')")
+        db = database.session
+        db.execute('begin')
+        db.set_default_collation('es')
+        assert(db.default_collation == 'es' && database.default_collation == 'unicode')
+        db.execute('rollback')
+        db.execute('begin read only')
+        error('25006') { db.set_default_collation('es') }
+        db.execute('rollback')
+        db.close
+      end
+      JedNative.open(path, environment: environment) do |database|
+        assert(database.default_collation == 'unicode')
+        assert(database.query('select id from t order by s').rows == [[2], [1]])
+        assert(database.collations.map { |entry| [entry.name, entry.default, entry.verdict] } == [['unicode', true, :full]])
+        database.set_default_collation('C')
+        assert(database.collations.map(&:name) == ['unicode'] && !database.collations.first.default)
+        database.execute('drop table t')
+        assert(database.collations == [])
+      end
+      # A file that names no collation opens without the loaded data.
+      JedNative.open(path) { |database| assert(database.default_collation == 'C') }
+    end
+    JedNative.from_image(File.binread(File.join(FIXTURES, 'collation_skew_corrupt.jed')), environment: environment) do |database|
+      assert(database.collations.first.verdict == :skewed)
     end
   end
 

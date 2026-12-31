@@ -52,6 +52,11 @@ module JedNative
     end
   end
 
+  # +default+ says whether new text columns of the database take the collation, and +verdict+ is
+  # :skewed when the file records another version of it than the loaded data has (collation.md §12).
+  CollationInfo = Struct.new(:name, :unicode_version, :cldr_version, :content_hash, :description, :default, :verdict, keyword_init: true)
+  TimeZoneInfo = Struct.new(:name, :tzdata_version, keyword_init: true)
+
   class Environment
     attr_reader :clock, :random, :timezones, :collations, :unicode_properties, :functions, :host, :scope
     def initialize(clock: WallClock.new, random: OSRandom.new, timezones: {}, collations: {}, unicode_properties: nil, functions: [], host: HostRegistry::EMPTY, scope: '')
@@ -64,6 +69,18 @@ module JedNative
     def with(clock: @clock, random: @random, timezones: @timezones, collations: @collations, unicode_properties: @unicode_properties, functions: @functions, host: @host, scope: @scope)
       environment = self.class.new(clock: clock, random: random, timezones: timezones, collations: collations, unicode_properties: unicode_properties, functions: functions, host: host, scope: scope)
       @key_seed ? environment.send(:insecure_seeded_key_entropy, @key_seed) : environment
+    end
+
+    # The collations and the time zones that the loaded data provides, by name.
+    def loaded_collations
+      @collations.values.sort_by { |collation| collation.name.b }.map do |collation|
+        CollationInfo.new(name: collation.name, unicode_version: collation.unicode_version, cldr_version: collation.cldr_version,
+                          content_hash: collation.checksum, description: collation.description, default: false, verdict: :full).freeze
+      end
+    end
+
+    def loaded_time_zones
+      @timezones.sort_by { |name, _| name.b }.map { |name, zone| TimeZoneInfo.new(name: name, tzdata_version: zone.version).freeze }
     end
 
     # A fresh key-entropy stream for one encrypted database: each database opened or created through

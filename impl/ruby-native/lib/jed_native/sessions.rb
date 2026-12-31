@@ -130,6 +130,10 @@ module JedNative
     def execute_prepared(statement, *params) = with_session { |child| child.execute_prepared(statement, *params) }
     def execute_script(sql) = with_session { |child| child.execute_script(sql) }
     def upgrade_collations = with_session { |child| child.upgrade_collations }
+    def default_collation = with_session(&:default_collation)
+    def set_default_collation(name) = with_session { |child| child.set_default_collation(name) }
+    def collations = with_session(&:collations)
+    def environment = @engine.environment
     def set_max_storage_bytes(bytes, database = 'main')
       @shared_mutex.synchronize do
         shared_open!
@@ -579,7 +583,12 @@ module JedNative
       @database.detach(name)
       @database.shared_capture(self, pin: @pinned)
     end
-    def upgrade_collations
+    def environment = @engine.environment
+    def default_collation = @engine.default_collation
+    def collations = @engine.collations
+    def set_default_collation(name) = write_collations { @engine.set_default_collation(name) }
+    def upgrade_collations = write_collations { @engine.upgrade_collations }
+    private def write_collations
       raise Error.new('55000', 'session is closed') if @session_closed
       raise Error.new('25006', 'read-only session or transaction') if @session_read_only || @engine.instance_variable_get(:@read_only)
       unless @gate
@@ -587,7 +596,7 @@ module JedNative
         @gate = true
         @database.shared_capture(self) unless @engine.transaction_open? || @pinned
       end
-      result = @engine.upgrade_collations
+      result = yield
       @database.shared_publish(self) unless @engine.transaction_open?
       result
     ensure

@@ -113,15 +113,15 @@ module JedNative
       @native_select_plans&.clear if default_collation != name
       @default_collation = name.dup.freeze
     end
+    def environment = @environment ||= Environment.new
+
     def resolve_collation(name)
       return nil if name == 'C'
-      @environment ||= Environment.new
-      @environment.collations[name] || raise(Error.new('42704', "collation #{name} is not loaded"))
+      environment.collations[name] || raise(Error.new('42704', "collation #{name} is not loaded"))
     end
 
     def fold_case(text, direction, simple: false)
-      @environment ||= Environment.new
-      properties = @environment.unicode_properties
+      properties = environment.unicode_properties
       return properties.fold(text, direction, simple: simple) if properties
       direction == :upper ? text.upcase(:ascii) : text.downcase(:ascii)
     end

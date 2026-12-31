@@ -211,23 +211,16 @@ module JedNative
     end
 
     def export_collations
-      references = (@storage_collations || []).to_h { |entry| [entry[:name], entry] }
-      default = respond_to?(:default_collation) ? default_collation : 'C'
-      references.transform_values! { |entry| entry.merge(default: entry[:name] == default) }
-      if default != 'C' && !references.key?(default)
-        loaded = resolve_collation(default)
-        references[default] = { name: default, default: true, unicode: loaded.unicode_version, cldr: loaded.cldr_version, desc: loaded.description }
-      end
-      @tables.each_value do |table|
-        next if table[:temporary] || table[:database]
-        table[:columns].each do |column|
-          name = column[:collation]
-          next unless name && name != 'C' && !references.key?(name)
+      stored = (@storage_collations || []).to_h { |entry| [entry[:name], entry] }
+      names = @tables.each_value.flat_map { |table| table[:temporary] || table[:database] ? [] : table[:columns].filter_map { |column| column[:collation] } }
+      # A collation that nothing names any more leaves the file. One still named keeps the version its keys were built under.
+      ((names | [default_collation]) - ['C']).sort_by(&:b).map do |name|
+        entry = stored[name] || begin
           loaded = resolve_collation(name)
-          references[name] = { name: name, default: false, unicode: loaded.unicode_version, cldr: loaded.cldr_version, desc: loaded.description }
+          { name: name, unicode: loaded.unicode_version, cldr: loaded.cldr_version, desc: loaded.description }
         end
+        entry.merge(default: name == default_collation)
       end
-      references.values.sort_by { |entry| entry[:name].b }
     end
 
     def invalidate_storage_profiles(domain)

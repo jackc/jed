@@ -18,10 +18,39 @@ module JedNative
       end
     end
 
+    # What the database compares and stores text by when nothing names a collation (collation.md §4).
+    # A change is a write: it commits by itself, or with the open transaction.
+    def set_default_collation(name)
+      check_collation_write
+      resolve_collation(name)
+      return if name == default_collation
+
+      before, dirty = snapshot, @dirty
+      begin
+        @default_collation = name.dup.freeze
+        @native_select_plans&.clear
+        catalog_changed
+        persist unless @transaction
+      rescue StandardError
+        restore(before)
+        @dirty = dirty
+        raise
+      end
+      nil
+    end
+
+    # The collations that the schema and the default name, each with the version that the file records.
+    def collations
+      export_collations.map do |entry|
+        loaded = resolve_collation(entry[:name])
+        same = [entry[:unicode], entry[:cldr]] == [loaded.unicode_version, loaded.cldr_version]
+        CollationInfo.new(name: entry[:name], unicode_version: entry[:unicode], cldr_version: entry[:cldr], content_hash: loaded.checksum,
+                          description: entry[:desc], default: entry[:default], verdict: same ? :full : :skewed).freeze
+      end
+    end
+
     def upgrade_collations
-      raise Error.new('55000', 'database is closed') if @closed
-      raise Error.new('25P02', 'transaction is aborted') if @failed
-      raise Error.new('25006', 'cannot upgrade collations in a read-only database or transaction') if @read_only || @storage&.read_only?
+      check_collation_write
       references = @storage_collations || []
       changed = references.filter_map do |entry|
         loaded = resolve_collation(entry[:name])
@@ -59,6 +88,12 @@ module JedNative
     end
 
     private
+
+    def check_collation_write
+      raise Error.new('55000', 'database is closed') if @closed
+      raise Error.new('25P02', 'transaction is aborted') if @failed
+      raise Error.new('25006', 'cannot change collations in a read-only database or transaction') if @read_only || @storage&.read_only?
+    end
 
     # A primary key over a changed collation moves every storage key, so the table and all its
     # indexes are built again. Otherwise only the indexes over such a column are (collation.md §12).
