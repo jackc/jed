@@ -8,39 +8,18 @@ module JedNative
     # The most rows of one relation that are kept.
     MAX_ROWS = 1 << 16
 
-    # The parts of a scan as JoinColumns#each_input yields them, what it owed, and whether its last charge
-    # was tested (JoinSteps::Purse#close). `closed` says that there was one. A step keeps the `side` it made
+    # The parts of a scan as JoinColumns#each_input yields them, and what it owed. A step keeps the `side` it made
     # of them and its key `table`. The first relation of a join keeps `frames`, or itself `whole` and by key.
     # `payload` are the bytes of its rows beside their slots, where the runs account for them.
-    Input = Struct.new(:parts, :rows, :units, :closed, :tested, :side, :table, :frames, :whole, :runs, :payload) do
+    Input = Struct.new(:parts, :rows, :units, :side, :table, :frames, :whole, :runs, :payload) do
       # Pays for the scan again.
-      def pay(purse, stage)
+      def pay(purse)
         self.runs = runs.to_i + 1
-        purse.test
         purse.pay(units)
-        purse.close(stage, tested) if closed
       end
 
       # Whether so many runs took it that more are to come. A recursive term mostly runs a few times.
       def lasting? = runs.to_i >= 4
-    end
-
-    # Stands before the purse of the run that reads a relation, and notes how its charges end.
-    class Tally
-      attr_reader :closed, :tested
-
-      def initialize(purse)
-        @purse = purse
-      end
-
-      def test = @purse.test
-
-      def pay(units) = @purse.pay(units)
-
-      def close(stage, tested)
-        @closed, @tested = true, tested
-        @purse.close(stage, tested)
-      end
     end
 
     def initialize(plan)
@@ -55,16 +34,16 @@ module JedNative
 
     def known(index) = @inputs[index]
 
-    # What was kept of a relation. The block reads it for the first time, and is given a purse. Under a
-    # query-memory limit it is kept only while there would be room for its rows and as much again.
-    def input(engine, index, purse, stage, footprint = nil)
+    # What was kept of a relation. The block reads it for the first time. Under a query-memory
+    # limit it is kept only while there would be room for its rows and as much again.
+    def input(engine, index, purse, footprint = nil)
       known = @inputs[index]
-      return known.tap { known.pay(purse, stage) } if known
-      tally, parts = Tally.new(purse), []
+      return known.tap { known.pay(purse) } if known
+      parts = []
       # A condition without a program is charged past the purse, so the statement's cost tells what the scan owed.
       rows, spent, mark = 0, engine.cost, engine.values_mark
-      yield tally, ->(batch, first, count, slots) { parts << [batch, first, count, slots]; rows += slots ? slots.length : count }
-      input = Input.new(parts, rows, engine.cost - spent, tally.closed, tally.tested)
+      yield ->(batch, first, count, slots) { parts << [batch, first, count, slots]; rows += slots ? slots.length : count }
+      input = Input.new(parts, rows, engine.cost - spent)
       input.payload = footprint.payload_of(index, parts) if footprint
       room = footprint.nil? || engine.query_memory_room?(2 * footprint.row_bytes(index, rows, input.payload))
       if room && rows <= MAX_ROWS && engine.values_mark == mark then @inputs[index] = input

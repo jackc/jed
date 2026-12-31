@@ -195,12 +195,15 @@ module JedNative
     LEAST_MEMBERS = 8
 
     # The positions of the values of a one-column source, kept as long as its rows are. They are an extra
-    # that no memory limit accounts for, so under one the rows themselves are searched (memory.md §5.4).
+    # that no memory limit accounts for, so under one they are made only where they would still find room.
+    # Otherwise the rows themselves are searched.
     def member_positions(expression, rows, least: LEAST_MEMBERS)
       return if rows.length < least || rows.length > ColumnLookups::MEMBERS || !ColumnLookups.membership?(expression) || labeled_collations?
       known = (@underway.member_positions ||= {}.compare_by_identity)[rows]
       return known if known
-      return @underway.member_positions[rows] = ColumnLookups::Members.new(ListedPositions.new(rows), rows.length, rows.any? { |row| row[0].nil? }) if @query_memory
+      if @query_memory && !query_memory_room?(rows.length * LoopKeys::ENTRY)
+        return @underway.member_positions[rows] = ColumnLookups::Members.new(ListedPositions.new(rows), rows.length, rows.any? { |row| row[0].nil? })
+      end
       @underway.member_positions[rows] = ColumnLookups.members(rows.map(&:first))
     end
 
@@ -219,11 +222,10 @@ module JedNative
       table = catch(JoinFrames::DECLINED) do
         locally do
           side = gathered_side(touched_ordinals(join.body, 0), columns) do |&take|
-            each_scanned_part(stored, [ScanBounds::KeyBound.new], touched_ordinals(join.body, 0), join.scan, purse, 0, &take)
+            each_scanned_part(stored, [ScanBounds::KeyBound.new], touched_ordinals(join.body, 0), join.scan, purse, &take)
           end
           JoinSteps::KeyTable.new(side, keys, join.inner).tap do |built|
             purse.pay(built.blocks * CostSchedule::HASH_BUILD)
-            JoinFrames.decline if purse.short?
           end
         end
       rescue Error => error

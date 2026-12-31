@@ -19,6 +19,11 @@ module JedNative
       end
     end
 
+    # The hash probes of a block that no row has asked yet, by their nodes.
+    def unbuilt_probes(plan)
+      plan.physical.existence.to_h { |join| [join.node, @plan_run.existence[join.node]] }.compare_by_identity.select { |_, probe| probe.is_a?(HashProbe) && !probe.built? }
+    end
+
     # A point read of one row by its storage key, or nil.
     def existence_row(stored, key, columns, fetches)
       debit((stored.dig(:native_primary_metadata, :height) || 1) + fetches * CostSchedule::INDEX_FETCH)
@@ -37,6 +42,8 @@ module JedNative
 
     class HashProbe
       attr_reader :probes
+      # What the scan would hold that asks for the table (InputFootprint).
+      attr_writer :input
 
       def initialize(engine, join)
         @engine, @join, @codec = engine, join, engine.statistics_codec
@@ -71,12 +78,13 @@ module JedNative
         @probes = 0
       end
 
-      # As a lookup of a column program (column_lookups.rb), whose table holds the typed values.
-      def table
+      # As a lookup of a column program (column_lookups.rb), whose table holds the typed values. `row` is the
+      # place in its batch of the first row that asks.
+      def table(row = nil)
         return @table if built?
         attempt = @engine.meter_mark
         table = @engine.existence_table(@join) or return
-        return @table = table if !@engine.accounts_memory? || hold(table)
+        return @table = table if !@engine.accounts_memory? || hold(table, row)
         @engine.meter_rewind(attempt)
         nil
       end
@@ -88,7 +96,7 @@ module JedNative
       private
 
       # Reserves the entries of the table. nil when they do not fit, or belong in scratch.
-      def hold(table)
+      def hold(table, row)
         parts = @join.types.length
         bytes = table.length * (MemorySchedule::ENTRY + parts * MemorySchedule::VALUE)
         @join.types.each_with_index do |type, part|
@@ -98,6 +106,7 @@ module JedNative
         return if !@engine.query_memory_room?(bytes) || @engine.spill_available? && bytes > @engine.work_mem
         @held = @engine.query_memory_owner
         @engine.query_memory_add(@held, bytes)
+        @input&.table(row, bytes) if row
         true
       end
 

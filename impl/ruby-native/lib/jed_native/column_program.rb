@@ -517,7 +517,8 @@ module JedNative
       @lookups << { input: name, segment: @segment }
       line("if table#{index}.nil?")
       @indent += 1
-      line("table#{index} = #{name}.table")
+      # An EXISTS notes which row asks for its table.
+      line("table#{index} = #{name}.table#{'(row)' if expression.kind == :query_value}")
       line("return if table#{index}.nil?")
       if block_given? then yield(name, index)
       else

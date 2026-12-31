@@ -35,13 +35,12 @@ module JedNative
 
     # Adds the rows under the key that `left` asks for, those of one leaf of the index at a time. After each
     # the block takes the rows and what they owe, and answers what the next go to. `left` holds the columns
-    # of the relations joined so far. Answers whether anything was read.
+    # of the relations joined so far.
     def find(engine, left, found)
       lower, upper = bounds(engine, left)
-      return false if lower == :none
+      return if lower == :none
       lead = lower&.bytesize if @whole
-      read = pages(lower, upper)
-      found = yield(found, read)
+      found = yield(found, pages(lower, upper))
       if @paged
         walk(@metadata[:tree], lower, upper) do |keys, slot, limit|
           first = found.length
@@ -56,7 +55,6 @@ module JedNative
           found = yield(found, owed(found, first))
         end
       end
-      read.positive?
     ensure
       @batch = @leaf_keys = nil
     end

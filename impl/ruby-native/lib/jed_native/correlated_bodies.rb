@@ -97,7 +97,7 @@ module JedNative
     end
 
     # Whether `held` tells what the block would hold.
-    def accountable?(engine) = @footprint&.known?(engine)
+    def accountable? = !@footprint.nil?
 
     # The most that the block would have held at once in the last run, or more where that is not `exact`.
     attr_reader :held
@@ -108,7 +108,7 @@ module JedNative
     def rows(engine)
       # The body stays with its plan, and the statement before may have run under a query-memory limit.
       @held = nil
-      @footprint.begin if @footprint && engine.accounts_memory?
+      @footprint.begin(engine.cost_limited?) if @footprint && engine.accounts_memory?
       return count_entries(engine) if @counts
       return copy(engine) if @bare
       compute(engine, @columnar)
@@ -254,17 +254,19 @@ module JedNative
       # Whether the last answer had no bounds.
       attr_reader :exact
 
-      def initialize(plan, scans:)
-        @scans = scans
+      # A block that `scans` its table gathers the rows as well once it can meet a ceiling, since a filter that
+      # reads the row around it is not on the allowlist of the column lanes (cost.md §6.1).
+      def initialize(plan, gathers:, scans:)
+        @indexed, @scans = gathers, scans
         relation, touched = plan.relations.first, plan.touched.first
         @row = MemorySchedule::ROW + relation.width * MemorySchedule::VALUE
         @sized = relation.columns.each_index.select { |slot| touched[slot] && !JoinFootprint::SIZELESS.include?(relation.columns[slot][:type]) }
       end
 
-      # A scan may gather its rows as well when it can meet a ceiling.
-      def known?(engine) = !@scans || !engine.cost_limited?
-
-      def begin = @found = @largest = 0
+      def begin(limited)
+        @gathers = @indexed || @scans && limited
+        @found = @largest = 0
+      end
 
       def read(side, first, last)
         return unless measures?
@@ -302,9 +304,9 @@ module JedNative
         new(plan, constant, access.kind == :secondary)
       end
 
-      def initialize(plan, constant, gathers)
-        super(plan, scans: !gathers)
-        @constant, @gathers, @sorted, @filtered = constant, gathers, plan.sorted?, !plan.residual_filter.nil?
+      def initialize(plan, constant, indexed)
+        super(plan, gathers: indexed, scans: !plan.sorted? && !plan.filter.nil?)
+        @constant, @sorted, @filtered = constant, plan.sorted?, !plan.residual_filter.nil?
       end
 
       # `kept` rows passed the filter, `left` of them leave, and those take `taken` bytes.
@@ -326,16 +328,16 @@ module JedNative
 
       private
 
-      def measures? = @gathers || @sorted
+      def measures? = !@constant && (@gathers || @sorted)
     end
 
     # What a block holds at once that projects the rows of a common table: a reference to each of them, and
     # then those that pass the filter beside the finished rows.
     class WorkingFootprint < FoundRows
-      def self.open(plan) = (new(plan, scans: false) unless plan.aggregate || plan.sorted?)
+      def self.open(plan) = (new(plan) unless plan.aggregate || plan.sorted?)
 
-      def initialize(plan, scans:)
-        super
+      def initialize(plan)
+        super(plan, gathers: false, scans: false)
         @filtered = !plan.residual_filter.nil?
       end
 
@@ -367,8 +369,8 @@ module JedNative
       end
 
       def initialize(plan, scans:, gathers:)
-        super(plan, scans: scans)
-        @gathers, @filtered, @states = gathers, !plan.residual_filter.nil?, GROUP + plan.aggregates.length * STATE
+        super(plan, gathers: gathers, scans: scans)
+        @filtered, @states = !plan.residual_filter.nil?, GROUP + plan.aggregates.length * STATE
       end
 
       # `budget` is what one owner holds before it moves to scratch, if any does. The answer has bounds where
@@ -457,7 +459,7 @@ module JedNative
 
       def each(engine)
         batches, slots = [], []
-        asked, = @reader.read([engine.evaluate(@source, IndexReader::EMPTY)], batches, slots, [])
+        asked = @reader.read([engine.evaluate(@source, IndexReader::EMPTY)], batches, slots, [])
         return yield(nil, 0, 0, asked * @fetch) if slots.empty?
         yield batches[0], slots[0], slots[0] + 1, asked * @fetch + 1 + LargeValues.units(@stored, JoinFrames::FoundRows.new(batches, slots), 0, @ordinals)
       end
@@ -562,7 +564,7 @@ module JedNative
         block_facts(plan) if plan.is_a?(QueryPlan::SelectPlan)
         body = plan.instance_variable_set(:@native_correlated_body, CorrelatedBody.open(self, plan) || false)
       end
-      return if !body || body.hopeless? || @query_memory && !body.accountable?(self) || !body.ready?(self)
+      return if !body || body.hopeless? || @query_memory && !body.accountable? || !body.ready?(self)
       recall = (@plan_run.recalls ||= {}.compare_by_identity)[body] ||= Recall.new(body.reads)
       key = recall.key(self) if recall.useful?
       if key && (rows, held = recall.rows(self, key))

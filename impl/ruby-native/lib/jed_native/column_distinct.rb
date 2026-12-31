@@ -74,7 +74,7 @@ module JedNative
         input = scanned_input(plan) or return
         columnar = columnar.variant(slots: true) || return if input.slots
       end
-      run, sets = column_run(plan, columnar, width: plan.aggregates.length, before: :scan)
+      run, sets = column_run(plan, columnar, width: plan.aggregates.length, before: :scan, input: input)
       return unless run
       outcome = run.call(fits: group_allowance(columnar, sets), input: input)
       return discard_column_run(attempt) if outcome != :done || cost_limited? && run.owed >= cost_headroom
@@ -92,14 +92,14 @@ module JedNative
     # What the row operators hold of the input of a block that groups by column, or nil where that is not known.
     def scanned_input(plan)
       return if !GroupFootprint.measures?(self, plan, @spilling) || @spilling && plan.aggregates.any? { |call| call.value == 'max' && call.type == 'decimal' }
-      ColumnScans::InputFootprint.of(self, plan, plan.group_expressions)
+      InputFootprint.of(self, plan, @spilling, plan.group_expressions)
     end
 
     # Accounts for the `count` rows of the input and for the groups they made, whose rows are `rows`, or
     # answers false where they do not fit. `sets` are a DISTINCT aggregate, the values its groups have seen
     # and the group of each, and `totals` the decimal sums of the aggregates.
     def scanned_groups_fit?(plan, input, count, rows, sets: nil, totals: nil)
-      owner = input.hold(count) or return false
+      owner = input.hold(input.kept(count)) or return false
       footprint = GroupFootprint.new(self, plan, @spilling ? owner.bytes : 0, (work_mem if @spilling))
       footprint.appended(input.values(count, plan.group_expressions))
       columns = rows.transpose
@@ -175,11 +175,11 @@ module JedNative
       columnar = distinct_plan(plan) or return
       if @query_memory
         ordered = columnar.first ? columnar.keys.values_at(*columnar.positions) : []
-        input = ColumnScans::InputFootprint.of(self, plan, [*plan.order_expressions, *ordered]) or return
+        input = InputFootprint.of(self, plan, @spilling, [*plan.order_expressions, *ordered]) or return
         columnar = columnar.variant(slots: true) || return if input.slots
       end
       attempt = meter_mark
-      run, groups = column_run(plan, columnar, width: columnar.first ? OrderUnits::FULL_SORT * CostSchedule::ORDER_WORK : 0, before: :scan)
+      run, groups = column_run(plan, columnar, width: columnar.first ? OrderUnits::FULL_SORT * CostSchedule::ORDER_WORK : 0, before: :scan, input: input)
       return unless run
       outcome = run.call(output: input&.slots || groups, fits: group_allowance(columnar, groups), input: input) {}
       if outcome == :ceiling && !columnar.first && !input
@@ -208,7 +208,7 @@ module JedNative
     # Accounts for the input beside the rows that DISTINCT leaves, as `emit_distinct` holds both, and answers
     # where they go, or nil where they do not fit. `ordered` are the keys of a sort before that.
     def hold_scanned_distinct(plan, input, count, ordered, kept, output)
-      owner = input.hold(count) or return
+      owner = input.hold(input.kept(count)) or return
       bytes = owner.bytes + input.values(count, plan.order_expressions)
       # Scratch holds the rows with their keys, and then those once more as they leave the sort.
       most = ordered.empty? || !@spilling ? bytes : 2 * bytes += input.values(count, ordered)

@@ -28,6 +28,7 @@ module JedNative
       return @bytes = bytes if bytes
       @bytes = 8 * (values || codes).length * (codes ? 2 : 1)
       @bytes += (entries || values).sum { |value| value.is_a?(String) ? 40 + value.bytesize : 40 } if form == :text
+      @bytes += 8 * length if sized?
       @bytes += values.length * UUID_BYTES if form == :uuid
       @bytes += values.length * LeafColumns::DECIMAL_BYTES if form == :engine
     end
@@ -38,17 +39,27 @@ module JedNative
     # What `count` values from `first` hold beside their slots (memory.md §3).
     def payload(first, count)
       return (first...first + count).sum { |slot| LogicalMemory.payload(values[slot]) } if @form == :engine
-      return 0 unless @form == :text || @form == :decimal
-      return @payload ||= values.sum { |value| size(value) } if first.zero? && count == values.length
-      values[first, count].sum { |value| size(value) }
+      return 0 unless sized?
+      first.zero? && count == length ? (@payload ||= sizes.sum) : sizes[first, count].sum
+    end
+
+    def length = (@codes || values).length
+
+    # Whether what a value holds follows from its typed form, and is not nothing.
+    def sized? = @form == :text || @form == :decimal
+
+    # What each value holds beside its slot. The footprints of joins ask for it with every run.
+    def sizes
+      @sizes ||= if @codes then @entries.map { |value| size(value) }.values_at(*@codes)
+                 else values.map { |value| size(value) }
+                 end
     end
 
     # The same of the values at `slots`.
     def payload_at(slots)
-      return 0 unless %i[engine text decimal].include?(@form)
-      return payload(0, slots.length) if slots.length == values.length
-      return values.values_at(*slots).sum(&:bytesize) if @form == :text && @dense
-      slots.sum { |slot| size(values[slot]) }
+      return 0 unless sized? || @form == :engine
+      return payload(0, slots.length) if slots.length == length
+      sized? ? sizes.values_at(*slots).sum : slots.sum { |slot| size(values[slot]) }
     end
 
     # The same of one value.

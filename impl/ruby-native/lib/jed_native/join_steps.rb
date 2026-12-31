@@ -8,40 +8,30 @@ module JedNative
     # Rows a frame holds before it is handed on, unless one row has more matches.
     FRAME_ROWS = FoldOrder::CHECKPOINT_ROWS
 
-    # What the statement pays with. A frame is paid for before the next one is begun.
+    # What the statement pays with. A join that reaches a ceiling is given back to the row lanes: they do the
+    # work of a frame in another order, and a statement whose last charge reaches the ceiling may still answer.
     class Purse
       def initialize(engine)
         @engine, @limited = engine, engine.cost_limited?
-        @closings = {}
         @short = false
       end
 
-      # Stops at a ceiling that is reached with more work to come.
-      def test = (@engine.guard if @limited)
-
-      # Once a frame has owed more than was left, the next one ends the statement.
       def pay(units)
-        return if units.zero?
-        @engine.guard if @short
-        @short = @limited && units > @engine.cost_headroom
+        stop if @limited && units >= @engine.cost_headroom
         @engine.debit(units)
       end
 
-      # Whether the last frame owed more than was left. The row lanes tell whether anything followed.
+      # What the evaluator and the row lanes did for the join was charged past the purse.
+      def settle = (stop if @limited && @engine.cost_headroom <= 0)
+
+      # Whether that has ended the join.
       def short? = @short
 
-      # Notes how the last charge of a stage was made: with a test of the ceilings after it, without one, or
-      # `:elsewhere`, by a statement that read the relation. Stages are numbered in the order the row lanes
-      # run them.
-      def close(stage, tested) = (@closings[stage] = tested if @limited)
+      private
 
-      # A statement that spent just what it had may answer, unless its last charge was tested. Where that is
-      # not known, or the last frame owed more, the row lanes tell.
-      def settle
-        return unless @limited
-        last = @closings[@closings.keys.max]
-        JoinFrames.decline if @short || last == :elsewhere && @engine.cost_headroom <= 0
-        @engine.guard if last
+      def stop
+        @short = true
+        JoinFrames.decline
       end
     end
 
@@ -63,7 +53,6 @@ module JedNative
         first, last = 0, frame.length
         while first < last
           stop = [first + FRAME_ROWS, last].min
-          @purse.test
           @scan.kernel(dense).call(values, first, stop, @inputs, state, nil, slots) or JoinFrames.decline
           @purse.pay(state[ColumnProgram::FILTERING])
           state[ColumnProgram::FILTERING] = 0
@@ -88,8 +77,7 @@ module JedNative
     class Step
       # How many rows it was asked to match.
       attr_reader :probes
-      # `stage` numbers it for the purse.
-      attr_accessor :tests, :stage
+      attr_accessor :tests
       # What its rows would take up, if that is accounted for (JoinFootprint::Stage).
       attr_accessor :footprint
 
@@ -286,7 +274,6 @@ module JedNative
         values = KeyTable.values(columns)
         return join_many(frame, columns, values, count, &block) if @table.following
         found = @table.rows.values_at(*values)
-        @purse.close(@stage, !found.last.nil?)
         picks = nil
         if found.include?(nil)
           picks = present(found)
@@ -311,7 +298,6 @@ module JedNative
           end
         end
         pairs.sort!
-        @purse.close(@stage, !pairs.empty? && pairs.last >> POSITION_BITS == frame.length - 1)
         columns = @keys.map { |key| frame.column(key.left) }
         pairs.each_slice(FRAME_ROWS) do |slice|
           picks = slice.map { |pair| pair >> POSITION_BITS }
@@ -350,7 +336,6 @@ module JedNative
 
       def join_many(frame, columns, values, count, &block)
         table, following = @table.rows, @table.following
-        @purse.close(@stage, table.key?(values.last))
         picks, positions = [], []
         row = from = 0
         while row < count
@@ -388,7 +373,6 @@ module JedNative
         while first < count
           stop = [first + rows, count].min
           @purse.pay((stop - first) * width * CostSchedule::NESTED_PAIR)
-          @purse.close(@stage, !@tests.empty?)
           picks = (first...stop).flat_map { |row| Array.new(width, row) }
           settle(frame, picks, @side, all_rows * (stop - first), first, stop, &block)
           first = stop
@@ -415,7 +399,6 @@ module JedNative
         @table ||= @keys.table(@engine, @side)
         left = @keys.keys(@engine, frame)
         @purse.pay(count * width * CostSchedule::NESTED_PAIR + @table.units(left))
-        @purse.close(@stage, true)
         rows, following = @table.rows, @table.following
         picks, positions = [], []
         row = from = 0
@@ -451,12 +434,9 @@ module JedNative
         count = frame.length
         @probes += count
         batches, slots, picks = [], [], []
-        asked, last = @reader.read(frame.column(@slot).values, batches, slots, picks)
+        asked = @reader.read(frame.column(@slot).values, batches, slots, picks)
         found = JoinFrames::FoundRows.new(batches, slots)
-        unless last.nil?
-          @purse.pay(asked * @fetch + slots.length + LargeValues.units(@stored, found, 0, @columns))
-          @purse.close(@stage, picks.last == last)
-        end
+        @purse.pay(asked * @fetch + slots.length + LargeValues.units(@stored, found, 0, @columns))
         settle_found(frame, picks, found, 0, count, &block)
       end
 
@@ -492,16 +472,14 @@ module JedNative
       def self.comparable?(type, key) = Types::INTEGER_BITS.key?(key) ? Types::INTEGER_BITS.key?(type) : key == 'uuid' && type == key
 
       # Adds the batch and slot of each key's row, and the position of the key. Answers how many of the
-      # keys a stored one could equal, and the position of the last of them.
+      # keys a stored one could equal.
       def read(keys, batches, slots, picks)
         asked = index = 0
-        last = nil
         count = keys.length
         while index < count
           key = keys[index]
           unless key.nil? || key < @least || key > @greatest
             asked += 1
-            last = index
             open(key) if key < @low || key > @high
             if key >= @low && key <= @high && (slot = find(key))
               batches << @batch
@@ -511,7 +489,7 @@ module JedNative
           end
           index += 1
         end
-        [asked, last]
+        asked
       end
 
       private
@@ -571,7 +549,6 @@ module JedNative
         while row < count
           found = @found[keys[row]] || find(keys[row])
           units += found.units
-          @purse.close(@stage, found.length.positive?) if found.units.positive?
           if found.length.positive?
             side.append(found.parts)
             picks.concat(Array.new(found.length, row))
@@ -619,7 +596,7 @@ module JedNative
         while row < count
           @slots.each_with_index { |slot, index| @left[slot] = siblings[index][row] }
           first = found.length
-          asked = @reader.find(@engine, @left, found) do |same, owed|
+          @reader.find(@engine, @left, found) do |same, owed|
             units += owed
             if units > PAID_TOGETHER
               @purse.pay(units)
@@ -627,7 +604,6 @@ module JedNative
             end
             same
           end
-          @purse.close(@stage, found.length > first) if asked
           first.upto(found.length - 1) { picks << row }
           row += 1
           next if picks.length < FRAME_ROWS && row < count
@@ -641,7 +617,7 @@ module JedNative
 
     # Reads the rows of a relation for each row on its left as the row lanes do, by any access.
     class ProbeStep < Step
-      # `read` yields the rows for one left row, each already paid for, and answers whether it paid anything.
+      # `read` yields the rows for one left row, each already paid for.
       def initialize(engine, kind, range, purse, definitions, slots, filter, &read)
         super(kind, range, purse)
         @definitions, @slots, @filter, @read = definitions, slots, filter, read
@@ -656,11 +632,10 @@ module JedNative
         from = 0
         count.times do |row|
           @slots.each_with_index { |slot, index| left[slot] = siblings[index][row] }
-          found = @read.call(left) do |one|
+          @read.call(left) do |one|
             rows << one
             picks << row
           end
-          @purse.close(@stage, picks.last == row) if found
           next if rows.length < FRAME_ROWS && row + 1 < count
           hand_on(frame, rows, picks, from, row + 1, &block)
           rows, picks = [], []

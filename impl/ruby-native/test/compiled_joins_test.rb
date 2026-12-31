@@ -53,6 +53,13 @@ module NativeCompiledJoinsTests
   end
   JedNative::Engine.prepend(FirstSubqueries)
 
+  # Counts the folds of a scan that tests its rows with a subquery.
+  module StagedFolds
+    TALLY = Hash.new(0)
+    def staged_groups(...) = super.tap { |rows| TALLY[!rows.nil?] += 1 }
+  end
+  JedNative::Engine.prepend(StagedFolds)
+
   # Counts the blocks whose joined rows were grouped or told apart by column.
   module Groups
     TALLY = Hash.new(0)
@@ -252,7 +259,10 @@ module NativeCompiledJoinsTests
     'SELECT count(*) FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.a = t.a AND 100 / (u.id - 7) > 1)',
     'SELECT count(*) FROM owners o WHERE EXISTS (SELECT 1 FROM things h WHERE h.other = o.id)',
     'SELECT h.n FROM things h WHERE h.other NOT IN (SELECT id FROM owners)',
-    'SELECT t.id, count(*) FROM t WHERE NOT EXISTS (SELECT 1 FROM u WHERE u.c = t.c) GROUP BY t.id'
+    'SELECT t.id, count(*) FROM t WHERE NOT EXISTS (SELECT 1 FROM u WHERE u.c = t.c) GROUP BY t.id',
+    # Rows that fail give their bytes back before the first that asks for a table, and before the second table.
+    'SELECT count(*), sum(t.d) FROM t WHERE t.id > 60 AND EXISTS (SELECT 1 FROM u WHERE u.a = t.a) AND NOT EXISTS (SELECT 1 FROM u WHERE u.wide = t.b)',
+    'SELECT t.id, t.c FROM t WHERE t.id % 5 = 4 AND EXISTS (SELECT 1 FROM u WHERE u.a = t.a) AND NOT EXISTS (SELECT 1 FROM u WHERE u.wide = t.b)'
   ].freeze
 
   CORRELATED = [
@@ -315,11 +325,17 @@ module NativeCompiledJoinsTests
     'SELECT count(*) FROM t WHERE t.id < 5 OR t.b > (SELECT avg(b) FROM t)'
   ].freeze
 
-  # Under a limit the WHERE of these waits for the whole join.
+  # Under a limit the WHERE of these waits for the whole join. Where its first row does not ask for the subquery,
+  # or a condition can fail, it is tested row by row.
   FILTERED_JOINS = [
     'SELECT count(*), sum(t.b) FROM t JOIN u ON t.a = u.id WHERE t.d > (SELECT avg(d) FROM u)',
     'SELECT t.id, u.id FROM t LEFT JOIN u ON t.a = u.id WHERE t.b > (SELECT avg(b) FROM t) ORDER BY t.b DESC, t.id LIMIT 6',
-    'SELECT u.flag, count(*) FROM t JOIN u ON t.a = u.a WHERE t.b NOT IN (SELECT a FROM u WHERE a IS NOT NULL) GROUP BY u.flag'
+    'SELECT u.flag, count(*) FROM t JOIN u ON t.a = u.a WHERE t.b NOT IN (SELECT a FROM u WHERE a IS NOT NULL) GROUP BY u.flag',
+    'SELECT t.id, u.c FROM t JOIN u ON t.a = u.id WHERE u.a IN (SELECT a FROM t) LIMIT 30',
+    'SELECT DISTINCT u.c FROM t JOIN u ON t.a = u.id WHERE t.b > 5 AND u.a IN (SELECT a FROM t WHERE b > (SELECT min(b) FROM t))',
+    'SELECT count(*) FROM t JOIN u ON t.a = u.id WHERE t.id < 0 AND u.a IN (SELECT a FROM t)',
+    'SELECT count(*) FROM t JOIN u ON t.a = u.id WHERE t.id > 50 AND u.a IN (SELECT a FROM t)',
+    'SELECT count(*) FROM t JOIN u ON t.a = u.id WHERE 100 / t.id < 50 AND u.a IN (SELECT a FROM t)'
   ].freeze
 
   SETS = [
@@ -379,8 +395,23 @@ module NativeCompiledJoinsTests
         [cost, cost + 1, 1 + random.rand(cost), 1 + random.rand(cost)].each { |ceiling| same_answers(database, sql, max_cost: ceiling) }
         peak = same_answers(database, sql, max_query_memory_bytes: 10_000_000)[-3]
         [3000, peak - 1, peak].each { |bytes| same_answers(database, sql, max_query_memory_bytes: bytes) if bytes.positive? }
+        peak = same_answers(database, sql, max_query_memory_bytes: 10_000_000, max_cost: 10_000_000)[-3]
+        [peak - 1, peak].each { |bytes| same_answers(database, sql, max_query_memory_bytes: bytes, max_cost: 10_000_000) if bytes.positive? }
         [256, 5000].each { |bytes| same_answers(database, sql, work_mem: bytes) }
         same_answers(database, sql, max_query_memory_bytes: 10_000_000, work_mem: 20_000)
+      end
+    end
+  end
+
+  # A statement that reaches its ceiling with its last charge still answers, also where that charge is for an inner row
+  # that a condition drops.
+  def last_charges_are_not_tested
+    stores do |database, _|
+      ['SELECT DISTINCT t.a, count(*) FROM t JOIN u ON u.id = t.a WHERE t.id IN (1, 2, 3, 5, 8, 13, 21) AND u.id < 0 GROUP BY t.a',
+       'SELECT t.b, count(*) FROM t JOIN u ON u.id = t.a WHERE t.id IN (1, 2, 3, 5, 8, 13, 21) AND u.a < 20 GROUP BY t.b',
+       'SELECT t.b, u.c FROM t JOIN u ON u.id = t.a WHERE t.id IN (1, 2, 3, 5, 8, 13, 21) AND u.a < 20'].each do |sql|
+        cost = same_answers(database, sql, {})[-2]
+        1.upto(80) { |less| same_answers(database, sql, max_cost: cost - less) if cost > less }
       end
     end
   end
@@ -424,7 +455,7 @@ module NativeCompiledJoinsTests
   # Under a query-memory limit a join runs by column where it accounts for its rows as the row lanes do.
   def joins_account_for_their_rows
     stores do |database, store|
-      [[:fold, QUERIES[1]], [:fold, QUERIES[3]], [:rows, QUERIES[4]], [:fold, QUERIES[7]], [:sort, QUERIES[16]], [:rows, QUERIES[17]], [:rows, QUERIES[18]], [:sort, SORTS[4]], [:sort, SORTS[5]],
+      [[:fold, QUERIES[1]], [:fold, QUERIES[3]], [:project, QUERIES[4]], [:fold, QUERIES[7]], [:sort, QUERIES[16]], [:rows, QUERIES[17]], [:rows, QUERIES[18]], [:sort, SORTS[4]], [:sort, SORTS[5]],
        *PROBED_GROUPS.map { |sql| [:fold, sql] }, *PICKED_GROUPS.map { |sql| [:measured, sql] }].each do |role, sql|
         Observed::TALLY.clear
         outcome(database, sql, On.merge(max_query_memory_bytes: 10_000_000))
@@ -443,19 +474,24 @@ module NativeCompiledJoinsTests
         assert(Groups::TALLY == { true => 1 }, "#{store} ran #{sql} under a memory limit as #{Groups::TALLY}")
       end
       [{ max_cost: 10_000_000 }, { max_query_memory_bytes: 10_000_000 }].each do |options|
-        # A spool tests the rows of the last two one by one.
-        count = store == :file && options.key?(:max_query_memory_bytes) ? 8 : 10
         FILTERED.each_with_index do |sql, index|
           FirstSubqueries::TALLY.clear
           outcome(database, sql, On.merge(options))
-          assert(FirstSubqueries::TALLY[true].positive? == (index < count), "#{store} ran the subquery of #{sql} with #{options} as #{FirstSubqueries::TALLY}")
+          assert(FirstSubqueries::TALLY[true].positive? == (index < 10), "#{store} ran the subquery of #{sql} with #{options} as #{FirstSubqueries::TALLY}")
         end
       end
-      FILTERED_JOINS.each do |sql|
-        [{ max_cost: 10_000_000 }, ({ max_query_memory_bytes: 10_000_000 } if store == :memory)].compact.each do |options|
+      SEMI_JOINS.values_at(0, 2, 4, 6, 7, 8, 19).each do |sql|
+        [{ max_cost: 10_000_000 }, { max_query_memory_bytes: 10_000_000, max_cost: 10_000_000 }].each do |options|
+          StagedFolds::TALLY.clear
+          outcome(database, sql, On.merge(options))
+          assert(StagedFolds::TALLY == { true => 1 }, "#{store} folded #{sql} with #{options} as #{StagedFolds::TALLY}")
+        end
+      end
+      %i[measured sort measured project rows].zip(FILTERED_JOINS) do |role, sql|
+        [{ max_cost: 10_000_000 }, { max_query_memory_bytes: 10_000_000 }, { max_query_memory_bytes: 10_000_000, max_cost: 10_000_000 }].each do |options|
           Observed::TALLY.clear
           outcome(database, sql, On.merge(options))
-          assert(Observed::TALLY[:untested] == 1, "#{store} ran #{sql} with #{options} as #{Observed::TALLY}")
+          assert(Observed::TALLY.except(:skipped) == { role => 1 }, "#{store} ran #{sql} with #{options} as #{Observed::TALLY}")
         end
       end
       SORTS.first(4).each do |sql|
@@ -469,9 +505,11 @@ module NativeCompiledJoinsTests
         assert(Kept::TALLY[:kept] > Kept::TALLY[:read], "#{store} kept the scans of #{sql} under a memory limit as #{Kept::TALLY}")
       end
       (CORRELATED[1, 7] + CORRELATED.values_at(8, 9, 11, 13)).each do |sql|
-        Bodies::TALLY.clear
-        outcome(database, sql, On.merge(max_query_memory_bytes: 10_000_000))
-        assert(Bodies::TALLY[:program] > 20, "#{store} ran the bodies of #{sql} under a memory limit by #{Bodies::TALLY}")
+        [{}, { max_cost: 10_000_000 }].each do |options|
+          Bodies::TALLY.clear
+          outcome(database, sql, On.merge(max_query_memory_bytes: 10_000_000, **options))
+          assert(Bodies::TALLY[:program] > 20, "#{store} ran the bodies of #{sql} under a memory limit and #{options} by #{Bodies::TALLY}")
+        end
       end
     end
   end
@@ -517,6 +555,7 @@ module NativeCompiledJoinsTests
     columns_fold_whole
     as_many_joined_rows_as_a_leaf_has
     declined_joins_are_given_up
+    last_charges_are_not_tested
     puts 'ruby-native compiled joins: lanes, accounts, spilling and fallback passed'
   end
 end

@@ -18,12 +18,16 @@ module JedNative
 
     def cost_limited? = @max_cost.positive? || @lifetime_max_cost.positive?
 
-    def trap_free?(expression)
+    # Whether no value makes the expression fail. With `subqueries` those that do not depend on the row are
+    # known by then.
+    def trap_free?(expression, subqueries: false)
       pending = [expression]
       until pending.empty?
         node = pending.pop
         case node.kind
         when :column, :literal, :param, :star, :outer then next
+        when :initplan then subqueries ? next : (return false)
+        when :query_membership then return false unless subqueries && ColumnLookups.membership?(node)
         when :unary then return false unless TRAP_FREE_UNARY.include?(node.value) || settled?(node)
         when :binary
           next if !TRAP_FREE_BINARY.include?(node.value) && settled?(node)

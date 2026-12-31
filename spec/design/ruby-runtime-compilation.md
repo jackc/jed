@@ -455,12 +455,18 @@ are not read by column, such as derived tables, come from the row lanes as rows.
 The row lanes keep joins with a LATERAL relation or a hash key that is a decimal or float. In a
 file database a right side past work_mem goes to them as well, which hold it in scratch, and so do groups
 that would not fit. A WHERE that no program can test, such as one with a correlated subquery, is evaluated
-over the finished joined rows, and under a limit so is one with any subquery, whose limits then have the whole
-join before them. Joined rows for a window, or for a sort without a LIMIT, stay in memory while
-the most they could measure is within work_mem, and move to scratch from there. Under a ceiling a join runs
-here if none of its conditions or grouping keys can raise an error: only then does the order in which joined
-rows are made stay hidden. After two runs in a row that came to nothing
-a join stays with the row lanes.
+over the finished joined rows. Under a limit one with an uncorrelated subquery waits as well, since that subquery
+has the whole join before it. The frames of the join are then kept by position until it is complete and has been paid
+for. The WHERE is evaluated for the first joined row, with all of them held, and once its subqueries have run the
+frames are tested and handed on by column. If the first row does not ask for the subqueries, or a condition of the
+WHERE can fail, or a relation is not read from a table, the joined rows are tested as rows. Joined rows for a
+window, or for a sort without a LIMIT, stay in memory while the most they could measure is within work_mem, and
+move to scratch from there. Under a ceiling a join runs here if none of its conditions or grouping keys can raise
+an error: only then does the order in which joined rows are made stay hidden. Parts of a condition that read no
+row, such as `$1 + 20`, are evaluated beforehand to see that they have a value. A join that meets the ceiling
+starts over in the row lanes. They do the work in another order, and a statement whose last charge reaches the
+ceiling still answers. After two runs in a row that came to nothing for another reason a join stays with the row
+lanes.
 
 Under a query-memory limit (`join_footprint.rb`) the peak of the account is specified, although no joined row
 exists here until the end. So each step adds up what the row lanes would hold: the rows of each relation, the
@@ -471,7 +477,10 @@ cost ceiling, starts over in the row lanes, which find the limit that is reached
 base tables are read first, beside the rows of the scans that come before them, and their rows count with what
 is reserved for them. Only joins whose conditions cannot fail run this way. They fold where the block would hold its joined rows
 anyway, after a WHERE that is left has picked the rows of a frame, sort by columns of the joined rows with what `sort_rows` or `sort_spooled` would
-hold, and hand rows to the next stage otherwise. In a statement that may spill, the notes of the rows that a RIGHT
+hold, project columns beside which the joined rows are held till the block ends, and hand rows to the next stage otherwise.
+What the texts and decimals of a leaf or run hold is kept with its columns, at 8 bytes for a value, and gathered by
+position like the values. The rows that one left row finds count for the peak only near the end of a stage: before that,
+rows that were joined later hold more. Only the last frame is therefore gone through row by row. In a statement that may spill, the notes of the rows that a RIGHT
 or FULL join has matched count as well, and chains of lookups stay with the row lanes. Counts and sums over
 lookups by primary key have a join of their own there, which holds no joined rows (memory.md §6.6). The fold by
 column accounts for its tables, waiting keys and kept matches instead (`grouped_join_footprint.rb`), as long as
@@ -482,8 +491,9 @@ looking a value up, and adds up what the row lanes would charge:
 
 - `IN` and `NOT IN` over the one column of an uncorrelated subquery. The `Hash` holds the first position of each
   value, since each member up to the first match is charged. It belongs to the rows of the subquery and is
-  an extra that no limit accounts for, so it is kept only without a query-memory limit and for at most 2^18 rows.
-  Under such a limit the row lanes search the rows themselves.
+  an extra that no limit accounts for, for at most 2^18 rows. Under a query-memory limit it is made only while there
+  would be room for 96 bytes a row. Otherwise the rows themselves are searched, as in the supported cores
+  (memory.md §5.4).
 - An EXISTS or NOT EXISTS that the plan answers from a hash of the inner keys. That hash is built from columns
   by the hash step of a join. Under a query-memory limit its entries are reserved, and a hash that does not fit
   is built by the row lanes. Groups that were folded meanwhile are tested against the limit once more.
@@ -504,8 +514,15 @@ lanes.
 What a subquery may spend and hold under a limit depends on what the block has spent and holds when the first
 row asks for it. For a block over one table the spent units are known, so the filter is evaluated for its first
 row there, and only what the subqueries spent stays paid. The bytes are known for a fold, a projection and a
-sort. A block runs by row under a memory limit if it reads all its rows before it tests one, and under any
+sort, and for a block that reads all its rows before it tests one (`input_footprint.rb`). A block runs by row under a
 limit if its first row does not ask for the value.
+
+A fold whose filter has a subquery is not among those that the supported cores fold from the scan under a ceiling. The
+row lanes then hold every row of the table, give back each one that fails, and group the rest. The program folds from
+the columns all the same. Under a query-memory limit the peak follows from totals: all rows, or the table of an EXISTS
+beside the rows that are left when the first of them asks for it, or the groups beside the rows that passed. In a
+statement that may spill these are copies beside the others. A filter that hides the EXISTS in an OR runs by row there.
+What stops such a fold is left to the row lanes, since they do the work in another order.
 
 **Correlated subqueries** (`correlated_bodies.rb`). The body of a scalar subquery, EXISTS, `IN`, ARRAY or
 LATERAL that reads the row around it runs once for each of those rows. A body over one base table that
@@ -517,7 +534,7 @@ stages of the block take them from memory. What a run owes is added up and paid 
 run that would reach a ceiling, or meets an error, pays nothing, and the block runs instead. So do bodies that
 read an index in its order. Under a query-memory limit only bodies that fold plain columns without groups run
 here, and those whose rows are plain columns or constants, also sorted. The most that the block would hold follows from the number and size of the rows it would gather, and is
-reserved for a moment. Where only its bounds are known, the body runs if the peak covers them. The program is made once eight rows
+reserved for a moment. A body that filters its table gathers rows there only where a ceiling applies as well. Where only its bounds are known, the body runs if the peak covers them. The program is made once eight rows
 have asked for it. Within a statement up to 1024 small answers are kept by the values that the body read from
 the rows around it. An equal row pays what the first one did. This ends when, past the first 1024
 misses, too few rows find an answer.

@@ -47,6 +47,9 @@ module JedNative
         end
       end
 
+      # What the values of a text or decimal column hold beside their slots. Every frame and side tells.
+      def sizes(slot) = part(JoinFrames.typed(@batch, slot - @offset).sizes)
+
       # The engine's values of a column, of all rows or those `at` some positions.
       def values(slot, at = nil)
         ordinal = slot - @offset
@@ -78,6 +81,15 @@ module JedNative
       end
 
       def column(slot) = @columns[slot] ||= @range.cover?(slot) ? side_column(slot) : base_column(slot)
+
+      def sizes(slot)
+        unless @range.cover?(slot)
+          sizes = @base.sizes(slot)
+          return @picks ? sizes.values_at(*@picks) : sizes
+        end
+        sizes = @side.sizes(slot - @range.begin).values_at(*@positions)
+        @extended ? sizes.map { |size| size || 0 } : sizes
+      end
 
       def values(slot, at = nil)
         if @range.cover?(slot)
@@ -126,6 +138,8 @@ module JedNative
                            end
       end
 
+      def sizes(slot) = @range.cover?(slot) ? @side.sizes(slot - @range.begin).values_at(*@positions) : Array.new(@length, 0)
+
       def values(slot, at = nil)
         return Array.new(at ? at.length : @length) unless @range.cover?(slot)
         @side.values(slot - @range.begin).values_at(*(at ? @positions.values_at(*at) : @positions))
@@ -139,7 +153,7 @@ module JedNative
       def initialize
         @parts = []
         @length = 0
-        @columns, @values = {}, {}
+        @columns, @values, @sizes = {}, {}, {}
       end
 
       # Takes `slots` of a batch, or `count` of them from `first`.
@@ -164,6 +178,7 @@ module JedNative
       end
 
       def stored?(_ordinal) = false
+      def sizes(ordinal) = @sizes[ordinal] ||= @parts.length == 1 ? @parts[0].sizes(ordinal) : @parts.flat_map { |part| part.sizes(ordinal) }
 
       # The engine's values of a column, of all rows or those at `slots`.
       def values(ordinal, slots = nil)
@@ -178,7 +193,7 @@ module JedNative
 
       def initialize(batches, slots)
         @batches, @slots = batches, slots
-        @columns, @values = {}, {}
+        @columns, @values, @sizes = {}, {}, {}
       end
 
       def add(batch, slot)
@@ -195,8 +210,11 @@ module JedNative
         slots ? found_values(ordinal, slots) : @values[ordinal] ||= found_values(ordinal, (0...length))
       end
 
-      # The bytes that the value of a column takes in each row beside its slot.
-      def sizes(ordinal)
+      def sizes(ordinal) = @sizes[ordinal] ||= found_sizes(ordinal)
+
+      private
+
+      def found_sizes(ordinal)
         batch = column = values = nil
         Array.new(length) do |index|
           unless @batches[index].equal?(batch)
@@ -207,8 +225,6 @@ module JedNative
           column.size(values[@slots[index]])
         end
       end
-
-      private
 
       # The engine's values of the rows `slots`. Those in a row from one leaf are read together.
       def found_values(ordinal, slots)
@@ -221,7 +237,7 @@ module JedNative
         length = self.length
         values = Array.new(length)
         batch = source = widest = nil
-        dense, most, index = true, 0, 0
+        dense, index = true, 0
         while index < length
           unless @batches[index].equal?(batch)
             batch = @batches[index]
@@ -249,6 +265,7 @@ module JedNative
       def length = @rows.length
       def stored?(_ordinal) = false
       def row(index) = @rows[index]
+      def sizes(ordinal) = column(ordinal).sizes
 
       def column(ordinal)
         @columns[ordinal] ||= begin

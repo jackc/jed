@@ -402,6 +402,8 @@ module JedNative
     end
 
     def footprint_owner(footprint)
+      # The table of an EXISTS may have taken the room since.
+      return unless query_memory_room?(footprint.most)
       query_memory_owner.tap do |owner|
         query_memory_add(owner, footprint.most)
         query_memory_release(owner, footprint.most - footprint.level)

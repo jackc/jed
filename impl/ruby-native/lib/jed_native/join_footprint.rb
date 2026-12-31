@@ -29,23 +29,16 @@ module JedNative
       # `fixed` and the payload of each row, or `fixed` alone where all rows have the same.
       def each(frame, fixed)
         return fixed if none?
-        bytes = Array.new(frame.length, fixed)
-        @kinds.each do |slot, kind|
-          index = -1
-          sizes(frame, slot, kind).each { |size| bytes[index += 1] += size }
-        end
-        bytes
+        columns = @kinds.map { |slot, kind| sizes(frame, slot, kind) }
+        return columns[0].map { |size| size + fixed } if columns.length == 1
+        columns[0].zip(*columns.drop(1)).map { |sizes| sizes.sum + fixed }
       end
 
       private
 
       def sizes(frame, slot, kind)
-        case kind
-        when :text then frame.column(slot).values.map { |value| value ? value.bytesize : 0 }
-        when :decimal
-          frame.column(slot).values.map { |value| value.nil? || value.zero? ? 0 : ColumnProgram.groups(value.abs) * MemorySchedule::DECIMAL_GROUP }
-        else frame.values(slot).map { |value| value.nil? ? 0 : LogicalMemory.payload(value, kind) }
-        end
+        return frame.sizes(slot) if kind.is_a?(Symbol)
+        frame.values(slot).map { |value| value.nil? ? 0 : LogicalMemory.payload(value, kind) }
       end
     end
 
@@ -53,11 +46,11 @@ module JedNative
     # looks them up in the table or if the statement may spill. `mark` is what the note takes up that a row of
     # the relation was matched, where such notes are held till the unmatched rows have followed.
     class Stage
-      attr_reader :joined, :most
+      attr_reader :joined
 
       def initialize(row, payload, found, found_payload, mark, room)
         @row, @payload, @found, @found_payload, @mark, @room = row, payload, found, found_payload, mark, room
-        @joined = @most = @marked = 0
+        @joined = @most = @marked = @bound = 0
       end
 
       # Takes the rows `frame` that the step made of its candidates, the rows `positions` of `side` with
@@ -69,7 +62,16 @@ module JedNative
         add(frame)
         return if @found.nil? || positions.empty?
         found = @found_payload.none? ? @found : candidate_bytes(side, positions)
-        @most = [@most, peak(before, frame, found, positions.length, picks, fresh)].max
+        measure if waits?
+        @bound = @joined + @marked + (found.is_a?(Array) ? found.sum : found * positions.length)
+        @last = [before, frame, found, positions.length, picks, fresh]
+      end
+
+      # The most held at once so far. While the rows joined since the last candidates hold more than all that
+      # those could have added, they need no closer look.
+      def most
+        measure if waits?
+        @most
       end
 
       # Whether it needs to know which rows of the relation are matched for the first time.
@@ -84,9 +86,17 @@ module JedNative
 
       private
 
+      def waits? = @bound > @joined + @marked
+
+      def measure
+        @most = [@most, peak(*@last)].max
+        @bound = 0
+      end
+
       def candidate_bytes(side, positions)
-        bytes = @found_payload.each(side, @found)
-        positions.map { |position| bytes[position] }
+        # A step mostly has one side for all of its frames.
+        @side, @sizes = side, @found_payload.each(side, @found) unless side.equal?(@side)
+        @sizes.values_at(*positions)
       end
 
       # The most held at the end of a left row: what is joined by then, and its own candidates.
@@ -186,9 +196,23 @@ module JedNative
     # What each row of a frame that leaves takes up, or one number for all.
     def sizes(frame) = whole.each(frame, row(@plan.input_width))
 
+    # Reserves what the join holds till the last row is joined, and keeps the joined rows held. Answers their owner.
+    def finish_join(engine)
+      most = peak
+      @finished = @stages.last.joined
+      owner = engine.query_memory_owner
+      engine.query_memory_add(owner, most)
+      engine.query_memory_release(owner, most - @finished)
+      owner
+    end
+
+    # What a subquery holds since then has taken from the room.
+    def refresh = @room = @account.limit - @account.used
+
     # The most held at once. The lane declines where that does not fit, for the row lanes to end the
     # statement or to use scratch.
     def peak
+      return finished_peak if @finished
       JoinFrames.decline if @budget && [*@scanned.values, @driver, *@tables, *@stages.map(&:most), @kept].max > @budget
       level = most = 0
       reserve = lambda do |bytes|
@@ -240,6 +264,14 @@ module JedNative
     SLACK = 256
 
     private
+
+    # The same from where the join was finished.
+    def finished_peak
+      JoinFrames.decline if @budget && @kept > @budget
+      most = @finished + (@budget ? @kept : 0)
+      JoinFrames.decline if most > @room
+      most
+    end
 
     def row(width) = MemorySchedule::ROW + width * MemorySchedule::VALUE
 

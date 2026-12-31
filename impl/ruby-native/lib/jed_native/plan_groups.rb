@@ -147,22 +147,26 @@ module JedNative
       plan.group_keys.all? { |slot| lane_key_type?(types[slot]) } && plan.group_expressions.all? { |key| discard_safe?(key) }
     end
 
-    # The groups of such a scan for a later stage, a window or DISTINCT. The row operators read the whole
-    # input first, which only a memory limit can tell, and they report what stops them where it is. So does a
-    # fold under a ceiling whose HAVING or order may not be given up half way (cost.md §6.1).
+    # The groups of such a scan for a later stage, or where a subquery of the filter keeps the lanes above
+    # away. The row operators read the whole input first, which a memory limit can tell (InputFootprint), and
+    # they report what stops them where it is. So does a fold under a ceiling whose HAVING or order may not be
+    # given up half way (cost.md §6.1).
     def staged_groups(plan)
       return if plan.contradiction? || !folds_one_scan?(plan)
       columnar = column_plan(plan) or return
       if @query_memory
-        input = columnar.grouped? && scanned_input(plan) or return
+        input = scanned_input(plan) or return
         columnar = columnar.variant(slots: true) || return if input.slots
       end
       attempt = meter_mark
-      run, groups = column_run(plan, columnar, width: plan.aggregates.length, before: :scan)
+      run, groups = column_run(plan, columnar, width: plan.aggregates.length, before: :scan, input: input)
       rows = fold_columns(plan, columnar, run, groups, attempt, input: input) { discard_column_run(attempt) }
-      return rows unless rows && cost_limited? && cost_headroom <= 0
       # At the ceiling it depends on the order of the work whether the block can go on.
+      return rows if rows.nil? || !(cost_limited? && cost_headroom <= 0)
       discard(rows) if rows.is_a?(SpooledRows)
+      discard_column_run(attempt)
+    rescue Error => error
+      raise if attempt.nil? || error.sqlstate == '57014'
       discard_column_run(attempt)
     end
 
