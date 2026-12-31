@@ -450,7 +450,10 @@ base tables are read first, beside the rows of the scans that come before them, 
 is reserved for them. Only joins whose conditions cannot fail run this way. They fold where the block would hold its joined rows
 anyway and has no WHERE left, sort by columns of the joined rows with what `sort_rows` or `sort_spooled` would
 hold, and hand rows to the next stage otherwise. In a statement that may spill, the notes of the rows that a RIGHT
-or FULL join has matched count as well, and chains of lookups stay with the row lanes.
+or FULL join has matched count as well, and chains of lookups stay with the row lanes. Counts and sums over
+lookups by primary key have a join of their own there, which holds no joined rows (memory.md §6.6). The fold by
+column accounts for its tables, waiting keys and kept matches instead (`grouped_join_footprint.rb`), as long as
+all of them find room.
 
 **Subqueries by lookup** (`column_lookups.rb`). A program over one table can test subqueries by
 looking a value up, and adds up what the row lanes would charge:

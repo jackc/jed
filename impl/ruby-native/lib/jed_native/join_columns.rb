@@ -559,6 +559,10 @@ module JedNative
     def measured_join?(plan) = !(@spilling && indexed_chain?(plan, join_order(plan)))
 
     def join_footprint(plan, join)
+      if @spilling && (probes = grouped_probes(plan))
+        relation = plan.relations[join_order(plan).first]
+        return GroupedJoinFootprint.new(self, plan, join.definitions, @query_memory, work_mem, probes, waiting_keys(plan, relation, probes))
+      end
       steps = join_order(plan).drop(1).each_with_index.map { |index, step| [join_shape(plan, step, index), plan.physical.probes[index]] }
       hashed = steps.map { |shape, probe| !shape.hash_keys.nil? && probe.nil? }
       keeps_right = steps.map { |shape, probe| %i[right full].include?(shape.kind) && probe.nil? }

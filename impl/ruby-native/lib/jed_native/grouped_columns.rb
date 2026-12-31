@@ -234,7 +234,7 @@ module JedNative
         numbers = KeyOrder.gather(numbers, order) if order
         @owed += operands.units
         @totals = nil
-        fold(call, values, numbers, count).tap { |results| @footprint&.states(call, @totals, results) }
+        fold(call, values, numbers, count).tap { |results| @footprint&.states(call, values.first, @totals, results) }
       end
 
       # The places of the values that are new to their group, in the order of the aggregate.

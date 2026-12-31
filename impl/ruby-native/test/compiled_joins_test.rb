@@ -184,12 +184,20 @@ module NativeCompiledJoinsTests
     [:project, 'WITH x AS (SELECT a, sum(free) AS s FROM t GROUP BY a) SELECT p.a, p.s FROM x p JOIN x q ON p.a = q.a + 1 WHERE p.s > q.s']
   ].freeze
 
+  # Groups that a file database makes while it looks each row up by a primary key.
+  PROBED_GROUPS = [
+    'SELECT u.c, count(*) FROM t JOIN u ON t.a = u.id GROUP BY u.c',
+    'SELECT t.a, u.c, count(*) FROM t JOIN u ON t.a = u.id GROUP BY u.c, t.a',
+    'SELECT u.flag, sum(t.d), count(t.b) FROM t JOIN u ON t.a = u.id GROUP BY u.flag'
+  ].freeze
+
   # Groups and distinct rows of a join that hold more than running totals.
   JOINED_GROUPS = [
     'SELECT u.c, count(DISTINCT t.c), count(DISTINCT t.d) FROM t JOIN u ON t.a = u.id GROUP BY u.c',
     'SELECT u.flag, t.a % 5, count(*), sum(t.d), avg(t.b), max(t.id) FROM t LEFT JOIN u ON t.a = u.id GROUP BY ROLLUP (u.flag, t.a % 5)',
     'SELECT u.c, count(*) FILTER (WHERE t.flag), sum(t.free), min(t.b) FROM t RIGHT JOIN u ON t.a = u.id GROUP BY u.c',
     'SELECT count(DISTINCT t.d), sum(DISTINCT t.b) FROM t JOIN u ON t.a = u.id',
+    'SELECT t.a, max(t.d), max(t.free) FROM t JOIN u ON t.a = u.id GROUP BY t.a',
     'SELECT DISTINCT u.c, t.d FROM t JOIN u ON t.a = u.id ORDER BY t.d DESC, u.c',
     'SELECT DISTINCT lower(t.c), t.a % 7 FROM t LEFT JOIN u ON t.a = u.id'
   ].freeze
@@ -322,7 +330,7 @@ module NativeCompiledJoinsTests
   def limits_fall_where_they_did
     random = Random.new(7)
     stores do |database, _|
-      (QUERIES + KEYED_LOOPS + COMPUTED_INPUTS + SORTS + JOINED_GROUPS + FREE_DECIMALS.map(&:last) + SEMI_JOINS + CORRELATED + CORRELATED_JOINS + SETS + FAILING).each do |sql|
+      (QUERIES + KEYED_LOOPS + COMPUTED_INPUTS + SORTS + PROBED_GROUPS + JOINED_GROUPS + FREE_DECIMALS.map(&:last) + SEMI_JOINS + CORRELATED + CORRELATED_JOINS + SETS + FAILING).each do |sql|
         cost = same_answers(database, sql, {})[-2]
         [cost, cost + 1, 1 + random.rand(cost), 1 + random.rand(cost)].each { |ceiling| same_answers(database, sql, max_cost: ceiling) }
         peak = same_answers(database, sql, max_query_memory_bytes: 10_000_000)[-3]
@@ -372,7 +380,8 @@ module NativeCompiledJoinsTests
   # Under a query-memory limit a join runs by column where it accounts for its rows as the row lanes do.
   def joins_account_for_their_rows
     stores do |database, store|
-      [[:fold, QUERIES[1]], [:fold, QUERIES[3]], [:rows, QUERIES[4]], [:fold, QUERIES[7]], [:sort, QUERIES[16]], [:rows, QUERIES[17]], [:rows, QUERIES[18]], [:sort, SORTS[4]], [:sort, SORTS[5]]].each do |role, sql|
+      [[:fold, QUERIES[1]], [:fold, QUERIES[3]], [:rows, QUERIES[4]], [:fold, QUERIES[7]], [:sort, QUERIES[16]], [:rows, QUERIES[17]], [:rows, QUERIES[18]], [:sort, SORTS[4]], [:sort, SORTS[5]],
+       *PROBED_GROUPS.map { |sql| [:fold, sql] }].each do |role, sql|
         Observed::TALLY.clear
         outcome(database, sql, On.merge(max_query_memory_bytes: 10_000_000))
         assert(Observed::TALLY[role] == 1, "#{store} ran #{sql} under a memory limit as #{Observed::TALLY}")

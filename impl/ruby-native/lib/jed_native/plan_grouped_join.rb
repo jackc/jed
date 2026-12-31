@@ -222,22 +222,26 @@ module JedNative
 
     # How many distinct driver keys wait for a probe, and their reservation.
     def partial_capacity(plan, relation, probes, sums)
-      bytes, rows = PARTIAL_BYTES, PARTIAL_ROWS
+      bytes = PARTIAL_BYTES
       if sums
         bytes += PARTIAL_SUM_BYTES * plan.aggregates.length
-        rows = CONDITIONAL_ROWS
-      else
-        slots = probes.map { |probe| probe.key.left - relation.offset }
-        read = plan.touched[plan.relations.index(relation)]
-        return [0, nil] if read.each_with_index.any? { |touched, column| touched && !slots.include?(column) }
-        return [0, nil] unless plan.aggregates.all? { |call| call.args.first.kind == :star }
+        capacity = [relation.stored[:rows].length, CONDITIONAL_ROWS, work_mem / bytes].min
+      else capacity = waiting_keys(plan, relation, probes)
       end
-      capacity = [relation.stored[:rows].length, rows, work_mem / bytes].min
-      return [capacity, nil] unless @query_memory
+      return [capacity, nil] if @query_memory.nil? || capacity.zero?
       capacity /= 2 until capacity.zero? || @query_memory.reserve(capacity * bytes)
       held = query_memory_owner
       held.bytes += capacity * bytes
       [capacity, held]
+    end
+
+    # The same where no sums are gathered. Rows wait only if nothing but their keys is read.
+    def waiting_keys(plan, relation, probes)
+      slots = probes.map { |probe| probe.key.left - relation.offset }
+      read = plan.touched[plan.relations.index(relation)]
+      return 0 if read.each_with_index.any? { |touched, column| touched && !slots.include?(column) }
+      return 0 unless plan.aggregates.all? { |call| call.args.first.kind == :star }
+      [relation.stored[:rows].length, PARTIAL_ROWS, work_mem / PARTIAL_BYTES].min
     end
 
     # Adds a driver row to the sums its flag selects. A sum no row selects and

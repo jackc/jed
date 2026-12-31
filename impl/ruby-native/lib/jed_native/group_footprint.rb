@@ -10,7 +10,7 @@ module JedNative
     SLACK = 256
 
     # Whether it knows what the block would hold. A `spilling` one measures the running values as well,
-    # where the least or greatest text so far may shrink.
+    # where the least or greatest value so far may shrink. The greatest decimal does not if none is negative.
     def self.measures?(engine, plan, spilling)
       plan.aggregates.all? do |call|
         next false if call.extra[:within_group] || (call.extra[:aggregate_order] || []).any? || engine.aggregate_retention(call)
@@ -18,7 +18,7 @@ module JedNative
         case call.value
         when 'count' then true
         when 'sum', 'avg' then SUMS.include?(call.type)
-        when 'min', 'max' then JoinFootprint::SIZELESS.include?(call.args.first.type)
+        when 'min', 'max' then JoinFootprint::SIZELESS.include?(call.args.first.type) || call.value == 'max' && call.args.first.type == 'decimal'
         else false
         end
       end
@@ -57,10 +57,14 @@ module JedNative
       end
     end
 
-    # The running values of an aggregate with these `results`, whose decimal sums are `totals`.
-    def states(call, totals, results)
+    # The running values of an aggregate that folded `taken` to `results`, whose decimal sums are `totals`.
+    def states(call, taken, totals, results)
       return unless @budget
-      raise GroupedColumns::Declined if call.type == 'decimal' && %w[sum avg].include?(call.value) && totals.nil? && results.any?
+      if call.type == 'decimal' && call.value == 'max'
+        raise GroupedColumns::Declined if taken.any? { |value| !value.instance_of?(Decimal) && !value.nil? || value&.coefficient&.negative? }
+        @states += payload(results)
+      elsif call.type == 'decimal' && call.value != 'min' && totals.nil? && results.any? then raise GroupedColumns::Declined
+      end
       values = case call.value
                when 'count', 'min', 'max' then 1
                else call.type == 'f64' ? 5 : 2
