@@ -901,7 +901,7 @@ module JedNative
       return right unless known?(left)
       return left unless known?(right)
       return left if left == right
-      return left == 'record' ? right : left if comparison && [left, right].include?('record') && @engine.record_type?(left) && @engine.record_type?(right)
+      return left == 'record' ? right : left if comparison && [left, right].all? { |type| @engine.record_type?(type) && !type.end_with?('[]') }
       @engine.common_type(left, right)
     rescue Error => error
       raise unless comparison && %w[42804 42846].include?(error.sqlstate)

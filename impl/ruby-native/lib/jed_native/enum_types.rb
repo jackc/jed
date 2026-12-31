@@ -312,9 +312,7 @@ module JedNative
         if type.end_with?('[]') && (enum = @enums[type[0...-2]])
           elements = value.is_a?(String) ? Types.parse_array(value, 'text') : value
           raise Error.new('42846', "cannot cast to #{type}") unless elements.is_a?(Array)
-          return ArrayValue.new(elements.map { |element| element.nil? ? nil : enum_cast(element, enum) }, element_type: enum.name,
-                                dimensions: elements.respond_to?(:dimensions) ? elements.dimensions : nil,
-                                lower_bounds: elements.respond_to?(:lower_bounds) ? elements.lower_bounds : nil)
+          return cast_elements(elements, enum.name) { |element| enum_cast(element, enum) }
         end
         if value.is_a?(EnumValue) && !%w[text unknown].include?(Types.base(type))
           raise Error.new('42846', "cannot cast type #{value.type_name} to #{type}")
@@ -337,6 +335,8 @@ module JedNative
     def site_literal_target?(type) = @enums.key?(type) || super
 
     def common_type(a, b)
+      # Two arrays are matched by their element types.
+      return super if a != b && [a, b].all? { |type| type.to_s.end_with?('[]') }
       a_enum = @enums.key?(a.to_s.delete_suffix('[]'))
       b_enum = @enums.key?(b.to_s.delete_suffix('[]'))
       if a_enum || b_enum
@@ -460,7 +460,8 @@ module JedNative
         enum_adapt_literals(branches.map(&:last) + [fallback], type)
         enum_adapt_literals(branches.map(&:first), operand.type) if operand
       when :array
-        enum_adapt_literals(expression.args, type.delete_suffix('[]')) if type.end_with?('[]')
+        # The literals of a nested array are arrays, which the constructor has read.
+        enum_adapt_literals(expression.args, type.delete_suffix('[]')) unless expression.args.any? { |arg| arg.type.end_with?('[]') }
       end
     end
 

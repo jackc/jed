@@ -1,0 +1,123 @@
+# The type that several containers share (spec/design/types.md §4, array.md §12, composite.md §5,
+# enum.md §4): nested arrays of an enum or a composite, two arrays of different element types, and
+# the comparison of two composite types of the same fields. Oracle-clean: every record matches
+# PostgreSQL. Format: ../../../design/conformance.md.
+# requires: ddl.create_table, ddl.primary_key, dml.insert, query.select, query.order_by, query.where_eq, query.union, query.is_distinct_from, query.join_inner, expr.case, expr.coalesce, types.array, types.array_multidim, types.array_composite, types.composite, types.enum, types.i32, types.text, func.array, func.array_quantified, cast.explicit, resource.cost_metering
+
+statement ok
+CREATE TYPE pt AS (x i32, y text)
+
+statement ok
+CREATE TYPE pt2 AS (x i32, y text)
+
+statement ok
+CREATE TYPE pt3 AS (x i32, y i32)
+
+statement ok
+CREATE TYPE mood AS ENUM ('a', 'b')
+
+statement ok
+CREATE TYPE mood2 AS ENUM ('a', 'b')
+
+statement ok
+CREATE TABLE c (id i32 PRIMARY KEY, p pt, q pt2, r pt3, m mood, ma mood[], ma2 mood2[], pa pt[], qa pt2[], ia i32[])
+
+statement ok
+INSERT INTO c VALUES (1, '(1,b)', '(1,b)', '(1,2)', 'a', '{a,b}', '{a,b}', '{"(1,b)"}', '{"(1,b)"}', '{1}')
+
+# --- nested arrays of an enum or a composite ---
+
+query T nosort
+SELECT ARRAY[ma] FROM c
+----
+{{a,b}}
+
+query T nosort
+SELECT ARRAY[ma, ma] FROM c
+----
+{{a,b},{a,b}}
+
+query T nosort
+SELECT ARRAY[ma, '{b,NULL}'] FROM c
+----
+{{a,b},{b,NULL}}
+
+query T nosort
+SELECT ARRAY[ARRAY[m], ARRAY['b'::mood]] FROM c
+----
+{{a},{b}}
+
+query BB nosort
+SELECT m = ANY (ARRAY[ma, ma]), m = ALL (ARRAY[ma]) FROM c
+----
+true
+false
+
+query T nosort
+SELECT ARRAY[pa, pa] FROM c
+----
+{{"(1,b)"},{"(1,b)"}}
+
+query T nosort
+SELECT ARRAY[ARRAY[p], ARRAY[NULL::pt]] FROM c
+----
+{{"(1,b)"},{NULL}}
+
+query B nosort
+SELECT p = ANY (ARRAY[pa]) FROM c
+----
+true
+
+statement error 2202E
+SELECT ARRAY[ma, NULL] FROM c
+
+statement error 2202E
+SELECT ARRAY[ma, '{b}'] FROM c
+
+statement error 42804
+SELECT ARRAY[ma, m] FROM c
+
+# --- arrays of different elements ---
+
+statement error 42846
+SELECT ARRAY[ma, ma2] FROM c
+
+statement error 42846
+SELECT coalesce(ma, ia) FROM c
+
+statement error 42846
+SELECT CASE WHEN true THEN ia ELSE ma END FROM c
+
+statement error 42846
+SELECT ma FROM c UNION ALL SELECT ia FROM c
+
+statement error 42846
+SELECT coalesce(pa, qa) FROM c
+
+# --- two composite types of the same fields ---
+
+query BBB nosort
+SELECT p = q, p < q, p IS DISTINCT FROM q FROM c
+----
+true
+false
+false
+
+query I nosort
+SELECT x.id FROM c AS x JOIN c AS y ON x.p = y.q
+----
+1
+
+query BB nosort
+SELECT p = ANY (qa), p IN (SELECT q FROM c) FROM c
+----
+true
+true
+
+query T nosort
+SELECT nullif(p, q) FROM c
+----
+NULL
+
+statement error 42883
+SELECT pa = qa FROM c

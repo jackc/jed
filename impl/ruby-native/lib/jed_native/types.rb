@@ -480,6 +480,11 @@ module JedNative
       @lower_bounds = lower_bounds || [lower_bound] * @dimensions.length
       raise Error.new('54000', "number of array dimensions (#{@dimensions.length}) exceeds the maximum allowed (6)") if @dimensions.length > 6
     end
+    # Arrays of the same elements in another shape are not equal (array.md §5). The hash may be the
+    # same for them.
+    def ==(other) = super && same_shape?(other)
+    def eql?(other) = super && same_shape?(other)
+    def same_shape?(other) = !other.is_a?(ArrayValue) || @dimensions == other.dimensions && @lower_bounds == other.lower_bounds
     def lower_bound = @lower_bounds.first || 1
     def lower_bound=(value)
       @lower_bounds[0] = value

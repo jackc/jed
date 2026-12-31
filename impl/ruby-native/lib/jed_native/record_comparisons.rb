@@ -7,7 +7,9 @@ module JedNative
   module RecordComparisons
     def validate_comparison(left, right)
       types = [left.type, right.type]
-      records = types.all? { |type| record_type?(type) } && types.any? { |type| type.start_with?('record') }
+      # Two composite types compare as the records that they are, but their arrays do not.
+      records = types.all? { |type| record_type?(type) } &&
+                (types.any? { |type| type.start_with?('record') } || types.uniq.length == 2 && types.none? { |type| type.end_with?('[]') })
       return super unless records && types.map { |type| type.end_with?('[]') }.uniq.length == 1
       return super if left.kind == :row && right.kind == :row
       shapes = [compared_fields(left, right.type), compared_fields(right, left.type)]
@@ -47,7 +49,8 @@ module JedNative
         types = fields.map { |field| domain_param_type(Types.normalize(field[:type])) }
         next true if types.include?('unknown')
         shapes = fields.zip(types).map { |field, type| field[:record_fields] || @types[type.delete_suffix('[]')] }
-        next types.uniq.length == 1 unless shapes.all?
+        # Two composite types are different types, though a record of the same fields is like either.
+        next types.uniq.length == 1 unless shapes.all? && types.any? { |type| type.start_with?('record') }
         types.map { |type| type.end_with?('[]') }.uniq.length == 1 && same_record_fields?(*shapes)
       end
     end

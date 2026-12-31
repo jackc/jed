@@ -1,0 +1,127 @@
+# Arrays of the same elements in another shape are different values wherever rows are matched
+# (spec/design/array.md §5): GROUP BY, DISTINCT, count(DISTINCT), the set operations, window
+# partitions, IN over a subquery, a correlated EXISTS, and the same inside a composite.
+# Oracle-clean: every record matches PostgreSQL. Format: ../../../design/conformance.md.
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.order_by, query.where_eq, query.derived_table, query.distinct, query.group_by, query.aggregates, query.aggregate_distinct, query.union, query.intersect, query.except, query.window, query.window_aggregate, query.subquery_in, query.subquery_correlated, query.join_inner, types.array, types.array_multidim, types.composite, types.i32, types.i64, types.text, cast.explicit, resource.cost_metering
+
+statement ok
+CREATE TYPE pair AS (n i32, a i32[])
+
+statement ok
+CREATE TABLE s (id i32 PRIMARY KEY, a i32[], t text[], p pair)
+
+statement ok
+INSERT INTO s VALUES
+  (1, '{1,2}', '{a,b}', ROW(1, '{1,2}')),
+  (2, '{{1},{2}}', '{{a},{b}}', ROW(1, '{{1},{2}}')),
+  (3, '[2:3]={1,2}', '[2:3]={a,b}', ROW(1, '[2:3]={1,2}')),
+  (4, '{{1,2}}', '{{a,b}}', ROW(1, '{{1,2}}')),
+  (5, '{{1},{2}}', '{{a},{b}}', ROW(1, '{{1},{2}}'))
+
+query TI nosort
+SELECT a, count(*) FROM s GROUP BY a ORDER BY a
+----
+{1,2}
+1
+[2:3]={1,2}
+1
+{{1,2}}
+1
+{{1},{2}}
+2
+
+query TI nosort
+SELECT t, count(*) FROM s GROUP BY t ORDER BY t
+----
+{a,b}
+1
+[2:3]={a,b}
+1
+{{a,b}}
+1
+{{a},{b}}
+2
+
+query II nosort
+SELECT min(id), count(*) FROM s GROUP BY p ORDER BY 1
+----
+1
+1
+2
+2
+3
+1
+4
+1
+
+query T nosort
+SELECT DISTINCT t FROM s ORDER BY t
+----
+{a,b}
+[2:3]={a,b}
+{{a,b}}
+{{a},{b}}
+
+query III nosort
+SELECT count(DISTINCT a), count(DISTINCT t), count(DISTINCT p) FROM s
+----
+4
+4
+4
+
+query T nosort
+SELECT a FROM s WHERE id < 3 UNION SELECT a FROM s WHERE id > 2 ORDER BY 1
+----
+{1,2}
+[2:3]={1,2}
+{{1,2}}
+{{1},{2}}
+
+query T nosort
+SELECT a FROM s EXCEPT SELECT a FROM s WHERE id = 1 ORDER BY 1
+----
+[2:3]={1,2}
+{{1,2}}
+{{1},{2}}
+
+query T nosort
+SELECT t FROM s INTERSECT SELECT t FROM s WHERE id = 2
+----
+{{a},{b}}
+
+query II nosort
+SELECT id, count(*) OVER (PARTITION BY a) FROM s ORDER BY id
+----
+1
+1
+2
+2
+3
+1
+4
+1
+5
+2
+
+query I nosort
+SELECT id FROM s WHERE t = (SELECT t FROM s WHERE id = 2) ORDER BY id
+----
+2
+5
+
+query I nosort
+SELECT id FROM s WHERE t IN (SELECT t FROM s WHERE id = 1) ORDER BY id
+----
+1
+
+query I nosort
+SELECT id FROM s AS o WHERE EXISTS (SELECT 1 FROM s AS i WHERE i.t = o.t AND i.id = 5) ORDER BY id
+----
+2
+5
+
+query II nosort
+SELECT x.id, y.id FROM s AS x JOIN s AS y ON x.a = y.a WHERE x.id < y.id ORDER BY 1, 2
+----
+2
+5

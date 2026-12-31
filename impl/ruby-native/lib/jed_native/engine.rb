@@ -774,10 +774,18 @@ module JedNative
         values = fields.zip(value).map { |field, item| assign(item, field) }
         CompositeValue.of(type, fields, values)
       elsif type.end_with?('[]') && @types.key?(type[0...-2])
-        ArrayValue.new(value.map { |v| cast_value(v, type[0...-2]) }, element_type: type[0...-2])
+        cast_elements(value, type[0...-2]) { |v| cast_value(v, type[0...-2]) }
       else
         Types.cast(value, type, source_type: source_type)
       end
+    end
+
+    # An array of `values`, each cast by the block, in the shape they have: `values` is an array, or the
+    # arguments of a constructor, which may be arrays themselves.
+    def cast_elements(values, element_type)
+      values = ArrayValue.new(values) unless values.is_a?(ArrayValue)
+      ArrayValue.new(values.map { |value| yield value unless value.nil? }, element_type: element_type,
+                     dimensions: values.dimensions, lower_bounds: values.lower_bounds)
     end
 
     def compile_filter(node, columns)
@@ -897,7 +905,7 @@ module JedNative
             if known.any? { |t| t.end_with?('[]') } && (other = known.find { |t| !t.end_with?('[]') })
               raise Error.new('42804', "types #{known.find { |t| t.end_with?('[]') }} and #{other} cannot be matched")
             end
-            compared = name == 'nullif' && args.map(&:type).include?('record') && args.all? { |arg| record_type?(arg.type) }
+            compared = name == 'nullif' && args.all? { |arg| record_type?(arg.type) && !arg.type.end_with?('[]') }
             compared ? args.first.type : site_common_type(args)
           rescue Error => error
             # NULLIF compares its arguments, so a mismatch is a missing operator.
