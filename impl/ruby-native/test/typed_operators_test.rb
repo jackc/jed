@@ -183,7 +183,7 @@ module NativeTypedOperatorsTests
       when 7 then "#{number}::text || c"
       when 8 then "round(#{number} / 3.0, 1) / #{other}"
       when 9 then pick("c || '-' || a::text", 'upper(c) || name', "lpad(c, 6, '0')", 'name || c', 'length(c) + a')
-      when 10 then pick('day + a', 'day', 'at', "extract(year FROM day)", "coalesce(day, '2020-01-01')")
+      when 10 then pick("jsonb_build_object('k', a, 'n', #{number}, 't', c)", "json_build_array(#{number}, day, name)", 'to_jsonb(at)', "jsonb_build_object(c, #{number})", 'day + a', 'day', 'at', "extract(year FROM day)", "coalesce(day, '2020-01-01')")
       when 11 then pick('f * 2', 'g + 0.5', 'g * g', 'f > g', 'pad', 'name')
       when 12 then pick(pattern, "CASE WHEN #{pattern} THEN a END", "regexp_replace(c, '[a-b]+', 'z') || name")
       else pick('10 / a', 'a % 3', '-b', 'abs(a)', 'greatest(a, id)', 'a IN (1, 2, 5)', 'flag AND a > 2')

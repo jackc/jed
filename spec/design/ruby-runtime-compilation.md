@@ -288,7 +288,7 @@ whole-table sum takes too.
 **Parts left to the evaluator.** An expression without a form of its own becomes one evaluator call inside the
 loop, over the engine's values of the columns it reads. `evaluate_apart` measures what the call charges and
 takes it back, so the program owes it with the rest. This needs a block whose expressions are all on the
-safe-to-discard list of cost.md §6.1, or match regular expressions, and that runs no query and no host code. A run that raises an error, or
+safe-to-discard list of cost.md §6.1, match regular expressions or build a JSON value, and that runs no query and no host code. A run that raises an error, or
 that a ceiling cuts short, also gives back the scalar bytes it allocated and the patterns it was the first to pay for. The result of such a call can leave
 the program or be counted; a program works on it further only if it is an integer, a Boolean, text, an f64, a
 date or a timestamp. Any other unsupported part declines the block.

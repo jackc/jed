@@ -433,7 +433,7 @@ module JedNative
     # Whether a program may leave parts of a block to the evaluator: a pass that is discarded leaves nothing
     # behind.
     # A run that is given back also gives back what it paid for a pattern (`rewind_values`).
-    def callable_block?(columnar, outer: false) = !labeled_collations? && columnar.expressions.all? { |expression| discard_safe?(expression, outer: outer, regex: true) }
+    def callable_block?(columnar, outer: false) = !labeled_collations? && columnar.expressions.all? { |expression| discard_safe?(expression, outer: outer, program: true) }
 
     # What a run of rows changes beside the cost: the bytes its values allocated, and the patterns it was the
     # first to pay for.
