@@ -85,10 +85,16 @@ module JedNative
       raise
     end
 
-    # A plan of an older version of the tables would keep its rows alive.
+    # A plan of an older version of the tables would keep its rows alive. A write comes here several times,
+    # mostly with the tables of the time before.
     def forget_stale_plans
+      seen = @kept.tables_seen
+      return if seen && seen.length == @tables.length && @tables.all? { |name, table| table.equal?(seen[name]) }
+      @kept.tables_seen = @tables.dup
       @native_execution_plans&.delete_if { |_, cached| !same_tables?(cached) }
-      @kept.point_cursor_plans&.delete_if { |statement, plan| !plan.table.equal?(@tables[statement[:from].first[:name]]) }
+      return unless @kept.point_cursor_plans&.any?
+      current = @tables.each_value.with_object({}.compare_by_identity) { |table, held| held[table] = true }
+      @kept.point_cursor_plans.delete_if { |_, plan| !current.key?(plan.table) }
     end
 
     # The row that an entry of an ordered index refers to. Like PagedRows#converted, these two are written

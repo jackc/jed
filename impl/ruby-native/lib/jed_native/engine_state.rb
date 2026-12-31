@@ -13,7 +13,7 @@ module JedNative
       :registry_types, :refreshed_environment, :refreshed_tables, :refreshed_types, :host_functions,
       :host_environment, :domain_plan_key, :domain_plans, :domain_types_cache, :domain_types_key,
       :relation_field_plans, :scope_columns, :classes, :with_bodies, :query_shape_cache, :cursor_metadata,
-      :point_cursor_plans, :scalar_cursor_plans
+      :point_cursor_plans, :scalar_cursor_plans, :tables_seen
     )
 
     # What the current statement, or a part of it, is in the middle of.
