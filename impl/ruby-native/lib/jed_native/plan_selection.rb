@@ -152,7 +152,7 @@ module JedNative
       pipelines = scan_pipelines(plan, table, inventory)
       whole = pipelines.find { |pipeline| pipeline.access.full? && pipeline.index_order.nil? }
       pipelines.select! { |pipeline| admits?(0, 0, scan_method(pipeline), pipeline.access, pipeline.index_order) }
-      pipelines.reject! { |pipeline| empty_containment?(pipeline.access) } if pipelines.include?(whole)
+      pipelines.reject! { |pipeline| empty_containment?(pipeline.access) } if pipelines.include?(whole) && conjuncts(plan.filter).length == 1
       return if pipelines.empty?
 
       winner = pipelines.min_by.with_index do |pipeline, index|
@@ -161,7 +161,8 @@ module JedNative
       plan.physical = pipeline_physical(plan, winner)
     end
 
-    # `column @> '{}'` matches every non-NULL array, which no term finds.
+    # `column @> '{}'` matches every non-NULL array, which no term finds. Alone in a filter it is no reason
+    # to read the index (estimator.md §9.1).
     def empty_containment?(access)
       return false unless access.kind == :gin && access.bound[:arms].length == 1 && access.bound[:arms].first[1] == '@>'
 

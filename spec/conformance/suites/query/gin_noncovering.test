@@ -2,7 +2,7 @@
 # both the recheck and the projection. The five-digit prefix orders keys by
 # n, while the suffix varies their width. Dense posting runs have scattered
 # false positives and the sparse term 99 skips whole table leaves.
-# requires: ddl.create_table, ddl.primary_key, ddl.gin_index, dml.insert, dml.insert_select, dml.insert_multi_row, dml.delete, query.select, query.set_returning, query.gin_scan, query.gin_any_eq, query.gin_array_eq, query.gin_contained, query.gin_mutation, query.where_eq, query.order_by, query.order_by_pk_scan, query.limit, query.offset, query.bounded_limit_streaming, types.i64, types.text, types.array, expr.text_concat, expr.arithmetic, expr.case, cast.operator, func.array, func.array_containment, func.array_quantified, harness.params, resource.cost_limit
+# requires: ddl.create_table, ddl.primary_key, ddl.gin_index, dml.insert, dml.insert_select, dml.insert_multi_row, dml.delete, query.select, query.set_returning, query.gin_scan, query.gin_any_eq, query.gin_array_eq, query.gin_contained, query.gin_mutation, query.where_eq, query.order_by, query.order_by_pk_scan, query.limit, query.offset, query.bounded_limit_streaming, types.i64, types.text, types.array, expr.text_concat, expr.arithmetic, expr.case, cast.operator, func.array, func.array_containment, func.array_quantified, harness.params, resource.cost_limit, resource.cost_metering
 
 statement ok
 CREATE TABLE docs (id text PRIMARY KEY, n bigint, tags bigint[])
@@ -113,3 +113,19 @@ WHERE tags <@ ARRAY[-7::bigint, 3::bigint] ORDER BY id
 2
 2052
 0
+
+# An empty array beside another conjunct leaves the index a candidate (estimator.md §9.1).
+statement ok
+CREATE TABLE beside (id i32 PRIMARY KEY, h i32, xs i32[])
+
+statement ok
+INSERT INTO beside SELECT n, n % 5, ARRAY[n % 4, n % 7] FROM generate_series(1, 200) g(n)
+
+statement ok
+CREATE INDEX beside_xs ON beside USING gin (xs)
+
+# cost: 2597
+query I nosort
+SELECT count(*) FROM beside WHERE xs @> '{}' AND id > 5
+----
+195
