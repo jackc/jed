@@ -71,7 +71,7 @@ module JedNative
       kept = accounts_memory? || @spilling ? stage_rows(plan.touched[index]) : RowBuffer.new(self, mask: plan.touched[index], owner: nil)
       done = catch(:untyped) do
         next whole_rows(plan, index, kept) unless filter
-        tested_rows(plan, index, scan, kept, whole: residual && kept.is_a?(RowBuffer) && !kept.owner.nil?)
+        tested_rows(plan, index, scan, kept, whole: residual && !@query_memory.nil?)
       end
       return kept if done
       discard_rows(kept, attempt)
@@ -97,8 +97,8 @@ module JedNative
       rows.each { |row| kept << row }
     end
 
-    # The filter of a block whose rows stay in memory narrows a relation that was read as a `whole`: all of
-    # its rows are reserved, and those that fail give theirs back at the end.
+    # The filter of a block narrows a relation that was read as a `whole`: all of its rows are reserved, and
+    # those that fail give theirs back at the end. In a statement that may spill, the rows that pass are a copy.
     def tested_rows(plan, index, scan, kept, whole:)
       # A subquery of the evaluator's conditions would reserve its own rows among these.
       return if (@query_memory || @spilling) && scan.rest.any? { |step| step.is_a?(Expression) && ColumnProgram.uncalled?(step) }
@@ -107,27 +107,34 @@ module JedNative
       reader = BatchRows.new(plan, index, touched_ordinals(plan, index), row_reference_columns(plan, index))
       slots, reserved = [], 0
       outcome = run.call(output: slots) do |batch, first, count|
-        reserved += reserve_scanned(plan, index, kept, batch, first, count) if whole
+        if whole
+          reserved += (bytes = scanned_bytes(plan, index, batch, first, count))
+          query_memory_add(kept.owner, bytes) unless @spilling
+        end
         found = reader.read(batch, slots)
         found.select! { |row| passes?(scan.rest, row) } unless scan.rest.empty?
-        whole ? kept.rows.concat(found) : keep_batch(kept, found)
+        whole && !@spilling ? kept.rows.concat(found) : keep_batch(kept, found)
         slots.clear
       end
       return if outcome != :done || cost_limited? && run.units + run.visited >= cost_headroom
-      query_memory_release(kept.owner, reserved - kept.rows.sum { |row| query_memory_row_bytes(row, nil, kept.mask) }) if whole
+      if whole && @spilling
+        # The row lanes would move them to scratch.
+        return if reserved > work_mem || reserved > @query_memory.limit - @query_memory.used
+        query_memory_release(query_memory_owner.tap { |owner| query_memory_add(owner, reserved) })
+      elsif whole
+        query_memory_release(kept.owner, reserved - kept.rows.sum { |row| query_memory_row_bytes(row, nil, kept.mask) })
+      end
       debit(run.units + run.visited)
       @paths&.filter(run.visited)
       trace_scan(plan, run.source, index)
       true
     end
 
-    # Reserves the rows of a run. One with a value that has no typed form is left to the row lanes.
-    def reserve_scanned(plan, index, kept, batch, first, count)
+    # What the rows of a run take up. One with a value that has no typed form is left to the row lanes.
+    def scanned_bytes(plan, index, batch, first, count)
       columns = touched_ordinals(plan, index).map { |ordinal| batch.column(ordinal) or throw(:untyped) }
       bytes = count * (MemorySchedule::ROW + plan.relations[index].stored[:columns].length * MemorySchedule::VALUE)
-      bytes += columns.sum { |column| column.payload(first, count) }
-      query_memory_add(kept.owner, bytes)
-      bytes
+      bytes + columns.sum { |column| column.payload(first, count) }
     end
 
     def passes?(steps, row)
