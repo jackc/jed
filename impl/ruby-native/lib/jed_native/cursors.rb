@@ -178,7 +178,7 @@ module JedNative
     attr_reader :columns, :column_types
     alias column_names columns
     SHARED_CACHES = %i[@native_execution_plans @native_lasting_writes @native_select_plans @native_compiled_arguments @native_compiled_aggregates @native_compiled_relations @native_compiled_join_predicates
-                       @native_cte_validation].freeze
+                       @native_cte_validation @native_table_parts @native_insert_parts].freeze
     REPLACED_STATE = (SharedDatabase::CATALOGS + %i[@native_binding_plans @savepoints
       @params @queued_references @native_query_shape_cache @subquery_hoists]).freeze
     # These maps carry no mutable execution state. Domain routing rechecks its
@@ -202,7 +202,7 @@ module JedNative
       params = bound if prebound_types && bound
       SHARED_CACHES.each do |name|
         next if session.engine.instance_variable_defined?(name)
-        cache = %i[@native_compiled_arguments @native_compiled_aggregates @native_compiled_relations @native_compiled_join_predicates].include?(name) ? {} : {}.compare_by_identity
+        cache = %i[@native_table_parts @native_compiled_arguments @native_compiled_aggregates @native_compiled_relations @native_compiled_join_predicates].include?(name) ? {} : {}.compare_by_identity
         session.engine.instance_variable_set(name, cache)
       end
       @engine = session.engine.dup

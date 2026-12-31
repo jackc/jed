@@ -7,103 +7,57 @@ module JedNative
     def insert(stmt)
       t = table(stmt[:table])
       names = stmt[:columns] || t[:columns].map { |c| c[:name] }
-      indices = mutation_target_indices(t, names, SourcePosition.part(names, :names))
+      definition = table_parts(t)
+      parts = insert_parts(stmt, definition)
+      indices = parts.indices ||= mutation_target_indices(t, names, SourcePosition.part(names, :names))
       refuse_always_columns(t, stmt, indices) if stmt[:query]
-      defaults = t[:columns].each_with_index.map do |column, ordinal|
-        position = indices.index(ordinal)
-        needed = stmt[:default_values] || position.nil? || overridden_identity?(stmt, column) ||
-                 (stmt[:rows] || []).any? { |row| row[position]&.dig(:kind) == :default }
-        (node = column_default_node(column)) && needed ? fold_constants(compile(node, [])) : nil
+      defaults = insert_defaults(t, stmt, parts)
+      # The statement resolves before its rows are read or its VALUES slots are evaluated.
+      refused, prepared = insert_slots(t, stmt, parts) unless stmt[:query]
+      assignment_columns, positions = parts.positions ||= insert_targets(t, stmt, indices)
+      conflict = stmt[:on_conflict]
+      planned = @plan_run&.write
+      return_scope, return_exprs, return_columns =
+        planned ? [planned.returning_scope, planned.returning, planned.returning_columns] : parts.returning || mutation_returning(stmt, t, :insert)
+      arbiters, assignments, predicate = parts.conflict || resolve_conflict(t, stmt, planned) if conflict
+      if parts.plain
+        parts.returning = [return_scope, return_exprs, return_columns]
+        parts.conflict = [arbiters, assignments, predicate] if arbiters&.all? { |arbiter| arbiter[:written].instance_of?(Hash) } && plain_indexes?(t)
+        arbiters = arbiters&.map { |arbiter| arbiter.merge(written: arbiter[:written].dup) }
       end
       source = stmt[:query] && retain_for_statement(select_source(stmt[:query]))
-      inputs = source ? source.rows : stmt[:rows]
-      # Resolve every VALUES slot first so its uncorrelated subqueries fold in
-      # row-major order. Materialize all rows before RETURNING and conflict
-      # subqueries are allowed to run (cost.md §3).
-      refused = {}
-      prepared = if source
-        inputs.each do |input|
-          raise Error.new('42601', 'INSERT column count mismatch') unless input.length == indices.length
-        end
+      if source
+        inputs = source.rows
+        raise Error.new('42601', 'INSERT column count mismatch') unless inputs.all? { |input| input.length == indices.length }
         # Source types are identical for every row. Keep one descriptor per
         # column instead of allocating rows × columns identical expressions.
-        source.columns.each_with_index.map do |column, position|
+        prepared = source.columns.each_with_index.map do |column, position|
           adapted = stmt[:adapted_literals]&.key?(position)
           Expression.new(kind: :source, type: adapted ? t[:columns][indices[position]][:type] : column[:type])
         end
-      else
-        # The names of every row resolve before any slot is held to its column's type.
-        literals = {}
-        compiled = inputs.map do |input|
-          unless stmt[:default_values] || input.length == indices.length
-            raise Error.new('42601', 'INSERT column count mismatch')
-          end
-          input.each_with_index.map do |node, position|
-            column = t[:columns][indices[position]]
-            next if stmt[:default_values] || node[:kind] == :default || overridden_identity?(stmt, column)
-            compile_slot(node, literals)
-          end
-        end
-        inputs.each_with_index.map do |input, row|
-          input.each_with_index.map do |node, position|
-            column = t[:columns][indices[position]]
-            expression = compiled[row][position]
-            if expression
-              next expression if expression.kind == :literal && stored_as_it_is?(expression.value, expression, column)
-              begin
-                require_slot(t, expression, column, node, SourcePosition.part(input, :slots)&.[](position))
-              rescue Error => error
-                raise unless stored_literal?(node, column[:type])
-                # The rows before a literal its column refuses are written first.
-                (refused[row] ||= {})[position] = error
-                next
-              end
-              if (cast = assignment_cast(expression, column)) then next fold_constants(cast) end
-              next composite_literal_rows(expression, column[:type]) unless literal_container?(expression)
-              expression.extra = expression.extra.merge(values_slot: true) if site_bare_literal?(expression)
-              expression
-            end
-          end
-        end
-      end
-      refuse_always_columns(t, stmt, indices) unless source
-      assignment_columns = t[:columns].map { |column| column.merge(nullable: true) }
-      positions = t[:columns].each_with_index.map do |column, ordinal|
-        indices.index(ordinal) unless stmt[:default_values] || overridden_identity?(stmt, column)
       end
       # Every VALUES slot is evaluated before a row is coerced to its columns.
-      candidates = source ? inputs : inputs.each_with_index.map do |input, row_index|
-        values = Array.new(input.length)
+      candidates = inputs || prepared.map do |slots|
+        values = Array.new(slots.length)
         positions.each_with_index do |position, ordinal|
           next unless position
-          expression = prepared[row_index][position] || defaults[ordinal]
+          expression = slots[position] || defaults[ordinal]
           values[position] = assignment_value(expression) if expression
         end
         values
       end
-      conflict = stmt[:on_conflict]
-      scope = table_columns(t, stmt[:alias] || t[:name])
-      planned = @plan_run&.write
       run_clause_sources(planned) if planned && !source
-      return_scope, return_exprs, return_columns =
-        planned ? [planned.returning_scope, planned.returning, planned.returning_columns] : mutation_returning(stmt, t, :insert)
-      if conflict
-        arbiters = conflict_arbiters(t, conflict)
-        update_scope = scope + table_columns(t, 'excluded').map { |c| c.merge(qualified_only: true) }
-        assignments = planned ? planned.assignments : resolve_assignments(t, conflict[:assignments] || [], update_scope)
-        predicate = planned ? planned.conflict_filter : compile_source_order_filter(conflict[:where], update_scope)
-      end
-      checks = mutation_checks(t)
-      generation = generation_plan(t)
+      checks = table_checks(t, definition)
+      generation = table_generation(t, definition)
       rows = pending_rows(t)
       next_id = t[:next_rowid]
       changes, affected = [], {}.compare_by_identity
       # A batch pays each row's write as the row is validated; a single VALUES
       # row and ON CONFLICT pay after every check (cost.md §2 "Calibration").
       per_row_write = !conflict && (source || candidates.length > 1)
-      key_probes = unique_key_probes(t) unless conflict
+      key_probes = unique_key_probes(t, table_unique_keys(t, definition)) unless conflict
       # An index key that cannot be computed fails before its row is paid for.
-      computed_keys = conflict ? [] : t[:indexes].reject { |index| index[:unique] }.filter_map { |index| built_key(index, table_columns(t)) }
+      computed_keys = conflict ? [] : table_computed_keys(t, definition)
       candidates.each_with_index do |values, row_index|
         # An omitted column's default is evaluated in its place among the columns, so that sequence
         # defaults in an ON CONFLICT update interleave with the next candidate's.
@@ -111,7 +65,7 @@ module JedNative
           next if column[:generated]
           position = positions[ordinal]
           next default_value(t, defaults[ordinal], column) unless position
-          error = refused[row_index]&.[](position)
+          error = refused&.dig(row_index, position)
           raise error if error
           expression = source ? prepared[position] : prepared[row_index][position]
           next assign_default(t, values[position], defaults[ordinal], column) unless expression
@@ -121,7 +75,7 @@ module JedNative
             value = stmt[:adapted_literals]&.fetch(position) { values[position] } || values[position]
             next reading_stored_text(value, column) { assign_stored(t, value, column, expression) }
           end
-          reading_stored_text(values[position], column) { assign_slot(t, values[position], column, expression, inputs[row_index][position]) }
+          reading_stored_text(values[position], column) { assign_slot(t, values[position], column, expression, stmt[:rows][row_index][position]) }
         end
         compute_generated(t, candidate, generation)
         validate_candidate(t, candidate, checks)
@@ -167,7 +121,7 @@ module JedNative
       t = table(stmt[:table])
       plan = @plan_run.write
       assignments = plan.assignments
-      checks = mutation_checks(t)
+      checks = table_checks(t, table_parts(t))
       changes = []
       rows = pending_rows(t)
       each_matching_row(t, plan.target) do |row|
@@ -245,6 +199,80 @@ module JedNative
     end
 
     private
+
+    # The compiled default of each column that a row leaves to it.
+    def insert_defaults(t, stmt, parts)
+      return parts.defaults if parts.defaults
+      nodes = t[:columns].each_with_index.map do |column, ordinal|
+        position = parts.indices.index(ordinal)
+        needed = stmt[:default_values] || position.nil? || overridden_identity?(stmt, column) ||
+                 (stmt[:rows] || []).any? { |row| row[position]&.dig(:kind) == :default }
+        column_default_node(column) if needed
+      end
+      defaults = nodes.map { |node| node && fold_constants(compile(node, [])) }
+      parts.defaults = defaults if plain_nodes?(nodes)
+      defaults
+    end
+
+    # The columns to assign, and the place in a row of the value written to each.
+    def insert_targets(t, stmt, indices)
+      refuse_always_columns(t, stmt, indices) unless stmt[:query]
+      positions = t[:columns].each_with_index.map do |column, ordinal|
+        indices.index(ordinal) unless stmt[:default_values] || overridden_identity?(stmt, column)
+      end
+      [t[:columns].map { |column| column.merge(nullable: true) }, positions]
+    end
+
+    # What ON CONFLICT finds a conflict by, sets, and tests.
+    def resolve_conflict(t, stmt, planned)
+      conflict = stmt[:on_conflict]
+      arbiters = conflict_arbiters(t, conflict)
+      return [arbiters, planned.assignments, planned.conflict_filter] if planned
+      scope = table_columns(t, stmt[:alias] || t[:name]) + table_columns(t, 'excluded').map { |column| column.merge(qualified_only: true) }
+      [arbiters, resolve_assignments(t, conflict[:assignments] || [], scope), compile_source_order_filter(conflict[:where], scope)]
+    end
+
+    # The expression of each VALUES slot, after the errors of the literals that a column refuses, by row.
+    def insert_slots(t, stmt, parts)
+      return parts.slots if parts.slots
+      inputs, indices, refused = stmt[:rows], parts.indices, {}
+      # The names of every row resolve before any slot is held to its column's type.
+      literals = {}
+      compiled = inputs.map do |input|
+        unless stmt[:default_values] || input.length == indices.length
+          raise Error.new('42601', 'INSERT column count mismatch')
+        end
+        input.each_with_index.map do |node, position|
+          column = t[:columns][indices[position]]
+          next if stmt[:default_values] || node[:kind] == :default || overridden_identity?(stmt, column)
+          compile_slot(node, literals)
+        end
+      end
+      slots = inputs.each_with_index.map do |input, row|
+        input.each_with_index.map do |node, position|
+          column = t[:columns][indices[position]]
+          expression = compiled[row][position]
+          if expression
+            next expression if expression.kind == :literal && stored_as_it_is?(expression.value, expression, column)
+            begin
+              require_slot(t, expression, column, node, SourcePosition.part(input, :slots)&.[](position))
+            rescue Error => error
+              raise unless stored_literal?(node, column[:type])
+              # The rows before a literal its column refuses are written first.
+              (refused[row] ||= {})[position] = error
+              next
+            end
+            if (cast = assignment_cast(expression, column)) then next fold_constants(cast) end
+            next composite_literal_rows(expression, column[:type]) unless literal_container?(expression)
+            expression.extra = expression.extra.merge(values_slot: true) if site_bare_literal?(expression)
+            expression
+          end
+        end
+      end
+      # A text read as a composite is read again by each run.
+      parts.slots = [refused, slots] if refused.empty? && t[:columns].none? { |column| @types.key?(column[:type]) }
+      [refused, slots]
+    end
 
     # The ordinals of the written columns, whose names are at `places` in the statement.
     def mutation_target_indices(t, names, places = nil)

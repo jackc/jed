@@ -7,8 +7,8 @@ module JedNative
   module InsertChecks
     # One probe per unique key of a table. Calling it raises 23505 when a
     # candidate repeats the key of a stored row or of an earlier candidate.
-    def unique_key_probes(table)
-      unique_key_specs(table).map { |spec| unique_key_probe(table, spec) }
+    def unique_key_probes(table, keys)
+      keys.map { |spec| unique_key_probe(table, spec) }
     end
 
     private
@@ -29,7 +29,7 @@ module JedNative
         next unless index[:unique]
         elements = index[:elements] || index[:columns].map { |name| { expr: { kind: :column, name: name } } }
         expressions = elements.map { |element| compile_bound(element[:expr], columns, index[:host_deps]) }
-        specs << UniqueKeySpec.new(index, nil, expressions, compile_bound_predicate(index, columns))
+        specs << UniqueKeySpec.new(index.slice(*WriteParts::INDEX_FIELDS), nil, expressions, compile_bound_predicate(index, columns))
       end
       specs.sort_by { |spec| [spec.primary ? 0 : 1, spec.name.b] }
     end

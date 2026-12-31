@@ -42,12 +42,12 @@ module JedNative
     end
 
     def dispatch(statement)
-      validate_opaque_statement(statement)
+      validate_opaque_statement(statement) unless statement[:kind] == :insert && kept_insert(statement)
       super
     end
 
     def insert(statement)
-      require_parsed_write(@tables[statement[:table]], statement) if @tables[statement[:table]]
+      require_parsed_write(@tables[statement[:table]], statement) if @tables[statement[:table]] && !kept_insert(statement)
       super
     end
 

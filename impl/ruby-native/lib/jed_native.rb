@@ -105,6 +105,7 @@ require_relative 'jed_native/column_defaults'
 JedNative::Engine.prepend(JedNative::ColumnDefaults)
 require_relative 'jed_native/mutation_resolution'
 require_relative 'jed_native/foreign_key_work'
+require_relative 'jed_native/write_parts'
 require_relative 'jed_native/insert_checks'
 require_relative 'jed_native/index_builds'
 require_relative 'jed_native/alter_rows'
