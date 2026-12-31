@@ -342,7 +342,7 @@ module NativeCompiledOrderingTests
         statement = current.prepare(sql)
         2.times { current.query_prepared(statement).rows }
       end
-      assert(NativeCachedPlans.statements(current).length <= JedNative::PlanExecution::PLAN_CACHE_ENTRIES && !kernels(current).empty?, 'ordering cache admission or bound failed')
+      assert(NativeCachedPlans.statements(current).length <= JedNative::StatementMemory::ENTRIES && !kernels(current).empty?, 'ordering cache admission or bound failed')
       states(current).each do |state|
         bytes = state.kernels.to_a.compact.sum(&:source_bytes)
         assert(bytes == state.source_bytes && bytes <= JedNative::CompiledPlans::MAX_PLAN_SOURCE_BYTES,

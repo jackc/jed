@@ -1080,7 +1080,7 @@ module JedNative
         binding = ParameterBindings.new(self, statement)
         binding.validate_schema_parameters
         binding.resolve
-        @native_binding_plans.shift if @native_binding_plans.length >= 64
+        StatementMemory.make_room(@native_binding_plans, statement)
         schema = parameter_binding_schema unless binding.count.zero?
         @native_binding_plans[statement] = [schema, binding]
       end

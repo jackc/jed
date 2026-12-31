@@ -23,7 +23,7 @@ module JedNative
       codec = statistics_codec
       raise Error.new('XX001', 'persisted row count does not match empty tree') unless staged.primary.nil? == pending.length.zero?
       raw = PagedRows.new(base[:rows].pool, 0, codec.leaf_table_cols(table), pending.length, tree: staged.primary)
-      rows = raw.converted { |type, value| from_storage_value(type, value) }
+      rows = raw.converted(storage_converter)
       indexes = table[:indexes].map do |index|
         next index unless staged.indexes.key?(index[:name])
         edited = staged.indexes[index[:name]]
@@ -32,7 +32,7 @@ module JedNative
         tree = PagedRows.new(metadata[:paged_rows].pool, 0, codec.index_leaf_columns(metadata[:kind]), nil, tree: edited)
         index.merge(storage_tree_profile: tree.profile)
       end
-      rowids = base[:native_primary_metadata][:columns].empty? ? rows.rowids(codec) : PageSequence.new(rows.length, ->(index) { index })
+      rowids = base[:native_primary_metadata][:columns].empty? ? rows.rowids(codec) : PageSequence.ordinals(rows.length)
       table.merge(rows: rows, rowids: rowids, indexes: indexes,
         native_primary_tree: rows.tree, storage_tree_rows: rows, storage_rows: rows,
         storage_tree_profile: rows.profile, storage_keys: rows.keys)

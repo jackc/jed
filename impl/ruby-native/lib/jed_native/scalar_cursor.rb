@@ -48,7 +48,7 @@ module JedNative
           @native_select_plans ||= {}.compare_by_identity
         end
       end
-      @native_scalar_cursor_plans.shift if @native_scalar_cursor_plans.length >= 64
+      StatementMemory.make_room(@native_scalar_cursor_plans, ast)
       @native_scalar_cursor_plans[ast] = [metadata, plan]
       plan
     end
@@ -92,7 +92,7 @@ module JedNative
       plan = @native_select_plans[statement]
       unless plan && plan.parameter_types == types && plan.context == context
         plan = resolve_scalar_plan(statement, types, context)
-        @native_select_plans.shift if @native_select_plans.length >= PreparedSelect::CACHE_ENTRIES
+        StatementMemory.make_room(@native_select_plans, statement)
         @native_select_plans[statement] = plan
       end
       plan.parameters.each do |parameter|

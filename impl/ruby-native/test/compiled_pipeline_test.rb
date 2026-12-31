@@ -391,7 +391,7 @@ module NativeCompiledPipelineTests
         statement = current.prepare(sql)
         2.times { current.query_prepared(statement).rows }
       end
-      assert(NativeCachedPlans.statements(current).length <= JedNative::PlanExecution::PLAN_CACHE_ENTRIES, 'fused plans exceeded cache entry bound')
+      assert(NativeCachedPlans.statements(current).length <= JedNative::StatementMemory::ENTRIES, 'fused plans exceeded cache entry bound')
       assert(!pipeline_kernels(current).empty?, 'cache probe did not compile loops')
       NativeCachedPlans.states(current).each do |state|
         source_bytes = state.kernels.to_a.compact.sum(&:source_bytes)

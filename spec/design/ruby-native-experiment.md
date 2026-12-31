@@ -233,6 +233,14 @@ follow from that comparison, and the catalog tree stays resident between commits
 storage key that the unique probe computes for a new row is the key it is stored under.
 A result row copies only the cells of columns whose values a caller could change.
 
+What a handle keeps has bounds. A database keeps the current version of each table, and a reader an older one for
+as long as it is open: a session holds the version it last read until it runs again or closes, so a session that is
+done must be closed. An engine keeps the bindings, metadata and plans of its last 64 statements, and only as many
+long ones (over 16 KiB of SQL) as come to 64 KiB of text, or one, since a syntax tree takes some twenty times its
+text. Kept plans go when a table they read changes or is dropped. The page cache of a file holds `cache_bytes` of
+pages, as many decoded leaves as that is pages, and typed columns up to `cache_bytes`; a decoded leaf
+of numbers and short text takes about five times its page.
+
 In-memory domains list the pages each commit orphans and reuse them from the next
 commit ([incremental-reclaim.md §10](incremental-reclaim.md)). Files report a
 [durable floor](validated-cow.md): a session of `commit_durability: :local` commits as

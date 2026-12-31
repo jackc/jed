@@ -75,7 +75,7 @@ module JedNative
       parts.plain = plain_nodes?([conflict[:where], *written, *statement[:returning]&.map { |item| item[:expr] }]) &&
                     written.none? { |node| node[:kind] == :default }
       @native_insert_parts ||= {}.compare_by_identity
-      @native_insert_parts.shift if @native_insert_parts.length >= ENTRIES
+      StatementMemory.make_room(@native_insert_parts, statement)
       @native_insert_parts[statement] = parts
     end
 

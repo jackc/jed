@@ -9,6 +9,7 @@ require_relative 'jed_native/jsonpath'
 require_relative 'jed_native/parser'
 require_relative 'jed_native/definition_text'
 require_relative 'jed_native/result'
+require_relative 'jed_native/statement_memory'
 require_relative 'jed_native/meter'
 require_relative 'jed_native/statement_tags'
 require_relative 'jed_native/engine'
@@ -137,6 +138,7 @@ module JedNative
 
     def initialize(sql)
       @tree = Parser.new(sql, places: :own).parse_statement
+      @tree[:sql_bytes] = sql.bytesize if sql.bytesize > StatementMemory::LONG_STATEMENT
     end
 
     # The tree, for a host that may change it.

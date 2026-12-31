@@ -123,7 +123,7 @@ module JedNative
         end
       end
       if top_level
-        @native_cte_validation.shift if @native_cte_validation.length >= 64
+        StatementMemory.make_room(@native_cte_validation, node)
         @native_cte_validation[node] = true
       end
     end

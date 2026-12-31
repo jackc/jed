@@ -132,7 +132,7 @@ module JedNative
           @resolving_cursor_columns = resolving
           @native_binding_types = previous
         end
-        @native_cursor_metadata.shift if @native_cursor_metadata.length >= 64
+        StatementMemory.make_room(@native_cursor_metadata, ast)
         entry = @native_cursor_metadata[ast] = [parameter_binding_schema,
           [@environment, timezone, default_collation], [ast, binding, columns].freeze]
       end
@@ -574,7 +574,7 @@ module JedNative
       # This bounded session-local hint owns no bindings or catalog state.
       seen = (@native_eager_cursor_seen ||= {}.compare_by_identity)
       unless seen[ast]
-        seen.shift if seen.length >= 64
+        StatementMemory.make_room(seen, ast)
         seen[ast] = true
         return
       end

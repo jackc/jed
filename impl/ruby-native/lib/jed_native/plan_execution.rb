@@ -26,7 +26,6 @@ module JedNative
     # them: an estimate can read more of a parameter than the choice did.
     CustomPlan = Struct.new(:planner, :plan, :renderings)
     Rendering = Struct.new(:planner, :lines, :choices)
-    PLAN_CACHE_ENTRIES = 64
     CUSTOM_PLANS = 8
 
     def accounts_memory? = !@query_memory.nil?
@@ -159,7 +158,7 @@ module JedNative
       types = @native_binding_types
       context = read_plan_context
       unless (cached = current_plans(statement, types, context))
-        @native_execution_plans.shift if @native_execution_plans.length >= PLAN_CACHE_ENTRIES
+        StatementMemory.make_room(@native_execution_plans, statement)
         cached = @native_execution_plans[statement] =
           CachedPlans.new(types, context, @tables.dup, tables_read(statement), @views.dup, @ctes.dup, @outer.map(&:first), [], [], false)
       end
@@ -221,7 +220,7 @@ module JedNative
       plan = planner.renew(*kept) if kept && kept_types == types && kept_context == context
       return plan if plan
       plan = planner.plan(statement)
-      @native_lasting_writes.shift if @native_lasting_writes.length >= PLAN_CACHE_ENTRIES
+      StatementMemory.make_room(@native_lasting_writes, statement)
       kept = planner.lasting_part(plan)
       kept ? @native_lasting_writes[statement] = [types, context, kept] : @native_lasting_writes.delete(statement)
       plan

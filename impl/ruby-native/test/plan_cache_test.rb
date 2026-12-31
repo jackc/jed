@@ -237,8 +237,8 @@ module NativePlanCacheTests
     statement = session.prepare(STATEMENTS.first)
     (1..3 * JedNative::PlanExecution::CUSTOM_PLANS).each { |value| session.query_prepared(statement, value).rows }
     assert(NativeCachedPlans.statements(session).all? { |cached| cached.plans.length <= JedNative::PlanExecution::CUSTOM_PLANS }, 'plans of one statement are unbounded')
-    (2 * JedNative::PlanExecution::PLAN_CACHE_ENTRIES).times { |value| session.query("SELECT a.id + #{value} FROM pc_a a JOIN pc_c c ON c.id = a.id").rows }
-    assert(NativeCachedPlans.statements(session).length <= JedNative::PlanExecution::PLAN_CACHE_ENTRIES, 'planned statements are unbounded')
+    (2 * JedNative::StatementMemory::ENTRIES).times { |value| session.query("SELECT a.id + #{value} FROM pc_a a JOIN pc_c c ON c.id = a.id").rows }
+    assert(NativeCachedPlans.statements(session).length <= JedNative::StatementMemory::ENTRIES, 'planned statements are unbounded')
   ensure
     session&.close
   end

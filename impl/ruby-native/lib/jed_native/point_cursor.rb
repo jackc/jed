@@ -58,7 +58,7 @@ module JedNative
           plan.labels = expressions.map { |expression| expression.instance_variable_get(:@native_collation) }.freeze
         end
       end
-      @native_point_cursor_plans.shift if @native_point_cursor_plans.length >= 64
+      StatementMemory.make_room(@native_point_cursor_plans, statement)
       @native_point_cursor_plans[statement] = plan
       plan if plan.point
     end

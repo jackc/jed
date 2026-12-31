@@ -540,7 +540,7 @@ module JedNative
       return stmt[:query] if stmt[:kind] == :with
       return nil if (stmt[:with] || stmt[:ctes] || []).empty?
       @native_with_bodies ||= {}.compare_by_identity
-      @native_with_bodies.shift if @native_with_bodies.length >= 64 && !@native_with_bodies.key?(stmt)
+      StatementMemory.make_room(@native_with_bodies, stmt)
       @native_with_bodies[stmt] ||= stmt.reject { |key, _| %i[with ctes recursive].include?(key) }
     end
 

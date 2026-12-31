@@ -70,25 +70,8 @@ module JedNative
             next
           end
           secondary[index[:name]] = details
-          lookup = lambda do |key|
-            offset = 0
-            details[:types].each_with_index do |type, slot|
-              desc, first = details[:orders][slot]
-              present, absent = codec.ordered_slot_tags(desc, first)
-              tag = key.getbyte(offset)
-              offset += 1
-              if tag == present
-                offset = codec.skip_key_body(type, key, offset, details[:collations][slot], desc)
-              elsif tag != absent
-                raise Error.new('XX001', 'invalid index slot tag')
-              end
-            end
-            rows.point(key.byteslice(offset..)) || raise(Error.new('XX001', 'index entry references absent row'))
-          end
-          details[:row_lookup] = lookup
-          getter = ->(position) { key = raw.entries[position][0]; [key, lookup.call(key)] }
-          entries[index[:name]] = PageSequence.new(-> { raw.entries.length }, getter,
-            ->(&block) { raw.each_entry { |key, _| block.call([key, lookup.call(key)]) } })
+          details[:row_lookup] = lookup = paged_row_lookup(rows, codec, details)
+          entries[index[:name]] = paged_index_entries(raw, lookup)
         end
         @tables[name] = table.merge(native_paged_signature: signature, native_paged_rows: rows, native_primary_ordinal: ordinal,
           native_primary_index: ordinal && PagedIntegerLookup.new(rows, codec, types.first),
@@ -100,6 +83,37 @@ module JedNative
     rescue StandardError
       @tables = resident.merge(paged) if defined?(resident) && resident
       raise
+    end
+
+    # A plan of an older version of the tables would keep its rows alive.
+    def forget_stale_plans
+      @native_execution_plans&.delete_if { |_, cached| !same_tables?(cached) }
+      @native_point_cursor_plans&.delete_if { |statement, plan| !plan.table.equal?(@tables[statement[:from].first[:name]]) }
+    end
+
+    # The row that an entry of an ordered index refers to. Like PagedRows#converted, these two are written
+    # where no older version of the table is in sight.
+    def paged_row_lookup(rows, codec, details)
+      lambda do |key|
+        offset = 0
+        details[:types].each_with_index do |type, slot|
+          desc, first = details[:orders][slot]
+          present, absent = codec.ordered_slot_tags(desc, first)
+          tag = key.getbyte(offset)
+          offset += 1
+          if tag == present
+            offset = codec.skip_key_body(type, key, offset, details[:collations][slot], desc)
+          elsif tag != absent
+            raise Error.new('XX001', 'invalid index slot tag')
+          end
+        end
+        rows.point(key.byteslice(offset..)) || raise(Error.new('XX001', 'index entry references absent row'))
+      end
+    end
+
+    def paged_index_entries(raw, lookup)
+      PageSequence.new(-> { raw.entries.length }, ->(position) { key = raw.entries[position][0]; [key, lookup.call(key)] },
+        ->(&block) { raw.each_entry { |key, _| block.call([key, lookup.call(key)]) } })
     end
 
     def primary_scan_units(table, row_ordinals = nil, columns = nil)

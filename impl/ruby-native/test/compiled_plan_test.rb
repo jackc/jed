@@ -326,7 +326,7 @@ module NativeCompiledPlanTests
         3.times { current.query_prepared(statement, 7).rows }
       end
       cache = current.engine.instance_variable_get(:@native_select_plans)
-      assert(cache.length <= JedNative::PreparedSelect::CACHE_ENTRIES, 'compiled plan cache exceeded existing entry bound')
+      assert(cache.length <= JedNative::StatementMemory::ENTRIES, 'compiled plan cache exceeded existing entry bound')
       states(current).each do |state|
         source_bytes = state.kernels.to_a.compact.sum(&:source_bytes)
         assert(source_bytes == state.source_bytes && source_bytes <= JedNative::CompiledPlans::MAX_PLAN_SOURCE_BYTES,

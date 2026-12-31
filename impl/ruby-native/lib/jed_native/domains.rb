@@ -293,7 +293,7 @@ module JedNative
       checks = []
       routed = route_domain_node(node, checks)
       return routed unless node.is_a?(Hash) && PLANNED_KINDS.include?(node[:kind]) && !node[:into]
-      @native_domain_routes.shift if @native_domain_routes.length >= 64
+      StatementMemory.make_room(@native_domain_routes, node)
       @native_domain_routes[node] = [routed, checks]
       routed
     end

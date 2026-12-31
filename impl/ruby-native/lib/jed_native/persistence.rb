@@ -191,7 +191,7 @@ module JedNative
         entry = catalog.fetch(table[:local_name] || table[:name])
         next table if table[:storage_entry].equal?(entry)
         raw = entry[:rows]
-        rows = raw.converted { |type, value| Types.from_storage_value(type, value, catalog_types) }
+        rows = raw.converted(catalog_converter(catalog_types))
         raw_indexes = entry[:indexes].to_h { |index| [index[:name], index] }
         indexes = table[:indexes].map do |index|
           stored = raw_indexes.delete(index[:local_name] || index[:name])
@@ -200,7 +200,7 @@ module JedNative
         end
         # Unique/exclusion backing indexes also become regular paged indexes.
         raw_indexes.each_value { |index| indexes << import_index(entry, index) }
-        rowids = entry[:pk].empty? ? rows.rowids(FileFormat.new) : PageSequence.new(rows.length, ->(index) { index })
+        rowids = entry[:pk].empty? ? rows.rowids(FileFormat.new) : PageSequence.ordinals(rows.length)
         clean = table.reject { |key, _| key == :index_rebuild_generation || key.to_s.start_with?('native_') }
         clean[:next_rowid] = next_stored_rowid(rows, rowids) if loaded && entry[:pk].empty?
         clean.merge(storage_entry: entry, rows: rows, rowids: rowids, indexes: indexes,
@@ -520,6 +520,9 @@ module JedNative
       Types.from_storage_value(type, value, storage_type_registry)
     end
 
+    def storage_converter = ->(type, value) { from_storage_value(type, value) }
+    def catalog_converter(types) = ->(type, value) { Types.from_storage_value(type, value, types) }
+
     def import_storage(state)
       @storage_collations = state[:collations] || []
       @default_collation = @storage_collations.find { |entry| entry[:default] }&.dig(:name) || 'C'
@@ -576,7 +579,7 @@ module JedNative
         end
         rows = if stored[:rows].is_a?(PagedRows)
           catalog_types = storage_type_registry
-          stored[:rows].converted { |type, value| Types.from_storage_value(type, value, catalog_types) }
+          stored[:rows].converted(catalog_converter(catalog_types))
         else
           stored[:rows].map { |row| row.each_with_index.map { |value, i| from_storage_value(columns[i][:type], value) } }
         end
@@ -584,7 +587,7 @@ module JedNative
                    codec = FileFormat.new
                    rows.is_a?(PagedRows) ? rows.rowids(codec) : stored[:storage_keys].map { |key| codec.decode_int(8, key) }
                  else
-                   rows.is_a?(PagedRows) ? PageSequence.new(rows.length, ->(index) { index }) : (0...rows.length).to_a
+                   rows.is_a?(PagedRows) ? PageSequence.ordinals(rows.length) : (0...rows.length).to_a
                  end
         [stored[:name], { name: stored[:name], columns: columns, constraints: constraints, indexes: indexes,
                          rows: rows, rowids: rowids, next_rowid: stored[:pk].empty? ? next_stored_rowid(rows, rowids) : rows.length, temporary: false,

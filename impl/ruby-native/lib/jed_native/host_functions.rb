@@ -560,8 +560,7 @@ module JedNative
       ensure
         @tables = @tables.empty? ? whole : whole.merge(@tables)
       end
-      # A plan of an older version of the tables would keep its pages alive.
-      @native_execution_plans&.delete_if { |_, cached| !same_tables?(cached) }
+      forget_stale_plans
       @staged_tables&.clear
     end
 

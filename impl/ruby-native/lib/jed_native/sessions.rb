@@ -237,6 +237,7 @@ module JedNative
             end
             destination.instance_variable_set(name, copy.merge(temporary))
           end
+          destination.forget_stale_plans
           attachments = @engine.instance_variable_get(:@attachments).transform_values(&:dup)
           destination.instance_variable_set(:@attachments, attachments)
         end

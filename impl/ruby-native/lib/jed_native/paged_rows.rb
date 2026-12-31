@@ -353,6 +353,11 @@ module JedNative
     def initialize(length, getter, iterator = nil)
       @length, @getter, @iterator = length, getter, iterator
     end
+
+    ORDINAL = ->(index) { index }
+
+    # The numbers below `length`.
+    def self.ordinals(length) = new(length, ORDINAL)
     def length = @length.respond_to?(:call) ? @length.call : @length
     alias size length
     def empty? = length.zero?
@@ -537,7 +542,10 @@ module JedNative
                                   ->(&block) { each_leaf_row { |leaf, slot, _| block.call([leaf[:keys][slot], row_at(leaf, slot)]) } })
     end
 
-    def converted(&converter)
+    # A view whose values pass through `converter`. A lambda kept with a version of a table also keeps all
+    # that the method which wrote it could name, so one written beside the version before would hold every
+    # older version.
+    def converted(converter)
       result = dup_view
       result.instance_variable_set(:@raw, self)
       result.instance_variable_set(:@converter, converter)

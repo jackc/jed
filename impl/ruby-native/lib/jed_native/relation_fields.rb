@@ -183,7 +183,7 @@ module JedNative
     private
 
     def remember_relation_fields(statement, schema, bound)
-      @relation_field_plans.shift if @relation_field_plans.length >= 64
+      StatementMemory.make_room(@relation_field_plans, statement)
       @relation_field_plans[statement] = [schema, bound]
       bound
     end
