@@ -127,14 +127,21 @@ module JedNative
     end
 
     # The frames of a finished join as a source of batches.
-    JoinSource = Struct.new(:frames) do
-      def each = frames.call { |frame| yield frame, 0, frame.length }
+    JoinSource = Struct.new(:frames, :footprint) do
+      def each
+        frames.call do |frame|
+          footprint&.leave(frame)
+          yield frame, 0, frame.length
+        end
+      end
     end
 
     # Lanes -------------------------------------------------------------------------
 
-    # The groups of a join whose aggregates fold by column, or nil.
-    def joined_groups(plan)
+    # The groups of a join whose aggregates fold by column, or nil. Under a query-memory limit that is asked
+    # only when the block would otherwise hold its joined rows, which are then accounted for (`measured`).
+    def joined_groups(plan, measured: false)
+      return if measured != !@query_memory.nil? || measured && !measured_fold?(plan)
       return unless plan.relations.length > 1 && plan.group_sets == [plan.group_keys] && plan.groupings.empty?
       return if plan.aggregates.empty? || !plan.aggregates.all? { |call| lane_aggregate?(call) }
       # Conditional sums over one probe for equal keys have a price of their own.
@@ -142,11 +149,11 @@ module JedNative
       return if probes && conditional_sums(plan, probes)
       # The row lanes compute the keys of every row before the first is folded.
       return if cost_limited? && !plan.group_expressions.all? { |key| trap_free?(key) }
-      join_attempt(plan, :fold) do |join, frames|
+      join_attempt(plan, :fold) do |join, frames, footprint|
         state = join.state
         groups = PlanColumns::ColumnGroups.new(join.keys.length) if join.grouped?
         inputs = join.bulk? ? [] : column_inputs(join) || JoinFrames.decline
-        run = JoinRun.new(self, join, JoinSource.new(frames), inputs, state: state, units: 0, width: plan.aggregates.length, groups: groups)
+        run = JoinRun.new(self, join, JoinSource.new(frames, footprint), inputs, state: state, units: 0, width: plan.aggregates.length, groups: groups)
         case run.call(fits: groups && group_allowance(join, groups))
         when :trap, :full then JoinFrames.decline
         when :ceiling then guard
@@ -155,9 +162,34 @@ module JedNative
         charge_state_entry(groups.length) if groups
         @paths&.filter(run.visited) if plan.residual_filter
         @paths&.aggregate(plan, run.folded)
+        next measured_groups(plan, join, run, groups, footprint) if footprint
         next finish_column_groups(plan, join, run, groups) if groups
         RowBuffer.new(self).push(join.folds.map { |fold| fold_result(fold, run.state) })
       end
+    end
+
+    # Whether the size of what a fold holds follows from its joined rows and its groups. In scratch the
+    # least or greatest text so far is measured, which may shrink.
+    def measured_fold?(plan)
+      plan.residual_filter.nil? && plan.group_expressions.all? { |key| JoinFootprint::SIZELESS.include?(key.type) } &&
+        !(@spilling && plan.aggregates.any? { |call| %w[min max].include?(call.value) && !JoinFootprint::SIZELESS.include?(call.args.first.type) })
+    end
+
+    # The rows of the groups, once the account has held what the row lanes would: the joined rows with their
+    # computed keys, then the entry of each group, and the row that takes its place.
+    def measured_groups(plan, join, run, groups, footprint)
+      rows = if groups then [*group_key_columns(join, groups), *join.folds.map { |fold| fold_results(fold, run.state) }].transpose
+             else [join.folds.map { |fold| fold_result(fold, run.state) }]
+             end
+      if @spilling
+        states = MemorySchedule::ENTRY + group_state_bytes(join, run) unless groups
+        states ||= groups.bytes(join.keys.map(&:type)) + Array.new(groups.length) { |group| group_state_bytes(join, run, group) }.sum
+        keys = rows.sum { |row| LogicalMemory.row_bytes(row.first(join.keys.to_a.length)) }
+      end
+      owner = query_memory_owner
+      query_memory_add(owner, footprint.fold_peak(rows, plan.group_expressions.length, states, keys))
+      query_memory_release(owner)
+      rows.each_with_object(stage_rows) { |row, output| output << row }
     end
 
     # Projects a join whose rows leave as they are joined. True when it did.
@@ -330,13 +362,14 @@ module JedNative
     # the block reads.
     def column_joined_rows(plan)
       untested = nil
-      rows = join_attempt(plan, :rows) do |join, frames|
+      rows = join_attempt(plan, :rows) do |join, frames, footprint|
         untested = join.untested?
         touched = flagged_columns(plan.touched.flatten(1))
         width = plan.input_width
-        fits = JoinedRowSize.new(join.definitions, touched, work_mem) if @spilling && !plan.distinct && !plan.aggregate
-        rows = @spilling && !fits ? input_buffer(plan) : []
+        fits = JoinedRowSize.new(join.definitions, touched, work_mem) if @spilling && !footprint && !plan.distinct && !plan.aggregate
+        rows = @spilling && !fits && !footprint ? input_buffer(plan) : []
         frames.call do |frame|
+          footprint&.leave(frame)
           if fits && !fits.take(frame)
             fits = nil
             rows = rows.each_with_object(input_buffer(plan)) { |row, spool| spool << row }
@@ -347,9 +380,19 @@ module JedNative
           joined = columns.transpose
           rows.is_a?(Array) ? rows.concat(joined) : joined.each { |row| rows << row }
         end
+        next accounted_rows(plan, rows, footprint) if footprint
         rows.is_a?(SpooledRows) ? rows : RowBuffer.adopt(self, rows, nil, mask: block_facts(plan).mask)
       end
       rows && untested ? tested_input(plan, rows) : rows
+    end
+
+    # The rows of a finished join, once the account has held the most that the join would have.
+    def accounted_rows(plan, rows, footprint)
+      most = footprint.peak
+      owner = query_memory_owner
+      query_memory_add(owner, most)
+      query_memory_release(owner, @spilling ? most : most - footprint.kept)
+      @spilling ? input_buffer(plan).hold(rows, footprint.kept) : RowBuffer.adopt(self, rows, owner, mask: block_facts(plan).mask)
     end
 
     # The most that joined rows take up as scratch measures them. Rows within `limit` would not leave memory,
@@ -372,8 +415,9 @@ module JedNative
     end
 
     # One run of a join: its plan, what that compiles to, the rows of the relations that no scan by column
-    # reads, what it pays with, and what an earlier run of the statement kept for it, if there was one.
-    JoinAttempt = Struct.new(:plan, :join, :inputs, :purse, :kept)
+    # reads, what it pays with, what an earlier run of the statement kept for it, if there was one, and what
+    # it would hold as rows, if that is accounted for.
+    JoinAttempt = Struct.new(:plan, :join, :inputs, :purse, :kept, :footprint)
 
     # Whether a scan of a base relation, all of it or by primary key, reads its columns.
     def reads_columns?(plan, index)
@@ -407,17 +451,19 @@ module JedNative
       return if @underway.held_inputs&.key?(plan)
       join = join_plan(plan, role) or return
       return if join.declined >= MAX_DECLINES || cost_limited? && !join_order_hidden?(plan, join.untested?)
+      return if @query_memory && !(join_order_hidden?(plan) && !join.untested? && measured_join?(plan))
       inputs = computed_inputs(plan)
       attempt = meter_mark
-      run = JoinAttempt.new(plan, join, inputs, JoinSteps::Purse.new(self), kept_join(plan))
+      run = JoinAttempt.new(plan, join, inputs, JoinSteps::Purse.new(self), kept_join(plan), (join_footprint(plan, join) if @query_memory))
       opened = @scratch&.keys
       done = begin
         catch(JoinFrames::DECLINED) do
           steps = join_steps(run)
-          yield join, ->(&block) { each_frame(run, steps, &block) }
+          yield join, ->(&block) { each_frame(run, steps, &block) }, run.footprint
         end
       rescue Error => error
-        raise if FoldLane::ENDING_STATES.include?(error.sqlstate)
+        # The row lanes tell which of the limits is reached first.
+        raise if FoldLane::ENDING_STATES.include?(error.sqlstate) && !@query_memory
       end
       join.declined = done ? 0 : join.declined + 1
       if done
@@ -430,8 +476,20 @@ module JedNative
       nil
     end
 
+    # Whether what a join holds is known from its frames alone. In a statement that may spill, a chain of
+    # lookups keeps only complete rows, and the rows of the right side that matched are held as well.
+    def measured_join?(plan)
+      plan.relations.each_index.all? { |index| plan.physical.probes[index] || indexed_input?(plan, index) || column_input(plan, index) } &&
+        !(@spilling && (indexed_chain?(plan, join_order(plan)) || plan.joins.any? { |join| %i[right full].include?(join.kind) }))
+    end
+
+    def join_footprint(plan, join)
+      hashed = join_order(plan).drop(1).each_with_index.map { |index, step| !join_shape(plan, step, index).hash_keys.nil? && plan.physical.probes[index].nil? }
+      JoinFootprint.new(self, plan, join.definitions, hashed, @query_memory, (work_mem if @spilling))
+    end
+
     def join_plan(plan, role)
-      return if @native_compilation_disabled || @native_columns_disabled || @plan_run.profile || @host_batch_source_charges || @query_memory || labeled_collations?
+      return if @native_compilation_disabled || @native_columns_disabled || @plan_run.profile || @host_batch_source_charges || @query_memory && !%i[rows fold].include?(role) || labeled_collations?
       plans = plan.instance_variable_get(:@native_join_plans) || plan.instance_variable_set(:@native_join_plans, {})
       known = plans[role]
       return if known == false
@@ -561,7 +619,12 @@ module JedNative
     # The rows of a relation that a step looks up again and again. In a file database they take up at most
     # work_mem, as the row lanes measure them.
     def input_side(run, index)
-      kept = kept_input(run, index) or return gathered_input(run, index) { |&take| each_input(run, index, &take) }
+      kept = kept_input(run, index)
+      unless kept
+        side = gathered_input(run, index) { |&take| each_input(run, index, &take) }
+        run.footprint&.scan(index, side, 0)
+        return side
+      end
       kept.side ||= gathered_input(run, index) { |&take| kept.parts.each(&take) }
     end
 
@@ -624,6 +687,7 @@ module JedNative
         clauses = plan.physical.relation_order && plan.relations.length > 2 ? plan.physical.steps[step].on : [step]
         found = join_step_for(run, index, shape)
         found.stage = step
+        found.footprint = run.footprint&.stages&.at(step)
         purse.close(step, false) if found.is_a?(JoinSteps::HashStep) && found.built?
         found.tests = clauses.filter_map do |clause|
           condition = join.tests[clause] or next
@@ -643,6 +707,7 @@ module JedNative
       kept = run.kept&.known(index)
       table = kept&.table || JoinSteps::KeyTable.new(side, keys, keys.map { |key| key.right - relation.offset })
       kept.table = table if kept
+      run.footprint&.table(join_order(run.plan).index(index) - 1, table)
       JoinSteps::HashStep.new(shape.kind, relation.range, run.purse, table)
     end
 
@@ -738,9 +803,18 @@ module JedNative
         else (kept.frames ||= kept.parts.map { |part| JoinFrames::ScanFrame.new(*part, offset) }).each { |frame| walk.call(0, frame) }
         end
       else
-        each_input(run, driver) { |batch, first, count, slots| walk.call(0, JoinFrames::ScanFrame.new(batch, first, count, slots, offset)) }
+        each_input(run, driver) do |batch, first, count, slots|
+          frame = JoinFrames::ScanFrame.new(batch, first, count, slots, offset)
+          run.footprint&.scan(driver, frame, offset)
+          walk.call(0, frame)
+        end
       end
-      steps.each_with_index { |step, depth| step.unmatched(join.definitions) { |frame| walk.call(depth + 1, frame) } }
+      steps.each_with_index do |step, depth|
+        step.unmatched(join.definitions) do |frame|
+          step.footprint&.add(frame)
+          walk.call(depth + 1, frame)
+        end
+      end
       purse.settle
       return unless @paths
       steps.each_with_index { |step, depth| trace_step(plan, join_order(plan)[depth + 1], step) }

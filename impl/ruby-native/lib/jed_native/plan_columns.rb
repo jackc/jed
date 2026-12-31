@@ -569,11 +569,13 @@ module JedNative
 
     # What the groups would hold in memory if they could move to scratch (memory.md §6.6.1).
     def resident_group_bytes(columnar, run, groups)
-      ordinal = LogicalMemory.value_bytes(0)
       return 0 unless @query_memory
-      groups.bytes(columnar.keys.map(&:type)) + Array.new(groups.length) do |group|
-        ordinal + columnar.folds.sum { |fold| MemorySchedule::VALUE + packed_fold(fold, run.state, group).sum { |value| LogicalMemory.value_bytes(value) } }
-      end.sum
+      groups.bytes(columnar.keys.map(&:type)) + Array.new(groups.length) { |group| group_state_bytes(columnar, run, group) }.sum
+    end
+
+    # The running values of a group as scratch would hold them, behind its number.
+    def group_state_bytes(columnar, run, group = nil)
+      LogicalMemory.value_bytes(0) + columnar.folds.sum { |fold| MemorySchedule::VALUE + packed_fold(fold, run.state, group).sum { |value| LogicalMemory.value_bytes(value) } }
     end
 
     def fold_result(fold, state, group = nil)
@@ -594,7 +596,7 @@ module JedNative
 
     # The running value of a fold as its aggregate state packs it (aggregate_state.rb).
     def packed_fold(fold, state, group)
-      value, count = fold.slots.map { |slot| state[slot][group] }
+      value, count = fold.slots.map { |slot| group ? state[slot][group] : state[slot] }
       case fold.op
       when :count_star, :count then [value]
       when :minimum, :maximum then [value && ColumnForms.engine_value(fold.argument.type, value, fold.scale)]

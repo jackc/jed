@@ -79,6 +79,8 @@ module JedNative
       attr_reader :probes
       # `stage` numbers it for the purse.
       attr_accessor :tests, :stage
+      # What its rows would take up, if that is accounted for (JoinFootprint::Stage).
+      attr_accessor :footprint
 
       # `range` are the slots of its relation in the input row.
       def initialize(kind, range, purse)
@@ -104,6 +106,7 @@ module JedNative
       # Tests the candidates of rows `from` to `to` of a frame, and yields what is left of them. A left
       # join puts each row that has none beside NULLs.
       def settle(frame, picks, side, positions, from, to)
+        candidates, lefts = positions, picks
         joined = JoinFrames::JoinedFrame.new(frame, picks, side, positions, @range)
         @tests.each do |test|
           slots = test.call(joined) or next
@@ -116,6 +119,7 @@ module JedNative
           picks, positions = extended(picks, positions, from, to, side.length)
           joined = JoinFrames::JoinedFrame.new(frame, picks, side, positions, @range, extended: true)
         end
+        @footprint&.take(joined, side, candidates, lefts)
         yield joined unless positions.empty?
       end
 
@@ -193,6 +197,20 @@ module JedNative
 
       # The keys of all rows, in their order.
       def values = KeyTable.values(@columns)
+
+      # The positions of the rows in the table, or nil where all of them are.
+      def present
+        return if @columns.all?(&:dense)
+        absent = absent_rows
+        absent.each_index.reject { |index| absent[index] }
+      end
+
+      # How many rows it has, and the bytes of the text in their keys.
+      def entries
+        rows = present
+        texts = @columns.each_index.reject { |index| @keys[index].width }.map { |index| rows ? @columns[index].values.values_at(*rows) : @columns[index].values }
+        [rows ? rows.length : @side.length, texts.sum { |values| values.sum(&:bytesize) }]
+      end
 
       def self.values(columns)
         return columns[0].values if columns.length == 1

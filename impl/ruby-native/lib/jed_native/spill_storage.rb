@@ -253,6 +253,13 @@ module JedNative
       self
     end
     alias << push
+
+    # Takes all its rows at once, which measure `bytes` and stay resident.
+    def hold(rows, bytes)
+      reserve(bytes)
+      @rows, @length = rows, rows.length
+    end
+
     def empty? = @length.zero?
     def spilled? = !@file.nil?
     # The rows while all of them are in memory.

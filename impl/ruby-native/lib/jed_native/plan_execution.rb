@@ -600,7 +600,7 @@ module JedNative
       end
       (unnested_groups(plan) if folds_elements?(plan)) || (index_groups(plan) if folds_index?(plan)) ||
         staged_groups(plan) || value_set_groups(plan) || joined_groups(plan) || grouped_join(plan) || buffered_groups(plan) ||
-        grouped_rows(plan, filtered_rows(plan))
+        (joined_groups(plan, measured: true) if @query_memory) || grouped_rows(plan, filtered_rows(plan))
     end
 
     def filtered_rows(plan)

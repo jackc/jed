@@ -1,0 +1,240 @@
+# frozen_string_literal: true
+
+module JedNative
+  # What a join by column would hold as rows, under a query-memory limit. The row lanes reserve the rows of
+  # each relation, then for each step its hash table and its joined rows, and give each back when the next
+  # stage has read it (memory.md §5, §6.2, §6.6). This lane adds the same bytes up by stage as the frames
+  # go by, and when the join is complete reserves the most that was held at once.
+  class JoinFootprint
+    # Types whose values hold nothing beside their slots.
+    SIZELESS = %w[i16 i32 i64 boolean date time timestamp timestamptz uuid f32 f64].freeze
+
+    # The bytes of some columns beside their slots, for the rows of a frame.
+    class Payload
+      # `slots` are the columns read of the frames that are measured.
+      def initialize(definitions, slots)
+        @kinds = slots.filter_map do |slot|
+          type = definitions[slot][:type]
+          case ColumnForms.of(definitions[slot])
+          when :text, :decimal then [slot, ColumnForms.of(definitions[slot])]
+          when nil then [slot, type]
+          end
+        end
+      end
+
+      def none? = @kinds.empty?
+
+      def total(frame) = @kinds.sum { |slot, kind| sizes(frame, slot, kind).sum }
+
+      # `fixed` and the payload of each row, or `fixed` alone where all rows have the same.
+      def each(frame, fixed)
+        return fixed if none?
+        bytes = Array.new(frame.length, fixed)
+        @kinds.each do |slot, kind|
+          index = -1
+          sizes(frame, slot, kind).each { |size| bytes[index += 1] += size }
+        end
+        bytes
+      end
+
+      private
+
+      def sizes(frame, slot, kind)
+        case kind
+        when :text then frame.column(slot).values.map { |value| value ? value.bytesize : 0 }
+        when :decimal
+          frame.column(slot).values.map { |value| value.nil? || value.zero? ? 0 : ColumnProgram.groups(value.abs) * MemorySchedule::DECIMAL_GROUP }
+        else frame.values(slot).map { |value| value.nil? ? 0 : LogicalMemory.payload(value, kind) }
+        end
+      end
+    end
+
+    # A step of the join. The rows it finds for one row on the left are `held` until that row is joined, if it
+    # looks them up in the table or if the statement may spill.
+    class Stage
+      attr_reader :joined, :most
+
+      def initialize(row, payload, found, found_payload, room)
+        @row, @payload, @found, @found_payload, @room = row, payload, found, found_payload, room
+        @joined = @most = 0
+      end
+
+      # Takes the rows `frame` that the step made of its candidates, the rows `positions` of `side` with
+      # their left rows `picks`, both in the order of the left rows.
+      def take(frame, side, positions, picks)
+        before = @joined
+        add(frame)
+        return if @found.nil? || positions.empty?
+        found = @found_payload.none? ? @found : candidate_bytes(side, positions)
+        @most = [@most, peak(before, frame, found, positions.length, picks)].max
+      end
+
+      # Adds the rows of a frame that hold nothing else while they are made.
+      def add(frame)
+        @joined += frame.length * @row + @payload.total(frame) if frame
+        JoinFrames.decline if @joined > @room
+        @most = @joined if @joined > @most
+      end
+
+      private
+
+      def candidate_bytes(side, positions)
+        bytes = @found_payload.each(side, @found)
+        positions.map { |position| bytes[position] }
+      end
+
+      # The most held at the end of a left row: what is joined by then, and its own candidates.
+      def peak(level, frame, found, count, picks)
+        rows = @payload.each(frame, @row) if frame
+        joined = frame ? frame.length : 0
+        lefts = frame&.picks
+        most = index = out = 0
+        while index < count
+          left = picks ? picks[index] : index
+          held = 0
+          while index < count && (picks ? picks[index] : index) == left
+            held += found.is_a?(Array) ? found[index] : found
+            index += 1
+          end
+          while out < joined && (lefts ? lefts[out] : out) <= left
+            level += rows.is_a?(Array) ? rows[out] : rows
+            out += 1
+          end
+          most = level + held if level + held > most
+        end
+        most
+      end
+    end
+
+    # `hashed` says of each step whether it builds a table. `account` is that of the statement, and `budget`
+    # what one owner may hold before it moves to scratch, or nil where none does.
+    def initialize(engine, plan, definitions, hashed, account, budget)
+      @plan, @definitions, @hashed, @budget = plan, definitions, hashed, budget
+      @room = account.limit - account.used
+      @order = plan.physical.relation_order || plan.relations.each_index.to_a
+      @wide = !plan.physical.relation_order.nil? || !budget.nil?
+      @touched = plan.relations.each_index.map { |index| engine.flagged_columns(plan.touched[index]) }
+      @scanned = plan.relations.each_index.to_h { |index| [index, 0] }
+      @tables = Array.new(@order.length - 1, 0)
+      @driver = 0
+      @kept = @left = 0
+      @stages = hashed.each_with_index.map { |keys, step| stage(step + 1, keys) }
+    end
+
+    attr_reader :stages, :kept
+
+    # The rows of a relation that its scan leaves, by a frame of its own columns that starts at `offset`.
+    def scan(index, frame, offset)
+      bytes = payload(index, offset).total(frame)
+      @scanned[index] += frame.length * row(@plan.relations[index].width) + bytes
+      @driver += frame.length * row(width(index)) + bytes if index == @order[0]
+      JoinFrames.decline if @scanned[index] > @room
+    end
+
+    # The entries of a hash step: a key each, and in a statement that may spill the row as well.
+    def table(step, table)
+      count, text = table.entries
+      bytes = count * (MemorySchedule::ENTRY + table.keys.length * MemorySchedule::VALUE) + text
+      if @budget
+        relation = @plan.relations[@order[step + 1]]
+        present = table.present
+        encoded = table.keys.sum { |key| 4 + (key.width || 2) }
+        bytes = count * (MemorySchedule::ENTRY + row(2) + encoded + relation.width * MemorySchedule::VALUE) + text
+        measured = payload(@order[step + 1], 0)
+        unless measured.none?
+          sizes = measured.each(table.side, 0)
+          bytes += present ? present.sum { |position| sizes[position] } : sizes.sum
+        end
+      end
+      @tables[step] = bytes
+    end
+
+    # The rows that leave the join, after the WHERE that is left.
+    def leave(frame)
+      @left += frame.length
+      @kept += frame.length * row(@plan.input_width) + whole.total(frame)
+    end
+
+    # The most held at once. The lane declines where that does not fit, for the row lanes to end the
+    # statement or to use scratch.
+    def peak
+      JoinFrames.decline if @budget && [*@scanned.values, @driver, *@tables, *@stages.map(&:most), @kept].max > @budget
+      level = most = 0
+      reserve = lambda do |bytes|
+        level += bytes
+        most = level if level > most
+      end
+      held = @scanned.dup
+      @plan.relations.each_index { |index| reserve.call(held[index]) }
+      left = @driver
+      if @budget || @plan.relations.length > 2 && (@wide || !@plan.relations[@order[0]].offset.zero?) then reserve.call(@driver)
+      else left, held[@order[0]] = held[@order[0]], 0
+      end
+      release = lambda do |index|
+        level -= held[index]
+        held[index] = 0
+      end
+      release.call(@order[0]) if @budget
+      @stages.each_with_index do |stage, step|
+        reserve.call(@tables[step])
+        release.call(@order[step + 1]) if @budget && @hashed[step]
+        most = [most, level + stage.most].max
+        level += stage.joined - left - @tables[step]
+        release.call(@order[step + 1]) if @budget
+        left = stage.joined
+      end
+      # A spool is copied by the stage of the WHERE.
+      most = [most, level + @kept].max if @budget
+      JoinFrames.decline if most > @room
+      most
+    end
+
+    # The most held at once where the joined rows, each with `keys` computed keys, are grouped to `rows`.
+    # Within `budget` that takes the `states` of the groups and the rows of their `entries` as well.
+    def fold_peak(rows, keys, states, entries)
+      most, level = peak, @kept
+      output = rows.sum { |row| LogicalMemory.row_bytes(row) }
+      computed = @left * keys * MemorySchedule::VALUE
+      if @budget
+        # Values that shrink may have been larger before.
+        JoinFrames.decline if [@kept + computed, states + rows.length * SLACK, entries, output].max > @budget
+        most = [most, 2 * level + computed].max unless keys.zero?
+        level += states + entries
+      end
+      most = [most, level + computed + output].max
+      JoinFrames.decline if most > @room
+      most
+    end
+    SLACK = 256
+
+    private
+
+    def row(width) = MemorySchedule::ROW + width * MemorySchedule::VALUE
+
+    # How wide a joined row is once relation `index` is in it.
+    def width(index)
+      relation = @plan.relations[index]
+      @wide ? @plan.input_width : relation.offset + relation.width
+    end
+
+    def payload(index, offset)
+      relation = @plan.relations[index]
+      (@payloads ||= {})[[index, offset]] ||= begin
+        slots = @touched[index]
+        definitions = @definitions[relation.range]
+        Payload.new(Array.new(offset) + definitions, slots.map { |slot| slot + offset })
+      end
+    end
+
+    def whole = @whole ||= Payload.new(@definitions, slots(@order))
+
+    def slots(relations) = relations.flat_map { |index| @touched[index].map { |slot| slot + @plan.relations[index].offset } }
+
+    def stage(step, hashed)
+      index = @order[step]
+      relation = @plan.relations[index]
+      found = row(relation.width) if @plan.physical.probes[index] || @budget && hashed
+      Stage.new(row(width(index)), Payload.new(@definitions, slots(@order.first(step + 1))), found, payload(index, 0), @room)
+    end
+  end
+end

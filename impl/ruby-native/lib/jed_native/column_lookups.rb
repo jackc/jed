@@ -113,6 +113,8 @@ module JedNative
 
     # The positions of the values of an uncorrelated subquery, or nil when it fails or has too many rows.
     def query_members(expression)
+      # What the subquery reserves depends on when it runs.
+      return if @query_memory
       attempt = meter_mark
       rows = hoisted_query(expression.value, expression.extra[:native_subplan]).rows
       member_positions(expression, rows, least: 0)
@@ -122,15 +124,25 @@ module JedNative
       nil
     end
 
+    # Finds a value among rows of one column, counted from one.
+    ListedPositions = Struct.new(:rows) do
+      def [](value)
+        index, count = 0, rows.length
+        index += 1 while index < count && rows[index][0] != value
+        index + 1 if index < count
+      end
+    end
+
     # Fewer rows than this are compared one by one.
     LEAST_MEMBERS = 8
 
     # The positions of the values of a one-column source, kept as long as its rows are. They are an extra
-    # that no memory limit accounts for, so nothing is kept under one (memory.md §5.4).
+    # that no memory limit accounts for, so under one the rows themselves are searched (memory.md §5.4).
     def member_positions(expression, rows, least: LEAST_MEMBERS)
-      return if rows.length < least || rows.length > ColumnLookups::MEMBERS || @query_memory || !ColumnLookups.membership?(expression) || labeled_collations?
+      return if rows.length < least || rows.length > ColumnLookups::MEMBERS || !ColumnLookups.membership?(expression) || labeled_collations?
       known = (@underway.member_positions ||= {}.compare_by_identity)[rows]
       return known if known
+      return @underway.member_positions[rows] = ColumnLookups::Members.new(ListedPositions.new(rows), rows.length, rows.any? { |row| row[0].nil? }) if @query_memory
       positions, absent = {}, false
       rows.each_with_index do |row, index|
         value = row.first

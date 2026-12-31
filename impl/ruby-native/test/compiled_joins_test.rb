@@ -49,6 +49,16 @@ module NativeCompiledJoinsTests
   end
   JedNative::KeptJoin.prepend(Kept)
 
+  # The memory account of the last statement. A cursor runs its statement on an engine of its own.
+  module Accounts
+    LAST = []
+    def initialize(...)
+      super
+      LAST[0] = self
+    end
+  end
+  JedNative::QueryMemoryAccount.prepend(Accounts)
+
   def assert(value, message) = (raise(message) unless value)
 
   def fill(database)
@@ -202,6 +212,7 @@ module NativeCompiledJoinsTests
     session = database.session
     options.each { |name, value| name.start_with?('@') ? session.engine.instance_variable_set(name, value) : session.public_send("#{name}=", value) }
     rows = result = before = nil
+    Accounts::LAST.clear
     runs.times do
       before = session.lifetime_cost
       rows = []
@@ -213,7 +224,7 @@ module NativeCompiledJoinsTests
         [error.sqlstate]
       end
     end
-    [*result, session.engine.query_memory_peak, session.lifetime_cost - before, rows.map { |row| row.map { |value| [value, value.class] } }]
+    [*result, Accounts::LAST[0]&.peak, session.lifetime_cost - before, rows.map { |row| row.map { |value| [value, value.class] } }]
   ensure
     session&.close
   end
@@ -233,8 +244,10 @@ module NativeCompiledJoinsTests
       (QUERIES + SEMI_JOINS + CORRELATED + CORRELATED_JOINS + FAILING).each do |sql|
         cost = same_answers(database, sql, {})[-2]
         [cost, cost + 1, 1 + random.rand(cost), 1 + random.rand(cost)].each { |ceiling| same_answers(database, sql, max_cost: ceiling) }
-        [3000, 200_000, 10_000_000].each { |bytes| same_answers(database, sql, max_query_memory_bytes: bytes) }
+        peak = same_answers(database, sql, max_query_memory_bytes: 10_000_000)[-3]
+        [3000, peak - 1, peak].each { |bytes| same_answers(database, sql, max_query_memory_bytes: bytes) if bytes.positive? }
         [256, 5000].each { |bytes| same_answers(database, sql, work_mem: bytes) }
+        same_answers(database, sql, max_query_memory_bytes: 10_000_000, work_mem: 20_000)
       end
     end
   end
@@ -275,6 +288,17 @@ module NativeCompiledJoinsTests
     end
   end
 
+  # Under a query-memory limit a join runs by column where it accounts for its rows as the row lanes do.
+  def joins_account_for_their_rows
+    stores do |database, store|
+      [[:fold, QUERIES[1]], [:fold, QUERIES[3]], [:rows, QUERIES[4]], [:fold, QUERIES[7]], [:rows, QUERIES[16]], [:rows, QUERIES[17]], [:rows, QUERIES[18]]].each do |role, sql|
+        Observed::TALLY.clear
+        outcome(database, sql, On.merge(max_query_memory_bytes: 10_000_000))
+        assert(Observed::TALLY[role] == 1, "#{store} ran #{sql} under a memory limit as #{Observed::TALLY}")
+      end
+    end
+  end
+
   # A fold of plain columns adds them up as a whole, without a program for the joined rows.
   def columns_fold_whole
     JedNative.memory do |database|
@@ -312,6 +336,7 @@ module NativeCompiledJoinsTests
 
   def run
     joins_run_by_column
+    joins_account_for_their_rows
     columns_fold_whole
     as_many_joined_rows_as_a_leaf_has
     declined_joins_are_given_up

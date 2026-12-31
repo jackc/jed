@@ -388,8 +388,7 @@ sort program of a scan, which holds only the rows that may be among the first. U
 made at the end. Every charge is a product of counts, except for the bytes of text keys. Relations that
 are not read by column, such as derived tables, come from the row lanes as rows.
 
-The row lanes keep joins with a query-memory limit, a LATERAL relation, or a hash key that is a decimal or
-float. The peak of a query-memory account is specified, and only they reserve and release in its order. In a
+The row lanes keep joins with a LATERAL relation or a hash key that is a decimal or float. In a
 file database a right side past work_mem goes to them as well, which hold it in scratch, and so do groups
 that would not fit. A WHERE that no program can test, such as one with a correlated subquery, is evaluated
 over the finished joined rows. Joined rows for a window, or for a sort without a LIMIT, stay in memory while
@@ -398,12 +397,23 @@ here if none of its conditions or grouping keys can raise an error and all its i
 then does the order in which joined rows are made stay hidden. After two runs in a row that came to nothing
 a join stays with the row lanes.
 
+Under a query-memory limit (`join_footprint.rb`) the peak of the account is specified, although no joined row
+exists here until the end. So each step adds up what the row lanes would hold: the rows of each relation, the
+entries of a hash table, the joined rows, and the rows found for one row on the left till that is joined. All
+of these only grow within a stage, so the peak of the join follows from the totals and from the order in which
+stages release their input. It is reserved once the join is complete. A join that would not fit, or reaches a
+cost ceiling, starts over in the row lanes, which find the limit that is reached first. Only joins of base
+tables whose conditions cannot fail run this way. They fold where the block would hold its joined rows
+anyway and has no WHERE left, and hand rows to the next stage otherwise. In a statement that may spill, RIGHT
+and FULL joins and chains of lookups stay with the row lanes.
+
 **Subqueries by lookup** (`column_lookups.rb`). A program over one table can test subqueries by
 looking a value up, and adds up what the row lanes would charge:
 
 - `IN` and `NOT IN` over the one column of an uncorrelated subquery. The `Hash` holds the first position of each
   value, since each member up to the first match is charged. It belongs to the rows of the subquery and is
   an extra that no limit accounts for, so it is kept only without a query-memory limit and for at most 2^18 rows.
+  Under such a limit the row lanes search the rows themselves.
 - An EXISTS or NOT EXISTS that the plan answers from a hash of the inner keys. That hash is built from columns
   by the hash step of a join.
 

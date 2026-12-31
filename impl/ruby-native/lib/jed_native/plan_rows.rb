@@ -131,6 +131,12 @@ module JedNative
       transform { |row, output| output.push(row + yield(row)) }
     end
 
+    # Takes rows that measure `bytes`, less than it may keep in memory.
+    def hold(rows, bytes)
+      @spool.hold(rows, bytes)
+      self
+    end
+
     # Takes over the rows of a resident buffer, which gives up its reservation
     # first.
     def take(buffer)
