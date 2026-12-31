@@ -38,7 +38,7 @@ module NativePlanCacheTests
     'SELECT a.k, c.w, d.w FROM pk_a a LEFT JOIN pk_b b ON b.id = a.k AND b.v > 10 LEFT JOIN pk_c c ON c.id = b.k JOIN pk_c d ON d.id = a.id WHERE a.id = $1'
   ].freeze
 
-  # The same by keys of other types and of several columns.
+  # The same by keys of other types, of several columns and of unique indexes.
   TUPLES = {
     'SELECT v, w FROM pt_t WHERE k = $1' => %w[k1 k2 k9 k250 zz],
     'SELECT upper(w), k FROM pt_t WHERE k = $1 AND v > 1 ORDER BY v' => %w[k1 k2 k250 zz],
@@ -46,7 +46,11 @@ module NativePlanCacheTests
     'SELECT w FROM pt_c WHERE b = 1 AND a = $1 AND w <> \'w3\' LIMIT 1' => [1, 2, 3, 999],
     'SELECT c.w, t.v, t.w FROM pt_c c LEFT JOIN pt_t t ON t.k = c.w AND t.v < 90 WHERE c.a = $1 AND c.b = 1' => [1, 2, 3, 99, 999],
     'SELECT d.v FROM pt_d d WHERE d.k = $1' => [1, 2, JedNative::Decimal.parse('2.50'), JedNative::Decimal.parse('9.1')],
-    'SELECT u.v, c.w FROM pt_u u JOIN pt_c c ON c.a = u.v AND c.b = 1 WHERE u.k = $1' => %w[00000000-0000-4000-8000-000000000001 00000000-0000-4000-8000-000000000003 10000000-0000-4000-8000-000000000003]
+    'SELECT u.v, c.w FROM pt_u u JOIN pt_c c ON c.a = u.v AND c.b = 1 WHERE u.k = $1' => %w[00000000-0000-4000-8000-000000000001 00000000-0000-4000-8000-000000000003 10000000-0000-4000-8000-000000000003],
+    'SELECT * FROM pt_i WHERE e = $1' => %w[e1 e2 e4 e300 zz],
+    'SELECT upper(e), w FROM pt_i WHERE e = $1 AND id > 1 LIMIT 1' => %w[e1 e2 e4 zz],
+    'SELECT w FROM pt_i WHERE b = 2 AND a = $1' => [1, 4, 5, 300, 999],
+    'SELECT i.id, t.v, j.w FROM pt_i i LEFT JOIN pt_t t ON t.k = i.w JOIN pt_i j ON j.e = i.e AND j.id < 200 WHERE i.e = $1' => %w[e1 e2 e4 e201 zz]
   }.freeze
 
   def assert(value, message) = (raise(message) unless value)
@@ -119,15 +123,18 @@ module NativePlanCacheTests
       CREATE TABLE pt_c(a i32, b i16, w text, PRIMARY KEY (a, b));
       CREATE TABLE pt_d(k numeric PRIMARY KEY, v i32);
       CREATE TABLE pt_u(k uuid PRIMARY KEY, v i32);
+      CREATE TABLE pt_i(id i32 PRIMARY KEY, e text UNIQUE, a i32, b i16, w text);
+      CREATE UNIQUE INDEX pt_i_ab ON pt_i (a DESC, b);
       INSERT INTO pt_t SELECT 'k' || g::text, g, repeat('w', g % 50) FROM generate_series(1, 300) g;
       INSERT INTO pt_c SELECT g / 2, g % 2 + 1, 'k' || (g / 4)::text FROM generate_series(2, 301) g;
       INSERT INTO pt_d SELECT g / 2.0, g FROM generate_series(1, 300) g;
       INSERT INTO pt_u SELECT ('00000000-0000-4000-8000-' || lpad(g::text, 12, '0'))::uuid, g FROM generate_series(1, 300) g;
     SQL
-    keyed_reads(database, TUPLES.transform_values { |keys| [*keys, nil] }, %w[pt_t pt_c pt_d pt_u])
+    database.execute("INSERT INTO pt_i SELECT g, CASE WHEN g % 10 <> 0 THEN 'e' || g::text END, g, g % 3 + 1, 'k' || (g % 7)::text FROM generate_series(1, 300) g")
+    keyed_reads(database, TUPLES.transform_values { |keys| [*keys, nil] }, %w[pt_t pt_c pt_d pt_u pt_i], step: 331)
   end
 
-  def keyed_reads(database, queries, tables)
+  def keyed_reads(database, queries, tables, step: 113)
     session, writer = database.session, database.session
     queries.each do |sql, keys|
       statement, one = session.prepare(sql), keys.first
@@ -141,7 +148,7 @@ module NativePlanCacheTests
           session.max_cost = 0
         end
         # The least limit that lets a statement pass is the peak of its account.
-        [*(key.to_s.sum % 113).step(1000, 113), 1 << 20].each do |bytes|
+        [*(key.to_s.sum % step).step(1000, step), 1 << 20].each do |bytes|
           [0, expected.last].uniq.each do |ceiling|
             limits = { max_query_memory_bytes: bytes, max_cost: ceiling }
             limits.each { |name, value| session.public_send("#{name}=", value) }

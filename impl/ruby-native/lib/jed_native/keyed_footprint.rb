@@ -38,10 +38,12 @@ module JedNative
       @left = placed
     end
 
-    # The row a lookup found. A stage that may spill gathers it first and then moves it to its spool.
+    # The row a lookup found. A stage that may spill gathers it first and then moves it to its spool, or
+    # puts it there at once when an index found it.
     def found(lookup, row)
       @found_payload = payload(lookup, row)
       bytes = row_bytes(lookup.stored[:columns].length, @found_payload)
+      return @found = stage(bytes) if @spools && lookup.kind == :unique
       @found = hold(bytes)
       return unless @spools
       release(bytes)
@@ -77,6 +79,11 @@ module JedNative
       when :sort then @engine.spill_available? && !@engine.heap_fits?(@plan) ? spool(row_bytes(@width, @payload)) : hold(row_bytes(@width, @payload))
       when Array then hold(@stage.sum { |slot| LogicalMemory.value_bytes(row[slot]) })
       end
+    end
+
+    # The result row, where the lane gathers those.
+    def projected(values)
+      hold(@engine.query_memory_row_bytes(values, @plan.columns)) if @stage == :result
     end
 
     # The columns that were gathered did not last, so the row is held.

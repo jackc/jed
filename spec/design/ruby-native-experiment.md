@@ -205,7 +205,8 @@ questions again, which costs a fraction of planning. One plan therefore serves e
 every `IN` list or `= ANY` array with as many different keys, or every value of the same estimate where
 statistics weigh. The values of LIMIT and OFFSET are still kept as such. A plan is
 dropped when the tables it read change, or the definition of any table. A cursor whose kept plan
-has run before starts it directly. A query without parameters is planned
+has run before starts it directly. Where that plan finds one row, by the whole primary key or a whole
+unique index and joined only with others found so, the cursor needs no Fiber. A query without parameters is planned
 when its cursor opens, which also names its columns; one that does not plan leaves its error to the first
 pull, as before. The first run of a plan evaluates its
 expressions, and later runs use the methods compiled for them. The older executors,

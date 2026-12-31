@@ -1,13 +1,14 @@
 # frozen_string_literal: true
 
 module JedNative
-  # A SELECT whose plan can find only one row: a table read by its whole key, and any others joined by
-  # theirs. Once such a statement has run (CachedPlans#admitted), a cursor runs its plan here,
-  # on a copy of the engine that shares the catalogs and has no Fiber. It pays what the general lanes pay,
+  # A SELECT whose plan can find only one row: a table read by its whole key or a unique index, and any
+  # others joined by theirs. Once such a statement has run (CachedPlans#admitted), a cursor runs its plan
+  # here, on a copy of the engine that shares the catalogs and has no Fiber. It pays what the general lanes pay,
   # in their order.
   module KeyedReads
     # One table read by key. `source` is a parameter's or a slot's number or the key itself, as `kind`
-    # says. A key of another type or of several columns is a `:tuple`, encoded from its access, the `source`.
+    # says. A key of another type or of several columns is a `:tuple` and that of an index `:unique`, both
+    # encoded from the access, which is the `source`.
     # `filter` is what the read tests, over the table's own columns, and `tests` the conditions of
     # its join, over the joined row. A test that only repeats the key is `true`: it holds, at the price of
     # its one operator. `sized` are the columns whose values may hold bytes beside their slots.
@@ -78,12 +79,12 @@ module JedNative
       keyed_output(plan, row, params, held)
     end
 
-    # How the general lanes hold the row of a block over one table: not at all where they stream it, in a
-    # sort, as a row, or as the values of the columns they gather, which they name.
+    # How the general lanes hold the row of a block over one table: not at all where they stream it, as
+    # its result, in a sort, as a row, or as the values of the columns they gather, which they name.
     def keyed_stage(plan)
       stages = plan.keyed.stages
       stages.fetch(cost_limited?) do |limited|
-        stages[limited] = if streaming_block?(plan) then nil
+        stages[limited] = if streaming_block?(plan) then (:result if collects_output?(plan))
                           elsif plan.sorted? then :sort
                           elsif projects_columns?(plan) then plan.projections.map { |expression| uncollated(expression).value }.uniq
                           else :row
@@ -101,10 +102,13 @@ module JedNative
       end
       held&.gathered(row)
       charge_checked
-      return row.values_at(*read.slots) if read.slots && row.instance_of?(Array)
-      return read.slots.map { |slot| row[slot] } if read.slots
+      if read.slots
+        values = row.instance_of?(Array) ? row.values_at(*read.slots) : read.slots.map { |slot| row[slot] }
+        held&.projected(values)
+        return values
+      end
       @plan_run = new_plan_run(plan, nil)
-      block_code(plan).projection.call(self, row, params)
+      block_code(plan).projection.call(self, row, params).tap { |values| held&.projected(values) }
     end
 
     private
@@ -140,6 +144,7 @@ module JedNative
 
     # The row a lookup finds and its filter accepts, or nil.
     def keyed_row(lookup, left, params)
+      return keyed_index_row(lookup, left) if lookup.kind == :unique
       # A join opens a read for the row on its left even when it finds nothing in it (plan_relations.rb).
       guard if left
       key = keyed_key(lookup, left, params) or return
@@ -147,6 +152,18 @@ module JedNative
       row = keyed_point(lookup, key) or return
       debit(primary_scan_units(lookup.stored, [row], lookup.columns).sum)
       lookup.filter ? charge_checked : charge
+      row if lookup.filter.nil? || keyed_test(lookup.filter, row)
+    end
+
+    # The same by a unique index, whose key names one row at most.
+    def keyed_index_row(lookup, left)
+      stored, access = lookup.stored, lookup.source
+      range = index_ranges(stored, access, left).first or return
+      debit(secondary_page_count(stored, access.name, range.lower, range.upper))
+      _, row = secondary_walk_entries(stored, access.name, range.lower, range.upper).first
+      return unless row
+      charge(point_fetch_units(stored, row, lookup.columns) + 1)
+      guard if lookup.filter
       row if lookup.filter.nil? || keyed_test(lookup.filter, row)
     end
 
@@ -181,6 +198,8 @@ module JedNative
         lookup.outer = shape.kind == :left
         lookup
       end
+      # The stages hold a row found by index otherwise when they sort it.
+      return if plan.sorted? && lookups.length == 1 && lookups.first.kind == :unique
       residual = plan.residual_filter
       residual = keyed_repeat?(residual, lookups.first, 0) || residual if residual && lookups.length == 1
       slots = plan.projections.map(&:value) if plan.projections.all? { |expression| expression.kind == :column && (expression.collation.nil? || expression.collation.lone) }
@@ -206,6 +225,7 @@ module JedNative
     def keyed_lookup(plan, index, access)
       stored = plan.relations[index].stored
       kind, value, bits = keyed_source(access, stored) if access&.point?
+      kind, value = :unique, access if access && keyed_index?(plan, index, access)
       return unless kind
       columns = touched_ordinals(plan, index)
       Lookup.new(stored: stored, index: stored[:native_primary_index], kind: kind, source: value, minimum: bits && -(1 << (bits - 1)), maximum: bits && (1 << (bits - 1)) - 1,
@@ -216,9 +236,7 @@ module JedNative
 
     # Where the key of an access comes from, and the width of a lone integer key.
     def keyed_source(access, stored)
-      return if access.equalities.any? do |equality|
-        PlanFacts::FLOAT_TYPES.include?(equality.type) || !equality.ranges.empty? || equality.sources.length != 1 || !keyed_operand?(equality.sources.first.expression)
-      end
+      return unless keyed_equalities?(access)
       source = access.equalities.first.sources.first.expression
       bits = Types::INTEGER_BITS[access.equalities.first.type]
       return [:tuple, access] unless access.key_count == 1 && bits && Types::INTEGER_BITS.key?(source.type) && stored[:native_primary_index]
@@ -229,13 +247,27 @@ module JedNative
       end
     end
 
+    # Whether an access fixes every column of a unique index, which does not hold all that the plan reads.
+    def keyed_index?(plan, index, access)
+      stored = plan.relations[index].stored
+      access.kind == :secondary && access.unique && access.endpoint.nil? && access.range.nil? && !access.interval_set? &&
+        access.equalities.length == stored[:native_secondary_metadata][access.name][:expressions].length &&
+        keyed_equalities?(access) && covering_parts(stored, access.name, plan.touched[index]).nil?
+    end
+
+    def keyed_equalities?(access)
+      access.equalities.all? do |equality|
+        !PlanFacts::FLOAT_TYPES.include?(equality.type) && equality.ranges.empty? && equality.sources.length == 1 && keyed_operand?(equality.sources.first.expression)
+      end
+    end
+
     def keyed_operand?(source)
       %i[param literal].include?(source.kind) || source.kind == :outer && source.extra.is_a?(Hash) && source.extra[:native_sibling] ? true : false
     end
 
     # Whether a predicate only says that the key, at `offset` in its row, is the value it was found by.
     def keyed_repeat?(predicate, lookup, offset)
-      return false unless lookup.kind != :tuple && predicate.kind == :binary && predicate.value == '=' && predicate.type == 'boolean'
+      return false unless %i[param slot literal].include?(lookup.kind) && predicate.kind == :binary && predicate.value == '=' && predicate.type == 'boolean'
       key, other = predicate.args
       ordinal = offset + lookup.stored[:native_primary_ordinal]
       key, other = other, key unless key.kind == :column && key.value == ordinal
@@ -291,7 +323,7 @@ module JedNative
       @engine.check_service_roles
       values = @engine.with_host_registry { @engine.keyed_values(@plan, @params) }
       return finish unless values
-      collect(values, @metadata) if @collecting
+      collect(values, @metadata) if @collecting && @engine.keyed_stage(@plan) != :result
       describe(@metadata)
       detach(values)
     rescue Exception => error
