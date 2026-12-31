@@ -5,9 +5,10 @@ module JedNative
   # for each group, what its aggregates keep, and the rows of the groups (memory.md §5, §6.3, §6.6.1). The
   # grouping by column (grouped_columns.rb) adds it up set by set and reserves the most at the end.
   class GroupFootprint
-    # What the running value of these holds follows from its type, and for a decimal from the total.
-    SUMS = %w[decimal i64 f64].freeze
+    # Running values that shrink held at most that much more in each group, unless a decimal of more than WIDE
+    # bits is among what they fold. The row of a group takes up as much, so that the most is held at the end.
     SLACK = 256
+    WIDE = 180
     ENTRY, ROW, VALUE = MemorySchedule::ENTRY, MemorySchedule::ROW, MemorySchedule::VALUE
     RETAINING = /\A(?:array_agg|string_agg|jsonb?_agg|jsonb?_object_agg)/
 
@@ -23,16 +24,13 @@ module JedNative
 
     # Whether it knows what the block would hold. A `spilling` one measures the running values as well,
     # where the least or greatest value so far may shrink. The greatest decimal does not if none is negative.
-    def self.measures?(engine, plan, spilling)
+    # Of a `streamed` input it follows them row by row.
+    def self.measures?(engine, plan, spilling, streamed = false)
       !spilling || plan.aggregates.all? do |call|
         next !call.value.include?('_object_agg') && plain_elements?(engine, call.args.first.type) if call.value.match?(RETAINING)
         next true if arranged?(call)
-        case call.value
-        when 'count' then true
-        when 'sum', 'avg' then SUMS.include?(call.type)
-        when 'min', 'max' then JoinFootprint::SIZELESS.include?(call.args.first.type) || call.value == 'max' && call.args.first.type == 'decimal'
-        else false
-        end
+        next true unless %w[min max].include?(call.value)
+        JoinFootprint::SIZELESS.include?(call.args.first.type) || streamed && %w[text decimal].include?(call.type) || call.value == 'max' && call.args.first.type == 'decimal'
       end
     end
 
@@ -43,16 +41,19 @@ module JedNative
     def self.arranged?(call) = !(call.extra[:aggregate_order] || []).empty?
 
     # `held` are the bytes of the input, and `budget` what one owner may hold before it moves to scratch, or
-    # nil where none does.
-    def initialize(engine, plan, held, budget)
-      @engine, @plan, @held, @budget = engine, plan, held, budget
+    # nil where none does. A `streamed` input is folded as it is read, and holds nothing.
+    def initialize(engine, plan, held, budget, streamed = false)
+      @engine, @plan, @held, @budget, @streamed = engine, plan, held, budget, streamed
       @level = @most = @output = 0
     end
 
     # Takes the columns of the computed keys, which are appended to each row. A spool is copied for that.
     def computed(columns)
-      return if columns.empty?
-      bytes = columns.each_with_index.sum { |values, index| payload(values, @plan.group_expressions[index].type) + values.length * VALUE }
+      appended(columns.each_with_index.sum { |values, index| payload(values, @plan.group_expressions[index].type) + values.length * VALUE })
+    end
+
+    def appended(bytes)
+      return if bytes.zero? || @streamed
       within(@held + bytes)
       reach(@budget ? @held + bytes : bytes)
       @level = bytes
@@ -63,6 +64,7 @@ module JedNative
       sizes = sizes_of(columns, types, ENTRY + columns.length * VALUE)
       @entries = sizes.is_a?(Array) ? sizes : Array.new(count, sizes)
       @finishing = nil
+      @running = []
       @seen = @states = @kept = 0
       @spooled = @entries.sum + count * (ROW - ENTRY)
     end
@@ -110,12 +112,24 @@ module JedNative
     end
 
     # The running values of an aggregate that folded `taken` to `results`, whose decimal sums are `totals`.
-    def states(call, taken, totals, results)
-      return unless @budget
+    # `groups` are those of the inputs. `packed` is what the values of an aggregate hold as its own fold state
+    # packs them.
+    def states(call, taken, totals, results, groups = nil, packed = nil)
+      return if @budget.nil? || @streamed && @plan.group_keys.empty?
       # One that sorts its inputs has none, and one that keeps them notes whether it has any.
       return @states += @entries.length * VALUE if GroupFootprint.arranged?(call)
       return @states += @entries.length * 2 * VALUE if call.value.match?(RETAINING)
-      if call.type == 'decimal' && call.value == 'max'
+      raise GroupedColumns::Declined if taken&.any? { |value| value.instance_of?(Decimal) && value.coefficient.bit_length > WIDE }
+      if packed
+        raise GroupedColumns::Declined if @streamed && call.type == 'decimal'
+        @varies = true
+        return @states += @entries.length * VALUE + packed
+      end
+      if @streamed && %w[text decimal].include?(call.type)
+        raise GroupedColumns::Declined unless taken.all? { |value| value.nil? || value.instance_of?(call.type == 'text' ? String : Decimal) || value.instance_of?(Integer) }
+        @running << [call.value, taken, groups]
+        @states += payload(results) if %w[min max].include?(call.value)
+      elsif call.type == 'decimal' && call.value == 'max'
         raise GroupedColumns::Declined if taken.any? { |value| !value.instance_of?(Decimal) && !value.nil? || value&.coefficient&.negative? }
         @states += payload(results)
       elsif call.type == 'decimal' && call.value != 'min' && totals.nil? && results.any? then raise GroupedColumns::Declined
@@ -131,6 +145,7 @@ module JedNative
     # The rows of the set take the place of its groups: one after another, or where `together` or in scratch
     # all at once. Aggregates that keep something till then have no groups `together`.
     def close(rows, together)
+      return close_streamed(rows) if @streamed && @budget
       held = @entries.sum
       if @budget
         states = held + @entries.length * VALUE + @states
@@ -171,6 +186,82 @@ module JedNative
     end
 
     private
+
+    # Groups over a scan leave all at once, when their running values have gone.
+    def close_streamed(rows)
+      whole = @plan.group_keys.empty?
+      within(held = whole ? @entries.sum : most_running)
+      reach(held)
+      output = rows.sum { |row| LogicalMemory.row_bytes(row) }
+      within(output)
+      reach(output)
+    end
+
+    # The most that the entries and running values held, which may have been before the last row.
+    def most_running
+      fixed = @entries.length * VALUE + @states
+      last = @entries.sum + fixed
+      return last unless @running.any? { |name, values, _| shrinks?(name, values) }
+      sizes = @running.map { |name, values, groups| RunningSizes.of(name, values, groups, @entries.length) }
+      changes = sizes.reduce { |left, right| left.zip(right).map(&:sum) }
+      # The part that each group has from its first row on.
+      constant = (last - @entries.sum - changes.sum) / [@entries.length, 1].max
+      opened = level = most = 0
+      groups = @running.first.last
+      changes.each_with_index do |change, row|
+        if groups[row] == opened
+          level += @entries[opened] + constant
+          opened += 1
+        end
+        level += change
+        most = level if level > most
+      end
+      most
+    end
+
+    # Whether what an aggregate keeps of these values can become shorter.
+    def shrinks?(name, values)
+      return true if name == 'min' || values.any?(String)
+      values.any? { |value| value.instance_of?(Decimal) ? value.coefficient.negative? : value && value.negative? }
+    end
+
+    # By how much each row changes what the running value of its group holds beside its slot.
+    module RunningSizes
+      module_function
+
+      def of(name, values, groups, count)
+        return extremes(values, groups, count, name == 'min') if %w[min max].include?(name)
+        totals, held = Array.new(count, 0), Array.new(count, 0)
+        scales = Array.new(count, 0)
+        values.each_with_index.map do |value, row|
+          next 0 if value.nil?
+          group = groups[row]
+          added, scale = value.is_a?(Decimal) ? [value.coefficient, value.scale] : [value, 0]
+          gap = scale - scales[group]
+          if gap.positive?
+            totals[group] *= Decimal.power(gap)
+            scales[group] = scale
+          elsif gap.negative? then added *= Decimal.power(-gap)
+          end
+          total = totals[group] += added
+          bytes = total.zero? ? 0 : ColumnProgram.groups(total.abs) * MemorySchedule::DECIMAL_GROUP
+          bytes - held[group].tap { held[group] = bytes }
+        end
+      end
+
+      def extremes(values, groups, count, least)
+        best, held = Array.new(count), Array.new(count, 0)
+        values.each_with_index.map do |value, row|
+          next 0 if value.nil?
+          group = groups[row]
+          other = best[group]
+          next 0 unless other.nil? || (least ? (value <=> other).negative? : (value <=> other).positive?)
+          best[group] = value
+          bytes = LogicalMemory.payload(value)
+          bytes - held[group].tap { held[group] = bytes }
+        end
+      end
+    end
 
     def reach(level) = (@most = level if level > @most)
 
@@ -244,10 +335,6 @@ module JedNative
       GroupedColumns::GroupFolds.add(sizes, groups, totals)
     end
 
-    # What the values hold beside their slots.
-    def payload(values, type = nil)
-      return 0 if JoinFootprint::SIZELESS.include?(type) || values.all? { |value| value.nil? || value.instance_of?(Integer) }
-      values.sum { |value| value.nil? ? 0 : LogicalMemory.payload(value, type) }
-    end
+    def payload(values, type = nil) = LogicalMemory.payloads(values, type)
   end
 end

@@ -775,14 +775,11 @@ module JedNative
       @paths&.project(rows.length)
       return distinct_spooled(plan, rows) if rows.is_a?(SpooledRows)
       kept = distinct_by_column(plan, rows)
-      owner = query_memory_owner if @query_memory
       if kept
-        return kept unless owner
-        query_memory_add(owner, distinct_entries(plan, kept))
-        kept.each { |row| output.reserve(row) }
-        query_memory_release(owner)
-        return kept
+        hold_distinct(kept, output)
+        return kept.rows
       end
+      owner = query_memory_owner if @query_memory
       seen = {}
       types = plan.projections.map(&:type)
       kept = []
@@ -793,7 +790,7 @@ module JedNative
         next if seen.key?(key)
         query_memory_add(owner, MemorySchedule::ENTRY + query_memory_key_bytes(values, types)) if owner
         seen[key] = true
-        output.reserve(values)
+        output.reserve_row(values)
         charge_state_entry
         kept << values
       end
@@ -959,8 +956,12 @@ module JedNative
       end
     end
 
-    def reserve(values)
+    def reserve_row(values)
       @engine.query_memory_add_row(@owner, values, @columns) if @owner
+    end
+
+    def reserve(bytes)
+      @engine.query_memory_add(@owner, bytes) if @owner
     end
 
     # Rows already projected and reserved: those OFFSET and LIMIT leave.

@@ -313,15 +313,21 @@ the row lanes run it, so they alone decide which error is reported and what had 
 already delivered rows, or a run of it would pass a ceiling, the row lane takes only the rows that are
 left. A grouped fold tests before each run whether its groups would still fit the query-memory limit and
 work_mem if every row opened one. If not, its groups and the rows left go to the row lane, which tests each
-group as it opens and hands groups over to scratch.
+group as it opens and hands groups over to scratch. In a statement that may spill, the account also measures the
+running values, which can become shorter again: a variant of the program (`ColumnPlan#variant`) follows what the
+groups hold with each row, and keeps the most.
 
 **Rows for later stages** (`column_scans.rb`). A sort, window, DISTINCT, join or other stage that needs
 rows gets them from the same columns. A program answers the slots that pass the conditions of a WHERE, and
 only those rows are built, with only the values the block reads. Conditions without a program are left to
 the evaluator on the surviving rows, provided that they come after the compiled ones. Each batch of rows is
-reserved, or goes to the stage's spool, before the next is read. Where the row lanes hold a relation whole and
+reserved, or goes to the stage's spool, before the next is read, and its size comes from its columns. Where the row lanes hold a relation whole and
 then narrow it, the bytes of every row are reserved from its columns, and those of the rejected rows are given
 back at the end. A refused reservation, or a ceiling that would stop the scan, leaves it to the row lanes.
+A grouped pass for DISTINCT, for a DISTINCT aggregate or for a later window builds no input rows. Under a
+query-memory limit it adds up what the row operators would hold of them (`InputFootprint`), and reserves that
+beside its groups when it ends. Where the columns it reads have a payload, another variant of the program also
+tells which rows pass the filter.
 
 **Streamed blocks** (`column_stream.rb`). A computed projection or a LIMIT owes for each row as it leaves.
 Its program also records what was owed at each output row, so a cursor pays for exactly the rows it has
@@ -389,9 +395,12 @@ rows are added up set by set, in a statement that may spill with the running val
 the row operators would have held is reserved at the end. What an aggregate keeps of its inputs is added to the
 group of each, and what it holds once more to finish a group, after a sort, counts when that group leaves. What
 would not fit or would move to scratch stays with the row operators, and in a statement that may spill so do
-`json_object_agg` and aggregates over arrays.
-In a statement that may spill, a fold over one table that no program has takes the rows its scan leaves in this way too,
-provided that all of them fit within work_mem and no ceiling or memory limit applies. Otherwise its groups go to scratch as they grow.
+`json_object_agg`, aggregates over arrays, and the least or greatest text.
+In a statement that may spill, or under a limit, a fold over one table that no program has takes the rows its
+scan leaves in this way too, provided that all of them fit within work_mem and what is left of the memory limit.
+The account then gives the rows back and holds only the groups, since the row lanes fold each row as they read
+it. Where a running value may have become shorter, a pass over the rows finds the most they held. Otherwise the
+groups go to scratch as they grow.
 
 A filter over such rows without a program of its own block, as over the rows of a CTE or a join, tests them in
 a program of its own. The subqueries that its first row asks for run before it.

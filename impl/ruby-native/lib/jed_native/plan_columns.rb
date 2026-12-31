@@ -69,9 +69,23 @@ module JedNative
       def layout(dense)
         @layouts.fetch(dense) do
           @layouts[dense] = agreed(dense) do
-            ColumnProgram.prepare(@definitions, types: @types, dense: dense, filter: @filter, outputs: @outputs, keys: @keys, folds: @folds, priced: @priced, sort: @sort, existence: @existence, stages: @stages || [], measured: @measured || false, calls: @calls)
+            ColumnProgram.prepare(@definitions, types: @types, dense: dense, filter: @filter, outputs: @outputs, keys: @keys, folds: @folds, priced: @priced, sort: @sort, existence: @existence, stages: @stages || [], measured: @measured, tracked: @tracked || false, calls: @calls)
           end
         end
+      end
+
+      # The same block, whose program does more: with `slots` it also tells which rows pass the filter, and a
+      # `tracked` one follows what its groups hold. nil where it has no program.
+      def variant(slots: false, tracked: false)
+        @variants ||= {}
+        plan = @variants[[slots, tracked]] ||= dup.tap { |copy| copy.vary(slots, tracked) }
+        plan if plan.layout(false)
+      end
+
+      def vary(slots, tracked)
+        @variants = nil
+        @outputs, @tracked = (:slots if slots), tracked
+        @layouts, @kernels = {}, {}
       end
 
       # Both programs of a block are given the same inputs, and those of a fold work on one state. Without
@@ -111,7 +125,7 @@ module JedNative
       end
 
       # What a run starts from: a value for each slot of a whole-table fold, an array for a grouped one.
-      def state = [0, 0, 0, *(grouped? ? @openings.map { [] } : @openings)]
+      def state = [0, 0, 0, 0, 0, *(grouped? ? @openings.map { [] } : @openings)]
 
       # The most a new group of up to `widest` bytes of text reserves.
       def key_bytes(widest)
@@ -264,8 +278,9 @@ module JedNative
       # Runs over the source, and pays for the filter and the values of each run of rows. `output` takes
       # the projected rows, and the block hands them on. `fits` says whether so many more rows of a batch
       # may be folded. Answers :done, :trap where a value raises, :full when `fits` refused, or :ceiling
-      # when a limit is reached: before a run, or for a projection within the next one.
-      def call(output: nil, fits: nil)
+      # when a limit is reached: before a run, or for a projection within the next one. `input` accounts for
+      # the rows that are read, and stops the pass where they would not stay in memory.
+      def call(output: nil, fits: nil, input: nil)
         @source.each do |batch, first, last|
           next if first == last
           if @columnar.bulk?
@@ -283,11 +298,11 @@ module JedNative
             count = FoldOrder::CHECKPOINT_ROWS
             count -= @visited % count if @limited
             count = last - first if count > last - first
-            return :full if fits && !fits.call(columns, count)
+            return :full if fits && !fits.call(columns, count) || input && !input.add(batch, first, count)
             kept = folded
             mark = @engine.values_mark
             begin
-              return :trap unless (finished = kernel.call(values, first, first + count, @inputs, @state, @groups, output))
+              return :trap unless (finished = kernel.call(values, first, first + count, @inputs, @state, @groups, output || input&.slots))
             rescue Error
               # The row lanes run these rows again and report it.
               return :trap
@@ -299,6 +314,7 @@ module JedNative
               @state[ColumnProgram::KEPT] = kept
               return :ceiling
             end
+            input&.pass(batch)
             first += count
             @visited += count
             yield batch, first - count, count if output
@@ -545,6 +561,7 @@ module JedNative
     # The finished groups of a columnar fold, or nil.
     def column_groups(plan)
       columnar = column_plan(plan) or return
+      columnar = columnar.variant(tracked: true) || return if columnar.grouped? && @spilling && @query_memory
       attempt = meter_mark
       # The row lanes test a row before they pay for it, with the one group open where there are no keys.
       run, groups = column_run(plan, columnar, width: plan.aggregates.length, before: ->(_) { [0, columnar.grouped? ? 0 : MemorySchedule::ENTRY] })
@@ -552,15 +569,15 @@ module JedNative
     end
 
     # Runs a pass to its groups, or answers nil with the meter at `attempt`. The block finishes a fold
-    # whose groups may not fit the limits.
-    def fold_columns(plan, columnar, run, groups, attempt)
+    # whose groups may not fit the limits. `input` is for one whose input counts too.
+    def fold_columns(plan, columnar, run, groups, attempt, input: nil)
       return unless run
       if !groups && @query_memory
         owner = query_memory_owner
         query_memory_add(owner, MemorySchedule::ENTRY)
       end
       before = @query_memory&.used
-      outcome = run.call(fits: groups && group_allowance(columnar, groups))
+      outcome = run.call(fits: groups && group_allowance(columnar, groups), input: input)
       # A sum that is not finite holds an infinite input or has overflowed, which the row lanes tell apart.
       return discard_column_run(attempt) if outcome != :ceiling && unbounded_sum?(columnar, run.state)
       case outcome
@@ -572,11 +589,15 @@ module JedNative
         bytes = @spilling ? resident_group_bytes(columnar, run, groups) : groups.bytes(columnar.keys.map(&:type))
         return discard_column_run(attempt) unless query_memory_room?(bytes)
       end
-      return yield if outcome == :full
+      if outcome == :full
+        # The groups may have held more than they do now.
+        query_memory_release(query_memory_owner.tap { |held| query_memory_add(held, run.state[ColumnProgram::MOST]) }) if @query_memory
+        return yield
+      end
       debit(run.owed)
       charge_state_entry(groups.length) if groups
       trace_columns(plan, run)
-      return finish_column_groups(plan, columnar, run, groups) if groups
+      return finish_column_groups(plan, columnar, run, groups, input) || discard_column_run(attempt) if groups
       row = columnar.folds.map { |fold| fold_result(fold, run.state) }
       query_memory_release(owner) if owner
       RowBuffer.new(self).push(row)
@@ -594,19 +615,31 @@ module JedNative
       nil
     end
 
-    def finish_column_groups(plan, columnar, run, groups)
+    # nil where they do not fit beside the input.
+    def finish_column_groups(plan, columnar, run, groups, input = nil)
       types = columnar.keys.map(&:type)
-      held = if @spilling then SpillOwner.new(self).tap { |owner| owner.reserve(resident_group_bytes(columnar, run, groups)) }
+      held = if input then nil
+             elsif @spilling then SpillOwner.new(self).tap { |owner| owner.reserve([resident_group_bytes(columnar, run, groups), run.state[ColumnProgram::MOST]].max) }
              elsif @query_memory then query_memory_owner.tap { |owner| query_memory_add(owner, groups.bytes(types)) }
              end
       rows = [*group_key_columns(columnar, groups), *columnar.folds.map { |fold| fold_results(fold, run.state) }].transpose
-      if @spilling then held.release
+      if input
+        totals = columnar.folds.map { |fold| decimal_totals(fold, run.state, groups) }
+        return unless scanned_groups_fit?(plan, input, run.folded, rows, totals: totals)
+      elsif @spilling then held.release
       elsif held then query_memory_release(held)
       else return RowBuffer.adopt(self, rows, nil)
       end
       output = stage_rows
       rows.each { |row| output << row }
       output
+    end
+
+    # What a decimal sum or average has added up in each group, or nil for another fold.
+    def decimal_totals(fold, state, grouped)
+      return unless fold.form == :decimal && %i[sum average].include?(fold.op)
+      totals = state[fold.slots.first]
+      (grouped ? totals : [totals]).map { |total| total && Decimal.new(total, fold.scale, check: false) }
     end
 
     # The engine's values of each key of the groups.

@@ -18,12 +18,12 @@ module JedNative
     Operands = Struct.new(:rows, :values, :order, :distinct, :units, :held)
 
     # The rows of the groups of every set, or nil. Where they take the place of the groups `together`, that
-    # is what they are accounted for.
-    def grouped_columns(plan, input, together: false)
+    # is what they are accounted for, and where the input is `streamed` it holds nothing.
+    def grouped_columns(plan, input, together: false, streamed: false)
       rows = input.resident
       return unless rows && by_column?(rows, @query_memory) && groups_by_column?(plan)
-      return if @query_memory && !GroupFootprint.measures?(self, plan, @spilling)
-      footprint = GroupFootprint.new(self, plan, @spilling ? input.reserved : 0, (work_mem if @spilling)) if @query_memory
+      return if @query_memory && !GroupFootprint.measures?(self, plan, @spilling, streamed)
+      footprint = GroupFootprint.new(self, plan, @spilling ? input.reserved : 0, (work_mem if @spilling), streamed) if @query_memory
       groups = paid_together do
         grouping = Grouping.new(self, plan, rows, footprint, together)
         found = grouping.rows
@@ -34,29 +34,48 @@ module JedNative
       groups
     end
 
+    # The rows that DISTINCT leaves, and what they take up: as its output, and in the entries that tell them
+    # apart.
+    KeptRows = Struct.new(:columns, :rows) do
+      def bytes = values + rows.length * MemorySchedule::ROW
+      def entries = values + rows.length * MemorySchedule::ENTRY
+
+      private
+
+      def values = @values ||= columns.sum { |values| LogicalMemory.payloads(values) } + rows.length * columns.length * MemorySchedule::VALUE
+    end
+
     # The rows DISTINCT leaves of a block's projections, the first of equal ones, or nil. Under a
     # query-memory limit there has to be room for them and for an entry of each beside the input.
     def distinct_by_column(plan, rows)
       return unless by_column?(rows, @query_memory) && plan.projections.all? { |expression| repeatable?(expression) }
       paid_together do
         columns = expression_columns(plan, plan.projections, rows)
+        units = columns.sum { |values| RowNumbers.hash_units(values) }
         numbers = columns.map { |values| RowNumbers.of(RowNumbers.comparable(values, self)) }
         firsts = numbers.reduce { |left, right| RowNumbers.of(RowNumbers.pairs(left, right)) }.last
-        kept = columns.map { |values| values.values_at(*firsts) }.transpose
-        raise Declined if @query_memory && !distinct_fits?(plan, kept)
-        [kept, columns.sum { |values| RowNumbers.hash_units(values) } + kept.length * CostSchedule::STATE_ENTRY]
+        columns.map! { |values| values.values_at(*firsts) }
+        kept = KeptRows.new(columns, columns.transpose)
+        raise Declined if @query_memory && !distinct_fits?(kept)
+        [kept, units + firsts.length * CostSchedule::STATE_ENTRY]
       end
     end
 
-    # What the row operators note for each of the rows that DISTINCT has kept.
-    def distinct_entries(plan, kept)
-      types = plan.projections.map(&:type) unless @spilling
-      kept.sum { |row| MemorySchedule::ENTRY + query_memory_key_bytes(row, types) }
+    def distinct_fits?(kept)
+      query_memory_room?(kept.entries + kept.bytes) && !(@spilling && [kept.entries, kept.bytes].max > work_mem)
     end
 
-    def distinct_fits?(plan, kept)
-      entries, rows = distinct_entries(plan, kept), kept.sum { |row| LogicalMemory.row_bytes(row) }
-      query_memory_room?(entries + rows) && !(@spilling && [entries, rows].max > work_mem)
+    # Hands them on beside the entries of all of them, which are reserved for as long as that takes.
+    def hold_distinct(kept, output = nil)
+      if @query_memory
+        owner = query_memory_owner
+        query_memory_add(owner, kept.entries)
+      end
+      if output then (output.reserve(kept.bytes) if owner)
+      else keep_batch(output = stage_rows, kept.rows, kept.bytes)
+      end
+      query_memory_release(owner) if owner
+      output
     end
 
     # `measured` says that the caller accounts for what it would hold.
@@ -236,9 +255,9 @@ module JedNative
         elsif operands.order then numbers = KeyOrder.gather(numbers, operands.order)
         end
         @owed += operands.units
-        @totals = nil
+        @totals = @packed = nil
         results = fold(call, values, numbers, count)
-        @footprint&.states(call, values.first, @totals, results)
+        @footprint&.states(call, values.first, @totals, results, numbers, @packed)
         @footprint&.keep(call, held, groups, values.first, results, numbers) if held
         results
       end
@@ -278,9 +297,11 @@ module JedNative
       def folded(call, values, numbers, count)
         raise Declined if call.extra[:within_group]
         tuples = values.length == 1 ? values.first.map { |value| [value] } : values.transpose
+        @packed = 0 if @footprint
         GroupFolds.lists(tuples, numbers, count).map do |list|
           state = @engine.aggregate_state(call)
           list&.each { |tuple| state.add.call(tuple) }
+          @packed += state.pack.call.sum { |value| LogicalMemory.value_bytes(value) } if @footprint && state.pack
           state.result.call
         end
       end

@@ -151,11 +151,15 @@ module JedNative
     # input first, which only a memory limit can tell, and they report what stops them where it is. So does a
     # fold under a ceiling whose HAVING or order may not be given up half way (cost.md §6.1).
     def staged_groups(plan)
-      return if @query_memory || plan.contradiction? || !folds_one_scan?(plan)
+      return if plan.contradiction? || !folds_one_scan?(plan)
       columnar = column_plan(plan) or return
+      if @query_memory
+        input = columnar.grouped? && scanned_input(plan) or return
+        columnar = columnar.variant(slots: true) || return if input.slots
+      end
       attempt = meter_mark
       run, groups = column_run(plan, columnar, width: plan.aggregates.length, before: :scan)
-      rows = fold_columns(plan, columnar, run, groups, attempt) { discard_column_run(attempt) }
+      rows = fold_columns(plan, columnar, run, groups, attempt, input: input) { discard_column_run(attempt) }
       return rows unless rows && cost_limited? && cost_headroom <= 0
       # At the ceiling it depends on the order of the work whether the block can go on.
       discard(rows) if rows.is_a?(SpooledRows)
@@ -212,8 +216,9 @@ module JedNative
       rows = column_groups(plan) and return rows
       whole = plan.group_keys.empty?
       filter = plan.residual_filter
+      rows = held_groups(plan) and return rows if cost_limited? || @spilling || @query_memory && !whole
       return streamed_groups(plan, filter) if cost_limited?
-      return held_groups(plan) || scanned_groups(plan) if @spilling
+      return scanned_groups(plan) if @spilling
       free = [filter, *plan.group_expressions, *fold_inputs(plan.aggregates)].compact.all? { |expression| trap_free?(expression) }
       # A group can be refused once the scan is under way: the rows after it are never read.
       return free ? gathered_groups(plan, filter) : streamed_groups(plan, filter) if @query_memory && !whole
@@ -227,17 +232,21 @@ module JedNative
       grouped_rows(plan, RowBuffer.adopt(self, rows, nil), columnar: true)
     end
 
-    # Folds by column the rows of a scan that all fit within work_mem, or answers nil.
+    # Folds by column the rows of a scan that would all fit within the limits, or answers nil. The account is
+    # of the groups alone, as if each row had been folded when it was read.
     def held_groups(plan)
-      return if @query_memory || !typed_operators? || !groups_by_column?(plan)
+      return if !typed_operators? || !groups_by_column?(plan)
       stored = plan.relations.first.stored
-      return if stored[:rows].length * (MemorySchedule::ROW + stored[:columns].length * MemorySchedule::VALUE) > work_mem
-      attempt = meter_mark
+      room = [(work_mem if @spilling), (query_memory_room if @query_memory)].compact.min
+      return if room && stored[:rows].length * (MemorySchedule::ROW + stored[:columns].length * MemorySchedule::VALUE) > room
+      attempt, peak = meter_mark, @query_memory&.peak
       rows = column_rows(plan, 0, nil, plan.residual_filter, residual: true) or return
-      groups = grouped_columns(plan, rows) unless rows.spilled?
-      return discard_rows(rows, attempt) unless groups
-      @paths&.aggregate(plan, rows.length)
-      discard(rows)
+      held = rows.resident or return discard_rows(rows, attempt)
+      rows.is_a?(SpooledRows) ? discard(rows) : rows.close
+      @query_memory.peak = peak if @query_memory
+      groups = grouped_columns(plan, RowBuffer.adopt(self, held, nil), together: true, streamed: true) or return discard_column_run(attempt)
+      @paths&.aggregate(plan, held.length)
+      return RowBuffer.adopt(self, groups, nil) unless @query_memory || @spilling
       groups.each_with_object(stage_rows) { |row, output| output << row }
     end
 

@@ -15,6 +15,11 @@ module JedNative
       end
       bytes
     end
+    # What the values of a column hold beside their slots.
+    def payloads(values, type = nil)
+      return 0 if JoinFootprint::SIZELESS.include?(type)
+      values.sum { |value| value.nil? || value.instance_of?(Integer) ? 0 : value.instance_of?(String) ? value.bytesize : payload(value) }
+    end
     def payload(value, type = nil)
       case value
       when Integer, nil, UUID then 0
@@ -36,13 +41,6 @@ module JedNative
         value.empty ? 0 : [value.lower, value.upper].compact.sum { |bound| value_bytes(bound, value.element_type) }
       else 0
       end
-    end
-
-    # The same for all of `values`, which have one type.
-    def payloads(values, type)
-      return 0 if JoinFootprint::SIZELESS.include?(type)
-      return values.sum { |value| value ? value.bytesize : 0 } if type == 'text'
-      values.sum { |value| payload(value) }
     end
   end
 

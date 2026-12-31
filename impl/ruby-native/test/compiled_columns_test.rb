@@ -29,6 +29,25 @@ module NativeCompiledColumnsTests
   end
   JedNative::Engine.prepend(Observed)
 
+  # Counts how the groups of one table were made.
+  module Grouped
+    TALLY = Hash.new(0)
+    %i[column_groups held_groups staged_groups value_set_groups column_distinct fused_groups buffer_fold].each do |lane|
+      define_method(lane) { |*arguments| super(*arguments).tap { |done| TALLY[lane] += 1 if done } }
+    end
+  end
+  JedNative::Engine.prepend(Grouped)
+
+  # The memory account of the last statement. A cursor runs its statement on an engine of its own.
+  module Accounts
+    LAST = []
+    def initialize(...)
+      super
+      LAST[0] = self
+    end
+  end
+  JedNative::QueryMemoryAccount.prepend(Accounts)
+
   def assert(value, message) = (raise(message) unless value)
 
   def lanes(*names)
@@ -214,6 +233,42 @@ module NativeCompiledColumnsTests
     end
   end
 
+  # Blocks over one table and the lane that takes them under a limit.
+  SCANNED = {
+    column_distinct: ['SELECT DISTINCT a, c FROM t', 'SELECT DISTINCT c, d FROM t ORDER BY 2 DESC, 1', 'SELECT DISTINCT c, a % 3 FROM t ORDER BY 1, 2',
+                      'SELECT DISTINCT s FROM t WHERE a > 5 ORDER BY s LIMIT 7', 'SELECT DISTINCT name, d FROM t WHERE a > 5 ORDER BY 2, 1'],
+    value_set_groups: ['SELECT count(DISTINCT a), count(*) FROM t', 'SELECT c, count(DISTINCT s), max(a) FROM t GROUP BY c', 'SELECT a % 5, count(DISTINCT long) FROM t WHERE s < 40 GROUP BY 1'],
+    staged_groups: ['SELECT c, sum(sum(a)) OVER (ORDER BY c) FROM t GROUP BY c', "SELECT s, rank() OVER (ORDER BY sum(d) DESC) FROM t WHERE c > 'aa' GROUP BY s"],
+    column_groups: ['SELECT c, sum(e), max(a) FROM t WHERE id > 40 GROUP BY c', 'SELECT s, min(long), max(d) FROM t GROUP BY s',
+                    'SELECT d, flag, sum(d), min(c) FROM t GROUP BY d, flag', 'SELECT c, avg(d * 1.5) FROM t WHERE s < 40 GROUP BY c'],
+    held_groups: ['SELECT s, sum(free), min(free) FROM t GROUP BY s', 'SELECT flag, sum(free), avg(a), max(c) FROM t WHERE a > 0 GROUP BY flag'],
+    fused_groups: ['SELECT k, min(name), sum(m) FROM (SELECT a % 5 AS k, c AS name, d AS m FROM t) x GROUP BY k'],
+    buffer_fold: ['WITH x AS MATERIALIZED (SELECT id, d FROM t) SELECT id, avg(d), sum(d) FROM x GROUP BY id']
+  }.freeze
+
+  def groups_account_for_their_scan
+    stores(300, true) do |database, store|
+      SCANNED.each do |lane, queries|
+        queries.product([{ max_cost: 10_000_000 }, { max_query_memory_bytes: 10_000_000 }]).each do |sql, options|
+          next if lane == :buffer_fold && options.key?(:max_cost)
+          Grouped::TALLY.clear
+          outcome(database, sql, :query, On.merge(options))
+          assert(Grouped::TALLY[lane] == 1, "#{store} ran #{sql} with #{options} by #{Grouped::TALLY}")
+        end
+      end
+      SCANNED.values.flatten.each do |sql|
+        [{}, *([{ work_mem: 3000 }, { work_mem: 20_000 }] if store == :file)].each do |options|
+          peaks = [Off, On].map do |lane|
+            outcome(database, sql, :query, lane.merge(options, max_query_memory_bytes: 10_000_000))
+            Accounts::LAST[0].peak
+          end
+          assert(peaks.uniq.length == 1, "#{store} held at most #{peaks} for #{sql} with #{options}")
+          [-1, 0].each { |change| same_answers(database, sql, :query, options.merge(max_query_memory_bytes: peaks[0] + change)) }
+        end
+      end
+    end
+  end
+
   # A typed column belongs to one version of the rows.
   def writes_are_seen
     stores(300, true) do |database, store|
@@ -339,6 +394,7 @@ module NativeCompiledColumnsTests
     cursors_pay_by_the_row
     ceilings_stop_cursors_after_the_same_rows
     limits_fall_where_they_did
+    groups_account_for_their_scan
     puts 'ruby-native compiled columns: decoding, versions, limits, spilling, cursors and cache bounds passed'
   end
 end

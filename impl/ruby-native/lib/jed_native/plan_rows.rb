@@ -27,6 +27,13 @@ module JedNative
     end
     alias << push
 
+    # Takes rows that measure `bytes` together.
+    def append(rows, bytes)
+      @engine.query_memory_add(@owner, bytes) if @owner
+      @rows.concat(rows)
+      self
+    end
+
     def length = @rows.length
     def empty? = @rows.empty?
     def resident = @rows
@@ -134,6 +141,9 @@ module JedNative
       self
     end
     alias << push
+
+    # Takes rows that measure `bytes` together, or answers nil where they do not all stay in memory.
+    def append(rows, bytes) = @spool.append(@mask ? rows.map { |row| pruned(row) } : rows, bytes)
 
     def rows = self
     def length = @spool.length

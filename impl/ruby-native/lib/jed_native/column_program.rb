@@ -30,12 +30,15 @@ module JedNative
     Fold = Struct.new(:op, :form, :scale, :digits, :slots, :type, :call, :argument, keyword_init: true) do
       # What its slots start from: a count at zero, any other value without one.
       def openings = %i[count count_star].include?(op) ? [0] : [nil, 0].first(slots.length)
+
+      # How many values scratch keeps of it for a group, and the one that holds them (memory.md §6.6.1).
+      def places = 1 + (%i[sum average].include?(op) ? type == 'f64' ? 5 : 2 : 1)
     end
 
     # The state a kernel keeps between calls: what its filter and its folds owe beside the rows
     # themselves, the rows it kept, then the slots of the folds. In a grouped fold each slot is an array
-    # over the groups.
-    FILTERING, FOLDING, KEPT, SLOTS = 0, 1, 2, 3
+    # over the groups, and a `tracked` one keeps what its groups hold in scratch and the most they held.
+    FILTERING, FOLDING, KEPT, HELD, MOST, SLOTS = 0, 1, 2, 3, 4, 5
 
     # What a sum of decimals starts from.
     NOTHING = Decimal.new(0)
@@ -63,7 +66,14 @@ module JedNative
     def self.groups(magnitude)
       return 1 if magnitude < 10_000
       return 2 if magnitude < 100_000_000
+      return magnitude < 1_000_000_000_000 ? 3 : 4 if magnitude < 10_000_000_000_000_000
       (magnitude.to_s.length + 3) / GROUP_DIGITS
+    end
+
+    # What a decimal of that coefficient holds beside its slot, or NULL.
+    def self.payload(coefficient)
+      return 0 if coefficient.nil? || coefficient.zero?
+      groups(coefficient.abs) * MemorySchedule::DECIMAL_GROUP
     end
 
     # What hashing `bytes` bytes of a key costs.
@@ -77,11 +87,11 @@ module JedNative
     # between the table and the one the other parts belong to. A `measured` program without folds counts the rows
     # of the first of them, and what their values hold beside their slots. With `calls` a part that has no form
     # is left to the evaluator.
-    def self.prepare(columns, types:, dense:, filter: nil, outputs: nil, keys: nil, folds: nil, priced: false, sort: nil, existence: nil, stages: [], measured: false, calls: false)
-      new(types, columns, dense, existence).prepare(filter, outputs, keys, folds, priced, sort, stages, measured)
+    def self.prepare(columns, types:, dense:, filter: nil, outputs: nil, keys: nil, folds: nil, priced: false, sort: nil, existence: nil, stages: [], measured: false, calls: false, tracked: false)
+      new(types, columns, dense, existence).prepare(filter, outputs, keys, folds, priced, sort, stages, measured, tracked)
     rescue Unsupported
       begin
-        new(types, columns, dense, existence, calls: true).prepare(filter, outputs, keys, folds, priced, sort, stages, measured) if calls
+        new(types, columns, dense, existence, calls: true).prepare(filter, outputs, keys, folds, priced, sort, stages, measured, tracked) if calls
       rescue Unsupported
         nil
       end
@@ -112,7 +122,8 @@ module JedNative
       @work = 'work'
     end
 
-    def prepare(filter, outputs, keys, folds, priced = false, sort = nil, stages = [], measured = false)
+    def prepare(filter, outputs, keys, folds, priced = false, sort = nil, stages = [], measured = false, tracked = false)
+      @tracked = tracked
       @staged = !stages.empty?
       line("def call(columns, first, last, inputs, state, #{priced ? 'prices' : sort&.cutoff ? 'cutoff' : 'groups'}, output)")
       @indent += 1
@@ -121,6 +132,7 @@ module JedNative
       line('work = 0')
       line('folding = 0') if folds
       line('held = 0') if measured
+      line("held, most = state[#{HELD}], state[#{MOST}]") if @tracked
       line('row = first - 1')
       line('final = last - 1')
       load_folds(keys, folds) if folds
@@ -158,6 +170,7 @@ module JedNative
       line("state[#{KEPT}] += #{kept[:count]}")
       line("state[#{SLOTS}] += #{@measured[:count]}") if measured
       line("state[#{SLOTS + 1}] += held") if measured
+      line("state[#{HELD}], state[#{MOST}] = held, most") if @tracked
       line('true')
       @indent -= 1
       line('end')
@@ -1268,13 +1281,14 @@ module JedNative
     end
 
     def emit_folds(keys, folds)
-      emit_keys(keys, folds.flat_map(&:openings)) if keys
+      emit_keys(keys, folds.flat_map(&:openings), folds.sum(&:places)) if keys
       folds.each { |fold| emit_fold(fold, keys ? '[group]' : '') }
+      line('most = held if held > most') if @tracked
     end
 
     # Finds the row's group, or opens it. Several keys are numbered one by one: each pair of numbers so
     # far has a number of its own, and that of the last is the group's.
-    def emit_keys(keys, openings)
+    def emit_keys(keys, openings, places)
       values = keys.map do |key|
         read = loaded(key)
         raise Unsupported if read.form == :text && key.kind != :column
@@ -1310,8 +1324,25 @@ module JedNative
         line("pairs#{values.length - 1}[pair] = group")
       end
       openings.each_with_index { |opening, index| line("slot#{SLOTS + index} << #{opening.inspect}") }
+      if @tracked
+        # An entry with the keys, the number of the group, and the running values.
+        sizes = values.filter_map { |read| payload_of(read.code, read.form) if %i[text decimal].include?(read.form) }
+        line("held += #{[MemorySchedule::ENTRY + (keys.length + 1 + places) * MemorySchedule::VALUE, *sizes].join(' + ')}")
+      end
       @indent -= 1
       line('end')
+    end
+
+    # Adds what a decimal sum has come to hold. Most rows leave it as wide as it was.
+    def grown(total, before)
+      sizes = [total, before].map { |code| magnitude(code) }
+      groups = sizes.map { |size| "(#{size} < 10000 ? #{size} == 0 ? 0 : 4 : #{size} < 100000000 ? 8 : ::JedNative::ColumnProgram.groups(#{size}) * #{MemorySchedule::DECIMAL_GROUP})" }
+      line("held += #{groups[0]} - #{groups[1]} unless #{sizes.map { |size| "#{size} >= 100000000 && #{size} < 1000000000000" }.join(' && ')}")
+    end
+
+    # What a value holds beside its slot.
+    def payload_of(code, form)
+      form == :text ? "(#{code}.nil? ? 0 : #{code}.bytesize)" : "::JedNative::ColumnProgram.payload(#{code})"
     end
 
     # What hashing one key value costs. Only text and decimals have a payload.
@@ -1402,11 +1433,13 @@ module JedNative
         line("#{@work} += #{size} < 100000000 ? 1 : ::JedNative::ColumnProgram.groups(#{size}) - 1 if #{size} >= 10000")
       end
       line("#{slot} = #{read.code}")
+      line("held += #{payload_of(read.code, :decimal)}") if @tracked
       @indent -= 1
       line('else')
       @indent += 1
       decimal_work([total, nil], [read.code, read.digits])
       line("#{slot} = #{total} + #{read.code}")
+      grown(local(slot), total) if @tracked
       @indent -= 1
       line('end')
     end
@@ -1419,16 +1452,23 @@ module JedNative
         line("if #{extreme}.nil?")
         @indent += 1
         line("#{slot} = #{read.code}")
+        line("held += #{read.code}.bytesize") if @tracked
         @indent -= 1
         line('else')
         @indent += 1
         text_work(extreme, read.code)
-        line("#{slot} = #{read.code} if (#{read.code} <=> #{extreme}) #{sign} 0")
+        line("if (#{read.code} <=> #{extreme}) #{sign} 0")
+        line("  held += #{read.code}.bytesize - #{extreme}.bytesize") if @tracked
+        line("  #{slot} = #{read.code}")
+        line('end')
         @indent -= 1
         line('end')
       else
         line("return if #{read.code} != #{read.code}") if fold.form == :float
-        line("#{slot} = #{read.code} if #{extreme}.nil? || #{read.code} #{sign} #{extreme}")
+        line("if #{extreme}.nil? || #{read.code} #{sign} #{extreme}")
+        line("  held += #{payload_of(read.code, :decimal)} - #{payload_of(extreme, :decimal)}") if @tracked && fold.form == :decimal
+        line("  #{slot} = #{read.code}")
+        line('end')
       end
     end
   end

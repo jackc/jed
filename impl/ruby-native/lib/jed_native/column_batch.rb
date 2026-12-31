@@ -39,7 +39,16 @@ module JedNative
     def payload(first, count)
       return (first...first + count).sum { |slot| LogicalMemory.payload(values[slot]) } if @form == :engine
       return 0 unless @form == :text || @form == :decimal
+      return @payload ||= values.sum { |value| size(value) } if first.zero? && count == values.length
       values[first, count].sum { |value| size(value) }
+    end
+
+    # The same of the values at `slots`.
+    def payload_at(slots)
+      return 0 unless %i[engine text decimal].include?(@form)
+      return payload(0, slots.length) if slots.length == values.length
+      return values.values_at(*slots).sum(&:bytesize) if @form == :text && @dense
+      slots.sum { |slot| size(values[slot]) }
     end
 
     # The same of one value.

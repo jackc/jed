@@ -56,7 +56,7 @@ module JedNative
 
     # The groups of a block over one table with one DISTINCT aggregate, or nil. A pass groups by the value too, and its groups are then the values each group has seen.
     def value_set_groups(plan)
-      return if @query_memory || plan.contradiction? || !typed_operators? || @plan_run.profile || @paths || @host_batch_source_charges
+      return if plan.contradiction? || !typed_operators? || @plan_run.profile || @paths || @host_batch_source_charges
       columnar = plan.instance_variable_get(:@native_value_set_plan)
       return if columnar == false
       call, *others = plan.aggregates.select { |aggregate| aggregate.extra[:distinct] }
@@ -70,20 +70,56 @@ module JedNative
       return if (labeled_collations? || @native_text_compilation_disabled) && columnar.text?
       return if fold_attempt?(plan) && !discardable_fold?(plan)
       attempt = meter_mark
+      if @query_memory
+        input = scanned_input(plan) or return
+        columnar = columnar.variant(slots: true) || return if input.slots
+      end
       run, sets = column_run(plan, columnar, width: plan.aggregates.length, before: :scan)
       return unless run
-      outcome = run.call(fits: group_allowance(columnar, sets))
+      outcome = run.call(fits: group_allowance(columnar, sets), input: input)
       return discard_column_run(attempt) if outcome != :done || cost_limited? && run.owed >= cost_headroom
       debit(run.owed)
       *keys, values = group_key_columns(columnar, sets)
       parts = columnar.folds.map { |fold| fold_results(fold, run.state) }
-      rows = combined_value_sets(plan, call, keys, values, parts)
+      rows, numbers = combined_value_sets(plan, call, keys, values, parts)
       charge_state_entry(values.length - values.count(nil) + (keys.empty? ? 0 : rows.length))
-      return discard_column_run(attempt) if cost_limited? && cost_headroom <= 0
+      return discard_column_run(attempt) if cost_limited? && cost_headroom <= 0 || input && !scanned_groups_fit?(plan, input, run.folded, rows, sets: [call, values, numbers])
       output = stage_rows
       rows.each { |row| output << row }
       output
     end
+
+    # What the row operators hold of the input of a block that groups by column, or nil where that is not known.
+    def scanned_input(plan)
+      return if !GroupFootprint.measures?(self, plan, @spilling) || @spilling && plan.aggregates.any? { |call| call.value == 'max' && call.type == 'decimal' }
+      ColumnScans::InputFootprint.of(self, plan, plan.group_expressions)
+    end
+
+    # Accounts for the `count` rows of the input and for the groups they made, whose rows are `rows`, or
+    # answers false where they do not fit. `sets` are a DISTINCT aggregate, the values its groups have seen
+    # and the group of each, and `totals` the decimal sums of the aggregates.
+    def scanned_groups_fit?(plan, input, count, rows, sets: nil, totals: nil)
+      owner = input.hold(count) or return false
+      footprint = GroupFootprint.new(self, plan, @spilling ? owner.bytes : 0, (work_mem if @spilling))
+      footprint.appended(input.values(count, plan.group_expressions))
+      columns = rows.transpose
+      width = plan.group_keys.length
+      footprint.open(columns.first(width), plan.group_keys.map { |slot| input_slot_type(plan, slot) }, rows.length)
+      if sets
+        call, values, numbers = sets
+        seen = values.each_index.reject { |index| values[index].nil? }
+        footprint.distinct(call, values.values_at(*seen), numbers.values_at(*seen))
+      end
+      plan.aggregates.each_with_index { |call, index| footprint.states(call, EMPTY, totals&.at(index), columns[width + index] || EMPTY) }
+      footprint.close(rows, false)
+      footprint.fits?.tap do |fits|
+        footprint.account if fits
+        query_memory_release(owner)
+      end
+    rescue GroupedColumns::Declined
+      false
+    end
+    EMPTY = [].freeze
 
     def value_set_plan(plan, call)
       return false unless folds_one_scan?(plan, plan.aggregates - [call]) && plan.aggregates.all? { |aggregate| composable?(aggregate) }
@@ -93,7 +129,8 @@ module JedNative
       ValueSetPlan.new(self, plan, call)
     end
 
-    # Puts the parts of each group together, in the order the groups were opened.
+    # Puts the parts of each group together, in the order the groups were opened. The answer also says which
+    # group each value is of.
     def combined_value_sets(plan, call, keys, values, parts)
       if keys.empty? then numbers, opened = Array.new(values.length, 0), [[]]
       else
@@ -107,7 +144,7 @@ module JedNative
         distinct = aggregate.equal?(call)
         combine_parts(aggregate.value, numbers, distinct ? values : parts.next, opened.length, distinct)
       end
-      opened.each_with_index.map { |key, number| [*key, *results.map { |result| result[number] }] }
+      [opened.each_with_index.map { |key, number| [*key, *results.map { |result| result[number] }] }, numbers]
     end
 
     def combine_parts(name, numbers, parts, count, distinct)
@@ -136,22 +173,30 @@ module JedNative
     # Runs the whole block. nil when the row operators have to, as in `column_sort`.
     def column_distinct(plan, output)
       columnar = distinct_plan(plan) or return
+      if @query_memory
+        ordered = columnar.first ? columnar.keys.values_at(*columnar.positions) : []
+        input = ColumnScans::InputFootprint.of(self, plan, [*plan.order_expressions, *ordered]) or return
+        columnar = columnar.variant(slots: true) || return if input.slots
+      end
       attempt = meter_mark
       run, groups = column_run(plan, columnar, width: columnar.first ? OrderUnits::FULL_SORT * CostSchedule::ORDER_WORK : 0, before: :scan)
       return unless run
-      outcome = run.call(output: groups, fits: group_allowance(columnar, groups)) {}
-      if outcome == :ceiling && !columnar.first
+      outcome = run.call(output: input&.slots || groups, fits: group_allowance(columnar, groups), input: input) {}
+      if outcome == :ceiling && !columnar.first && !input
         debit(run.owed)
         guard
       end
       owed = run.owed + groups.length * CostSchedule::STATE_ENTRY
       return discard_column_run(attempt) if outcome != :done || cost_limited? && owed >= cost_headroom
-      debit(owed)
-      trace_column_distinct(plan, columnar, run)
       columns = group_key_columns(columnar, groups)
       rows = columns.transpose
+      if input
+        held = hold_scanned_distinct(plan, input, run.folded, ordered, GroupedColumns::KeptRows.new(columns, rows), output) or return discard_column_run(attempt)
+      end
+      debit(owed)
+      trace_column_distinct(plan, columnar, run)
       if columnar.first && !rows.empty? then rows = ordered_groups(plan, columnar, columns, rows)
-      elsif columnar.positions && !columnar.first then rows = sort_projected(plan, rows, columnar.positions)
+      elsif columnar.positions && !columnar.first then rows = sort_projected(plan, held.is_a?(SpooledRows) ? held : rows, columnar.positions)
       end
       # Rows that could have moved to scratch are paid for as they would leave it.
       @spilling ? output.pass_distinct(row_window(plan, rows)) : output.identity(rows, plan.offset || 0, plan.limit)
@@ -160,8 +205,22 @@ module JedNative
 
     private
 
+    # Accounts for the input beside the rows that DISTINCT leaves, as `emit_distinct` holds both, and answers
+    # where they go, or nil where they do not fit. `ordered` are the keys of a sort before that.
+    def hold_scanned_distinct(plan, input, count, ordered, kept, output)
+      owner = input.hold(count) or return
+      bytes = owner.bytes + input.values(count, plan.order_expressions)
+      # Scratch holds the rows with their keys, and then those once more as they leave the sort.
+      most = ordered.empty? || !@spilling ? bytes : 2 * bytes += input.values(count, ordered)
+      return unless query_memory_room?(most - owner.bytes) && !(@spilling && bytes > work_mem)
+      query_memory_add(owner, most - owner.bytes)
+      query_memory_release(owner, most - bytes)
+      return unless distinct_fits?(kept)
+      hold_distinct(kept, (output unless @spilling)).tap { query_memory_release(owner) }
+    end
+
     def distinct_plan(plan)
-      return if !typed_operators? || @plan_run.profile || @host_batch_source_charges || @query_memory || plan.order.any?(&:collation)
+      return if !typed_operators? || @plan_run.profile || @host_batch_source_charges || plan.order.any?(&:collation)
       columnar = plan.instance_variable_get(:@native_distinct_plan)
       return if columnar == false
       columnar ||= plan.instance_variable_set(:@native_distinct_plan, DistinctPlan.new(self, plan, projected_order(plan)))

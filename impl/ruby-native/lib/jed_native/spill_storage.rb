@@ -254,6 +254,15 @@ module JedNative
     end
     alias << push
 
+    # Takes rows that measure `bytes` together, or answers nil where they do not all stay in memory.
+    def append(rows, bytes)
+      return if @file || @resident_bytes + bytes > @budget || @account && bytes > @account.limit - @account.used
+      reserve(bytes)
+      @rows.concat(rows)
+      @length += rows.length
+      self
+    end
+
     # Takes all its rows at once, which measure `bytes` and stay resident.
     def hold(rows, bytes)
       reserve(bytes)

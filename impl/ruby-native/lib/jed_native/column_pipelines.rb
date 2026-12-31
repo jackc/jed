@@ -157,7 +157,7 @@ module JedNative
       kept = plan.residual_filter ? run.folded * (MemorySchedule::ROW + plan.input_width * MemorySchedule::VALUE) : input.reserved
       footprint = GroupFootprint.new(self, plan, @spilling ? kept : 0, (work_mem if @spilling))
       footprint.open(keys, columnar.keys.to_a.map(&:type), count)
-      columnar.folds.zip(results) { |fold, values| footprint.states(fold.call, [], (values if fold.form == :decimal), values) }
+      columnar.folds.zip(results) { |fold, values| footprint.states(fold.call, [], decimal_totals(fold, run.state, groups), values) }
       footprint.close(rows, false)
       dropped = input.reserved - kept
       return discard_column_run(attempt) unless footprint.fits?(dropped) && (!@spilling || query_memory_room?(kept))
@@ -195,6 +195,7 @@ module JedNative
     # The finished groups of a block that folds the output of the blocks below it, or nil.
     def fused_groups(plan)
       with_fused_plan(plan) do |columnar, base|
+        columnar = columnar.variant(tracked: true) || next if columnar.grouped? && @spilling && @query_memory
         attempt = meter_mark
         run, groups = column_run(base, columnar, width: plan.aggregates.length)
         # The row pipeline folds everything itself where the groups may not fit.
