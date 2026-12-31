@@ -486,6 +486,12 @@ module JedNative
     end
 
     def length = lengths.sum
+
+    def reaches?(count)
+      each { |_, first, last| return true if (count -= last - first) <= 0 }
+      false
+    end
+
     def each_range(&) = @ranges.zip(lengths).each(&)
 
     # The rows after the first `skip` as the evaluator reads them.

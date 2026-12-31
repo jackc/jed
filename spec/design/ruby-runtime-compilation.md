@@ -434,7 +434,11 @@ engine copy that shares the catalogs (`keyed_rows.rb`). It evaluates its express
 the steps of the general lanes in their order, and so pays the same under every ceiling. A
 query-memory limit, an open transaction, a captured plan and a subquery take the general cursor.
 
-The tier follows the second-use policy below, and its generated classes share the process-wide cache.
+The tier compiles for the second run of a plan, as the policy below has it, and already for the first where the
+scan, the join or the rows in hand come to 128 rows or more. Making a program takes 0.15 to 0.3 ms, which row lanes
+need for about 100 to 200 rows, and it spares a JIT the compilation of the row lanes for a statement that runs once.
+A LIMIT below that number keeps a streaming block with the row lanes. The generated classes share the
+process-wide cache.
 A statement planned again for other parameters keeps its programs while its expression trees stay the same.
 A plan keeps at most two column programs of 32 KiB source each beside its other kernels, and a join two for
 each of at most 16 conditions. The internal columns-disable switch leaves every other tier active.
@@ -444,7 +448,7 @@ each of at most 16 conditions. The internal columns-disable switch leaves every 
 Resolved plan caches retain at most 64 entries each and already validate table
 publication, parameter types, type registry, environment, timezone, and collation.
 Generated kernels attached to those plans inherit their invalidation. The first
-execution uses the evaluator; the second use may compile. Unsupported shapes
+execution uses the evaluator, except for column programs over many rows; the second use may compile. Unsupported shapes
 record a negative admission to avoid repeated emitter work. Internal diagnostic
 switches can force first-use admission or disable compilation for differential
 testing; neither changes public SQL or embedding APIs.

@@ -66,7 +66,7 @@ module JedNative
       @asked += 1
       return false if @asked < WORTHWHILE && !engine.compiles_at_once?
       @columnar ||= BodyProgram.new(engine, @plan, @filter, @outputs)
-      ready = @columnar.ready?(engine)
+      ready = @columnar.ready?(engine) { true }
       @failures = MAX_FAILURES if @columnar.unsupported?
       ready
     end

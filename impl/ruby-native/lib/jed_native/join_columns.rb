@@ -59,9 +59,9 @@ module JedNative
           PlanColumns::ColumnPlan.same?(block.drop(1), @block.drop(1))
       end
 
-      def ready?(immediate)
+      def ready?(engine)
         @uses += 1 if @uses < 2
-        (@uses > 1 || immediate) && complete?
+        (@uses > 1 || engine.compiles_at_once? || yield) && complete?
       end
 
       def unsupported? = @complete == false
@@ -431,7 +431,7 @@ module JedNative
         end
         plans[role] = known
       end
-      return known if known.ready?(@native_compilation_immediate)
+      return known if known.ready?(self) { join_input_rows(plan) >= PlanColumns::FIRST_RUN_ROWS }
       plans[role] = false if known.unsupported?
       nil
     end

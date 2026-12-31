@@ -27,7 +27,7 @@ module JedNative
       def layout(dense) = (super unless @refused)
 
       # Conditions without a program are tested on the rows that pass the others.
-      def ready?(engine)
+      def ready?(_)
         @calls = false
         super
       end
@@ -88,7 +88,7 @@ module JedNative
       return if @native_compilation_disabled
       plans = plan.instance_variable_get(:@native_scan_plans) || plan.instance_variable_set(:@native_scan_plans, {})
       scan = plans[residual ? -1 : index] ||= ScanPlan.new(self, plan.relations[index].stored[:columns], filter, existence: (ColumnLookups.existence(plan) if residual))
-      scan if scan.ready?(self)
+      scan if scan.ready?(self) { long_scan?(plan, index) }
     end
 
     # Hands the rows of a batch to the next stage.

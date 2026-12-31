@@ -73,10 +73,11 @@ module JedNative
         general
       end
 
-      # Compiles a program for the second run of the plan, or for the first with `immediate`.
+      # Compiles a program for the second run of the plan, or for the first where the block says that it
+      # reads enough rows.
       def ready?(engine)
         @uses += 1 if @uses < 2
-        return false unless @uses > 1 || engine.compiles_at_once?
+        return false unless @uses > 1 || engine.compiles_at_once? || yield
         @calls = engine.callable_block?(self, outer: @reads_outer) if @calls.nil?
         !layout(false).nil?
       end
@@ -407,12 +408,25 @@ module JedNative
         plan.instance_variable_set(:@native_column_plan, columnar)
       end
       # Collated text takes its collation with it, which a typed column does not hold.
-      return (columnar unless (labeled_collations? || @native_text_compilation_disabled) && columnar.text?) if columnar.bulk? || columnar.ready?(self)
+      return (columnar unless (labeled_collations? || @native_text_compilation_disabled) && columnar.text?) if columnar.bulk? || columnar.ready?(self) { long_scan?(plan) }
       plan.instance_variable_set(:@native_column_plan, false) if columnar.unsupported?
       nil
     end
 
     def compiles_at_once? = @native_compilation_immediate
+
+    # A scan of this many rows takes longer row by row than its program takes to make.
+    FIRST_RUN_ROWS = 128
+
+    # Whether the scan of a relation reads so many rows that already its first run is worth a program. It
+    # looks at no more of the table than that many rows.
+    def long_scan?(plan, index = 0)
+      stored = plan.relations[index].stored
+      return false if stored[:rows].length < FIRST_RUN_ROWS
+      return false if plan.limit && !plan.aggregate && plan.windows.empty? && !plan.distinct && !plan.sorted? && plan.limit + (plan.offset || 0) < FIRST_RUN_ROWS
+      access = plan.physical.accesses[index] || PlanAccess::FULL
+      access.full? || !!ColumnSource.open(stored, primary_ranges(stored, access))&.reaches?(FIRST_RUN_ROWS)
+    end
 
     # Whether a program may leave parts of a block to the evaluator: a pass that is discarded leaves nothing
     # behind.

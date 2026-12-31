@@ -63,7 +63,7 @@ module JedNative
       return unless call && others.empty?
       columnar ||= plan.instance_variable_set(:@native_value_set_plan, value_set_plan(plan, call))
       return unless columnar
-      if !columnar.ready?(self)
+      if !columnar.ready?(self) { long_scan?(plan) }
         plan.instance_variable_set(:@native_value_set_plan, false) if columnar.unsupported?
         return
       end
@@ -166,7 +166,7 @@ module JedNative
       return if columnar == false
       columnar ||= plan.instance_variable_set(:@native_distinct_plan, DistinctPlan.new(self, plan, projected_order(plan)))
       if columnar.unordered? || !bare_text?(plan.projections) then nil
-      elsif columnar.ready?(self)
+      elsif columnar.ready?(self) { long_scan?(plan) }
         # Collated text takes its collation with it, which a typed column does not hold.
         return columnar unless (labeled_collations? || @native_text_compilation_disabled) && columnar.text?
         return

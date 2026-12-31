@@ -24,7 +24,7 @@ module JedNative
       end
 
       # The evaluator reads the columns of the table, not those of a block between.
-      def ready?(engine)
+      def ready?(_)
         @calls = false
         super
       end
@@ -102,7 +102,7 @@ module JedNative
         end
         columnar = plan.instance_variable_set(:@native_buffer_plan, BufferPlan.new(self, plan, definitions, modifiers))
       end
-      unless columnar.bulk? || columnar.ready?(self)
+      unless columnar.bulk? || columnar.ready?(self) { input.length >= PlanColumns::FIRST_RUN_ROWS }
         plan.instance_variable_set(:@native_buffer_plan, false) if columnar.unsupported?
         return
       end
@@ -178,7 +178,7 @@ module JedNative
       return unless stages && fusable?(plan, stages)
       stages.each { |stage| block_facts(stage.plan) }
       columnar ||= plan.instance_variable_set(:@native_fused_plan, FusedPlan.new(self, plan, stages.drop(1).reverse.map(&:plan)))
-      if columnar.ready?(self)
+      if columnar.ready?(self) { long_scan?(stages.last.plan) }
         # Collated text takes its collation with it, which a typed column does not hold.
         return if (labeled_collations? || @native_text_compilation_disabled) && columnar.text?
         # The scan's bounds are those of its own block.

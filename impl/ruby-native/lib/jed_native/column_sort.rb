@@ -217,7 +217,7 @@ module JedNative
       columnar = plan.instance_variable_get(:@native_sort_plan)
       return if columnar == false
       columnar ||= plan.instance_variable_set(:@native_sort_plan, SortPlan.new(self, plan, plan.physical.top_k))
-      if columnar.ready?(self)
+      if columnar.ready?(self) { long_scan?(plan) }
         # Collated text takes its collation with it, which a typed column does not hold.
         return columnar unless (labeled_collations? || @native_text_compilation_disabled) && (columnar.text? || plan.projections.any? { |expression| collatable_type?(expression.type) })
       elsif columnar.unsupported? then plan.instance_variable_set(:@native_sort_plan, false)

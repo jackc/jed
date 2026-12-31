@@ -198,14 +198,14 @@ module NativeCompiledJoinsTests
     end
   end
 
-  # Which joins leave by which way, on the second run and with a ceiling.
+  # Which joins leave by which way, already on the first run over enough rows, and with a ceiling.
   def joins_run_by_column
     stores do |database, store|
       [[:fold, QUERIES[0]], [:fold, QUERIES[7]], [:fold, QUERIES[13]], [:project, QUERIES[4]], [:sort, QUERIES[16]], [:rows, QUERIES[17]], [:project, QUERIES[20]], [:sort, QUERIES[21]], [:rows, SEMI_JOINS[12]]].each do |role, sql|
         [{}, { max_cost: 10_000_000 }].each do |options|
           Observed::TALLY.clear
-          outcome(database, sql, options, runs: 2)
-          assert(Observed::TALLY == { skipped: Observed::TALLY[:skipped], role => 1 }, "#{store} ran #{sql} as #{Observed::TALLY}")
+          outcome(database, sql, options, runs: 1)
+          assert(Observed::TALLY.except(:skipped) == { role => 1 }, "#{store} ran #{sql} as #{Observed::TALLY}")
         end
       end
       [[:existence, SEMI_JOINS[0]], [:existence, SEMI_JOINS[1]], [:members, SEMI_JOINS[4]], [:members, SEMI_JOINS[5]]].each do |kind, sql|
