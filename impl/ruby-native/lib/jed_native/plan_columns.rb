@@ -506,6 +506,7 @@ module JedNative
         owner = query_memory_owner
         query_memory_add(owner, MemorySchedule::ENTRY)
       end
+      before = @query_memory&.used
       outcome = run.call(fits: groups && group_allowance(columnar, groups))
       # A sum that is not finite holds an infinite input or has overflowed, which the row lanes tell apart.
       return discard_column_run(attempt) if outcome != :ceiling && unbounded_sum?(columnar, run.state)
@@ -513,6 +514,11 @@ module JedNative
       when :trap then return discard_column_run(attempt)
       when :ceiling then charge_checked(run.owed)
       when :full then return yield
+      end
+      # A lookup that the run made has taken room from the groups.
+      if groups && before != @query_memory&.used
+        bytes = @spilling ? resident_group_bytes(columnar, run, groups) : groups.bytes(columnar.keys.map(&:type))
+        return discard_column_run(attempt) unless query_memory_room?(bytes)
       end
       debit(run.owed)
       charge_state_entry(groups.length) if groups
@@ -619,8 +625,6 @@ module JedNative
     def group_allowance(columnar, groups)
       return unless @query_memory || @spilling
       types = columnar.keys.map(&:type)
-      room = @query_memory ? @query_memory.limit - @query_memory.used : nil
-      room = [room, work_mem].compact.min if @spilling
       widest = 0
       lambda do |columns, count|
         entry = columnar.key_bytes(columnar.text_keys.map { |slot| columns[slot].widest }.max || 0)
@@ -631,7 +635,8 @@ module JedNative
           held += groups.length * state
           entry += state
         end
-        held + count * entry <= room
+        held += count * entry
+        (!@query_memory || query_memory_room?(held)) && (!@spilling || held <= work_mem)
       end
     end
 

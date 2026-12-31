@@ -35,7 +35,7 @@ module NativeCompiledJoinsTests
   # Counts how the bodies of correlated subqueries ran.
   module Bodies
     TALLY = Hash.new(0)
-    def correlated_rows(plan) = super.tap { |rows| TALLY[rows ? :program : :block] += 1 }
+    def correlated_result(plan) = super.tap { |result| TALLY[result ? :program : :block] += 1 }
   end
   JedNative::Engine.prepend(Bodies)
 
@@ -164,7 +164,8 @@ module NativeCompiledJoinsTests
     'SELECT count(*) FROM t WHERE t.id < 0 AND t.a IN (SELECT 100 / (id - 7) FROM u)',
     'SELECT count(*) FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.a = t.a AND 100 / (u.id - 7) > 1)',
     'SELECT count(*) FROM owners o WHERE EXISTS (SELECT 1 FROM things h WHERE h.other = o.id)',
-    'SELECT h.n FROM things h WHERE h.other NOT IN (SELECT id FROM owners)'
+    'SELECT h.n FROM things h WHERE h.other NOT IN (SELECT id FROM owners)',
+    'SELECT t.id, count(*) FROM t WHERE NOT EXISTS (SELECT 1 FROM u WHERE u.c = t.c) GROUP BY t.id'
   ].freeze
 
   CORRELATED = [
@@ -176,6 +177,8 @@ module NativeCompiledJoinsTests
     'SELECT t.id, (SELECT count(*) FROM u WHERE u.a = t.a) FROM t WHERE t.id < 90',
     'SELECT t.id, (SELECT coalesce(sum(u.a), -1) * 2 FROM u WHERE u.a = t.a + 1) FROM t WHERE t.id < 90',
     'SELECT t.id, (SELECT count(u.c) FROM u WHERE u.wide > t.b) FROM t WHERE t.id < 40',
+    'SELECT t.id, (SELECT sum(u.d) FROM u WHERE u.a = t.a) FROM t WHERE t.id < 90',
+    'SELECT t.id, (SELECT min(u.id) FROM u WHERE u.a = t.a AND u.wide > 60) FROM t WHERE t.id < 90 ORDER BY t.c, t.id LIMIT 30',
     # Tests of rows, in a block of one relation and of several.
     'SELECT count(*) FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.a = t.a AND u.d > t.d)',
     'SELECT t.id FROM t WHERE t.id < 90 AND t.b NOT IN (SELECT u.wide FROM u WHERE u.a = t.a)',
@@ -206,6 +209,16 @@ module NativeCompiledJoinsTests
     'SELECT count(*) FROM t WHERE EXISTS (SELECT 1 FROM u LEFT JOIN pairs p ON p.v = u.id WHERE u.a = t.a AND p.k IS NULL)',
     'SELECT t.id, l.c, l.v FROM t CROSS JOIN LATERAL (SELECT u.c, p.v FROM pairs p JOIN u ON p.v = u.wide WHERE u.a = t.a ORDER BY p.v, u.id LIMIT 2) l WHERE t.id < 90',
     'SELECT t.id, (SELECT max(1000 / (p.v - 7)) FROM u JOIN pairs p ON p.v = u.id WHERE u.a = t.a) FROM t WHERE t.id < 90'
+  ].freeze
+
+  # Set operations over arms that have the types of the result.
+  SETS = [
+    'SELECT a, c FROM t UNION SELECT a, c FROM u',
+    'SELECT a FROM t UNION ALL SELECT a FROM u ORDER BY 1 LIMIT 20',
+    'SELECT a, flag FROM t INTERSECT SELECT a, flag FROM u',
+    'SELECT c FROM t EXCEPT SELECT c FROM u',
+    'SELECT a FROM t EXCEPT ALL SELECT a FROM u',
+    '(SELECT d FROM t INTERSECT ALL SELECT d FROM u) UNION SELECT d FROM u'
   ].freeze
 
   # Bodies that fail for some row: with two rows for one value, and with a value that raises.
@@ -248,7 +261,7 @@ module NativeCompiledJoinsTests
   def limits_fall_where_they_did
     random = Random.new(7)
     stores do |database, _|
-      (QUERIES + SEMI_JOINS + CORRELATED + CORRELATED_JOINS + FAILING).each do |sql|
+      (QUERIES + SEMI_JOINS + CORRELATED + CORRELATED_JOINS + SETS + FAILING).each do |sql|
         cost = same_answers(database, sql, {})[-2]
         [cost, cost + 1, 1 + random.rand(cost), 1 + random.rand(cost)].each { |ceiling| same_answers(database, sql, max_cost: ceiling) }
         peak = same_answers(database, sql, max_query_memory_bytes: 10_000_000)[-3]
@@ -302,6 +315,11 @@ module NativeCompiledJoinsTests
         Observed::TALLY.clear
         outcome(database, sql, On.merge(max_query_memory_bytes: 10_000_000))
         assert(Observed::TALLY[role] == 1, "#{store} ran #{sql} under a memory limit as #{Observed::TALLY}")
+      end
+      CORRELATED[1, 7].each do |sql|
+        Bodies::TALLY.clear
+        outcome(database, sql, On.merge(max_query_memory_bytes: 10_000_000))
+        assert(Bodies::TALLY[:program] > 20, "#{store} ran the bodies of #{sql} under a memory limit by #{Bodies::TALLY}")
       end
     end
   end

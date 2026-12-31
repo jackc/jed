@@ -321,6 +321,21 @@ module JedNative
       bytes
     end
 
+    # The same for all of `rows` together.
+    def query_memory_rows_bytes(rows, columns)
+      return 0 if rows.empty?
+      return rows.sum { |row| query_memory_row_bytes(row, columns) } unless rows.all? { |row| row.instance_of?(Array) }
+      wide = columns.each_index.reject { |index| JoinFootprint::SIZELESS.include?(columns[index][:type]) }
+      rows.length * (MemorySchedule::ROW + rows[0].length * MemorySchedule::VALUE) +
+        wide.sum { |index| rows.sum { |row| LogicalMemory.payload(row[index], columns[index][:type]) } }
+    end
+
+    # Whether an owner could take that many bytes more.
+    def query_memory_room?(bytes) = bytes <= @query_memory.limit - @query_memory.used
+
+    # What could be held for a moment beside what is held now without raising the peak.
+    def query_memory_free = @query_memory.peak - @query_memory.used
+
     def query_memory_key_bytes(values, types = nil)
       values.each_with_index.sum { |value, index| LogicalMemory.value_bytes(value, types && types[index]) }
     end

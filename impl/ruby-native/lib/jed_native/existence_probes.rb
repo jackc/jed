@@ -41,13 +41,15 @@ module JedNative
       def initialize(engine, join)
         @engine, @join, @codec = engine, join, engine.statistics_codec
         @probes = 0
+        # Whether equal values of a row and of the table are equal Ruby objects.
+        @plain = join.types.all? { |type| Types::INTEGER_BITS.key?(type) || type == 'uuid' }
       end
 
       def path = 'join/hash'
 
       def found?(row)
         @probes += 1
-        build unless built?
+        build unless built? || @plain && @engine.typed_operators? && table
         key = key_of(row, @join.outer, CostSchedule::HASH_PROBE)
         return false if key.nil?
         return @keys.get(key).first unless @table
@@ -55,7 +57,11 @@ module JedNative
         @table.key?(values.length == 1 ? values[0] : values)
       end
 
-      def close = @keys&.close
+      def close
+        @keys&.close
+        @engine.query_memory_release(@held) if @held
+        @held = nil
+      end
       def built? = !(@keys || @table).nil?
 
       # Undoes the build, for a run whose charges are taken back.
@@ -66,12 +72,34 @@ module JedNative
       end
 
       # As a lookup of a column program (column_lookups.rb), whose table holds the typed values.
-      def table = @table ||= (@engine.existence_table(@join) unless @keys)
+      def table
+        return @table if built?
+        attempt = @engine.meter_mark
+        table = @engine.existence_table(@join) or return
+        return @table = table if !@engine.accounts_memory? || hold(table)
+        @engine.meter_rewind(attempt)
+        nil
+      end
+
       def length = @table.length
       def absent? = false
       def probed(count) = @probes += count
 
       private
+
+      # Reserves the entries of the table. nil when they do not fit, or belong in scratch.
+      def hold(table)
+        parts = @join.types.length
+        bytes = table.length * (MemorySchedule::ENTRY + parts * MemorySchedule::VALUE)
+        @join.types.each_with_index do |type, part|
+          next if JoinFootprint::SIZELESS.include?(type)
+          bytes += table.each_key.sum { |key| LogicalMemory.payload(parts == 1 ? key : key[part], type) }
+        end
+        return if !@engine.query_memory_room?(bytes) || @engine.spill_available? && bytes > @engine.work_mem
+        @held = @engine.query_memory_owner
+        @engine.query_memory_add(@held, bytes)
+        true
+      end
 
       def build
         @keys = SpillStateMap.new(@engine)

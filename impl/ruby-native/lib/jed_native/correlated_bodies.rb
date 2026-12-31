@@ -7,6 +7,9 @@ module JedNative
   # more than that with its rows, such as grouping them, the program finds the rows and the later stages of
   # the block take them from memory, if they are few. Anything else, and any run that meets an error or a
   # ceiling, goes through the ordinary block (plan_execution.rb).
+  #
+  # Under a query-memory limit only a body that folds without groups runs here. What its block would hold at
+  # once follows from the rows that are read and kept (BodyFootprint), and is held for a moment instead.
   class CorrelatedBody
     # The most rows a program takes in one call.
     RUN = FoldOrder::CHECKPOINT_ROWS
@@ -66,6 +69,7 @@ module JedNative
       @slots = @outputs.map(&:value) if @outputs.all? { |expression| expression.kind == :column }
       @asked = @failures = 0
       @reads = Recall.reads(engine, plan)
+      @footprint = BodyFootprint.open(plan, access, @exact) if @width && plan.relations.first.base?
       # Bare columns need no program.
       @bare = (staged || !plan.aggregate) && @filter.nil? && !@slots.nil?
     end
@@ -88,8 +92,17 @@ module JedNative
       @plan.aggregate && access.range.nil? && @lookup.is_a?(IndexLookup) && (!@counts || @plan.aggregates.all? { |call| call.args.first.kind == :star })
     end
 
+    # Whether `held` tells what the block would hold.
+    def accountable?(engine) = @footprint&.known?(engine)
+
+    # The most that the block would have held at once in the last run, or more where that is not `exact`.
+    attr_reader :held
+
+    def exact? = @footprint.nil? || @footprint.exact
+
     # The rows of the body for the enclosing row, paid for. Throws where the block has to run.
     def rows(engine)
+      @footprint.begin if @footprint && engine.accounts_memory?
       return count_entries(engine) if @counts
       return copy(engine) if @bare
       compute(engine, @columnar)
@@ -140,7 +153,7 @@ module JedNative
       return leave(engine, rows, owed) unless @width
       JoinFrames.decline if engine.unbounded_sum?(columnar, state)
       owed += state[ColumnProgram::FOLDING] + state[ColumnProgram::KEPT] * @width
-      finish(engine, columnar.folds.map { |fold| engine.fold_result(fold, state) }, owed)
+      finish(engine, columnar.folds.map { |fold| engine.fold_result(fold, state) }, owed, state[ColumnProgram::KEPT])
     end
 
     # Yields the rows of the body in parts, and answers what reading them owes.
@@ -151,7 +164,9 @@ module JedNative
         total += owed
         JoinFrames.decline if room && total >= room
         JoinFrames.decline if @staged && ((found += last - first) > RUN || engine.spill_available? && total * PAGE > engine.work_mem)
-        yield side, first, last if first < last
+        next if first >= last
+        @footprint.read(side, first, last) if @footprint && engine.accounts_memory?
+        yield side, first, last
       end
       total
     rescue Error
@@ -201,12 +216,14 @@ module JedNative
     end
 
     # The one row of a fold.
-    def finish(engine, results, owed)
-      if @slots
-        settle(engine, owed + 1)
-        return [results.values_at(*@slots)]
+    def finish(engine, results, owed, kept = 0)
+      row = if @slots then results.values_at(*@slots)
+            else @plan.projections.map { |expression| engine.evaluate_apart(expression, results).tap { owed += engine.apart } }
+            end
+      if engine.accounts_memory?
+        @held = @footprint.most(kept, results, row, engine.spill_available? && engine.work_mem, engine.query_memory_free)
+        JoinFrames.decline unless engine.query_memory_room?(@held)
       end
-      row = @plan.projections.map { |expression| engine.evaluate_apart(expression, results).tap { owed += engine.apart } }
       settle(engine, owed + 1)
       [row]
     rescue Error
@@ -218,6 +235,72 @@ module JedNative
       pages, entries = @lookup.count(engine)
       owed = pages ? pages + (entries + PlanAggregates::INDEX_ENTRY_BLOCK - 1) / PlanAggregates::INDEX_ENTRY_BLOCK * (1 + @width) : 0
       finish(engine, Array.new(@width, entries || 0), owed)
+    end
+
+    # What the block of a fold without groups holds at once. One that folds a range of the table, or the
+    # entries of an index, holds its group and then the row it makes of it. One that looks rows up through an
+    # index gathers them first, and keeps those that pass the filter, which are copied in a statement that
+    # may spill.
+    class BodyFootprint
+      # What the state of a fold may take in such a statement, and the group beside its folds.
+      STATE, GROUP = 256, 128
+
+      def self.open(plan, access, exact)
+        arguments = plan.aggregates.map { |call| call.args.first }.reject { |argument| argument.kind == :star }
+        return unless arguments.all? { |argument| argument.kind == :column }
+        # A text could be held in the group while an index is folded.
+        return if exact && arguments.any? { |argument| !JoinFootprint::SIZELESS.include?(argument.type) }
+        new(plan, scans: !exact && access.kind != :secondary, gathers: !exact && access.kind == :secondary)
+      end
+
+      def initialize(plan, scans:, gathers:)
+        @scans = scans
+        relation, touched = plan.relations.first, plan.touched.first
+        @row = MemorySchedule::ROW + relation.width * MemorySchedule::VALUE
+        @sized = relation.columns.each_index.select { |slot| touched[slot] && !JoinFootprint::SIZELESS.include?(relation.columns[slot][:type]) }
+        @gathers, @filtered, @states = gathers, !plan.residual_filter.nil?, GROUP + plan.aggregates.length * STATE
+      end
+
+      # A scan may gather its rows as well when it can meet a ceiling.
+      def known?(engine) = !@scans || !engine.cost_limited?
+
+      # Whether the last answer had no bounds.
+      attr_reader :exact
+
+      def begin = @found = @largest = 0
+
+      def read(side, first, last)
+        return unless @gathers
+        @found += (last - first) * @row
+        return if @sized.empty?
+        slots = (first...last).to_a
+        sizes = Array.new(slots.length, 0)
+        @sized.each { |slot| side.values(slot, slots).each_with_index { |value, index| sizes[index] += LogicalMemory.payload(value) unless value.nil? } }
+        @found += sizes.sum
+        @largest = [@largest, sizes.max].max
+      end
+
+      # `budget` is what one owner holds before it moves to scratch, if any does. The answer has bounds where
+      # the sizes of the kept rows or of the states would tell. Between them it does not matter below `free`,
+      # what the statement has held before beside what it holds now, and is declined above it.
+      def most(kept, results, row, budget, free)
+        group = LogicalMemory.row_bytes(results)
+        finished = group + LogicalMemory.row_bytes(row)
+        @exact = true
+        return finished unless @gathers
+        least = @filtered ? kept * @row : @found
+        most = @filtered ? [@found, kept * (@row + @largest)].min : @found
+        if budget
+          JoinFrames.decline if @found + most > budget
+          least, most = @found + least, [@found, @states + group].max + most
+        else
+          least, most = [least, most].map { |rows| [@found, rows + group].max }
+        end
+        least, most = [least, finished].max, [most, finished].max
+        @exact = most == least
+        JoinFrames.decline unless @exact || most <= free
+        most
+      end
     end
 
     # The filter, projections and folds of a body as a column program.
@@ -345,21 +428,21 @@ module JedNative
     end
 
     # The rows for a key, paid for as if they had been read again. nil where they are not known, or would
-    # reach a ceiling.
+    # reach a ceiling. `held` is asked whether what the run held fits.
     def rows(engine, key)
-      rows, owed = @held[key]
+      rows, owed, held = @held[key]
       @misses += 1 unless rows
-      return unless rows
+      return if rows.nil? || held && !engine.query_memory_room?(held)
       return if engine.cost_limited? && owed >= engine.cost_headroom
       @hits += 1
       engine.debit(owed)
-      rows
+      [rows, held]
     end
 
-    def keep(key, rows, owed)
+    def keep(key, rows, owed, held)
       return if rows.length > MAX_ROWS || rows.sum { |row| row.length * 8 + row.sum { |value| LogicalMemory.payload(value) } } > MAX_BYTES
       @held.shift if @held.length >= MAX_ENTRIES
-      @held[key] = [rows, owed]
+      @held[key] = [rows, owed, held]
     end
   end
 
@@ -377,9 +460,9 @@ module JedNative
       @spilling = spilling
     end
 
-    # The rows of a correlated body for the row on top of the enclosing ones, or nil when its block has to run.
-    def correlated_rows(plan)
-      return if @native_compilation_disabled || @native_columns_disabled || @native_text_compilation_disabled || @query_memory || @paths || @host_batch_source_charges ||
+    # What a correlated body answers for the row on top of the enclosing ones, or nil when its block has to run.
+    def correlated_result(plan)
+      return if @native_compilation_disabled || @native_columns_disabled || @native_text_compilation_disabled || @paths || @host_batch_source_charges ||
                 @underway.direct_argument_meter || @plan_run.nil? || @plan_run.profile || labeled_collations?
       body = plan.instance_variable_get(:@native_correlated_body)
       if body.nil?
@@ -387,19 +470,30 @@ module JedNative
         block_facts(plan) if plan.is_a?(QueryPlan::SelectPlan)
         body = plan.instance_variable_set(:@native_correlated_body, CorrelatedBody.open(self, plan) || false)
       end
-      return if !body || body.hopeless? || !body.ready?(self)
+      return if !body || body.hopeless? || @query_memory && !body.accountable?(self) || !body.ready?(self)
       recall = (@plan_run.recalls ||= {}.compare_by_identity)[body] ||= Recall.new(body.reads)
       key = recall.key(self) if recall.useful?
-      if key && (rows = recall.rows(self, key))
-        return rows
+      if key && (rows, held = recall.rows(self, key))
+        return body_result(plan, rows, held)
       end
       spent, lifetime, allocated = @cost, @session_cost.total, @scalar_bytes
       rows = catch(JoinFrames::DECLINED) { body.rows(self) }
       # What bounds cost to evaluate is charged as they are.
       @cost, @session_cost.total, @scalar_bytes = spent, lifetime, allocated unless rows
       body.ran(!rows.nil?)
-      recall.keep(key, rows, @cost - spent) if key && rows && @scalar_bytes == allocated
-      rows
+      return unless rows
+      recall.keep(key, rows, @cost - spent, body.held) if key && @scalar_bytes == allocated && (@query_memory.nil? || body.exact?)
+      body_result(plan, rows, body.held)
+    end
+
+    # The rows as the result of a query, which holds them under a memory limit once `held` is given back.
+    def body_result(plan, rows, held)
+      result = Relation.new(columns: plan.columns, rows: rows.dup)
+      return result unless @query_memory
+      owner = query_memory_owner
+      query_memory_add(owner, held)
+      query_memory_release(owner, held - query_memory_rows_bytes(rows, plan.columns))
+      query_memory_attach(result, owner)
     end
   end
   Engine.include(CorrelatedBodies)

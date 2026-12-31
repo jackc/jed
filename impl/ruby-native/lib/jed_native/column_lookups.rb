@@ -110,8 +110,8 @@ module JedNative
         members = value_members(expression)
         return members && ColumnLookups::ListedValues.new(members)
       end
-      return if @query_memory
       return @plan_run.existence[expression] if expression.kind == :query_value
+      return if @query_memory
       # A run that is given up takes back what its subqueries did, which has to be all in the meter.
       return if stateful_query?(expression.value)
       if expression.kind == :initplan

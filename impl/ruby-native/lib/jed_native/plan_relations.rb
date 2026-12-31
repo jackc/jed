@@ -482,9 +482,8 @@ module JedNative
     # again for the columns the reader touches.
     def body_rows(relation, body, left, mask)
       within(body_outer(relation, left)) do
-        rows = correlated_rows(body) if left && relation.lateral
-        next RowBuffer.adopt(self, rows.dup, nil, mask: mask) if rows
-        stage_result(nested_execution { execute_plan(body) }, mask)
+        rows = correlated_result(body) if left && relation.lateral
+        stage_result(rows || nested_execution { execute_plan(body) }, mask)
       end
     end
 

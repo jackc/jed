@@ -401,8 +401,7 @@ module JedNative
       shared = earlier.sum { |rows| rows.sum { |row| query_memory_row_bytes(row) } }
       grow_recursive_table(table.query[:all], table.recursion, anchor, shared) do |working|
         @plan_run.common[table] = working
-        rows = correlated_rows(term)
-        rows ? Relation.new(columns: term.columns, rows: rows) : nested_execution { execute_plan(term) }
+        correlated_result(term) || nested_execution { execute_plan(term) }
       end
     end
 
@@ -918,15 +917,24 @@ module JedNative
 
     # Pays for each of the rows, already projected, as it leaves.
     def pass_all(rows)
-      return rows.each { |values| pass(values) } if @spool || @owner
+      return rows.each { |values| pass(values) } if @spool || @owner && !hold_all(rows)
       return @rows.append(rows, priced: true) if cursor?
       @engine.charge_checked(rows.length) unless rows.empty?
       @rows.concat(rows)
     end
 
+    # Reserves rows at once that a limit would not stop among them.
+    def hold_all(rows)
+      return if cursor? || @engine.cost_limited? && @engine.cost_headroom <= rows.length
+      bytes = @engine.query_memory_rows_bytes(rows, @columns)
+      return unless @engine.query_memory_room?(bytes)
+      @engine.query_memory_add(@owner, bytes)
+      true
+    end
+
     # The same for the rows DISTINCT leaves. Nothing is evaluated for them, so the last may end on the ceiling.
     def pass_distinct(rows)
-      if @spool || @owner || !rows.is_a?(Array)
+      if @spool || !rows.is_a?(Array) || @owner && !hold_all(rows)
         rows.each do |values|
           @engine.charge
           emit(values)

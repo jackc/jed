@@ -369,7 +369,9 @@ of each block in turn, then the folds or output of the outermost one. A block th
 has to be computed first, such as a materialized CTE or a set operation, runs a program over those rows as
 a resident table's runs, and charges only what the fold owes. It needs each decimal column that it reads to
 have one scale. A set operation whose arms have the types of its result uses Ruby's `Array` operations on
-rows or lone values, which keep the first of several equal rows.
+rows or lone values, which keep the first of several equal rows. Under a query-memory limit it reserves the
+rows of both arms and the entries that the row lanes would remember, or leaves them to those lanes if that
+does not fit.
 
 **Joins by column** (`join_columns.rb`, `join_steps.rb`, `join_frames.rb`). A join keeps the plan's order,
 keys and probes. A scan yields frames of up to 256 rows, and each frame goes through every step before the
@@ -428,7 +430,8 @@ looking a value up, and adds up what the row lanes would charge:
   an extra that no limit accounts for, so it is kept only without a query-memory limit and for at most 2^18 rows.
   Under such a limit the row lanes search the rows themselves.
 - An EXISTS or NOT EXISTS that the plan answers from a hash of the inner keys. That hash is built from columns
-  by the hash step of a join.
+  by the hash step of a join. Under a query-memory limit its entries are reserved, and a hash that does not fit
+  is built by the row lanes. Groups that were folded meanwhile are tested against the limit once more.
 
 - An uncorrelated scalar subquery hands over its one value. A number is compared with a decimal one by an
   Integer made from it once, since its scale is known only when the subquery has run.
@@ -450,8 +453,10 @@ primary key, by the index reader above or by reading the table, and one column p
 `ORDER BY` with or without `LIMIT` sorts them as a block would. For other bodies, such as `json_agg` with an
 order, groups, `HAVING` or `DISTINCT`, the program finds up to 1024 rows and the later
 stages of the block take them from memory. What a run owes is added up and paid at once. A
-run that would reach a ceiling, or meets an error, pays nothing, and the block runs instead. So do all bodies
-under a query-memory limit, and those that read an index in its order. The program is made once eight rows
+run that would reach a ceiling, or meets an error, pays nothing, and the block runs instead. So do bodies that
+read an index in its order. Under a query-memory limit only bodies that fold plain columns without groups run
+here. The most that the block would hold follows from the number and size of the rows it would gather, and is
+reserved for a moment. Where only its bounds are known, the body runs if the peak covers them. The program is made once eight rows
 have asked for it. Within a statement up to 1024 small answers are kept by the values that the body read from
 the rows around it. An equal row pays what the first one did. This ends when too few rows find an answer.
 

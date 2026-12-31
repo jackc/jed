@@ -293,8 +293,7 @@ module JedNative
     def correlated_relation(expression, row)
       correlated(expression.extra[:scope], row) do
         body = expression.extra[:native_subplan]
-        rows = correlated_rows(body) if body
-        rows ? Relation.new(columns: body.columns, rows: rows) : nested_execution { correlated_query(expression) }
+        body && correlated_result(body) || nested_execution { correlated_query(expression) }
       end
     end
 

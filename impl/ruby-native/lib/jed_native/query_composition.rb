@@ -40,18 +40,7 @@ module JedNative
           end
         end
       end
-      if @query_memory
-        memory_owner = query_memory_owner
-        [left, right].each do |relation|
-          owner = relation.instance_variable_get(:@native_memory_owner)
-          if owner
-            memory_owner.bytes += owner.bytes
-            owner.bytes = 0
-          end
-        end
-        growth = [lrows, rrows].sum { |rows| rows.sum { |row| query_memory_row_bytes(row, columns) } } - memory_owner.bytes
-        growth.negative? ? query_memory_release(memory_owner, -growth) : query_memory_add(memory_owner, growth)
-      end
+      memory_owner = held_arms(left, right, [lrows, rrows].sum { |rows| query_memory_rows_bytes(rows, columns) }) if @query_memory
       unless operation == 'union' && stmt[:all]
         lrows.each { |row| charge_hash_keys(row) }
         rrows.each { |row| charge_hash_keys(row) }
@@ -88,12 +77,7 @@ module JedNative
           end
         end
         query_memory_release(state_owner)
-        retained = rows.sum { |row| query_memory_row_bytes(row, columns) }
-        if retained > memory_owner.bytes
-          query_memory_add(memory_owner, retained - memory_owner.bytes)
-        else
-          query_memory_release(memory_owner, memory_owner.bytes - retained)
-        end
+        resize_owner(memory_owner, query_memory_rows_bytes(rows, columns))
       else
         rows = case operation
              when 'union' then stmt[:all] ? lrows + rrows : (lrows + rrows).uniq { |row| grouping_key(row) }
@@ -120,6 +104,23 @@ module JedNative
       apply_query_tail(stmt, relation)
     end
 
+    # One owner of what the rows of both arms hold, which is `bytes` once they have the types of the result.
+    def held_arms(left, right, bytes)
+      owner = query_memory_owner
+      [left, right].each do |relation|
+        next unless (arm = relation.instance_variable_get(:@native_memory_owner))
+        owner.bytes += arm.bytes
+        arm.bytes = 0
+      end
+      resize_owner(owner, bytes)
+      owner
+    end
+
+    def resize_owner(owner, bytes)
+      growth = bytes - owner.bytes
+      growth.negative? ? query_memory_release(owner, -growth) : query_memory_add(owner, growth)
+    end
+
     # Types whose values are equal exactly where Ruby's hashes hold them equal, and need no cast to
     # their own type.
     SET_TYPES = %w[i16 i32 i64 boolean decimal text uuid date time timestamp timestamptz].freeze
@@ -128,12 +129,16 @@ module JedNative
     # Array operations, whose first row of several equal ones is the one the rows below keep. nil when a
     # value may need a cast, or a limit would be reached.
     def typed_set(stmt, columns, left, right)
-      return if !typed_operators? || @query_memory || @underway.executing_set && @plan_run.profile || columns.empty?
+      return if !typed_operators? || @underway.executing_set && @plan_run.profile || columns.empty?
       return unless columns.each_with_index.all? do |column, index|
         SET_TYPES.include?(column[:type]) && [left, right].all? { |relation| relation.columns[index][:type] == column[:type] }
       end
       operation = stmt[:op].to_s
-      return Relation.new(columns: columns, rows: left.rows + right.rows) if operation == 'union' && stmt[:all]
+      if operation == 'union' && stmt[:all]
+        relation = Relation.new(columns: columns, rows: left.rows + right.rows)
+        query_memory_attach(relation, held_arms(left, right, query_memory_rows_bytes(relation.rows, columns))) if @query_memory
+        return relation
+      end
       # The values of a lone column hash faster than rows of one value.
       lone = columns.length == 1
       units = 0
@@ -145,9 +150,33 @@ module JedNative
         lone ? held.first || [] : rows
       end
       return if units.positive? && cost_limited? && units >= cost_headroom
-      debit(units)
       rows = combine_sets(operation, stmt[:all], *inputs)
-      Relation.new(columns: columns, rows: lone ? rows.map { |value| [value] } : rows)
+      relation = Relation.new(columns: columns, rows: lone ? rows.map { |value| [value] } : rows)
+      return if @query_memory && !hold_set(relation, left, right, set_entries(operation, stmt[:all], rows, inputs[1]))
+      debit(units)
+      relation
+    end
+
+    # The keys that the row lanes remember, those of the right arm for INTERSECT and EXCEPT and those of the
+    # rows they keep.
+    def set_entries(operation, all, rows, right)
+      entries = operation == 'union' ? [] : right.uniq
+      all ? entries : entries + rows
+    end
+
+    # Reserves what the row lanes hold at once. nil when that does not fit.
+    def hold_set(relation, left, right, entries)
+      columns = relation.columns
+      entries = entries.map { |value| [value] } if columns.length == 1
+      bytes = [left, right].sum { |arm| query_memory_rows_bytes(arm.rows, columns) }
+      # An entry has a header of its own where a row does.
+      state = query_memory_rows_bytes(entries, columns)
+      held = [left, right].sum { |arm| arm.instance_variable_get(:@native_memory_owner)&.bytes || 0 }
+      return unless query_memory_room?(bytes + state - held)
+      owner = held_arms(left, right, bytes)
+      query_memory_release(query_memory_owner.tap { |entry| query_memory_add(entry, state) })
+      resize_owner(owner, query_memory_rows_bytes(relation.rows, columns))
+      query_memory_attach(relation, owner)
     end
 
     def combine_sets(operation, all, left, right)
