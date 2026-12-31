@@ -414,6 +414,8 @@ module JedNative
         next unless table[:on_commit] == :delete_rows && !table[:rows].empty?
         statistics = (table[:storage_statistics] || []).map { |entry| entry.merge(stale: true) }
         @tables[table[:name]] = table.merge(rows: [], rowids: [], storage_statistics: statistics)
+        # The index trees that the statement edited hold the rows it wrote.
+        @underway.staged_tables&.delete(table[:name])
         @dirty = true
       end
       names = actions.select { |table| table[:on_commit] == :drop }.map { |table| table[:name] }

@@ -92,3 +92,15 @@ SELECT id, during FROM hold
 statement ok
 COMMIT
 
+
+# a statement outside a transaction block commits by itself: its rows and their index entries go at once
+statement ok
+INSERT INTO hold VALUES (4, '[1,10)')
+
+query I nosort
+SELECT count(*) FROM hold WHERE during && int4range(5,6)
+----
+0
+
+statement ok
+INSERT INTO hold VALUES (4, '[1,10)'), (5, '[20,30)')
