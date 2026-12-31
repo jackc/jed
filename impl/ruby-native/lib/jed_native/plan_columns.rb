@@ -502,6 +502,33 @@ module JedNative
       charged.keys.drop(patterns).each { |key| charged.delete(key) } if charged && charged.length > patterns
     end
 
+    # The same for a part of a run, which other work may follow before it is given back.
+    def values_since(mark) = [@scalar_bytes - mark.first, (@underway.regex_charged || {}).keys.drop(mark.last)]
+
+    def forget_values(since)
+      bytes, patterns = since
+      @scalar_bytes -= bytes
+      patterns.each { |key| @underway.regex_charged.delete(key) }
+    end
+
+    # The bytes of values that a program may build before the rows of a run leave. Rows that leave one by one
+    # are nowhere in the account, so the values of a run beside them stay few. Others are reserved after the run.
+    # nil where nothing limits them.
+    RUN_VALUES = 4 << 20
+    def values_room(streamed)
+      return (query_memory_room if @query_memory) unless streamed
+      @query_memory ? [query_memory_room, RUN_VALUES].min : RUN_VALUES
+    end
+
+    # What a value that a program built takes up beside its slot.
+    def value_size(value)
+      case value
+      when nil, Integer, Float, true, false then 0
+      when String then value.bytesize
+      else LogicalMemory.payload(value)
+      end
+    end
+
     # What the last expression evaluated apart would have charged.
     attr_reader :apart
 

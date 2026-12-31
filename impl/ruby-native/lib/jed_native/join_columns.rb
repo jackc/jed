@@ -619,9 +619,11 @@ module JedNative
       hold_inputs(plan, inputs)
     end
 
-    # Leaves a join to the row lanes, with the inputs that are read already.
+    # Leaves a join to the row lanes, with the computed inputs that are read already. They scan the others again.
     def hold_inputs(plan, inputs)
-      (@underway.held_inputs ||= {}.compare_by_identity)[plan] = inputs.reject { |_, rows| rows.nil? || rows.is_a?(ReadInput) }
+      scans, computed = inputs.partition { |_, rows| rows.is_a?(ReadInput) }
+      scans.each { |_, scan| forget_values(scan.values) }
+      (@underway.held_inputs ||= {}.compare_by_identity)[plan] = computed.to_h.compact
       nil
     end
 
@@ -705,8 +707,9 @@ module JedNative
       inputs
     end
 
-    # The scan of a base table that is read before the join begins, and what it owes when the join gets to it.
-    ReadInput = Struct.new(:parts, :units) do
+    # The scan of a base table that is read before the join begins, what it owes when the join gets to it, and
+    # what else it changed (`values_since`).
+    ReadInput = Struct.new(:parts, :units, :values) do
       def pay(purse) = purse.pay(units)
 
       def close = nil
@@ -740,7 +743,7 @@ module JedNative
           parts << part
         end
         run.purse.settle
-        return ReadInput.new(parts, @cost - spent)
+        return ReadInput.new(parts, @cost - spent, values_since(attempt.values))
       end
       discard_column_run(attempt)
     rescue Error

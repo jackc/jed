@@ -193,7 +193,9 @@ module NativeCompiledJoinsTests
   # Joins of what other statements answer, more than one of them or between tables.
   COMPUTED_INPUTS = [
     'WITH g AS MATERIALIZED (SELECT a, max(c) AS c FROM u GROUP BY a) SELECT t.id, x.c, y.c FROM t JOIN g x ON x.a = t.a LEFT JOIN g y ON y.a = t.a + 1',
-    'SELECT v.k, count(t.id), min(u.c) FROM t JOIN (VALUES (1, true), (2, false)) v(k, f) ON v.f = t.flag JOIN u ON u.id = t.a GROUP BY v.k'
+    'SELECT v.k, count(t.id), min(u.c) FROM t JOIN (VALUES (1, true), (2, false)) v(k, f) ON v.f = t.flag JOIN u ON u.id = t.a GROUP BY v.k',
+    # The scan before the derived table pays for its pattern, and pays again where the row lanes take the join over.
+    "SELECT t.id, x.b FROM t JOIN (SELECT id, b FROM t ORDER BY id LIMIT 90) x ON t.b = x.b WHERE t.c ~ 'x[2-5]'"
   ].freeze
 
   # Decimals of any scale, in conditions, folds, projections and sorts.
