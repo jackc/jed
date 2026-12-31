@@ -187,7 +187,8 @@ module JedNative
           JoinSteps::KeyTable.new(side, keys, join.inner).tap { |built| purse.pay(built.blocks * CostSchedule::HASH_BUILD) }
         end
       rescue Error => error
-        raise if FoldLane::ENDING_STATES.include?(error.sqlstate)
+        # Under a memory limit the row lanes find out which limit comes first.
+        raise if @query_memory ? error.sqlstate == '57014' : FoldLane::ENDING_STATES.include?(error.sqlstate)
       end
       return table.rows if table
       meter_rewind(attempt)
