@@ -376,7 +376,44 @@ module NativeTypedOperatorsTests
     end
   end
 
+  # Timestamps read in the session's zone, f64 functions and values as text.
+  ZONED = [
+    "SELECT id, date_trunc('day', tz), date_trunc('month', tz), date_trunc('week', at), date_trunc('hour', tz) FROM z",
+    'SELECT id, extract(hour FROM tz), extract(day FROM tz), extract(year FROM tz), extract(dow FROM at) FROM z',
+    'SELECT id, tz::text, at::text, day::text, tz::date, tz::timestamp, at::timestamptz, day::timestamptz FROM z',
+    "SELECT date_trunc('quarter', tz) AS q, count(*), min(tz) FROM z GROUP BY 1 ORDER BY 1",
+    "SELECT count(*) FROM z WHERE tz::date > '2021-06-01' AND extract(minute FROM tz) < 40",
+    'SELECT id, f::text, (id % 2 = 0)::text, (id / 4.0)::text FROM z', 'SELECT id, f / (id % 9 + 1), abs(f), floor(f), ceil(f) FROM z',
+    'SELECT id, sqrt(f), ln(f), exp(f), log10(f) FROM z WHERE f > 0 AND f < 300', 'SELECT id, sqrt(f) FROM z', 'SELECT id, 1 / f FROM z', 'SELECT id, exp(f) FROM z'
+  ].freeze
+
+  def the_session_zone_reaches_a_program
+    root = File.expand_path('../../..', __dir__)
+    zones = JedNative::Environment.new.load_time_zone_data(File.binread(File.join(root, 'spec/tz/fixtures/tzdata.jtz')))
+    JedNative.memory(environment: zones) do |database|
+      session = database.session
+      session.execute('CREATE TABLE z (id i32 PRIMARY KEY, tz timestamptz, at timestamp, day date, f f64)')
+      # Half an hour apart around the days on which New York changes its offset.
+      { 0 => '2021-03-13 22:00:00', 100 => '2021-11-06 20:00:00', 200 => '1969-12-31 12:00:00.000001' }.each do |first, start|
+        session.execute("INSERT INTO z SELECT g, (timestamp '#{start}' + g % 100 * interval '30 minutes') AT TIME ZONE 'UTC', timestamp '#{start}' + g * interval '7 hours', " \
+                        "date '2021-01-01' + g, (g - 20) / 3.0 FROM generate_series(#{first + 1}, #{first + 100}) AS s(g)")
+      end
+      finite = ZONED.map { |sql| ['UTC', 'America/New_York', 'Australia/Lord_Howe', '+03:30'].map { |zone| answers_in(database, sql, zone) } }
+      assert(finite[0].uniq.length == 4, 'the zone of the session did not reach date_trunc')
+      session.execute("INSERT INTO z VALUES (900, 'infinity', '-infinity', 'infinity', 'NaN'), (901, NULL, NULL, NULL, NULL), (902, '-infinity', 'infinity', '-infinity', '-Infinity')")
+      ZONED.each { |sql| answers_in(database, sql, 'America/New_York') }
+      session.close
+    end
+  end
+
+  def answers_in(database, sql, zone)
+    outcome, cost, *rest = same_answers(database, sql, :query, timezone: zone)
+    [cost - 1, cost / 2].each { |ceiling| same_answers(database, sql, :query, timezone: zone, max_cost: ceiling) } if outcome == :ok
+    [outcome, cost, rest]
+  end
+
   def run
+    the_session_zone_reaches_a_program
     columns_without_a_typed_form_answer_as_rows_do
     named_queries_answer_as_the_row_operators_do
     random_queries_answer_as_the_row_operators_do(Integer(ENV.fetch('SEED', '1')), Integer(ENV.fetch('QUERIES', '60')))
