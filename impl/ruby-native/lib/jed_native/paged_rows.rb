@@ -617,18 +617,6 @@ module JedNative
       leaf && PagedRow.new(leaf, slot, @converter)
     end
 
-    def ordinal_for_key(key)
-      leaf, slot = point_slot(key)
-      raise Error.new('XX001', 'index entry references absent row') unless leaf
-      ordinal_for_leaf_slot(leaf, slot)
-    end
-
-    def ordinal_for_leaf_slot(leaf, slot)
-      ensure_offsets
-      @leaf_numbers ||= leaves.each_with_index.to_h
-      @offsets[@leaf_numbers.fetch(leaf)] + slot
-    end
-
     # The leaf that holds `key` if any does, or nil for an empty tree.
     def leaf_of(key)
       node = @tree

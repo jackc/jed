@@ -193,46 +193,6 @@ module JedNative
       text
     end
 
-    # A timestamp / interval typmod (v43, spec/design/timestamp.md §8, interval.md §6.1): `fields` is the
-    # interval qualifier code (spec/types/datetime_units.toml, 0 = none — always 0 for a timestamp) and
-    # `precision` 0..6 or nil.
-    def temporal(fields: 0, precision: nil) = { fields: fields, precision: precision }
-
-    TEMPORAL_TYPES = %w[timestamp timestamptz interval].freeze
-    NO_TEMPORAL_PRECISION = 0xFF
-
-    # The v43 temporal typmod slot of a timestamp/timestamptz (u8 precision) or interval (u8 fields ‖ u8
-    # precision) column or field; empty for every other type.
-    def temporal_typmod_bytes(type, tm)
-      prec = tm&.dig(:precision) || NO_TEMPORAL_PRECISION
-      case type
-      when "timestamp", "timestamptz" then [prec].pack("C")
-      when "interval" then [tm&.dig(:fields) || 0, prec].pack("CC")
-      else "".b
-      end
-    end
-
-    # Decode the slot temporal_typmod_bytes writes (nil = no typmod); an out-of-range precision or an
-    # unknown qualifier code is corrupt.
-    def decode_temporal_typmod(type, buf, pos)
-      return [nil, pos] unless TEMPORAL_TYPES.include?(type)
-
-      fields = 0
-      if type == "interval"
-        fb, pos = take(buf, pos, 1)
-        fields = fb.getbyte(0)
-        raise "unknown interval qualifier #{fields}" if fields > 13
-      end
-      pb, pos = take(buf, pos, 1)
-      prec = pb.getbyte(0)
-      raise "invalid temporal precision #{prec}" unless prec == NO_TEMPORAL_PRECISION || prec <= 6
-
-      precision = prec == NO_TEMPORAL_PRECISION ? nil : prec
-      return [nil, pos] if fields.zero? && precision.nil?
-
-      [temporal(fields: fields, precision: precision), pos]
-    end
-
     def valid_page_size?(size)
       size.is_a?(Integer) && size.between?(256, 65_536) && (size & (size - 1)).zero?
     end
@@ -2763,12 +2723,6 @@ module JedNative
       end
       [:split, nodes, seps]
     end
-
-    # Insert (key, rec) into the subtree, rebuilding (copy-on-write) and splitting up the path. An
-    # interior descent routes by partition_point(sep <= key) — a key equal to a separator lies RIGHT
-    # (format.md "Interior node"); leaves hold the records.
-    # Both bulk builders and incremental edits use the same native tree mutation path.
-    def tree_insert(node, key, rec, cap) = put_tree_key(node, key, rec, cap)
 
     def grow_root(result, cap)
       while result[0] == :split

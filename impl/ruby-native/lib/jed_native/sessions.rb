@@ -259,9 +259,6 @@ module JedNative
         @engine.instance_variable_get(:@storage)&.reader_watermark_provider = @shared_reader_watermark_provider
       end
     end
-    def shared_pin(child)
-      @shared_mutex.synchronize { @pins[child.object_id] ||= [@logical_version, shared_file_txid] }
-    end
     # The readers a commit of this session's in-memory domains must wait for.
     def shared_readers(child)
       @shared_mutex.synchronize { [@pins.values.map(&:first).min, child.open_cursors?] }

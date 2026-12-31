@@ -347,27 +347,6 @@ module JedNative
     def quote_literal(text)
       text.include?('\\') ? "E'" + text.gsub('\\') { '\\\\' }.gsub("'", "''") + "'" : "'" + text.gsub("'", "''") + "'"
     end
-    def sql_format(template, values)
-      raise Error.new('22004', 'null format string') if template.nil?
-      next_index = 0
-      template.gsub(/%(?:(\d+)\$)?(-)?(\d+)?([sIL%])/) do
-        match = Regexp.last_match
-        next '%' if match[4] == '%'
-        index = match[1] ? match[1].to_i - 1 : next_index
-        raise Error.new('22023', 'too few arguments for format') unless index < values.length
-        next_index = index + 1
-        value = values[index]
-        rendered = case match[4]
-                   when 's' then value.nil? ? '' : Types.format(value)
-                   when 'L' then value.nil? ? 'NULL' : quote_literal(Types.format(value))
-                   when 'I'
-                     raise Error.new('22004', 'null values cannot be formatted as SQL identifiers') if value.nil?
-                     call('quote_ident', [Types.format(value)])
-                   end
-        width = match[3].to_i
-        match[2] ? rendered.ljust(width) : rendered.rjust(width)
-      end
-    end
     def encode(bytes, format)
       case format.downcase
       when 'hex' then bytes.unpack1('H*')

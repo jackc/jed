@@ -77,8 +77,6 @@ module JedNative
       end.to_h
     end
 
-    def storage_row(table, row) = row.is_a?(Integer) ? table[:rows][row] : row
-
     # A resident table's EntryList of rows by storage key.
     def resident_entries(table) = statistics_storage_rows(table, statistics_codec)
 

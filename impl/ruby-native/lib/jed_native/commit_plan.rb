@@ -192,9 +192,6 @@ module JedNative
 
     def page_count = @allocator.high_water
 
-    # The pages this commit wrote.
-    def written_pages = @body.keys
-
     # The page of each node this commit wrote, and of each interior it kept in place.
     def written_page(node) = @next_page_ids[node]
 

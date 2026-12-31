@@ -92,7 +92,6 @@ module JedNative
       else :bytes
       end
     end
-    def fixed_key_width?(cls = @cls) = ![TypeDirectory::CLASS_VARBYTES, TypeDirectory::CLASS_DECIMAL, TypeDirectory::CLASS_JSONB].include?(cls)
 
     # kind flags of the directory entry: custom key 0x07, not comparable 0x18.
     def kind_flags

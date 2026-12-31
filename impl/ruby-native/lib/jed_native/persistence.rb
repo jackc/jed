@@ -29,11 +29,6 @@ module JedNative
       super
     end
 
-    def primary_scan(stored, predicate)
-      return nil unless stored[:collation_skew].to_a.empty?
-      super
-    end
-
     def dispatch(statement)
       if %i[insert update delete merge create_index alter_table].include?(statement[:kind])
         stored = @tables[statement[:table] || statement[:name]]
@@ -220,16 +215,6 @@ module JedNative
           { name: name, unicode: loaded.unicode_version, cldr: loaded.cldr_version, desc: loaded.description }
         end
         entry.merge(default: name == default_collation)
-      end
-    end
-
-    def invalidate_storage_profiles(domain)
-      # Imported scan profiles have served their purpose; the immutable native
-      # tree now carries the actual shape across subsequent edits and commits.
-      @tables.transform_values! do |table|
-        next table unless table[:database] == domain && table[:storage_tree_profile]
-        table.reject { |key, _| %i[storage_tree_profile storage_tree_rows native_page_signature native_secondary_signature native_auxiliary_signature].include?(key) }
-             .merge(indexes: table[:indexes].map { |index| index.reject { |key, _| key == :storage_tree_profile } })
       end
     end
 

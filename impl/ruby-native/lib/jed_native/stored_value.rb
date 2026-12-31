@@ -80,9 +80,6 @@ module JedNative
     def external? = @form == :external || @form == :external_comp
     def large? = @form != :inline
     def compressed? = @compression_outcome == :accepted
-    def overflow_count(capacity = chain_capacity)
-      external? ? (@stored_length + capacity - 1) / capacity : 0
-    end
 
     def resolve
       value = @pool.codec.decode_span(@type, @stored_bytes, ->(page) { @pool.page(page) })

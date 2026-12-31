@@ -109,12 +109,6 @@ module JedNative
 
     def host_aggregate_state(expression, group) = transition_state(expression, group, expression.extra[:host_aggregate])
 
-    def fold_transition_rows(expression, group, agg, rows)
-      state = transition_state(expression, group, agg)
-      rows.each { |values| state.add.call(values) }
-      state.result.call
-    end
-
     # The inverse is not called for the last contributing row, and a refused
     # inverse makes the caller fold the frame again.
     def transition_state(expression, group, agg)

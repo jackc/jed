@@ -272,11 +272,6 @@ module JedNative
       new(dek, random, KeyBlock.wrap(dek, 1, credential, params, random))
     end
 
-    # A throwaway codec under a random key from the OS CSPRNG (a rebuild's sealed scratch domain).
-    def self.throwaway
-      create(Credential.key(SecureRandom.random_bytes(32)), nil, OSKeyRandom.new)
-    end
-
     def self.unlock(page2, page3, credential, random)
       block = KeyBlock.select(page2, page3)
       new(KeyBlock.unwrap(block, credential), random, block)
@@ -310,8 +305,6 @@ module JedNative
       return if page.zero?
       @tags[page] = tag.b.freeze
     end
-
-    def forget_tags = @tags.clear
 
     # A body page's stored bytes from its plaintext (the first page_size − 40 bytes, CRC field zero):
     # ciphertext ‖ nonce ‖ tag. Draws one nonce; records the tag.
@@ -365,10 +358,6 @@ module JedNative
       zeroed[32, 4] = "\0" * 4
       zeroed[ps - Crypto::RESERVE, Crypto::RESERVE] = "\0" * Crypto::RESERVE
       !@meta.open(nonce, ''.b, tag, meta_aad(slot, zeroed, manifest)).nil?
-    end
-
-    def verify_meta(slot, stored, manifest)
-      raise Error.new('XX001', 'meta page fails authentication') unless meta_authentic?(slot, stored, manifest)
     end
 
     # The key block for a credential change: the same DEK at the next generation (encrypted.md §5).

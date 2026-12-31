@@ -293,10 +293,6 @@ module JedNative
       terms.map { |term| (prefix + term).b }
     end
 
-    def gin_page_count(table, name, lower = nil, upper = nil)
-      tree_page_count(table.fetch(:native_auxiliary_indexes).fetch(name)[:tree], lower, upper)
-    end
-
     # Queries have one value/strategy per key component. A nil value is an
     # unbound component; results still pass through the SQL residual filter.
     # Empty containment cannot use the overlap descent and requests a fallback.

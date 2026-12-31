@@ -124,21 +124,6 @@ module JedNative
         scalar_work('<', running, value)
       end
     end
-
-    def minmax_fold(values, name)
-      result = nil
-      values.each do |value|
-        next if value.nil?
-        if result.nil?
-          result = value
-          next
-        end
-        minmax_fold_work(result, value)
-        comparison = Types.compare(value, result)
-        result = value if name == 'min' ? comparison.negative? : comparison.positive?
-      end
-      result
-    end
   end
   Engine.prepend(MinMaxFoldWork)
 
