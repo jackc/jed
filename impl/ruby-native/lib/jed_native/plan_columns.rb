@@ -595,7 +595,7 @@ module JedNative
       end
       # A lookup that the run made has taken room from the groups.
       if groups && before != @query_memory&.used
-        bytes = @spilling ? resident_group_bytes(columnar, run, groups) : groups.bytes(columnar.keys.map(&:type))
+        bytes = @spilling ? run.state[ColumnProgram::HELD] : groups.bytes(columnar.keys.map(&:type))
         return discard_column_run(attempt) unless query_memory_room?(bytes)
       end
       if outcome == :full
@@ -629,7 +629,7 @@ module JedNative
     def finish_column_groups(plan, columnar, run, groups, input = nil)
       types = columnar.keys.map(&:type)
       held = if input then nil
-             elsif @spilling then SpillOwner.new(self).tap { |owner| owner.reserve([resident_group_bytes(columnar, run, groups), run.state[ColumnProgram::MOST]].max) }
+             elsif @spilling then SpillOwner.new(self).tap { |owner| owner.reserve(run.state[ColumnProgram::MOST]) }
              elsif @query_memory then query_memory_owner.tap { |owner| query_memory_add(owner, groups.bytes(types)) }
              end
       rows = [*group_key_columns(columnar, groups), *columnar.folds.map { |fold| fold_results(fold, run.state) }].transpose
@@ -676,13 +676,7 @@ module JedNative
       Array.new(values.length) { |group| fold_result(fold, state, group) }
     end
 
-    # What the groups would hold in memory if they could move to scratch (memory.md §6.6.1).
-    def resident_group_bytes(columnar, run, groups)
-      return 0 unless @query_memory
-      groups.bytes(columnar.keys.map(&:type)) + Array.new(groups.length) { |group| group_state_bytes(columnar, run, group) }.sum
-    end
-
-    # The running values of a group as scratch would hold them, behind its number.
+    # The running values of a group as scratch would hold them, behind its number (memory.md §6.6.1).
     def group_state_bytes(columnar, run, group = nil)
       LogicalMemory.value_bytes(0) + columnar.folds.sum { |fold| MemorySchedule::VALUE + packed_fold(fold, run.state, group).sum { |value| LogicalMemory.value_bytes(value) } }
     end
