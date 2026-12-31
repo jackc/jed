@@ -22,7 +22,12 @@ module JedNative
         input.is_a?(SpooledRows) ? discard(input) : input.close
         return rows.each_with_object(stage_rows) { |row, output| output << row }
       end
-      return spooled_groups(plan, input) if input.is_a?(SpooledRows)
+      if input.is_a?(SpooledRows)
+        rows = input.resident if input.length <= FEW_ROWS && !@query_memory
+        return spooled_groups(plan, input) unless rows
+        discard(input)
+        input = RowBuffer.new(self, rows: rows)
+      end
       append_group_keys(plan, input)
       output = RowBuffer.new(self)
       folded = []
@@ -35,6 +40,9 @@ module JedNative
       input.close
       output
     end
+
+    # As many rows are grouped in memory also where a statement may spill.
+    FEW_ROWS = 1024
 
     def append_group_keys(plan, input)
       return if plan.group_expressions.empty?
