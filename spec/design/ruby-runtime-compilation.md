@@ -362,6 +362,8 @@ added at the largest scale a group has met, as the row operators do. What is owe
 results and paid at the end. An error, or a sum that would reach a ceiling, puts the meter back and leaves the
 block to the row operators, and so do volatile expressions, regular expressions, subqueries, host code and a
 query-memory limit. DISTINCT over projections that no fold program has numbers its rows in the same way.
+In a statement that may spill, a fold over one table that no program has takes the rows its scan leaves in this way too,
+provided that all of them fit within work_mem and no ceiling or memory limit applies. Otherwise its groups go to scratch as they grow.
 
 **Fused blocks** (`column_pipelines.rb`). A block over derived tables, views or CTEs that are read once,
 down to one base table, compiles with the blocks below it into one program: the filter and the projections

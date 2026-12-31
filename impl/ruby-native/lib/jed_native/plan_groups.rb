@@ -212,7 +212,7 @@ module JedNative
       whole = plan.group_keys.empty?
       filter = plan.residual_filter
       return streamed_groups(plan, filter) if cost_limited?
-      return scanned_groups(plan) if @spilling
+      return held_groups(plan) || scanned_groups(plan) if @spilling
       free = [filter, *plan.group_expressions, *fold_inputs(plan.aggregates)].compact.all? { |expression| trap_free?(expression) }
       # A group can be refused once the scan is under way: the rows after it are never read.
       return free ? gathered_groups(plan, filter) : streamed_groups(plan, filter) if @query_memory && !whole
@@ -224,6 +224,20 @@ module JedNative
       rows = scanned_rows(plan, filter && row_test(filter))
       query_memory_release(group)
       grouped_rows(plan, RowBuffer.adopt(self, rows, nil), columnar: true)
+    end
+
+    # Folds by column the rows of a scan that all fit within work_mem, or answers nil.
+    def held_groups(plan)
+      return if @query_memory || !typed_operators? || !groups_by_column?(plan)
+      stored = plan.relations.first.stored
+      return if stored[:rows].length * (MemorySchedule::ROW + stored[:columns].length * MemorySchedule::VALUE) > work_mem
+      attempt = meter_mark
+      rows = column_rows(plan, 0, nil, plan.residual_filter, residual: true) or return
+      groups = grouped_columns(plan, rows) unless rows.spilled?
+      return discard_rows(rows, attempt) unless groups
+      @paths&.aggregate(plan, rows.length)
+      discard(rows)
+      groups.each_with_object(stage_rows) { |row, output| output << row }
     end
 
     # The rows of a lane's scan and what they owe beside the rows themselves.
