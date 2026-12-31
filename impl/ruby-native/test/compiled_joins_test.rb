@@ -304,6 +304,13 @@ module NativeCompiledJoinsTests
     'SELECT count(*) FROM t WHERE t.id < 5 OR t.b > (SELECT avg(b) FROM t)'
   ].freeze
 
+  # Under a limit the WHERE of these waits for the whole join.
+  FILTERED_JOINS = [
+    'SELECT count(*), sum(t.b) FROM t JOIN u ON t.a = u.id WHERE t.d > (SELECT avg(d) FROM u)',
+    'SELECT t.id, u.id FROM t LEFT JOIN u ON t.a = u.id WHERE t.b > (SELECT avg(b) FROM t) ORDER BY t.b DESC, t.id LIMIT 6',
+    'SELECT u.flag, count(*) FROM t JOIN u ON t.a = u.a WHERE t.b NOT IN (SELECT a FROM u WHERE a IS NOT NULL) GROUP BY u.flag'
+  ].freeze
+
   SETS = [
     'SELECT a, c FROM t UNION SELECT a, c FROM u',
     'SELECT a FROM t UNION ALL SELECT a FROM u ORDER BY 1 LIMIT 20',
@@ -353,7 +360,7 @@ module NativeCompiledJoinsTests
   def limits_fall_where_they_did
     random = Random.new(7)
     stores do |database, _|
-      (QUERIES + KEYED_LOOPS + COMPUTED_INPUTS + SORTS + PROBED_GROUPS + JOINED_GROUPS + FREE_DECIMALS.map(&:last) + SEMI_JOINS + CORRELATED + CORRELATED_JOINS + FILTERED + SETS + FAILING).each do |sql|
+      (QUERIES + KEYED_LOOPS + COMPUTED_INPUTS + SORTS + PROBED_GROUPS + JOINED_GROUPS + FREE_DECIMALS.map(&:last) + SEMI_JOINS + CORRELATED + CORRELATED_JOINS + FILTERED + FILTERED_JOINS + SETS + FAILING).each do |sql|
         cost = same_answers(database, sql, {})[-2]
         [cost, cost + 1, 1 + random.rand(cost), 1 + random.rand(cost)].each { |ceiling| same_answers(database, sql, max_cost: ceiling) }
         peak = same_answers(database, sql, max_query_memory_bytes: 10_000_000)[-3]
@@ -426,6 +433,13 @@ module NativeCompiledJoinsTests
           FirstSubqueries::TALLY.clear
           outcome(database, sql, On.merge(options))
           assert(FirstSubqueries::TALLY[true].positive? == (index < count), "#{store} ran the subquery of #{sql} with #{options} as #{FirstSubqueries::TALLY}")
+        end
+      end
+      FILTERED_JOINS.each do |sql|
+        [{ max_cost: 10_000_000 }, ({ max_query_memory_bytes: 10_000_000 } if store == :memory)].compact.each do |options|
+          Observed::TALLY.clear
+          outcome(database, sql, On.merge(options))
+          assert(Observed::TALLY[:untested] == 1, "#{store} ran #{sql} with #{options} as #{Observed::TALLY}")
         end
       end
       SORTS.first(4).each do |sql|

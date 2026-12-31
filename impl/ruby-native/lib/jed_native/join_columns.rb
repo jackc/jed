@@ -21,7 +21,7 @@ module JedNative
       # How many runs in a row left the join to the row lanes.
       attr_accessor :declined
 
-      # `role` is :fold, :project, :sort or :rows.
+      # `role` is :fold, :project, :sort, :rows, or :untested for rows that leave before the WHERE.
       def initialize(engine, plan, role)
         @role, @declined = role, 0
         @definitions = JoinPlan.definitions(plan)
@@ -35,7 +35,8 @@ module JedNative
         @loops = plan.joins.each_index.map { |step| describe_loop(engine, plan, step) }
         # A fold tests the WHERE in its own loop.
         filter = plan.residual_filter
-        @filter_test = condition(engine, filter) if filter && role != :fold
+        @untested = role == :untested
+        @filter_test = condition(engine, filter) if filter && role != :fold && !@untested
         prepare(engine, @definitions, role == :fold ? filter : nil, scales: true)
         describe(engine, plan)
       end
@@ -82,9 +83,11 @@ module JedNative
       # The rows of a projection are paid for one by one as they leave.
       def priced? = @priced
 
-      def layout(dense) = (super unless @role == :rows)
+      def layout(dense) = (super unless rows?)
 
       private
+
+      def rows? = %i[rows untested].include?(@role)
 
       def describe(engine, plan)
         @openings = []
@@ -107,7 +110,7 @@ module JedNative
         # Only the scan of a whole relation has an evaluator for the conditions that no program tests.
         framed = [*@scans.values_at(*@probed), *@tests, @filter_test].compact
         @complete = conditions.length <= MAX_CONDITIONS && conditions.all? { |scan| !scan.layout(false).nil? } &&
-                    framed.all? { |test| test.rest.empty? } && (@role == :rows || !layout(false).nil?)
+                    framed.all? { |test| test.rest.empty? } && (rows? || !layout(false).nil?)
       end
 
       def condition(engine, expression) = expression && ColumnScans::ScanPlan.new(engine, @definitions, expression)
@@ -423,7 +426,9 @@ module JedNative
     # the block reads.
     def column_joined_rows(plan)
       untested = nil
-      rows = join_attempt(plan, :rows) do |join, frames, footprint|
+      # What a subquery of the WHERE meets under a limit is known only once the join is complete.
+      waits = (cost_limited? || @query_memory) && plan.residual_filter && expression_nodes(plan.residual_filter).any? { |node| %i[initplan query_membership].include?(node.kind) }
+      rows = join_attempt(plan, waits ? :untested : :rows) do |join, frames, footprint|
         untested = join.untested?
         touched = flagged_columns(plan.touched.flatten(1))
         width = plan.input_width

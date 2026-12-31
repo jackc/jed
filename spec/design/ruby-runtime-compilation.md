@@ -438,7 +438,8 @@ are not read by column, such as derived tables, come from the row lanes as rows.
 The row lanes keep joins with a LATERAL relation or a hash key that is a decimal or float. In a
 file database a right side past work_mem goes to them as well, which hold it in scratch, and so do groups
 that would not fit. A WHERE that no program can test, such as one with a correlated subquery, is evaluated
-over the finished joined rows. Joined rows for a window, or for a sort without a LIMIT, stay in memory while
+over the finished joined rows, and under a limit so is one with any subquery, whose limits then have the whole
+join before them. Joined rows for a window, or for a sort without a LIMIT, stay in memory while
 the most they could measure is within work_mem, and move to scratch from there. Under a ceiling a join runs
 here if none of its conditions or grouping keys can raise an error: only then does the order in which joined
 rows are made stay hidden. After two runs in a row that came to nothing
