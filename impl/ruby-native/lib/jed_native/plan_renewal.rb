@@ -31,7 +31,7 @@ module JedNative
       return false unless cached.reads && (facts = planning_facts(table)) && cached.plans.all? { |custom| renewable?(custom) }
       names = {}.compare_by_identity
       cached.tables.each { |known, version| names[version] = known }
-      planners = cached.plans.map { |custom| custom.planner.rested(names) or return false }
+      planners = cached.plans.map { |custom| custom.planner.rested(names, custom.plan) or return false }
       cached.plans = cached.plans.zip(planners).map do |custom, planner|
         plan = custom.plan.unread
         plan.relations.each { |relation| relation.stored = name if relation.stored.equal?(table) }

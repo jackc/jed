@@ -155,10 +155,15 @@ module JedNative
       pipelines.reject! { |pipeline| empty_containment?(pipeline.access) } if pipelines.include?(whole) && conjuncts(plan.filter).length == 1
       return if pipelines.empty?
 
-      winner = pipelines.min_by.with_index do |pipeline, index|
+      winner = pipelines.length == 1 ? 0 : paged_choice(:cheapest_pipeline, plan, pipelines, inventory)
+      plan.physical = pipeline_physical(plan, pipelines[winner])
+    end
+
+    def cheapest_pipeline(plan, pipelines, inventory)
+      pipelines.each_index.min_by do |index|
+        pipeline = pipelines[index]
         [with_physical(plan, pipeline_physical(plan, pipeline)) { estimate_select(plan, inventory: inventory, access: pipeline.estimate) }.root.cost, pipeline.empty ? 0 : 1, index]
       end
-      plan.physical = pipeline_physical(plan, winner)
     end
 
     # `column @> '{}'` matches every non-NULL array, which no term finds. Alone in a filter it is no reason
@@ -320,13 +325,16 @@ module JedNative
       choices = pair_choices(plan, both ? [[0, 1], [1, 0]] : [[0, 1]])
       return if choices.empty?
 
-      winner = choices.min_by.with_index do |choice, index|
-        [with_physical(plan, pair_physical(plan, choice, both)) do
+      plan.physical = pair_physical(plan, choices[paged_choice(:cheapest_pair, plan, choices, both)], both)
+    end
+
+    def cheapest_pair(plan, choices, both)
+      choices.each_index.min_by do |index|
+        [with_physical(plan, pair_physical(plan, choices[index], both)) do
           plan.physical.join_primary_order = join_primary_order?(plan)
           estimate_select(plan).root.cost
         end, index]
       end
-      plan.physical = pair_physical(plan, winner, both)
     end
 
     def pair_choices(plan, orders)

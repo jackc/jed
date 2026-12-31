@@ -27,7 +27,12 @@ module JedNative
       # The kept plan that serves the parameters.
       def serving(params)
         counts = {}
-        plans.find { |custom| custom.planner.same_reads?(params, counts) }
+        custom = plans.find { |known| known.planner.same_reads?(params, counts) }
+        return unless custom
+        page = custom.planner.paged(custom.plan, params)
+        # EXPLAIN lines name the blocks of the plan they were made of.
+        custom.plan, custom.renderings = page, [] unless page.equal?(custom.plan)
+        custom
       end
     end
     # `renderings` are its EXPLAIN lines, each with the planner that estimated
@@ -244,7 +249,7 @@ module JedNative
     def plan_rendering(custom)
       known = custom.renderings.find { |rendering| rendering.planner.same_reads?(@params) }
       return known if known
-      planner = custom.planner.fork(@params)
+      planner = custom.planner.fork(@params).tap(&:fix_page)
       lines = planner.describe(custom.plan)
       custom.renderings.shift if custom.renderings.length >= CUSTOM_PLANS
       Rendering.new(planner, lines, planner.plan_choices(custom.plan) || []).tap { |rendering| custom.renderings << rendering }

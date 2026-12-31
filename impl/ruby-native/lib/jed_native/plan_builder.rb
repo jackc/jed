@@ -518,7 +518,7 @@ module JedNative
       plan_order(plan, frame)
       finish_windows(plan, frame)
       plan.order.each { |slot| slot.slot = plan.order_base + slot.slot - ORDER_EXPRESSION if slot.slot >= ORDER_EXPRESSION }
-      plan.limit, plan.offset = row_counts(statement)
+      plan.limit, plan.offset = page_counts(plan, statement) || row_counts(statement)
       plan.join_group = !!statement[:native_join_group]
       plan.group_columns = group_slots(scope, star).map { |slot| scope[slot] } if plan.join_group
       prune_dependent_keys(plan, frame[:explicit_keys])
@@ -529,6 +529,7 @@ module JedNative
       plan_bodies(plan)
       plan.physical = Physical.new(plan.relations.length)
       select_requested_paths(plan, statement)
+      fix_page if plan.physical.nearest || !plan.physical.existence.empty?
       pushed.empty? ? group_before_join(plan, statement) : plan
     end
 

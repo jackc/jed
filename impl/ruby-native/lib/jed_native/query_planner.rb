@@ -21,6 +21,7 @@ module JedNative
     include PlanGroupBeforeJoin
     include PlanRewrite
     include PlanBuilder
+    include PlanPages
     include PlanMutations
     include PlanRender
 
@@ -47,6 +48,7 @@ module JedNative
 
     def plan(statement)
       @requested_statement = statement if statement[:plan_request]
+      @paged_statement = statement unless statement[:plan_request] || @params.empty?
       @engine.with_planner(self) { plan_statement(statement) }
     end
 
@@ -57,7 +59,8 @@ module JedNative
       @values_read.all? { |index, value| params[index].eql?(value) } && @nulls_read.all? { |index, null| params[index].nil? == null } &&
         (@bound_pairs.empty? || same_pairs?(params)) && same_counts?(params, counts) &&
         (@answers.empty? || @engine.with_bound(params) { dup.same_answers?(params) }) &&
-        (@engine_answers.empty? || @engine.with_bound(params) { @engine_answers.each_value.all? { |question, given, answer| @engine.send(question, *given) == answer } })
+        (@engine_answers.empty? || @engine.with_bound(params) { @engine_answers.each_value.all? { |question, given, answer| @engine.send(question, *given) == answer } }) &&
+        same_page?(params)
     end
 
     # Asks this planner a question about an operand, a filter or an access. Where the answer rests on the
@@ -114,14 +117,17 @@ module JedNative
     # Whether what the plan depends on of the engine's answers can be asked of another version of its tables.
     def restable? = @engine_answers.empty?
 
-    # A planner that knows which parameters its plan serves and holds no table. nil when `names` lacks one.
-    def rested(names)
+    # A planner that knows which parameters `plan` serves and holds no table. nil when `names` lacks one.
+    def rested(names, plan)
       asked = asked_of do |table|
         next unless table.is_a?(PlanTable)
         name = names[table.stored] or return
         PlanTable::Named.new(name, table.offset, table.nullable)
       end
-      self.class.new(nil, @params).tap { |planner| planner.reads_of(@values_read, @nulls_read, @bound_pairs, *asked) }
+      self.class.new(nil, @params).tap do |planner|
+        planner.reads_of(@values_read, @nulls_read, @bound_pairs, *asked)
+        planner.pages_of(plan, @counts, @fixed_counts, @page_choice)
+      end
     end
 
     # Goes on with the engine's current versions of the tables.
@@ -156,8 +162,7 @@ module JedNative
     # Asks a copy of the planner its questions about other parameters.
     def same_answers?(params)
       asked, pairs = @answers, @bound_pairs
-      forget_values(params)
-      @values_read, @nulls_read, @answers, @bound_pairs, @rows_between, @engine_answers = {}, {}, {}, {}, {}, {}
+      forget_reads(params)
       asked.each_value.all? { |question, given, answer| send(question, *given) == answer } &&
         pairs.each_value.all? { |pair| apart?(*pair.bounds) == pair.apart }
     end
@@ -183,6 +188,11 @@ module JedNative
     end
 
     def integer_operand?(side) = integer_type?(side.type) && (side.kind == :param || side.kind == :literal && side.value.is_a?(Integer))
+
+    def forget_reads(params)
+      forget_values(params)
+      @values_read, @nulls_read, @answers, @bound_pairs, @rows_between, @engine_answers = {}, {}, {}, {}, {}, {}
+    end
 
     # Leaves what was made of the values of parameters.
     def forget_values(params)
