@@ -33,3 +33,10 @@ SELECT range_merge(NULL::i32range, s) FROM t
 
 statement error 42883
 SELECT nullif((SELECT '{1}'::i32[]), b) FROM t
+
+# A cast that does not exist is reported before what is wrong with the expression around it.
+statement error 42846
+SELECT ARRAY[(s::i32), c] FROM t
+
+statement error 42846
+SELECT 1 FROM t AS x JOIN t AS y ON x.id = y.id AND y.r::i32

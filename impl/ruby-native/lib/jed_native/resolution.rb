@@ -262,9 +262,11 @@ module JedNative
     end
 
     def validate_explicit_cast(arg, target)
-      source = arg.type
+      validate_cast_types(arg.type, target) unless arg.type == 'text' && arg.kind == :literal && arg.extra&.dig(:untyped)
+    end
+
+    def validate_cast_types(source, target)
       return if source == target || %w[unknown null record].include?(source)
-      return if source == 'text' && arg.kind == :literal && arg.extra&.dig(:untyped)
 
       from, to = source.delete_suffix('[]'), target.delete_suffix('[]')
       return unless [from, to].all? { |type| TypeDirectory::PRELOADED.key?(type) || Types::RANGES.key?(type) || type == 'record' || composite_type?(type) }
@@ -285,10 +287,11 @@ module JedNative
       end
       source, target = from, to if arrays
       if deferred || postgresql_cast_unbuilt?(source, target)
-        raise Error.new('0A000', "casting #{arg.type} to #{expression_type_name(target, arrays)} is not supported yet")
+        raise Error.new('0A000', "casting #{source}#{'[]' if arrays} to #{expression_type_name(target, arrays)} is not supported yet")
       end
-      raise Error.new('42846', "cannot cast type #{arg.type} to #{expression_type_name(target, arrays)}")
+      raise Error.new('42846', "cannot cast type #{source}#{'[]' if arrays} to #{expression_type_name(target, arrays)}")
     end
+    public :validate_cast_types
 
     # A range type has no array type.
     def reject_range_array(type)

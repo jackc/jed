@@ -629,7 +629,9 @@ module JedNative
         @engine.require_cast_type(node)
         type = @engine.domain_param_type(Types.normalize(node[:type]))
         row_fields(node[:expr], type, scope)
-        expression(node[:expr], scope, type)
+        source = expression(node[:expr], scope, type)
+        # A cast that does not exist comes before what is wrong around it.
+        @engine.validate_cast_types(source, type) if known?(source) && node[:expr][:kind] != :literal
         type
       when :binary then binary(node, scope, wanted)
       when :unary
