@@ -182,7 +182,7 @@ module JedNative
       when :cast
         type = expression.type.to_s
         source = expression.args&.first&.type.to_s
-        !type.end_with?(']') && !Types::RANGES.key?(type) && !@types.key?(type) && !enum_type(type) && !enum_type(source) && !source.end_with?(']') &&
+        !type.end_with?(']') && !Types::RANGES.key?(type) && [type, source].none? { |name| @types.key?(name) || enum_type(name) } && !source.end_with?(']') &&
           !(type == 'timestamptz' && %w[text bpchar].include?(source)) &&
           !(type != source && FOLD_DATETIMES.include?(type) && FOLD_DATETIMES.include?(source)) &&
           !(source == 'interval' && type == 'time' || source == 'time' && type == 'interval' || type == 'time' && %w[text bpchar].include?(source))
@@ -192,7 +192,8 @@ module JedNative
           FOLD_ARITHMETIC.include?(expression.value) && expression.args.none? { |a| Types::RANGES.key?(a.type) } ||
           FOLD_COMPARISONS.include?(expression.value) ||
           FOLD_LIKE.include?(expression.value) || expression.value == 'and' || expression.value == 'or'
-      when :case, :array, :width_bucket_array, :variadic_count, :datetime_format, :number_format, :numeric_context then true
+      when :case, :array, :width_bucket_array, :variadic_count, :number_format, :numeric_context then true
+      when :datetime_format then expression.args.first.type != 'timestamptz'
       when :call then FOLD_CALLS.include?(expression.value) || fold_safe_function?(expression)
       else false
       end
@@ -229,6 +230,7 @@ module JedNative
       end
       if expression.kind == :cast
         source = expression.args.first
+        return true if expression.type == 'interval' && source.kind == :literal && source.value.nil? && !source.extra&.dig(:subquery_origin)
         return false if %w[text bpchar unknown].include?(source&.type.to_s) && FOLD_CLOCK_TARGETS.include?(expression.type.to_s)
       end
       if expression.kind == :case

@@ -3,10 +3,12 @@
 module JedNative
   module RangeConstructors
     # Whether an argument's type fits its slot (range-functions.md RF1): an integer bound fits any
-    # integer range and numrange, and a string literal is read only as a date or a timestamp.
+    # integer range and numrange, char(n) fits the text of the bounds, and a string literal is read
+    # only as a date or a timestamp.
     def self.fits?(arg, type, slot)
       return %w[text date timestamp timestamptz].include?(slot) if Types.untyped_string?(arg)
       return true if type.nil? || %w[null unknown].include?(type) || type == slot
+      return slot == 'text' if type == 'bpchar'
       Types::INTEGER_BITS.key?(type) && (slot == 'decimal' || Types::INTEGER_BITS.key?(slot))
     end
 
@@ -36,6 +38,7 @@ module JedNative
             else
               SourcePosition.keep(arg, { kind: :cast, type: target, expr: arg })
             end
+          elsif types[index] == 'bpchar' then { kind: :cast, type: 'text', expr: arg }
           else index < 2 && element == 'decimal' ? { kind: :range_bound, expr: arg } : arg
           end
         end

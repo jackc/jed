@@ -132,6 +132,9 @@ module JedNative
         if slots.all?(&unknown)
           raise Error.new('42804', "could not determine polymorphic type for #{name}")
         end
+        if slots.reject(&unknown).map(&:type).uniq.length > 1
+          raise Error.new('42883', "function #{name}(#{slots.map(&:type).join(', ')}) does not exist")
+        end
         if name == 'range_merge' && %w[null unknown].include?(expression.type)
           expression.type = slots.find { |arg| !unknown.call(arg) }.type
         end

@@ -904,7 +904,7 @@ module JedNative
       return left == 'record' ? right : left if comparison && [left, right].include?('record') && @engine.record_type?(left) && @engine.record_type?(right)
       @engine.common_type(left, right)
     rescue Error => error
-      raise unless comparison && error.sqlstate == '42804'
+      raise unless comparison && %w[42804 42846].include?(error.sqlstate)
       raise Error.new('42883', "operator does not exist: #{left} = #{right}")
     end
 

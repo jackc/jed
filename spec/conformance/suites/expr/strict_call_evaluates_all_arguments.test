@@ -30,6 +30,9 @@ statement error 22012
 SELECT width_bucket(ni, ARRAY[1 / z]) FROM t WHERE id = 1
 
 statement error 22012
+SELECT substring(n, (1 / z)::text, '#') FROM t WHERE id = 1
+
+statement error 22012
 SELECT json_object(na, ARRAY[(1 / z)::text]) FROM t WHERE id = 1
 
 # --- subscripts: every index is evaluated; only a NULL array skips them -------------------------
@@ -54,6 +57,9 @@ SELECT NULL::i32 + 1 / z FROM t WHERE id = 1
 
 statement error 22012
 SELECT lpad(NULL::text, 1 / z) FROM t WHERE id = 1
+
+statement error 22012
+SELECT substring(NULL::text, (1 / z)::text, '#') FROM t WHERE id = 1
 
 # --- without an error the result is still NULL -------------------------------------------------
 

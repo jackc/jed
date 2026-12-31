@@ -69,7 +69,8 @@ module JedNative
       if Resolution::COMPARISONS.include?(operator)
         [[left, right], [right, left]].each do |literal, other|
           next unless literal.kind == :literal && literal.extra&.dig(:untyped) && literal.type == 'text' && literal.value.is_a?(String)
-          next unless other.kind == :literal && !other.extra&.dig(:untyped) && !%w[date f32 f64].include?(other.type) && literal_adapts?(literal, other.type)
+          # A string is not read as a composite value, by a constant of the type as by a column.
+          next unless other.kind == :literal && !@types.key?(other.type) && !other.extra&.dig(:untyped) && !%w[date f32 f64].include?(other.type) && literal_adapts?(literal, other.type)
           literal.value = cast_value(literal.value, other.type)
           literal.type = other.type
         end

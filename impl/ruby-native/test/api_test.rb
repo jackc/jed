@@ -34,6 +34,14 @@ module NativeApiTests
     error('42804') { db.query('INSERT INTO unkeyed (id, v) VALUES ($1, 1)', 'x').to_a }
   end
 
+  # A string beside a composite is not read as one, though PostgreSQL's error is 0A000.
+  def null_composites_have_no_operator(db)
+    db.execute('CREATE TYPE pair AS (x i32, y text)')
+    ["NULL::pair = '(1,b)'", "'(1,b)' = NULL::pair", "NULL::pair < '7'", "nullif(NULL::pair, '7')"].each do |expression|
+      error('42883') { db.query("SELECT #{expression}").to_a }
+    end
+  end
+
   def returned_values_are_parameters(db)
     db.execute('CREATE TABLE texts (id i32 PRIMARY KEY, t text, c char(4), a text[], b char(4)[])')
     db.execute("INSERT INTO texts VALUES (1, 'x' COLLATE \"C\", 'x', '{x}', '{x}')")
@@ -108,6 +116,7 @@ module NativeApiTests
       no_nulls = db.prepare('UPDATE empty_bindings SET id = $1')
       error('22003') { db.query_prepared(no_nulls, 32768) }
       statement_errors_come_before_values(db)
+      null_composites_have_no_operator(db)
       returned_values_are_parameters(db)
     end
     puts 'ruby-native API: prepared reuse, binding, schema replacement, transaction and script rollback passed'

@@ -309,16 +309,11 @@ module JedNative
       charged[key] = true
     end
 
-    # STRICT, but a NULL subject value does not hide a bad escape: a NULL
-    # constant argument is NULL at once, otherwise every argument is
-    # evaluated and the pattern translated before the subject's NULL check.
+    # Every argument is evaluated, as of any strict call. A NULL constant is NULL then, but the NULL
+    # value of a subject does not hide a bad escape: the pattern is translated first.
     def similar_substring(expression, row, group)
-      args = []
-      expression.args.each do |arg|
-        value = evaluate(arg, row, group)
-        return nil if value.nil? && arg.kind == :literal
-        args << value
-      end
+      args = expression.args.map { |arg| evaluate(arg, row, group) }
+      return nil if expression.args.any? { |arg| arg.kind == :literal && arg.value.nil? }
       source, pattern, escape = args
       return nil if pattern.nil? || escape.nil?
       matcher = expression.extra[:matcher]
