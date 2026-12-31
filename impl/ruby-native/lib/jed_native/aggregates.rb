@@ -36,7 +36,7 @@ module JedNative
           end
           named.first
         elsif %i[rollup cube grouping_sets].include?(node[:kind])
-          node.merge(sets: node[:sets].map { |set| set.map { |item| resolve.call(item) } })
+          node.merge(sets: node[:sets].map { |set| set.is_a?(Hash) ? resolve.call(set) : set.map { |item| resolve.call(item) } })
         else
           node
         end
@@ -247,7 +247,7 @@ module JedNative
       result = [[]]
       nodes.each do |node|
         choices = case node[:kind]
-                  when :grouping_sets then node[:sets]
+                  when :grouping_sets then node[:sets].flat_map { |set| set.is_a?(Hash) ? expand_grouping_sets([set]) : [set] }
                   when :rollup then node[:sets].length.downto(0).map { |count| node[:sets].first(count).flatten }
                   when :cube
                     raise Error.new('54001', 'too many grouping sets') if node[:sets].length > 12

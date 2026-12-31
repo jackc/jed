@@ -747,22 +747,21 @@ module JedNative
     end
 
     def group_item
-      if %w[rollup cube].any? { |word| at?(word) } && at?('(', 1)
-        kind = advance.value.to_sym
-        expect('(')
-        sets = separated { group_set }
-        expect(')')
-        { kind: kind, sets: sets }
-      elsif at?('grouping') && at?('sets', 1)
-        @index += 2
-        expect('(')
-        sets = separated { group_set }
-        expect(')')
-        { kind: :grouping_sets, sets: sets }
-      else
-        items = group_set
-        items.length == 1 ? items.first : { kind: :grouping_sets, sets: [items] }
-      end
+      return grouping_form if grouping_form?
+      items = group_set
+      items.length == 1 ? items.first : { kind: :grouping_sets, sets: [items] }
+    end
+
+    def grouping_form? = %w[rollup cube].any? { |word| at?(word) } && at?('(', 1) || at?('grouping') && at?('sets', 1)
+
+    # GROUPING SETS takes other forms among its sets, each for all the sets it stands for.
+    def grouping_form
+      kind = at?('grouping') ? :grouping_sets : advance.value.to_sym
+      @index += 2 if kind == :grouping_sets
+      expect('(')
+      sets = separated { kind == :grouping_sets && grouping_form? ? nested { grouping_form } : group_set }
+      expect(')')
+      { kind: kind, sets: sets }
     end
 
     # A grouping term is the empty set `()` or one expression; a bare row
