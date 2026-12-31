@@ -214,6 +214,10 @@ module JedNative
     # DISTINCT ------------------------------------------------------------
 
     def distinct_spooled(plan, rows)
+      if (held = rows.resident) && (kept = distinct_by_column(plan, held))
+        discard(rows)
+        return kept.each_with_object(stage_rows) { |row, output| output << row }
+      end
       seen, kept = scratch(SpillStateMap), stage_rows
       rows.each do |row|
         guard

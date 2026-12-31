@@ -715,6 +715,7 @@ module JedNative
     def distinct_plan_rows(plan, rows, output)
       @paths&.project(rows.length)
       return distinct_spooled(plan, rows) if rows.is_a?(SpooledRows)
+      kept = distinct_by_column(plan, rows) and return kept
       seen = {}
       owner = query_memory_owner if @query_memory
       types = plan.projections.map(&:type)

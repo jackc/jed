@@ -96,7 +96,7 @@ module JedNative
       end
       return values.map { |value| value&.coefficient } if least == most
       return if most - least > IMMEDIATE_BITS
-      values.map { |value| value && value.coefficient * 10**(most - value.scale) }
+      values.map { |value| value && value.coefficient * Decimal.power(most - value.scale) }
     end
 
     # Dates and times by their count, with the infinities outside all of them.

@@ -20,15 +20,43 @@ module JedNative
     # The rows of the groups of every set, or nil.
     def grouped_columns(plan, input)
       rows = input.resident
-      return if !typed_operators? || @query_memory || @host_batch_source_charges || rows.nil? || rows.length < ColumnScans::MIN_ROWS || labeled_collations?
-      return unless groups_by_column?(plan)
+      return unless rows && by_column?(rows) && groups_by_column?(plan)
+      paid_together do
+        grouping = Grouping.new(self, plan, rows)
+        [grouping.rows, grouping.owed]
+      end
+    end
+
+    # The rows DISTINCT leaves of a block's projections, the first of equal ones, or nil.
+    def distinct_by_column(plan, rows)
+      return unless by_column?(rows) && plan.projections.all? { |expression| repeatable?(expression) }
+      paid_together do
+        columns = projected_columns(plan.projections, rows)
+        numbers = columns.map { |values| RowNumbers.of(RowNumbers.comparable(values, self)) }
+        firsts = numbers.reduce { |left, right| RowNumbers.of(RowNumbers.pairs(left, right)) }.last
+        kept = columns.map { |values| values.values_at(*firsts) }.transpose
+        [kept, columns.sum { |values| RowNumbers.hash_units(values) } + kept.length * CostSchedule::STATE_ENTRY]
+      end
+    end
+
+    def by_column?(rows)
+      typed_operators? && !@query_memory && !@host_batch_source_charges && rows.length >= ColumnScans::MIN_ROWS && !labeled_collations?
+    end
+
+    def projected_columns(expressions, rows)
+      return expression_columns(expressions, rows) unless expressions.all? { |expression| expression.kind == :column }
+      expressions.map { |expression| rows.map { |row| row[expression.value] } }
+    end
+
+    # The result of a block that answers it with what it owes beside the charges of its expressions. After
+    # an error, or too close to a ceiling, the meter goes back and the result is nil.
+    def paid_together
       spent, lifetime, allocated = @cost, @session_cost.total, @scalar_bytes
       begin
-        grouping = Grouping.new(self, plan, rows)
-        groups = grouping.rows
-        if cost_limited? ? grouping.owed < cost_headroom : true
-          debit(grouping.owed)
-          return groups
+        result, owed = yield
+        unless cost_limited? && owed >= cost_headroom
+          debit(owed)
+          return result
         end
       rescue Declined, Error
         nil
@@ -110,8 +138,7 @@ module JedNative
 
       # What hashing a key of every row costs.
       def hashed(slot)
-        return 0 if SIZELESS.include?(@engine.input_slot_type(@plan, slot))
-        @hashed[slot] ||= column(slot).sum { |value| value.nil? || value.is_a?(Integer) ? 0 : ColumnProgram.hash_work(LogicalMemory.payload(value)) }
+        @hashed[slot] ||= SIZELESS.include?(@engine.input_slot_type(@plan, slot)) ? 0 : RowNumbers.hash_units(column(slot))
       end
 
       # The number of each row's group, and the first row of each group. A set starts from the numbers of
@@ -120,37 +147,9 @@ module JedNative
         return [Array.new(@input.length, 0), [0]] if set.empty?
         @numbers.select! { |known, _| known == set.first(known.length) }
         @numbers[set] ||= begin
-          last = distinct_values(column(set.last))
-          last = pairs(numbers(set[0...-1]), numbered(last)) if set.length > 1
-          numbered(last)
+          last = RowNumbers.of(RowNumbers.comparable(column(set.last), @engine))
+          set.length > 1 ? RowNumbers.of(RowNumbers.pairs(numbers(set[0...-1]), last)) : last
         end
-      end
-
-      def pairs(left, right)
-        width, (others, _), index = right.last.length, right, -1
-        left.first.map { |number| number * width + others[index += 1] }
-      end
-
-      # Values that a Hash tells apart as grouping does.
-      def distinct_values(values)
-        sample = values.find { |value| !value.nil? }
-        case sample
-        when nil, Integer, String, true, false then values
-        when Decimal then KeyOrder.codes(values) || values
-        else values.map { |value| @engine.shared_nan(value) }
-        end
-      end
-
-      def numbered(values)
-        places = {}
-        numbers = values.map { |value| places[value] ||= places.length }
-        firsts, row = [], 0
-        count = places.length
-        while firsts.length < count
-          firsts << row if numbers[row] == firsts.length
-          row += 1
-        end
-        [numbers, firsts]
       end
 
       # Aggregates ---------------------------------------------------------
@@ -178,7 +177,7 @@ module JedNative
           units += keys.sum { |key| KeyOrder.key_units(key) } unless call.value == 'percentile_cont' && %w[i16 i32 i64 decimal f32 f64].include?(extra[:aggregate_order][0][0].type)
           values = keys if extra[:within_group]
         end
-        distinct = distinct_values(values.first) if extra[:distinct]
+        distinct = RowNumbers.comparable(values.first, @engine) if extra[:distinct]
         values = values.map { |column| column && KeyOrder.gather(column, order) } if order && !distinct
         Operands.new(rows, values, order, distinct, units)
       end
@@ -228,7 +227,7 @@ module JedNative
           next if held.key?(value)
           held[value] = kept[index] = true
         end
-        @owed += operands.values.first.sum { |value| value.nil? || value.is_a?(Integer) ? 0 : ColumnProgram.hash_work(LogicalMemory.payload(value)) }
+        @owed += RowNumbers.hash_units(operands.values.first)
         @owed += seen.each_value.sum(&:length) * CostSchedule::STATE_ENTRY
         (operands.order || (0...numbers.length).to_a).select { |place| kept[place] }
       end
@@ -343,6 +342,44 @@ module JedNative
           end
           best
         end
+      end
+    end
+
+    # Numbers for the values of a column, in the order they appear.
+    module RowNumbers
+      module_function
+
+      # The number of each value, and the first place of each number.
+      def of(values)
+        places = {}
+        numbers = values.map { |value| places[value] ||= places.length }
+        firsts, row = [], 0
+        count = places.length
+        while firsts.length < count
+          firsts << row if numbers[row] == firsts.length
+          row += 1
+        end
+        [numbers, firsts]
+      end
+
+      # One value for each two numbers of a row.
+      def pairs(left, right)
+        width, (others, _), index = right.last.length, right, -1
+        left.first.map { |number| number * width + others[index += 1] }
+      end
+
+      # Values that a Hash tells apart as grouping does.
+      def comparable(values, engine)
+        case values.find { |value| !value.nil? }
+        when nil, Integer, String, true, false then values
+        when Decimal then KeyOrder.codes(values) || values
+        else values.map { |value| engine.shared_nan(value) }
+        end
+      end
+
+      # What charging each value as a hash key adds up to.
+      def hash_units(values)
+        values.sum { |value| value.nil? || value.is_a?(Integer) ? 0 : ColumnProgram.hash_work(LogicalMemory.payload(value)) }
       end
     end
 
@@ -465,21 +502,12 @@ module JedNative
           unless value.nil?
             group, scale = numbers[first], scales[first]
             counts[group] += 1
-            total, before = totals[group] || 0, held[group]
-            if scale == before
-              size, other = value < 0 ? -value : value, total < 0 ? -total : total
-              size = other if other > size
-              work += size < 100_000_000 ? 1 : ColumnProgram.groups(size) - 1 if size >= 10_000
-            else
-              gap = scale - before
-              if gap > 0
-                work += aligned_work(total, value, gap)
-                total *= Decimal.power(gap)
-                held[group] = scale
-              else
-                work += aligned_work(value, total, -gap)
-                value *= Decimal.power(-gap)
-              end
+            total, gap = totals[group] || 0, scale - held[group]
+            work += addition_work(total, value, gap)
+            if gap > 0
+              total *= Decimal.power(gap)
+              held[group] = scale
+            elsif gap < 0 then value *= Decimal.power(-gap)
             end
             totals[group] = total + value
           end
@@ -488,12 +516,21 @@ module JedNative
         work
       end
 
-      # The work of an addition whose operand `moved` gains `gap` digits first. A zero gains them as well.
-      def aligned_work(moved, other, gap)
-        digits = moved.zero? ? gap : Decimal.digits(moved) + gap
-        most = other.zero? ? 0 : Decimal.digits(other)
-        most = digits if digits > most
-        most > 4 ? (most + 3) / 4 - 1 : 0
+      # The work of adding `value`, whose scale is `gap` more than the sum's: the digit groups of the longer
+      # one at the larger scale, less one. A zero gains digits as well.
+      def addition_work(total, value, gap)
+        total = -total if total < 0
+        value = -value if value < 0
+        if gap != 0
+          moved = gap > 0 ? total : value
+          digits = (moved == 0 ? 0 : Decimal.digits(moved)) + (gap > 0 ? gap : -gap)
+          other = gap > 0 ? value : total
+          other = other == 0 ? 0 : Decimal.digits(other)
+          digits = other if other > digits
+          return digits > 4 ? (digits + 3) / 4 - 1 : 0
+        end
+        size = total > value ? total : value
+        size < 10_000 ? 0 : size < 100_000_000 ? 1 : ColumnProgram.groups(size) - 1
       end
 
       # The least or greatest value of each group, by the Integers the values compare as.

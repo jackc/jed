@@ -104,6 +104,7 @@ module JedNative
     def initialize(engine, mask: nil)
       @engine = engine
       @mask = mask unless mask.nil? || mask.all?
+      @unread = mask.each_index.reject { |index| mask[index] } if @mask
       @spool = RowSpool.new(engine)
     end
 
@@ -155,6 +156,7 @@ module JedNative
 
     def pruned(row)
       return row.to_a unless @mask
+      return row if row.instance_of?(Array) && @unread.all? { |index| row[index].nil? }
       Array.new(row.length) { |index| row[index] if index >= @mask.length || @mask[index] }
     end
   end

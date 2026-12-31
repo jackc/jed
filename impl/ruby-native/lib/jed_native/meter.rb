@@ -33,7 +33,7 @@ module JedNative
     end
 
     def debit(units = 1)
-      return if units.zero?
+      return if units == 0
       return record_source_charge(-units) if @host_batch_source_charges
       if @max_cost > 0
         room = @max_cost - @cost

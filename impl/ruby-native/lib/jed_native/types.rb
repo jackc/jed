@@ -21,7 +21,7 @@ module JedNative
 
     # How many decimal digits an integer has.
     def self.digits(number)
-      number = -number if number.negative?
+      number = -number if number < 0
       count = DIGITS[number.bit_length]
       return number.to_s.length unless count && count < 64
       number >= POWERS[count] ? count + 1 : count
@@ -29,7 +29,7 @@ module JedNative
 
     def initialize(coefficient, scale = 0, check: true)
       @coefficient, @scale = coefficient, scale
-      if scale.negative?
+      if scale < 0
         @coefficient *= 10**-scale
         @scale = 0
       end
@@ -126,15 +126,18 @@ module JedNative
     def division_scale(other)
       a_weight, a_first = leading_group
       b_weight, b_first = other.leading_group
-      weight = a_weight - b_weight - (a_first <= b_first ? 1 : 0)
-      [[16 - 4 * weight, @scale, other.scale, 0].max, 1000].min
+      scale = 16 - 4 * (a_weight - b_weight - (a_first <= b_first ? 1 : 0))
+      scale = @scale if scale < @scale
+      scale = other.scale if scale < other.scale
+      scale > 1000 ? 1000 : scale
     end
     def leading_group
-      return [0, 0] if zero?
-      weight = (Decimal.digits(@coefficient) - 1 - @scale).div(4)
+      coefficient = @coefficient
+      return [0, 0] if coefficient == 0
+      coefficient = -coefficient if coefficient < 0
+      weight = (Decimal.digits(coefficient) - 1 - @scale) / 4
       shift = 4 * weight + @scale
-      first = shift.negative? ? @coefficient.abs * 10**-shift : @coefficient.abs / 10**shift
-      [weight, first]
+      [weight, shift < 0 ? coefficient * Decimal.power(-shift) : coefficient / Decimal.power(shift)]
     end
     def /(other)
       other = self.class.parse(other)
@@ -144,12 +147,14 @@ module JedNative
       other = self.class.parse(other)
       raise Error.new('22012', 'division by zero') if other.zero?
       shift = scale + other.scale - @scale
-      numerator, denominator = @coefficient.abs, other.coefficient.abs
-      if shift >= 0 then numerator *= 10**shift else denominator *= 10**-shift end
-      q, r = numerator.divmod(denominator)
-      q += 1 if r * 2 >= denominator
-      q = -q if negative? != other.negative?
-      self.class.new(q, scale, check: check)
+      numerator, denominator = @coefficient, other.coefficient
+      negative = (numerator < 0) != (denominator < 0)
+      numerator = -numerator if numerator < 0
+      denominator = -denominator if denominator < 0
+      shift >= 0 ? numerator *= Decimal.power(shift) : denominator *= Decimal.power(-shift)
+      # Twice the quotient and one more, halved, rounds half away from zero.
+      quotient = (2 * numerator + denominator) / (2 * denominator)
+      self.class.new(negative ? -quotient : quotient, scale, check: check)
     end
     # The whole quotient, truncated toward zero.
     def quotient(other)

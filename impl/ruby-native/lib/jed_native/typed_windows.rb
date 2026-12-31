@@ -215,7 +215,7 @@ module JedNative
       end
       return float_window_answer(call, argument, order, values, extent, units, held) if call.type == 'f64'
       integers, scale = window_sum_inputs(values, call.type)
-      return unless integers
+      return (scaled_window_answer(call, order, values, extent, units, held) if extent) unless integers
       decimal = call.type == 'decimal' && scale
       if extent
         totals, work = WindowPasses.sums(order, integers, decimal)
@@ -246,6 +246,15 @@ module JedNative
         totals = totals.each_with_index.map { |total, number| total && total / counts[number] }
       end
       WindowAnswer.new(WindowPasses.spread(order, totals, extent), units, held)
+    end
+
+    # The sum or average of decimals of several scales up to each row.
+    def scaled_window_answer(call, order, values, extent, units, held)
+      return unless call.type == 'decimal' && values.all? { |value| value.nil? || value.instance_of?(Decimal) }
+      totals, work = WindowPasses.scaled_sums(order, values)
+      counts = WindowPasses.counts(order, values, :row) if call.value == 'avg'
+      totals = totals.each_with_index.map { |total, number| total && (counts ? sum_result(call, total, counts[number]) : total.in_range) }
+      WindowAnswer.new(WindowPasses.spread(order, totals, extent), units + work, held)
     end
 
     # The operands of a sum as Integers at one scale, or nil.
@@ -458,6 +467,32 @@ module JedNative
             end
           end
           answers[number] = total = total.nil? ? value : total + value
+        end
+      end
+      [answers, work]
+    end
+
+    # The same for decimals of several scales. A sum has the largest scale it has met.
+    def scaled_sums(order, values)
+      rows = order.rows
+      answers = Array.new(rows.length)
+      work = 0
+      each_partition(order) do |first, last|
+        total, scale, answer = 0, 0, nil
+        while first < last
+          number = rows[first]
+          first += 1
+          value = values[number]
+          next answers[number] = answer if value.nil?
+          added, gap = value.coefficient, value.scale - scale
+          work += GroupedColumns::GroupFolds.addition_work(total, added, gap)
+          if gap > 0
+            total *= Decimal.power(gap)
+            scale = value.scale
+          elsif gap < 0 then added *= Decimal.power(-gap)
+          end
+          total += added
+          answers[number] = answer = Decimal.new(total, scale, check: false)
         end
       end
       [answers, work]

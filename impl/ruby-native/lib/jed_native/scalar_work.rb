@@ -30,36 +30,57 @@ module JedNative
       left = evaluate(expression.args[0], row, group)
       right = evaluate(expression.args[1], row, group)
       operator = expression.value
-      scalar_work(operator, left, right)
-      return Types.binary(operator, left, right, type: expression.type) unless left.instance_of?(Decimal) && right.instance_of?(Decimal)
+      if left.instance_of?(Integer) && right.instance_of?(Decimal) then left = Decimal.new(left)
+      elsif right.instance_of?(Integer) && left.instance_of?(Decimal) then right = Decimal.new(right)
+      end
+      unless left.instance_of?(Decimal) && right.instance_of?(Decimal)
+        scalar_work(operator, left, right)
+        return Types.binary(operator, left, right, type: expression.type)
+      end
+      return divide_decimals(left, right) if operator == '/'
+      raise Error.new('22012', 'division by zero') if operator == '%' && right.zero?
+      units = ScalarWork.decimal_units(operator, left, right)
+      charge_checked(units - 1) if units > 1
       case operator
       when '+' then left + right
       when '-' then left - right
       when '*' then left * right
-      when '/', '%', 'is distinct from', 'is not distinct from' then Types.binary(operator, left, right, type: expression.type)
+      when '%' then left % right
+      when 'is distinct from', 'is not distinct from' then Types.binary(operator, left, right, type: expression.type)
       else ordered?(operator, left <=> right)
       end
     end
 
+    def divide_decimals(left, right)
+      raise Error.new('22012', 'division by zero') if right.zero?
+      scale = left.division_scale(right)
+      units = ScalarWork.division_units(left, right, scale)
+      charge_checked(units - 1) if units > 1
+      left.divide(right, scale)
+    end
+
     # The size-scaled decimal_work of one operator over two decimals (cost.md §3).
     def self.decimal_units(operator, left, right)
+      return division_units(left, right, left.division_scale(right)) if operator == '/'
       first = left.zero? ? 0 : Decimal.digits(left.coefficient)
       second = right.zero? ? 0 : Decimal.digits(right.coefficient)
-      case operator
-      when '*' then digit_groups(first) * digit_groups(second)
-      when '/'
-        shift = left.division_scale(right) + right.scale - left.scale
-        shift.positive? ? digit_groups(first + shift) * digit_groups(second) : digit_groups(first) * digit_groups(second - shift)
-      else
-        # Both operands at the larger scale.
-        gap = left.scale - right.scale
-        gap.positive? ? second += gap : first -= gap
-        operator == '%' ? digit_groups(first) * digit_groups(second) : digit_groups(first > second ? first : second)
-      end
+      return digit_groups(first) * digit_groups(second) if operator == '*'
+      # Both operands at the larger scale.
+      gap = left.scale - right.scale
+      gap.positive? ? second += gap : first -= gap
+      operator == '%' ? digit_groups(first) * digit_groups(second) : digit_groups(first > second ? first : second)
+    end
+
+    # The same for a quotient of `scale` places.
+    def self.division_units(left, right, scale)
+      first = left.zero? ? 0 : Decimal.digits(left.coefficient)
+      second = Decimal.digits(right.coefficient)
+      shift = scale + right.scale - left.scale
+      shift.positive? ? digit_groups(first + shift) * digit_groups(second) : digit_groups(first) * digit_groups(second - shift)
     end
 
     # The base-10000 groups that many digits fill, at least one.
-    def self.digit_groups(digits) = digits > 4 ? (digits + 3).div(4) : 1
+    def self.digit_groups(digits) = digits > 4 ? (digits + 3) / 4 : 1
 
     # What a comparison of two members charges beyond its own unit: only decimals scale it.
     def decimal_work(operator, left, right)
