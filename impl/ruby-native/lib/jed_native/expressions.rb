@@ -68,8 +68,10 @@ module JedNative
         left, right = expression.args
         # Untyped constants adopt the declared type at their use site; a typed
         # expression never gets this permission merely because it is constant.
-        contextual_binary(expression.value, left, right)
-        expression.type = binary_type(expression.value, left.type, right.type)
+        unless settled_type(expression.value, left, right)
+          contextual_binary(expression.value, left, right)
+          expression.type = binary_type(expression.value, left.type, right.type)
+        end
         if Types::INTEGER_BITS.key?(left.type) && Types::INTEGER_BITS.key?(right.type) && %w[+ - * / % = <> != < <= > >=].include?(expression.value)
           bits = Types::INTEGER_BITS[expression.type]
           expression.extra = { integer_kernel: true, minimum: bits && -(1 << (bits - 1)), maximum: bits && (1 << (bits - 1)) - 1 }

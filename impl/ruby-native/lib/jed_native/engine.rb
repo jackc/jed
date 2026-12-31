@@ -919,6 +919,9 @@ module JedNative
         if %w[and or].include?(op) && [left.type, right.type].any? { |t| !%w[boolean unknown null].include?(t) }
           raise Error.new('42804', 'boolean operands required')
         end
+        # Operands that neither give each other a type nor convert have nothing to ask the type rules.
+        settled = settled_type(op, left, right)
+        return Expression.new(kind: kind, type: settled, value: op, args: [left, right]) if settled
         contextual_binary(op, left, right) if respond_to?(:contextual_binary)
         comparison = %w[= <> != < <= > >= and or like ilike not\ like not\ ilike ~ ~* !~ !~* is\ distinct\ from is\ not\ distinct\ from @> <@ && ? ?| ?&].include?(op)
         type = respond_to?(:binary_type) ? binary_type(op, left.type, right.type) : (comparison ? 'boolean' : common_type(left.type, right.type))
@@ -982,6 +985,19 @@ module JedNative
       when :subquery, :exists
         Expression.new(kind: kind, type: kind == :exists ? 'boolean' : 'unknown', value: node[:query], extra: { scope: columns, negated: node[:negated] })
       else raise Error.new('0A000', "expression #{kind} is not implemented")
+      end
+    end
+
+    # The type of an AND or OR of two conditions, and of a comparison or a sum of two integers, when the
+    # operands have settled types of their own.
+    def settled_type(op, left, right)
+      return if left.kind == :param || right.kind == :param
+      case op
+      when 'and', 'or' then 'boolean' if left.type == 'boolean' && right.type == 'boolean' && left.kind != :literal && right.kind != :literal
+      when '=', '<>', '<', '<=', '>', '>=' then 'boolean' if Types::INTEGER_BITS.key?(left.type) && Types::INTEGER_BITS.key?(right.type)
+      when '+', '-', '*', '/', '%'
+        bits, other = Types::INTEGER_BITS[left.type], Types::INTEGER_BITS[right.type]
+        (bits < other ? right.type : left.type) if bits && other
       end
     end
 
