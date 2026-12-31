@@ -13,7 +13,7 @@ module JedNative
       @initplan_values = {}.compare_by_identity
       super
     ensure
-      @subquery_hoists = @initplan_values = @underway.converted_members = @underway.member_positions = nil
+      @subquery_hoists = @initplan_values = @underway.converted_members = @underway.member_positions = @underway.listed_members = nil
     end
 
     def compile(node, columns)

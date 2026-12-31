@@ -20,7 +20,7 @@ module JedNative
     Underway = Struct.new(
       :capability_preflight, :cte_structure_active, :definition_depth, :domain_checks_deferred,
       :host_alter_checks, :host_typmod_deferred, :jsonpath_source_compile, :regex_source_compile, :compile_depth,
-      :deep_compilation, :constant_depth, :domain_plan_depth, :estimate_membership, :expression_work_depth,
+      :compile_nested, :deep_compilation, :constant_depth, :domain_plan_depth, :estimate_membership, :expression_work_depth,
       :fold_depth, :interval_reduce_depth, :matview_filling, :nested_with, :planning_expression, :pushdown_depth,
       :query_metadata_depth, :subquery_plan_frame, :values_order_subquery, :opaque_replacement_name,
       :opaque_replacement_schema, :reference_action_depth, :session_reads, :zone_metered,
@@ -32,7 +32,7 @@ module JedNative
       :cursor_statement_clock, :tx_clock, :tx_clock_owner, :cast_members, :converted_members, :initplan_spent,
       :held_inputs, :changed_domains, :redefined_domains, :query_memory_materialize,
       :regex_charged, :regex_programs, :regex_dispatch_active, :scratch_stream, :host_prepared,
-      :member_positions, :group_row, :query_memory_retained, :query_memory_window_partition_owner,
+      :member_positions, :listed_members, :group_row, :query_memory_retained, :query_memory_window_partition_owner,
       :relation_mask
     )
   end

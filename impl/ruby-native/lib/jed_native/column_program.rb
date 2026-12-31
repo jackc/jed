@@ -301,6 +301,7 @@ module JedNative
       when :call then call(expression, depth)
       when :case then conditional(expression, depth)
       when :query_membership then membership(expression, depth)
+      when :quantified then any_equal(expression)
       when :query_value then existence(expression)
       when :initplan then scalar(expression)
       else raise Unsupported
@@ -526,11 +527,21 @@ module JedNative
     # IN over the rows of a subquery. The value is compared with each row up to the first equal one.
     def membership(expression, depth)
       raise Unsupported unless ColumnLookups.membership?(expression)
-      owe
-      operand = loaded(expression.args.first, depth + 1)
+      listed(expression, expression.args.first, 1, depth, negated: expression.extra[:negated] ? true : false)
+    end
+
+    def any_equal(expression)
+      raise Unsupported unless ValueList.any?(expression)
+      listed(expression, expression.args.first, 1)
+    end
+
+    # Whether the value of `subject` is among those that `expression` lists, for `units` and a comparison with
+    # each up to the first equal one.
+    def listed(expression, subject, units, depth = 1, negated: false)
+      owe(units)
+      operand = loaded(subject, depth + 1)
       index = lookup(expression)
       name = local('nil')
-      negated = expression.extra[:negated] ? true : false
       if operand.nullable
         line("if #{operand.code}.nil?")
         @indent += 1
@@ -797,6 +808,8 @@ module JedNative
 
     # AND leaves its right side alone where the left is false, OR where it is true.
     def logical(expression, depth)
+      list = ValueList.of(expression) if expression.value == 'or'
+      return listed(expression, list.column, list.length - 1) if list && list.listed?
       owe
       stop = expression.value == 'and' ? 'false' : 'true'
       left = value(expression.args[0], depth + 1)

@@ -420,7 +420,14 @@ looking a value up, and adds up what the row lanes would charge:
 - An uncorrelated scalar subquery hands over its one value. A number is compared with a decimal one by an
   Integer made from it once, since its scale is known only when the subquery has run.
 
-All are made when the first row reaches the test. A subquery that fails there leaves the block to the row
+**Lists of values** (`value_lists.rb`). `x IN (a, b, …)` resolves to a run of ORs, one node for each value
+deep. A run of eight or more is evaluated in a loop, so it needs no further stack. Where `x` is an integer or
+uuid column and the values are constants or parameters, a `Hash` holds the first position of each value. One
+lookup then answers the run, and what it owes follows from that position. The evaluator and the column
+programs both use it, and so does `x = ANY (array)` for a constant or a parameter. The table of constants is
+kept with the plan, and that of parameters for one statement.
+
+The lookups of subqueries are made when the first row reaches the test. A subquery that fails there leaves the block to the row
 lanes, and under a ceiling an `IN` or a scalar subquery is read this way only if it has run before the block.
 
 **Correlated subqueries** (`correlated_bodies.rb`). The body of a scalar subquery, EXISTS, `IN`, ARRAY or

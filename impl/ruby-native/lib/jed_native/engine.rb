@@ -6,8 +6,9 @@ module JedNative
   # and names never become method dispatch on a host object.
   Expression = Struct.new(:kind, :type, :value, :args, :extra, keyword_init: true) do
     # The method that evaluates the node, and what it needs beside the node (evaluation.rb). They
-    # follow from the node's other parts, so a copy and a changed node choose again.
-    attr_accessor :form, :finish, :argument_types
+    # follow from the node's other parts, so a copy and a changed node choose again. So does the list that a
+    # long run of ORs is (value_lists.rb).
+    attr_accessor :form, :finish, :argument_types, :value_list
 
     # The collation the node derives.
     def collation = @native_collation
@@ -18,14 +19,14 @@ module JedNative
 
     %i[kind type value args extra].each do |member|
       define_method(:"#{member}=") do |value|
-        @form = @finish = @argument_types = nil
+        @form = @finish = @argument_types = @value_list = nil
         self[member] = value
       end
     end
 
     def initialize_copy(source)
       super
-      @form = @finish = @argument_types = nil
+      @form = @finish = @argument_types = @value_list = nil
     end
 
     # The root of a tree too deep for one Ruby stack, and of a long run of arithmetic in it.

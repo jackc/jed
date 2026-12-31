@@ -444,6 +444,7 @@ module JedNative
       when :unary then unary_form(expression)
       when :binary then binary_form(expression)
       when :call then call_form(expression)
+      when :quantified then ValueList.any?(expression) ? :evaluate_any_equal : :evaluate_quantified
       when :row then expression.extra&.dig(:whole_row) ? :evaluate_whole_row : :evaluate_row
       when :subscript then expression.extra[:specs].any? { |spec| spec[:slice] } ? :evaluate_slice : :evaluate_subscript
       else KIND_FORMS.fetch(expression.kind, :evaluate_unsupported)
@@ -480,6 +481,7 @@ module JedNative
 
     def binary_form(expression)
       operator, args = expression.value, expression.args
+      return :evaluate_or_run if operator == 'or' && ValueList.of(expression)
       return :evaluate_arithmetic_spine if expression.iterative_arithmetic?
       return :evaluate_filter_conjunction if expression.filter_conjunction?
       return :evaluate_sized_binary if Resolution::COMPARISONS.include?(operator) && args.any? { |arg| host_scalar_type?(arg.type) }

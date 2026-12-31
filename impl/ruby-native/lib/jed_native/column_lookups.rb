@@ -17,7 +17,16 @@ module JedNative
 
     module_function
 
-    def node?(expression) = %i[query_membership query_value initplan].include?(expression.kind)
+    def node?(expression) = %i[query_membership query_value initplan].include?(expression.kind) || values?(expression)
+
+    # Whether it is a list of values in the statement (value_lists.rb).
+    def values?(expression) = expression.kind == :quantified || expression.kind == :binary && expression.value == 'or'
+
+    def members(values)
+      positions = {}
+      values.each_with_index { |value, index| positions[value] ||= index + 1 unless value.nil? }
+      Members.new(positions, values.length, values.include?(nil))
+    end
 
     # Whether equal values of an IN and its rows are equal Ruby objects.
     def membership?(expression)
@@ -57,6 +66,14 @@ module JedNative
       def probed(_count) = nil
     end
 
+    # The values that a statement lists: IN over constants and parameters, and = ANY of an array.
+    ListedValues = Struct.new(:members) do
+      def table = members.positions
+      def length = members.length
+      def absent? = members.absent?
+      def probed(_count) = nil
+    end
+
     # The value of a scalar subquery.
     class Scalar
       def initialize(engine, expression)
@@ -89,6 +106,10 @@ module JedNative
     # their own is accounted for, and a subquery that has not run yet must see what the rows before it
     # have spent.
     def column_lookup(expression)
+      if ColumnLookups.values?(expression)
+        members = value_members(expression)
+        return members && ColumnLookups::ListedValues.new(members)
+      end
       return if @query_memory
       return @plan_run.existence[expression] if expression.kind == :query_value
       # A run that is given up takes back what its subqueries did, which has to be all in the meter.
@@ -143,13 +164,7 @@ module JedNative
       known = (@underway.member_positions ||= {}.compare_by_identity)[rows]
       return known if known
       return @underway.member_positions[rows] = ColumnLookups::Members.new(ListedPositions.new(rows), rows.length, rows.any? { |row| row[0].nil? }) if @query_memory
-      positions, absent = {}, false
-      rows.each_with_index do |row, index|
-        value = row.first
-        next absent = true if value.nil?
-        positions[value] ||= index + 1
-      end
-      @underway.member_positions[rows] = ColumnLookups::Members.new(positions, rows.length, absent)
+      @underway.member_positions[rows] = ColumnLookups.members(rows.map(&:first))
     end
 
     # The typed keys of the rows that pass an EXISTS body's own conditions, or nil with nothing charged

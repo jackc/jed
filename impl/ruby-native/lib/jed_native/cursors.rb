@@ -90,7 +90,7 @@ module JedNative
       @captured_read = KeptRead.new(plan)
       select(statement)
     ensure
-      @subquery_hoists = @initplan_values = @underway.converted_members = @underway.member_positions = nil
+      @subquery_hoists = @initplan_values = @underway.converted_members = @underway.member_positions = @underway.listed_members = nil
       @underway.regex_dispatch_active = @native_root_read = false
     end
 
