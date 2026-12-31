@@ -238,8 +238,8 @@ as long as it is open: a session holds the version it last read until it runs ag
 done must be closed. An engine keeps the bindings, metadata and plans of its last 64 statements, and only as many
 long ones (over 16 KiB of SQL) as come to 64 KiB of text, or one, since a syntax tree takes some twenty times its
 text. Kept plans go when a table they read changes or is dropped. The page cache of a file holds `cache_bytes` of
-pages, as many decoded leaves as that is pages, and typed columns up to `cache_bytes`; a decoded leaf
-of numbers and short text takes about five times its page.
+pages, and beside it decoded leaves and their typed columns that come to `cache_bytes` as well; a decoded leaf
+of numbers and short text takes about three times its page, with typed columns five times.
 
 In-memory domains list the pages each commit orphans and reuse them from the next
 commit ([incremental-reclaim.md §10](incremental-reclaim.md)). Files report a

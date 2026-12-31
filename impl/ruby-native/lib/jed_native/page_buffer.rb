@@ -3,9 +3,10 @@
 module JedNative
   # All generations on a byte device share one decoded-leaf budget. An entry
   # holds raw PAX regions and keys, and the typed columns decoded from them
-  # (column_batch.rb), whose bytes have a limit of their own: past it the columns
-  # decoded first go, before any leaf does. A decompressed or external value
-  # belongs to the caller's row or operator, never to this cache.
+  # (column_batch.rb). Both count in bytes: past the limit the columns decoded
+  # first go, and then the leaves read longest ago. One leaf always stays. A
+  # decompressed or external value belongs to the caller's row or operator,
+  # never to this cache.
   class DecodedLeafCache
     PAGE_BITS = 32
 
@@ -16,10 +17,33 @@ module JedNative
 
     PAGE_BYTES = 8192
 
-    # `column_bytes` is what the typed columns may hold.
-    def initialize(limit, column_bytes: limit * PAGE_BYTES)
+    # What a decoded leaf takes, near enough: its keys, and the bytes and ends of its columns.
+    def self.weight(leaf)
+      return GIST_NODE_BYTES unless leaf[:regions]
+      leaf[:regions].sum(LEAF_BYTES + elements_weight(leaf[:keys])) do |region|
+        region.sum(REGION_BYTES) do |_, part|
+          case part
+          when String then part.bytesize
+          when Array then elements_weight(part)
+          else 0
+          end
+        end
+      end
+    end
+
+    # The strings of a list are about as long as its first, and a short one takes a slot of 40 bytes.
+    def self.elements_weight(list)
+      first = list.first
+      list.length * (first.is_a?(String) ? 48 + (first.bytesize > 15 ? first.bytesize + 24 : 0) : 8)
+    end
+
+    LEAF_BYTES, REGION_BYTES, GIST_NODE_BYTES = 512, 320, 2 * PAGE_BYTES
+
+    # At most `limit` leaves, which with their typed columns hold `bytes`.
+    def initialize(limit, bytes: limit * PAGE_BYTES)
       @limit, @entries, @generation = [limit, 1].max, {}, 0
-      @column_bytes, @held_bytes, @held = column_bytes, 0, {}
+      # The bytes of each leaf and of the typed columns of each.
+      @bytes, @held_bytes, @weights, @held = bytes, 0, {}, {}
       # The keys of the entries of each page.
       @keys = {}
       @mutex = Mutex.new
@@ -31,12 +55,7 @@ module JedNative
         next unless @entries[key].equal?(leaf)
         @held[key] = (@held[key] || 0) + bytes
         @held_bytes += bytes
-        while @held_bytes > @column_bytes && @held.length > 1
-          oldest = @held.first[0]
-          oldest = @held.keys[1] if oldest == key
-          @entries[oldest].delete(:decoded)
-          release(oldest)
-        end
+        shrink(key)
       end
     end
 
@@ -55,6 +74,7 @@ module JedNative
         generation = @generation
       end
       value = yield
+      weight = DecodedLeafCache.weight(value)
       @mutex.synchronize do
         # A concurrent publication may invalidate a reused page while it is
         # being decoded. Its old bytes remain valid for the pinned caller, but
@@ -62,8 +82,11 @@ module JedNative
         if generation == @generation
           (@keys[page_of(key)] ||= []) << key unless @entries.key?(key)
           release(key) if @entries.delete(key)
-          forget(@entries.shift[0]) while @entries.length >= @limit
+          forget(@entries.first[0]) while @entries.length >= @limit
           @entries[@latest = key] = value
+          @weights[key] = weight
+          @held_bytes += weight
+          shrink(key)
         end
       end
       value
@@ -77,6 +100,7 @@ module JedNative
           indices.each { |page| @keys.delete(page)&.each { |key| release(key) if @entries.delete(key) } }
         else
           @entries.clear
+          @weights.clear
           @held.clear
           @held_bytes = 0
           @keys.clear
@@ -91,16 +115,33 @@ module JedNative
     # A GiST node has its own key, whose second part is the page.
     def page_of(key) = key.is_a?(Array) ? key[1] : key & (1 << PAGE_BITS) - 1
 
-    # Drop what is kept beside an entry that left the cache.
+    # Keeps within the limit without what `key` names.
+    def shrink(key)
+      while @held_bytes > @bytes && (oldest = other(@held, key))
+        @entries[oldest].delete(:decoded)
+        @held_bytes -= @held.delete(oldest)
+      end
+      while @held_bytes > @bytes && (oldest = other(@entries, key))
+        forget(oldest)
+      end
+    end
+
+    def other(entries, key)
+      entries.each_key { |other| return other unless other == key }
+      nil
+    end
+
     def forget(key)
+      @entries.delete(key)
+      @latest = nil if @latest == key
       release(key)
       keys = @keys[page_of(key)]
       keys.length == 1 ? @keys.delete(page_of(key)) : keys.delete(key)
     end
 
+    # Drop what is kept beside an entry that left the cache.
     def release(key)
-      bytes = @held.delete(key)
-      @held_bytes -= bytes if bytes
+      @held_bytes -= @weights.delete(key) + (@held.delete(key) || 0)
     end
   end
 
@@ -243,7 +284,7 @@ module JedNative
       @bytesize = file.size
       @cache_pages = [1, cache_bytes / page_size].max
       @cache = {}
-      @decoded_leaf_cache = DecodedLeafCache.new(@cache_pages, column_bytes: @cache_pages * page_size)
+      @decoded_leaf_cache = DecodedLeafCache.new(@cache_pages, bytes: @cache_pages * page_size)
     end
 
     def invalidate(pages = nil)
@@ -306,7 +347,7 @@ module JedNative
     def initialize(image, pages)
       @image, @pages = image, pages
       @page_size, @cache_pages = pages.page_size, image.cache_pages
-      @private_leaf_cache = DecodedLeafCache.new(@cache_pages, column_bytes: @cache_pages * @page_size)
+      @private_leaf_cache = DecodedLeafCache.new(@cache_pages, bytes: @cache_pages * @page_size)
     end
     def bytesize = @pages ? @pages.bytesize : @image.bytesize
     def cached_pages = @image.cached_pages

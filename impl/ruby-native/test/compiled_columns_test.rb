@@ -289,22 +289,31 @@ module NativeCompiledColumnsTests
     end
   end
 
-  def decoded_columns_stay_within_their_limit
-    leaves = Array.new(4) { {} }
-    cache = JedNative::DecodedLeafCache.new(3, column_bytes: 100)
+  def decoded_leaves_stay_within_their_limit
+    leaf = -> { { keys: [], regions: [], count: 0 } }
+    weight = JedNative::DecodedLeafCache.weight(leaf.call)
+    leaves = Array.new(4) { leaf.call }
+    cache = JedNative::DecodedLeafCache.new(4, bytes: 3 * weight + 100)
     keys = [1, 2, 3, 4].map { |page| JedNative::DecodedLeafCache.key(page, leaves) }
     keys.first(3).each_with_index do |key, index|
       cache.fetch(key) { leaves[index] }
       leaves[index][:decoded] = { 0 => :column }
       cache.hold(key, leaves[index], 40)
     end
-    assert(cache.held_bytes == 80 && !leaves[0].key?(:decoded) && leaves[1].key?(:decoded), 'the first columns did not go first')
+    assert(cache.size == 3 && cache.held_bytes == 3 * weight + 80 && !leaves[0].key?(:decoded) && leaves[1].key?(:decoded), 'the first columns did not go first')
     cache.fetch(keys[3]) { leaves[3] }
-    assert(cache.size == 3 && cache.held_bytes == 80, 'a leaf without columns released bytes')
-    cache.invalidate([2])
-    assert(cache.held_bytes == 40, 'an invalidated leaf kept its bytes')
-    cache.hold(keys[1], leaves[1], 40)
-    assert(cache.held_bytes == 40, 'columns of a leaf that left the cache are held')
+    assert(cache.size == 3 && cache.held_bytes == 3 * weight && leaves.none? { |each| each.key?(:decoded) }, 'a leaf went before the columns, or none did')
+    read = nil
+    cache.fetch(keys[0]) { read = leaves[0] }
+    assert(read && cache.size == 3, 'the leaf read longest ago stayed')
+    leaves[0][:decoded] = { 0 => :column }
+    cache.hold(keys[0], leaves[0], 40)
+    cache.invalidate([4])
+    assert(cache.held_bytes == 2 * weight + 40, 'an invalidated leaf kept its bytes')
+    cache.hold(keys[3], leaves[3], 40)
+    assert(cache.held_bytes == 2 * weight + 40, 'columns of a leaf that left the cache are held')
+    cache.fetch(keys[1]) { leaf.call.merge(keys: ['k'] * 1000) }
+    assert(cache.size == 1 && cache.held_bytes > 3 * weight, 'a leaf larger than the limit was not kept alone')
     cache.invalidate
     assert(cache.held_bytes.zero?, 'an emptied cache holds bytes')
   end
@@ -323,7 +332,7 @@ module NativeCompiledColumnsTests
   end
 
   def run
-    decoded_columns_stay_within_their_limit
+    decoded_leaves_stay_within_their_limit
     typed_columns_hold_the_rows
     generated_source_holds_no_sql
     writes_are_seen
