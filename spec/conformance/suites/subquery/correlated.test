@@ -5,7 +5,7 @@
 # correlated ORDER BY key (an inner ORDER BY referencing an enclosing-query column — now allowed,
 # query.order_by_correlated; a correlated GROUP BY key is group_by_correlated.test). Results
 # verified against PostgreSQL 18.
-# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.where_eq, query.comparison_order, query.order_by, query.order_by_expr, query.order_by_correlated, query.qualified_column, query.table_alias, query.join_inner, query.aggregates, expr.arithmetic, query.subquery_scalar, query.subquery_in, query.subquery_exists, query.subquery_correlated, types.i32, resource.cost_metering
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.where_eq, query.comparison_order, query.order_by, query.order_by_expr, query.order_by_correlated, query.qualified_column, query.table_alias, query.join_inner, query.aggregates, expr.arithmetic, query.subquery_scalar, query.subquery_in, query.subquery_exists, query.subquery_correlated, types.i32, resource.cost_metering, harness.params, dml.insert_select, query.set_returning, query.derived_table, types.text, expr.like
 
 statement ok
 CREATE TABLE t1 (id i32 PRIMARY KEY, v i32)
@@ -235,3 +235,46 @@ SELECT x.id FROM s1 x WHERE EXISTS (SELECT 1 FROM t2 x WHERE x.k = 100)
 
 statement error 42703
 SELECT x.id FROM s1 x WHERE x.id IN (SELECT x.id FROM t2 x ORDER BY x.k)
+
+# The body reads the same rows of its tables for every outer row, and each run is charged for reading and
+# testing them again, also where a function or a pattern does the testing.
+statement ok
+CREATE TABLE o7 (id i32 PRIMARY KEY, a i32)
+
+statement ok
+CREATE TABLE i7 (id i32 PRIMARY KEY, k i32, a i32, s text)
+
+statement ok
+CREATE TABLE s7 (id i32 PRIMARY KEY, a i32, s text)
+
+statement ok
+INSERT INTO o7 SELECT n, n % 7 FROM generate_series(1, 40) g(n)
+
+statement ok
+INSERT INTO i7 SELECT n, n % 20, n % 11, repeat('t', n % 4) FROM generate_series(1, 130) g(n)
+
+statement ok
+INSERT INTO s7 SELECT n, n % 4, 'r' || (n % 6) FROM generate_series(1, 8) g(n)
+
+# params: 't%'
+# cost: 19548
+query II nosort
+SELECT count(x), sum(x) FROM (SELECT (SELECT max(i.id) FROM i7 i JOIN s7 s ON s.a = i.a WHERE i.a > o.a AND i.k = 3 AND i.s LIKE $1) FROM o7 o) q(x)
+----
+17
+1371
+
+# cost: 19828
+query II nosort
+SELECT count(x), sum(x) FROM (SELECT (SELECT max(i.id) FROM i7 i JOIN s7 s ON s.a = i.a WHERE i.a > o.a AND i.k = 3 AND upper(i.s) LIKE 'T%') FROM o7 o) q(x)
+----
+17
+1371
+
+# A table of which no row passes.
+# cost: 962
+query II nosort
+SELECT count(x), sum(x) FROM (SELECT (SELECT max(i.id) FROM i7 i JOIN s7 s ON s.a = i.a WHERE i.a > o.a AND s.s > 'z' AND i.id > 1000) FROM o7 o) q(x)
+----
+0
+NULL

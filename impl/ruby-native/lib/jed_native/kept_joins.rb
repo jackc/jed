@@ -25,20 +25,17 @@ module JedNative
       def lasting? = runs.to_i >= 4
     end
 
-    # Stands before the purse of the run that reads a relation, and adds up what it takes.
+    # Stands before the purse of the run that reads a relation, and notes how its charges end.
     class Tally
-      attr_reader :units, :closed, :tested
+      attr_reader :closed, :tested
 
       def initialize(purse)
-        @purse, @units = purse, 0
+        @purse = purse
       end
 
       def test = @purse.test
 
-      def pay(units)
-        @units += units
-        @purse.pay(units)
-      end
+      def pay(units) = @purse.pay(units)
 
       def close(stage, tested)
         @closed, @tested = true, tested
@@ -64,12 +61,13 @@ module JedNative
       known = @inputs[index]
       return known.tap { known.pay(purse, stage) } if known
       tally, parts = Tally.new(purse), []
-      rows, allocated = 0, engine.scalar_bytes
+      # A condition without a program is charged past the purse, so the statement's cost tells what the scan owed.
+      rows, spent, mark = 0, engine.cost, engine.values_mark
       yield tally, ->(batch, first, count, slots) { parts << [batch, first, count, slots]; rows += slots ? slots.length : count }
-      input = Input.new(parts, rows, tally.units, tally.closed, tally.tested)
+      input = Input.new(parts, rows, engine.cost - spent, tally.closed, tally.tested)
       input.payload = footprint.payload_of(index, parts) if footprint
       room = footprint.nil? || engine.query_memory_room?(2 * footprint.row_bytes(index, rows, input.payload))
-      if room && rows <= MAX_ROWS && engine.scalar_bytes == allocated then @inputs[index] = input
+      if room && rows <= MAX_ROWS && engine.values_mark == mark then @inputs[index] = input
       else @fixed[index] = false
       end
       input

@@ -261,6 +261,7 @@ module JedNative
       def values(ordinal, slots = nil) = slots ? slots.map { |slot| @rows[slot][ordinal] } : @rows.map { |row| row[ordinal] }
     end
 
-    EMPTY_COLUMN = BatchColumn.new(:integer, [].freeze, dense: true).freeze
+    # Not frozen itself, since a column notes what it finds out about its values.
+    EMPTY_COLUMN = BatchColumn.new(:integer, [].freeze, dense: true)
   end
 end
