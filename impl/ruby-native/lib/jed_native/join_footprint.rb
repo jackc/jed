@@ -125,10 +125,11 @@ module JedNative
 
     # `hashed` says of each step whether it builds a table, and `keeps_right` whether rows of its relation that
     # nothing matched follow the others. `account` is that of the statement, and `budget`
-    # what one owner may hold before it moves to scratch, or nil where none does.
-    def initialize(engine, plan, definitions, hashed, keeps_right, account, budget)
+    # what one owner may hold before it moves to scratch, or nil where none does. An `untested` join leaves its
+    # WHERE, and the copy which that makes, to the row lanes.
+    def initialize(engine, plan, definitions, hashed, keeps_right, account, budget, untested: false)
       @plan, @definitions, @hashed, @keeps_right, @budget = plan, definitions, hashed, keeps_right, budget
-      @account = account
+      @account, @untested = account, untested
       @order = plan.physical.relation_order || plan.relations.each_index.to_a
       @wide = !plan.physical.relation_order.nil? || !budget.nil?
       @touched = plan.relations.each_index.map { |index| engine.flagged_columns(plan.touched[index]) }
@@ -239,7 +240,7 @@ module JedNative
         left = stage.joined
       end
       # A spool is copied by the stage of the WHERE.
-      most = [most, level + @kept].max if @budget
+      most = [most, level + @kept].max if @budget && !@untested
       JoinFrames.decline if most > @room
       most
     end

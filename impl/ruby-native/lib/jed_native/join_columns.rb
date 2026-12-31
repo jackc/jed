@@ -567,7 +567,7 @@ module JedNative
       join = join_plan(plan, role) or return
       return if role != :untested && filter_waits?(plan) && !tests_whole_join?(plan)
       return if join.declined >= MAX_DECLINES || cost_limited? && !join_order_hidden?(plan, join, join.untested?)
-      return if @query_memory && !(join_order_hidden?(plan, join, join.untested?) && !(@spilling && join.untested?) && measured_join?(plan))
+      return if @query_memory && !(join_order_hidden?(plan, join, join.untested?) && measured_join?(plan))
       footprint = join_footprint(plan, join) if @query_memory
       inputs = computed_inputs(plan, join, footprint)
       return hold_inputs(plan, inputs) if inputs.value?(nil)
@@ -615,7 +615,7 @@ module JedNative
       steps = join_order(plan).drop(1).each_with_index.map { |index, step| [join_shape(plan, step, index), plan.physical.probes[index]] }
       hashed = steps.map { |shape, probe| !shape.hash_keys.nil? && probe.nil? }
       keeps_right = steps.map { |shape, probe| %i[right full].include?(shape.kind) && probe.nil? }
-      JoinFootprint.new(self, plan, join.definitions, hashed, keeps_right, @query_memory, (work_mem if @spilling))
+      JoinFootprint.new(self, plan, join.definitions, hashed, keeps_right, @query_memory, (work_mem if @spilling), untested: join.untested?)
     end
 
     def join_plan(plan, role)

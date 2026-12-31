@@ -326,7 +326,7 @@ module NativeCompiledJoinsTests
   ].freeze
 
   # Under a limit the WHERE of these waits for the whole join. Where its first row does not ask for the subquery,
-  # or a condition can fail, it is tested row by row.
+  # or a condition can fail, it is tested row by row. So it is where the subquery depends on the row.
   FILTERED_JOINS = [
     'SELECT count(*), sum(t.b) FROM t JOIN u ON t.a = u.id WHERE t.d > (SELECT avg(d) FROM u)',
     'SELECT t.id, u.id FROM t LEFT JOIN u ON t.a = u.id WHERE t.b > (SELECT avg(b) FROM t) ORDER BY t.b DESC, t.id LIMIT 6',
@@ -335,7 +335,9 @@ module NativeCompiledJoinsTests
     'SELECT DISTINCT u.c FROM t JOIN u ON t.a = u.id WHERE t.b > 5 AND u.a IN (SELECT a FROM t WHERE b > (SELECT min(b) FROM t))',
     'SELECT count(*) FROM t JOIN u ON t.a = u.id WHERE t.id < 0 AND u.a IN (SELECT a FROM t)',
     'SELECT count(*) FROM t JOIN u ON t.a = u.id WHERE t.id > 50 AND u.a IN (SELECT a FROM t)',
-    'SELECT count(*) FROM t JOIN u ON t.a = u.id WHERE 100 / t.id < 50 AND u.a IN (SELECT a FROM t)'
+    'SELECT count(*) FROM t JOIN u ON t.a = u.id WHERE 100 / t.id < 50 AND u.a IN (SELECT a FROM t)',
+    'SELECT count(*) FROM t JOIN u ON t.a = u.id WHERE EXISTS (SELECT 1 FROM pairs WHERE pairs.k = u.a AND pairs.v < 60)',
+    'SELECT t.id, u.c FROM t JOIN u ON t.a = u.id WHERE t.b > (SELECT sum(v) FROM pairs WHERE k = u.a) ORDER BY t.id'
   ].freeze
 
   SETS = [
@@ -478,6 +480,13 @@ module NativeCompiledJoinsTests
           FirstSubqueries::TALLY.clear
           outcome(database, sql, On.merge(options))
           assert(FirstSubqueries::TALLY[true].positive? == (index < 10), "#{store} ran the subquery of #{sql} with #{options} as #{FirstSubqueries::TALLY}")
+        end
+      end
+      FILTERED_JOINS.last(2).each do |sql|
+        [{ max_cost: 10_000_000 }, { max_query_memory_bytes: 10_000_000 }].each do |options|
+          Observed::TALLY.clear
+          outcome(database, sql, On.merge(options))
+          assert(Observed::TALLY.except(:skipped) == { rows: 1 }, "#{store} ran #{sql} with #{options} as #{Observed::TALLY}")
         end
       end
       SEMI_JOINS.values_at(0, 2, 4, 6, 7, 8, 19).each do |sql|
