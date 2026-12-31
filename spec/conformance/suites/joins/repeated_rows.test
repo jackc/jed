@@ -1,0 +1,47 @@
+# A row that a join reads leaves it once for each match, whatever the number of joined rows: here as many as
+# the table has rows, though half of these have two matches and the others none.
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_select, query.select, query.order_by, query.limit, query.offset, query.join_right, query.qualified_column, query.set_returning, types.i32, types.text, expr.arithmetic, expr.text_concat
+
+statement ok
+CREATE TABLE p (id i32 PRIMARY KEY, n i32, v text, w i32)
+
+statement ok
+CREATE TABLE q (id i32 PRIMARY KEY, g i32)
+
+statement ok
+INSERT INTO p SELECT i, i, 'p' || i, 10 * i FROM generate_series(1, 200) s(i)
+
+statement ok
+INSERT INTO q SELECT i, (i + 1) / 2 FROM generate_series(1, 200) s(i)
+
+# names: id, id, v, w
+query IITI nosort
+SELECT q.id, p.id, p.v, p.w FROM p RIGHT JOIN q ON p.n = q.g ORDER BY q.id LIMIT 4 OFFSET 100
+----
+101
+51
+p51
+510
+102
+51
+p51
+510
+103
+52
+p52
+520
+104
+52
+p52
+520
+
+# names: id, id, v
+query IIT nosort
+SELECT q.id, p.id, p.v FROM p JOIN q ON p.n = q.g ORDER BY q.id DESC LIMIT 2 OFFSET 197
+----
+3
+2
+p2
+2
+1
+p1

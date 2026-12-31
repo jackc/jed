@@ -334,14 +334,14 @@ module JedNative
     # The engine's values of a decimal column whose scales may differ, or nil.
     def decimals(ordinal) = (@leaf.decimals(ordinal) if ColumnForms.free_decimal?(@rows.columns[ordinal]))
 
-    # The engine's values of a column at `slots`.
+    # The engine's values of a column at `slots`, among which a join has a row as often as it matched.
     def values(ordinal, slots)
       typed = @leaf.column(ordinal)
       unless typed
         values = decimals(ordinal) or return slots.map { |slot| row(slot)[ordinal] }
-        return slots.length == length ? values : values.values_at(*slots)
+        return values.values_at(*slots)
       end
-      values = slots.length == length ? typed.values : typed.values.values_at(*slots)
+      values = typed.values.values_at(*slots)
       case typed.form
       when :text then typed.dense ? values : values.map { |value| value.is_a?(StoredReference) ? value.value : value }
       when :integer, :decimal
