@@ -296,7 +296,10 @@ module NativeCompiledJoinsTests
     'SELECT t.id, l.x FROM t CROSS JOIN LATERAL (SELECT u.d * 2 AS x FROM u WHERE u.a = t.a ORDER BY u.d - t.d, u.id LIMIT 2) l WHERE t.id < 90',
     # Recursive terms that read only the rows added last.
     'WITH RECURSIVE n(i, s) AS (SELECT id, c FROM t WHERE id < 4 UNION ALL SELECT i + 4, s FROM n WHERE i < 60) SELECT i, s FROM n',
-    'WITH RECURSIVE n(i) AS (SELECT 1 UNION SELECT (i * 3 + 1) % 50 FROM n) SELECT count(*), sum(i) FROM n'
+    'WITH RECURSIVE n(i) AS (SELECT 1 UNION SELECT (i * 3 + 1) % 50 FROM n) SELECT count(*), sum(i) FROM n',
+    # A sort that keeps the first rows it meets, and one that keeps none.
+    'SELECT t.id, ARRAY(SELECT u.id FROM u WHERE u.id > t.id ORDER BY u.id + 0 LIMIT 2) FROM t WHERE t.id < 40',
+    'SELECT t.id, ARRAY(SELECT u.id FROM u WHERE u.id > t.id ORDER BY u.id + 0 LIMIT 0) FROM t WHERE t.id < 40'
   ].freeze
 
   # Bodies over several relations, one of which does not depend on the row around the body.
@@ -513,7 +516,7 @@ module NativeCompiledJoinsTests
         outcome(database, sql, On.merge(max_query_memory_bytes: 10_000_000))
         assert(Kept::TALLY[:kept] > Kept::TALLY[:read], "#{store} kept the scans of #{sql} under a memory limit as #{Kept::TALLY}")
       end
-      (CORRELATED[1, 7] + CORRELATED.values_at(8, 9, 11, 13)).each do |sql|
+      (CORRELATED[1, 7] + CORRELATED.values_at(8, 9, 11, 13, 16, 17, 19, 21)).each do |sql|
         [{}, { max_cost: 10_000_000 }].each do |options|
           Bodies::TALLY.clear
           outcome(database, sql, On.merge(max_query_memory_bytes: 10_000_000, **options))

@@ -281,19 +281,25 @@ module JedNative
       @plan_run.profile = profile
     end
 
+    def execute_in_scope(plan, root)
+      in_memory_scope(plan) do
+        case plan
+        when QueryPlan::SelectPlan then execute_select(plan, root)
+        when QueryPlan::SetPlan then execute_set(plan)
+        when QueryPlan::ValuesPlan then execute_values(plan)
+        when QueryPlan::WithPlan then execute_with(plan)
+        end
+      end
+    end
+
     # Runs one plan in a memory scope of its own. What it returns stays
     # reserved, by the scope around it; everything else is released.
-    def execute_in_scope(plan, root)
+    def in_memory_scope(plan)
       if @query_memory
         context = { statement: plan.statement, depth: @query_memory_contexts.length, owners: [] }
         @query_memory_contexts << context
       end
-      result = case plan
-               when QueryPlan::SelectPlan then execute_select(plan, root)
-               when QueryPlan::SetPlan then execute_set(plan)
-               when QueryPlan::ValuesPlan then execute_values(plan)
-               when QueryPlan::WithPlan then execute_with(plan)
-               end
+      result = yield
     ensure
       if context
         output = result&.instance_variable_get(:@native_memory_owner)

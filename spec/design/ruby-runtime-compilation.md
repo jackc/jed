@@ -534,9 +534,13 @@ primary key, by the index reader above or by reading the table, and one column p
 order, groups, `HAVING` or `DISTINCT`, the program finds up to 1024 rows and the later
 stages of the block take them from memory. What a run owes is added up and paid at once. A
 run that would reach a ceiling, or meets an error, pays nothing, and the block runs instead. So do bodies that
-read an index in its order. Under a query-memory limit only bodies that fold plain columns without groups run
-here, and those whose rows are plain columns or constants, also sorted. The most that the block would hold follows from the number and size of the rows it would gather, and is
-reserved for a moment. A body that filters its table gathers rows there only where a ceiling applies as well. Where only its bounds are known, the body runs if the peak covers them. The program is made once eight rows
+read an index in its order. Under a query-memory limit three kinds of bodies run here: those that fold plain
+columns without groups, those whose rows are plain columns or constants, also sorted, and those of several stages
+over the rows of an index. For the first two, the most that the block would hold follows from the number and
+size of the rows it would gather, and is reserved for a moment. A body that filters its table gathers rows there
+only where a ceiling applies as well. Where only its bounds are known, the body runs if the peak covers them.
+For the last, the rows found are reserved for a moment as the block would hold them, those that pass stay
+reserved, and the stages reserve the rest as they do in a block. The program is made once eight rows
 have asked for it. Within a statement up to 1024 small answers are kept by the values that the body read from
 the rows around it. An equal row pays what the first one did. This ends when, past the first 1024
 misses, too few rows find an answer.

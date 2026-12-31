@@ -8,8 +8,9 @@ module JedNative
   # the block take them from memory, if they are few. Anything else, and any run that meets an error or a
   # ceiling, goes through the ordinary block (plan_execution.rb).
   #
-  # Under a query-memory limit only a body that folds without groups runs here. What its block would hold at
-  # once follows from the rows that are read and kept (BodyFootprint), and is held for a moment instead.
+  # Under a query-memory limit, what the block of a body with one program would hold at once follows from the
+  # rows that are read and kept, and is held for a moment instead. Where later stages take the rows, those
+  # that an index finds are reserved for them, and the stages reserve the rest themselves.
   class CorrelatedBody
     # The most rows a program takes in one call.
     RUN = FoldOrder::CHECKPOINT_ROWS
@@ -69,11 +70,10 @@ module JedNative
       @slots = @outputs.map(&:value) if @outputs.all? { |expression| expression.kind == :column }
       @asked = @failures = 0
       @reads = Recall.reads(engine, plan)
-      unless staged
-        @footprint = if !plan.relations.first.base? then WorkingFootprint.open(plan)
-                     else (@width ? BodyFootprint : RowsFootprint).open(plan, access, @exact)
-                     end
-      end
+      @footprint = if staged then GatheredFootprint.open(plan, access)
+                   elsif !plan.relations.first.base? then WorkingFootprint.open(plan)
+                   else (@width ? BodyFootprint : RowsFootprint).open(plan, access, @exact)
+                   end
       # Bare columns need no program.
       @bare = (staged || !plan.aggregate) && @filter.nil? && !@slots.nil?
     end
@@ -206,11 +206,12 @@ module JedNative
           KeyOrder::Key.new(KeyOrder.codes(values) || JoinFrames.decline, order.descending, order.nulls_first)
         end
         chosen = engine.row_window(@plan, KeyOrder.permutation(keys, keep))
+        replaced = chosen.any? { |number| number >= chosen.length }
         rows = chosen.map { |number| rows[number].first(width) }
       end
       if engine.accounts_memory?
         taken = engine.query_memory_rows_bytes(rows, @plan.columns)
-        @held = @footprint.most(found, rows.length, taken, engine.spill_available? && engine.work_mem, engine.query_memory_free)
+        @held = @footprint.most(found, rows.length, replaced, taken, engine.spill_available? && engine.work_mem, engine.query_memory_free)
         JoinFrames.decline unless engine.query_memory_room?(@held)
       end
       settle(engine, owed + rows.length)
@@ -220,7 +221,9 @@ module JedNative
     # What the later stages of the block make of its rows.
     def stages(engine, rows, owed)
       settle(engine, owed)
-      rows = engine.gathered_stages(@plan, rows)
+      if engine.accounts_memory? then rows, @held = engine.reserved_stages(@plan, rows, @footprint.found)
+      else rows = engine.gathered_stages(@plan, rows)
+      end
       JoinFrames.decline if engine.cost_limited? && engine.cost_headroom <= 0
       rows
     rescue Error
@@ -292,6 +295,20 @@ module JedNative
       end
     end
 
+    # What a block holds that gathers the rows an index finds, for later stages.
+    class GatheredFootprint < FoundRows
+      def self.open(plan, access) = (new(plan, gathers: true, scans: false) if access.kind == :secondary)
+
+      attr_reader :found
+
+      # The stages reserve what they hold as they hold it.
+      def exact = true
+
+      private
+
+      def measures? = true
+    end
+
     # What a block holds at once that projects the rows it finds, and may sort them. Rows found through an
     # index are gathered first. Those that pass the filter wait beside the finished ones, as whole rows, or
     # as the values that leave where a scan is not sorted. Constants need no row.
@@ -309,8 +326,9 @@ module JedNative
         @constant, @sorted, @filtered = constant, plan.sorted?, !plan.residual_filter.nil?
       end
 
-      # `kept` rows passed the filter, `left` of them leave, and those take `taken` bytes.
-      def most(kept, left, taken, budget, free)
+      # `kept` rows passed the filter, `left` of them leave, and those take `taken` bytes. A sort that keeps
+      # the first few has `replaced` one of them if a later row is among those that leave.
+      def most(kept, left, replaced, taken, budget, free)
         @exact = true
         return taken if @constant
         return 2 * taken - left * MemorySchedule::ROW unless @gathers || @sorted
@@ -320,8 +338,8 @@ module JedNative
         if @gathers then least, most = [least, most].map { |rows| [@found, rows + taken].max }
         else
           # A row that is replaced goes once the next one is there.
-          most = [most + taken, left < kept ? (left + 1) * (@row + @largest) : 0].max
-          least = [least + taken, left < kept ? (left + 1) * @row : 0].max
+          most = [most + taken, replaced ? (left + 1) * (@row + @largest) : 0].max
+          least = [least + taken, replaced ? (left + 1) * @row : 0].max
         end
         bounded(least, most, free)
       end
@@ -341,7 +359,7 @@ module JedNative
         @filtered = !plan.residual_filter.nil?
       end
 
-      def most(kept, _left, taken, _budget, free)
+      def most(kept, _left, _replaced, taken, _budget, free)
         least = @filtered ? kept * @row : @found
         most = @filtered ? [@found, kept * (@row + @largest)].min : @found
         bounded([@found, least + taken].max, [@found, most + taken].max, free)
@@ -552,6 +570,36 @@ module JedNative
       output.rows
     ensure
       @spilling = spilling
+    end
+
+    # The same under a memory limit, where a block has first held all the rows an index `found` for it, and in
+    # a statement that may spill copied those that pass its filter. Also answers the most it held at once.
+    def reserved_stages(plan, rows, found)
+      before, held = @query_memory.peak, @query_memory.used
+      @query_memory.peak = held
+      relation = in_memory_scope(plan) do
+        with_scratch(plan) do
+          output = SelectOutput.new(self, plan, false, block_code(plan))
+          rows = reserved_input(plan, rows, found)
+          finish_stages(plan, plan.aggregate ? kept_groups(plan, grouped_rows(plan, rows)) : rows, output)
+          output.relation
+        end
+      end
+      query_memory_release(relation)
+      [relation.rows, @query_memory.peak - held]
+    ensure
+      @query_memory.peak = [@query_memory.peak, before].max
+    end
+
+    def reserved_input(plan, rows, found)
+      kept = plan.residual_filter ? query_memory_rows_bytes(rows, plan.relations.first.columns, plan.touched.first) : found
+      most = @spilling ? found + kept : found
+      # Such rows would go to scratch.
+      JoinFrames.decline if !query_memory_room?(most) || @spilling && most > work_mem
+      owner = query_memory_owner
+      query_memory_add(owner, most)
+      query_memory_release(owner)
+      @spilling ? input_buffer(plan).hold(rows, kept) : input_buffer(plan).append(rows, kept)
     end
 
     # What a correlated body answers for the row on top of the enclosing ones, or nil when its block has to run.
