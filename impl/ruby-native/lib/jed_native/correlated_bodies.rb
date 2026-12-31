@@ -102,6 +102,8 @@ module JedNative
 
     # The rows of the body for the enclosing row, paid for. Throws where the block has to run.
     def rows(engine)
+      # The body stays with its plan, and the statement before may have run under a query-memory limit.
+      @held = nil
       @footprint.begin if @footprint && engine.accounts_memory?
       return count_entries(engine) if @counts
       return copy(engine) if @bare

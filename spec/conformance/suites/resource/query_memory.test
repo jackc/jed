@@ -220,6 +220,44 @@ NULL
 statement error 54P05
 SELECT id, v, row_number() OVER (ORDER BY id) FROM t
 
+# A statement prepared under a budget runs again without one, and under one again.
+# max_query_memory_bytes: 1048576
+query IT nosort
+SELECT a.id, (SELECT i.v FROM t i WHERE i.id = a.id % 3 + 1) FROM n a, n b WHERE b.id < 3 AND a.id < 4 ORDER BY a.id
+----
+1
+bb
+1
+bb
+2
+NULL
+2
+NULL
+3
+a
+3
+a
+
+query IT nosort
+SELECT a.id, (SELECT i.v FROM t i WHERE i.id = a.id % 3 + 1) FROM n a, n b WHERE b.id < 3 AND a.id < 4 ORDER BY a.id
+----
+1
+bb
+1
+bb
+2
+NULL
+2
+NULL
+3
+a
+3
+a
+
+# max_query_memory_bytes: 1
+statement error 54P05
+SELECT a.id, (SELECT i.v FROM t i WHERE i.id = a.id % 3 + 1) FROM n a, n b WHERE b.id < 3 AND a.id < 4 ORDER BY a.id
+
 # Correlated subqueries release their result once used: the outer primary-key-ordered scan
 # streams, so the peak is one inner execution, independent of the outer row count.
 # max_query_memory_bytes: 128
