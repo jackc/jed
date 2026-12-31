@@ -312,18 +312,19 @@ module JedNative
       enclosing = [@window_values, @query_memory_window_partition_owner]
       @window_values = {}
       @query_memory_window_partition_owner = query_memory_owner if @query_memory
-      contexts = rows.map { |row| [row, nil] }
+      # What the entry operators evaluate over. The rows stay the same objects for every call.
+      contexts = nil
       shared = {}
       # Equal definitions partition and sort once, before any call is computed.
       facts.windows.each_with_index do |window, index|
         shared[window.definition] ||= typed_window_order(rows.rows, plan.windows[index], window) ||
-                                      window_partitions(contexts, window.partition, window.order, window.spec[:order_by])
+                                      window_partitions(contexts ||= rows.map { |row| [row, nil] }, window.partition, window.order, window.spec[:order_by])
       end
       results = plan.windows.each_with_index.map do |window, index|
         resolved = facts.windows[index]
         order = shared[resolved.definition]
         typed = typed_window_values(rows.rows, order, resolved) if order.is_a?(TypedWindows::WindowOrder)
-        (typed || entry_window_values(window, resolved, order, contexts)).tap do |values|
+        (typed || entry_window_values(window, resolved, order, contexts ||= rows.map { |row| [row, nil] })).tap do |values|
           values.each { |value| query_memory_add(rows.owner, LogicalMemory.value_bytes(value, resolved.call.type)) } if @query_memory
         end
       end
@@ -332,7 +333,8 @@ module JedNative
         # A row of a file loads its values when asked, which a splat does not.
         return rows.arrange(rows.map { |row| row.instance_of?(Array) ? [*row, results[0][position += 1]] : row + [results[0][position += 1]] })
       end
-      rows.arrange(rows.map { |row| position += 1; row + results.map { |values| values[position] } })
+      results = results.transpose
+      rows.arrange(rows.map { |row| row + results[position += 1] })
     ensure
       if enclosing
         query_memory_release(@query_memory_window_partition_owner) if @query_memory && @query_memory_window_partition_owner
