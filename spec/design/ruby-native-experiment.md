@@ -197,10 +197,11 @@ renders that plan. A host session can capture it, along with the
 with a [plan request](plan-replay.md). Every read, write and EXPLAIN ANALYZE runs the
 selected plan. A session keeps the plans of its last 64 statements, at most eight
 for each, under the custom-plan rule of [estimator.md §6.1](estimator.md). Two things that a
-plan depends on are kept as answers, not as parameter values: whether the WHERE contradicts
-itself, and that a bound on the primary key is never dearer than reading the whole table when
+plan depends on are kept as answers, not as parameter values: whether two bounds or the whole WHERE
+contradict each other, and that a bound on the primary key is never dearer than reading the whole table when
 those are the only paths. One plan therefore serves every key range of a statement. A plan is
-dropped when the tables it read change. The first run of a plan evaluates its
+dropped when the tables it read change, or the definition of any table. A cursor whose kept plan
+has run before starts it directly. The first run of a plan evaluates its
 expressions, and later runs use the methods compiled for them. The older executors,
 their estimators and the retained join planning described above are removed, so the
 follow-up reports about them are history. Two host cursors resolve a statement on

@@ -60,6 +60,40 @@ module JedNative
         !Session.statement_writes?(statement) && !writes_through_view?(statement)
     end
 
+    # Runs a cursor's statement. One that has run before under the same catalog, and whose kept plan serves
+    # these parameters, has passed every check `run` and `dispatch` make of it, so its plan runs directly.
+    # Its parameters are bound and its privileges checked by the time a cursor calls this.
+    def read(statement, params)
+      kept = current_plans(statement) if @native_execution_plans[statement]&.admitted && plain_read?
+      custom = kept&.plans&.find { |plan| plan.planner.same_reads?(params) }
+      return read_kept(statement, params, custom.plan) if custom
+      run(statement, params)
+    end
+
+    # Host functions, a memory limit and a captured plan take the whole way.
+    def plain_read?
+      !@max_query_memory_bytes.positive? && @captured_read.nil? && host_registry.empty? && HostRegistry.current.empty?
+    end
+
+    KeptRead = Struct.new(:plan, :profile)
+
+    def read_kept(statement, params, plan)
+      check_service_roles
+      cost_exhausted if @lifetime_max_cost.positive? && @session_cost.total >= @lifetime_max_cost
+      @cost, @scalar_bytes, @params = 0, 0, params
+      @native_cursor_statement_clock, @native_cursor_tx_clock = @statement_clock, false
+      @statement_clock, @uuid_counter = nil, 0
+      @running_statement = statement
+      @subquery_hoists, @initplan_values = {}.compare_by_identity, {}.compare_by_identity
+      @regex_charged, @regex_programs, @regex_dispatch_active = {}.compare_by_identity, {}.compare_by_identity, true
+      @native_root_read = true
+      @captured_read = KeptRead.new(plan)
+      select(statement)
+    ensure
+      @subquery_hoists = @initplan_values = @converted_members = @member_positions = nil
+      @regex_dispatch_active = @native_root_read = false
+    end
+
     # The body of a view a query reads may advance a sequence (views.md §4.1).
     def writes_through_view?(statement)
       return false if @views.empty?
@@ -179,17 +213,10 @@ module JedNative
     alias column_names columns
     SHARED_CACHES = %i[@native_execution_plans @native_lasting_writes @native_select_plans @native_compiled_arguments @native_compiled_aggregates @native_compiled_relations @native_compiled_join_predicates
                        @native_cte_validation @native_table_parts @native_insert_parts].freeze
-    REPLACED_STATE = (SharedDatabase::CATALOGS + %i[@native_binding_plans @savepoints
-      @params @queued_references @native_query_shape_cache @subquery_hoists]).freeze
-    # These maps carry no mutable execution state. Domain routing rechecks its
-    # namespace qualifications on each use; the other two caches are consulted
-    # only when constructing a cursor. Service roles are replaced wholesale at
-    # capture, so retaining the old map preserves the cursor's admission guard.
-    # Refresh provenance holds identity-only references, never mutable work.
-    SHARED_REFERENCES = %i[@native_domain_routes @native_cursor_metadata
-                           @native_point_cursor_plans @native_scalar_cursor_plans @service_roles
-                           @native_refreshed_tables @native_refreshed_types].freeze
-    COPY_OMISSIONS = (SHARED_CACHES + REPLACED_STATE + SHARED_REFERENCES).to_h { |name| [name, true] }.freeze
+    # What a statement or a session setting changes in place. A cursor's engine has its own copy of these and
+    # of the catalogs. Every other value is only ever replaced, or is a cache that both may fill.
+    COPIED_STATE = %i[@attachments @memory_domains @storage_limits @ctes @outer @privilege_grants @privilege_revokes
+                      @query_memory_versions @host_batch_stack @sequence_session].freeze
 
     def initialize(session, statement, params)
       @session, @database = session, session.database
@@ -206,10 +233,9 @@ module JedNative
         session.engine.instance_variable_set(name, cache)
       end
       @engine = session.engine.dup
-      @engine.instance_variables.each do |name|
-        next if COPY_OMISSIONS.key?(name)
+      COPIED_STATE.each do |name|
         value = @engine.instance_variable_get(name)
-        @engine.instance_variable_set(name, value.dup) if value.is_a?(Hash) || value.is_a?(Array)
+        @engine.instance_variable_set(name, value.dup) if value
       end
       SharedDatabase::CATALOGS.each do |name|
         values = session.engine.instance_variable_get(name)
@@ -245,7 +271,7 @@ module JedNative
             @engine.instance_variable_set(:@native_binding_types, prebound_types)
             @engine.instance_variable_set(:@native_binding_active, true)
           end
-          result = @engine.run(ast, params)
+          result = prebound_types ? @engine.read(ast, params) : @engine.run(ast, params)
           unless @engine.instance_variable_get(:@native_cursor_emitted)
             result.rows.each { |row| accept_row(row, result.columns.zip(result.column_types).map { |name, type| { name: name, type: type } }) }
           end
@@ -549,10 +575,7 @@ module JedNative
       @database.shared_capture(self, pin: true, read: true) if transient_pin
       # The ordinary eager entry checks service health before resetting cost or
       # binding parameters. Keep that order ahead of cursor construction too.
-      @engine.instance_variable_get(:@service_roles)&.each do |storage, generation|
-        storage.send(:ensure_open)
-        raise Error.new('08006', 'transaction belongs to an earlier page-service role') unless storage.service_generation == generation
-      end
+      @engine.check_service_roles
       copied = params.map { |value| HostValues.copy(value) }
       begin
         ScalarRows.build(self, statement, copied) || PointRows.build(self, statement, copied)

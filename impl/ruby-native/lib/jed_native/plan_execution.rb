@@ -18,8 +18,10 @@ module JedNative
 
     # A statement's plans, good while everything they were resolved against is
     # unchanged. Each serves the parameters its planner would read alike. `programs`
-    # is where they find the column programs of the last one (plan_columns.rb).
-    CachedPlans = Struct.new(:types, :context, :tables, :views, :names, :outer, :plans, :programs)
+    # is where they find the column programs of the last one (plan_columns.rb). `reads` names the tables the
+    # statement reads, nil for one that may read any. `admitted` says that the statement has run, so that
+    # every check of it that no parameter can change has passed.
+    CachedPlans = Struct.new(:types, :context, :tables, :reads, :views, :names, :outer, :plans, :programs, :admitted)
     # `renderings` are its EXPLAIN lines, each with the planner that estimated
     # them: an estimate can read more of a parameter than the choice did.
     CustomPlan = Struct.new(:planner, :plan, :renderings)
@@ -40,8 +42,11 @@ module JedNative
       end
       return super if @query_planner
       captured, @captured_read = @captured_read, nil
+      return with_read_tables { run_plan(captured.plan, root: root_output?, profile: captured.profile) } if captured
       with_read_tables do
-        run_plan(captured ? captured.plan : execution_plan(statement), root: root_output?, profile: captured&.profile)
+        result = run_plan(execution_plan(statement), root: root_output?)
+        @native_execution_plans[statement]&.admitted = true
+        result
       end
     end
 
@@ -152,13 +157,11 @@ module JedNative
     def custom_plan(statement)
       @native_execution_plans ||= {}.compare_by_identity
       types = @native_binding_types
-      cached = @native_execution_plans[statement]
       context = read_plan_context
-      unless cached && cached.types == types && cached.context == context &&
-             same_objects?(cached.tables, @tables) && same_objects?(cached.views, @views) && same_objects?(cached.names, @ctes) &&
-             same_scopes?(cached.outer)
+      unless (cached = current_plans(statement, types, context))
         @native_execution_plans.shift if @native_execution_plans.length >= PLAN_CACHE_ENTRIES
-        cached = @native_execution_plans[statement] = CachedPlans.new(types, context, @tables.dup, @views.dup, @ctes.dup, @outer.map(&:first), [], [])
+        cached = @native_execution_plans[statement] =
+          CachedPlans.new(types, context, @tables.dup, tables_read(statement), @views.dup, @ctes.dup, @outer.map(&:first), [], [], false)
       end
       known = cached.plans.find { |custom| custom.planner.same_reads?(@params) }
       return known if known
@@ -169,6 +172,44 @@ module JedNative
       plan.programs = cached.programs if plan.is_a?(QueryPlan::SelectPlan)
       cached.plans.shift if cached.plans.length >= CUSTOM_PLANS
       CustomPlan.new(planner, plan, []).tap { |custom| cached.plans << custom }
+    end
+
+    # The plans kept for a statement, if everything they were resolved against is unchanged.
+    def current_plans(statement, types = @native_binding_types, context = read_plan_context)
+      cached = @native_execution_plans[statement]
+      cached if cached && cached.types == types && cached.context == context && same_tables?(cached) &&
+                same_objects?(cached.views, @views) && same_objects?(cached.names, @ctes) && same_scopes?(cached.outer)
+    end
+
+    # A table that the statement does not read may have other rows, but not another definition: an
+    # expression can name its row type.
+    def same_tables?(cached)
+      tables, reads = cached.tables, cached.reads
+      return false unless tables.length == @tables.length
+      tables.each do |name, table|
+        current = @tables[name]
+        next if current.equal?(table)
+        return false if reads.nil? || reads.key?(name) || current.nil? || !current[:columns].equal?(table[:columns])
+        # The older version would keep its pages alive.
+        tables[name] = current
+      end
+      true
+    end
+
+    # The names of the tables a query reads, or nil when it could read any: a write, or one that reads the
+    # catalog or a view.
+    def tables_read(statement)
+      return unless CursorExecution::CURSOR_KINDS.include?(statement[:kind])
+      reads, pending = {}, [statement]
+      while (node = pending.pop)
+        next node.each { |item| pending << item if item.is_a?(Hash) || item.is_a?(Array) } if node.is_a?(Array)
+        if node[:kind] == :table
+          return if introspection_relation?(node[:name]) || @views.key?(node[:name])
+          reads[node[:name]] = reads[node[:name].to_s.delete_prefix('main.')] = true
+        end
+        node.each_value { |value| pending << value if value.is_a?(Hash) || value.is_a?(Array) }
+      end
+      reads unless Session.statement_writes?(statement)
     end
 
     # The plan of an UPDATE or a DELETE that runs again. Its table has other rows after each run, which

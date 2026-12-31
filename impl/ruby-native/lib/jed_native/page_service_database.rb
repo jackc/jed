@@ -118,13 +118,15 @@ module JedNative
 
   module ServiceRoleGuard
     def run(statement, *arguments)
-      unless %i[rollback rollback_to].include?(statement[:kind])
-        (@service_roles || {}).each do |storage, generation|
-          storage.send(:ensure_open)
-          raise Error.new('08006', 'transaction belongs to an earlier page-service role') unless storage.service_generation == generation
-        end
-      end
+      check_service_roles unless %i[rollback rollback_to].include?(statement[:kind])
       super
+    end
+
+    def check_service_roles
+      @service_roles&.each do |storage, generation|
+        storage.send(:ensure_open)
+        raise Error.new('08006', 'transaction belongs to an earlier page-service role') unless storage.service_generation == generation
+      end
     end
   end
   Engine.prepend(ServiceRoleGuard)

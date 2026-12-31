@@ -29,7 +29,7 @@ module JedNative
     def initialize(engine, params = [])
       @engine = engine
       @params = params
-      @values_read, @nulls_read, @answers = {}, {}, []
+      @values_read, @nulls_read, @answers, @bound_pairs = {}, {}, [], {}
       @shapes = {}.compare_by_identity
       @bound_literals = {}.compare_by_identity
       @localized = {}
@@ -52,7 +52,7 @@ module JedNative
     # own (estimator.md §6.1).
     def same_reads?(params)
       @values_read.all? { |index, value| params[index].eql?(value) } && @nulls_read.all? { |index, null| params[index].nil? == null } &&
-        (@answers.empty? || dup.same_answers?(params))
+        (@bound_pairs.empty? || same_pairs?(params)) && (@answers.empty? || dup.same_answers?(params))
     end
 
     def explain(statement, verbose: false)
@@ -79,12 +79,28 @@ module JedNative
 
     protected
 
-    # Asks a copy of the planner its contradiction questions about other parameters.
+    # Asks a copy of the planner its questions about other parameters.
     def same_answers?(params)
-      @params, @values_read, @nulls_read = params, {}, {}
+      pairs = @bound_pairs
+      @params, @values_read, @nulls_read, @bound_pairs = params, {}, {}, {}
       @bound_literals = {}.compare_by_identity
-      @answers.all? { |parts, answer| contradictory?(parts) == answer }
+      @answers.all? { |parts, answer| contradictory?(parts) == answer } && pairs.each_value.all? { |pair| apart?(*pair.bounds) == pair.apart }
     end
+
+    # Most bounds are integers, whose order needs no planner.
+    def same_pairs?(params)
+      @bound_pairs.each_value do |pair|
+        left_operator, left, right_operator, right = pair.bounds
+        return dup.same_answers?(params) unless plain_integer?(left) && plain_integer?(right)
+
+        left, right = [left, right].map { |side| side.kind == :param ? params[side.value] : side.value }
+        apart = !left.nil? && !right.nil? && !ordered_bounds_meet?(left_operator, right_operator, left <=> right)
+        return false unless apart == pair.apart
+      end
+      true
+    end
+
+    def plain_integer?(side) = integer_type?(side.type) && (side.kind == :param || side.kind == :literal && side.value.is_a?(Integer))
 
     # The literals are left behind: a question's answer may be all that the other parameters share.
     def own_memos(params)

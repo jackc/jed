@@ -8,6 +8,9 @@ module JedNative
     INTEGER_TYPES = Types::INTEGER_BITS.keys.freeze
     FLOAT_TYPES = %w[f32 f64].freeze
 
+    # Two bounds, one of them a parameter, and whether no value satisfies both.
+    BoundPair = Struct.new(:bounds, :apart)
+
     def shape(expression)
       @shapes[expression] ||= PlanShape.of(expression)
     end
@@ -278,27 +281,44 @@ module JedNative
     def bounds_contradict?(left_operator, left, right_operator, right, key_sources: false)
       return false unless literal_operand?(left) && literal_operand?(right)
 
+      key_sources = false unless left.type == 'bpchar' || right.type == 'bpchar'
+      pair = [left_operator, left, right_operator, right, key_sources]
+      return apart?(*pair) unless shape(left).kind == :param || shape(right).kind == :param
+
+      # The plan depends on the answer and not on the parameters, so it serves all that give it.
+      key = [left_operator, left.object_id, right_operator, right.object_id, key_sources]
+      known = @bound_pairs[key]
+      return known.apart if known
+
+      read, @values_read = @values_read, {}
+      begin
+        answer = apart?(*pair)
+        @bound_pairs[key] = BoundPair.new(pair, answer) unless @values_read.empty?
+        answer
+      ensure
+        @values_read = read
+      end
+    end
+
+    def apart?(left_operator, left, right_operator, right, key_sources)
       left = constant(left)
       right = constant(right)
       return false if left.nil? || right.nil?
       left, right = [left, right].map { |side| key_source_text(side) } if key_sources
       return false if (left.type == 'text' || right.type == 'text') && (left_operator != '=' || right_operator != '=')
+      return false unless left_operator == '=' || right_operator == '=' || left_operator.start_with?('>') != right_operator.start_with?('>')
 
-      if left_operator == '='
-        order = compare_constants(left, right)
-        return !order.nil? && !order_accepts?(order, right_operator)
-      end
-      if right_operator == '='
-        order = compare_constants(right, left)
-        return !order.nil? && !order_accepts?(order, left_operator)
-      end
-      left_lower = left_operator.start_with?('>')
-      return false if left_lower == right_operator.start_with?('>')
+      order = compare_constants(left, right)
+      !order.nil? && !ordered_bounds_meet?(left_operator, right_operator, order)
+    end
 
-      lower_operator, lower, upper_operator, upper = left_operator, left, right_operator, right
-      lower_operator, lower, upper_operator, upper = right_operator, right, left_operator, left unless left_lower
-      order = compare_constants(lower, upper)
-      !order.nil? && (order.positive? || order.zero? && (lower_operator == '>' || upper_operator == '<'))
+    # Whether some value satisfies both bounds, given the order of the first bound to the second.
+    def ordered_bounds_meet?(left_operator, right_operator, order)
+      return order_accepts?(order, right_operator) if left_operator == '='
+      return order_accepts?(-order, left_operator) if right_operator == '='
+
+      order = -order unless left_operator.start_with?('>')
+      order.negative? || order.zero? && left_operator.end_with?('=') && right_operator.end_with?('=')
     end
 
     def key_source_text(constant)

@@ -122,14 +122,20 @@ module JedNative
 
     # No row satisfies the conjunction, whatever the data. The plan depends on the
     # answer and not on the parameters it was found from, so it serves all that give it.
+    # What a filter that may hold read of them is asked again more cheaply than the filter is.
     def contradiction?(parts)
-      read = [@values_read, @nulls_read]
-      @values_read, @nulls_read = {}, {}
+      read = [@values_read, @nulls_read, @bound_pairs]
+      @values_read, @nulls_read, @bound_pairs = {}, {}, {}
       answer = contradictory?(parts)
-      @answers << [parts, answer] unless @values_read.empty? && @nulls_read.empty?
+      if answer || !@values_read.empty?
+        @answers << [parts, answer] unless [@values_read, @nulls_read, @bound_pairs].all?(&:empty?)
+      else
+        read[1].merge!(@nulls_read)
+        read[2].merge!(@bound_pairs)
+      end
       answer
     ensure
-      @values_read, @nulls_read = read
+      @values_read, @nulls_read, @bound_pairs = read
     end
 
     def contradictory?(parts)

@@ -570,6 +570,9 @@ module JedNative
     def terms_statistics(table, column, terms)
       return Selectivity::ALL if terms.empty?
 
+      # Without statistics no bound is read, and the plan does not depend on it.
+      return nil unless table.statistics(column)
+
       equality = terms.find { |term| term.op == '=' }
       return source_selectivity(table, column, '=', equality.source, key: true) if equality
 

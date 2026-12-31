@@ -121,23 +121,51 @@ module NativePlanCacheTests
     writer&.close
   end
 
-  # A key range is planned once for every range that may hold a key, and once for those that cannot.
+  # A key range is planned once for every range that may hold a key, and once for those that cannot. The
+  # estimates of a join also tell a NULL bound from an empty range.
   def ranges(database)
-    sql = 'SELECT id, k FROM pc_a WHERE id >= $1 AND id < $2 AND k <> $3'
     [false, true].each do |analyzed|
       database.execute('ANALYZE pc_a') if analyzed
-      session, captured = database.session, database.session(capture_plan: true)
-      statement, watched = session.prepare(sql), captured.prepare(sql)
-      plans = [[1, 5, 9], [2, 9, 1], [9, 2, 1], [3, 3, 1], [nil, 4, 1], [2, 4, nil], [-1, 90, 3], [1, 5, 9]].map do |params|
-        assert(outcome(session, :query_prepared, statement, sql, params) == fresh(database, sql, params), "a shared plan changed #{params.inspect}")
-        assert(estimates(captured, watched, params) == estimates(other = database.session(capture_plan: true), other.prepare(sql), params), "a shared plan is explained otherwise for #{params.inspect}")
-        other.close
-        NativeCachedPlans.plans(session).length
-      end
-      assert(plans == [1, 1, 2, 2, 2, 2, 2, 2], "key ranges took #{plans.inspect} plans")
-      session.close
-      captured.close
+      key_ranges(database, 'SELECT id, k FROM pc_a WHERE id >= $1 AND id < $2 AND k <> $3')
     end
+    database.execute('CREATE TABLE pc_d(id i32 PRIMARY KEY, k i32)')
+    database.execute('INSERT INTO pc_d SELECT g, g % 5 FROM generate_series(1, 12) g')
+    key_ranges(database, 'SELECT d.id, b.v FROM pc_d d JOIN pc_b b ON b.id = d.k WHERE d.id >= $1 AND d.id < $2 AND b.v <> $3 ORDER BY d.id', most: 4)
+  end
+
+  def key_ranges(database, sql, most: 2)
+    session, captured = database.session, database.session(capture_plan: true)
+    statement, watched = session.prepare(sql), captured.prepare(sql)
+    plans = [[1, 5, 9], [2, 9, 1], [9, 2, 1], [3, 3, 1], [nil, 4, 1], [2, 4, nil], [-1, 90, 3], [1, 5, 9]].map do |params|
+      assert(outcome(session, :query_prepared, statement, sql, params) == fresh(database, sql, params), "a shared plan changed #{params.inspect}")
+      assert(estimates(captured, watched, params) == estimates(other = database.session(capture_plan: true), other.prepare(sql), params), "a shared plan is explained otherwise for #{params.inspect}")
+      other.close
+      NativeCachedPlans.plans(session).length
+    end
+    assert(plans.first(4) == [1, 1, 2, 2] && plans.last == most, "key ranges took #{plans.inspect} plans")
+    session.close
+    captured.close
+  end
+
+  # The rows of a table that a statement does not read are no reason to plan it again.
+  def unrelated(database)
+    session = database.session
+    sql = 'SELECT a.id, b.v FROM pc_a a JOIN pc_b b ON b.id = a.k WHERE a.id > $1 ORDER BY a.id'
+    statement = session.prepare(sql)
+    tried = lambda do
+      assert(outcome(session, :query_prepared, statement, sql, [2]) == fresh(database, sql, [2]), 'a plan kept over a change elsewhere differs')
+      NativeCachedPlans.plans(session).last
+    end
+    plan = tried.call
+    database.execute('UPDATE pc_c SET w = w WHERE id = 1')
+    assert(tried.call.equal?(plan), 'a change elsewhere dropped a plan')
+    ['UPDATE pc_b SET v = v WHERE id = 1', 'ALTER TABLE pc_c ADD COLUMN x i32', 'ALTER TABLE pc_c DROP COLUMN x'].each do |change|
+      database.execute(change)
+      assert(!tried.call.equal?(plan), "#{change} left a plan")
+      plan = tried.call
+    end
+  ensure
+    session&.close
   end
 
   def estimates(session, statement, params)
@@ -161,6 +189,7 @@ module NativePlanCacheTests
     setup(database)
     reuse(database)
     ranges(database)
+    unrelated(database)
     ceilings(database)
     bounds(database)
     changes(database)
