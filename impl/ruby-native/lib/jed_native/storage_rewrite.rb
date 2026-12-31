@@ -120,33 +120,44 @@ module JedNative
       { keys: keys, recs: records, children: [] }
     end
 
+    # A stored leaf with its overflow chains copied, in (record, column) order.
     def rewrite_leaf(payload, count, columns, pool)
       _, _, layout = @codec.parse_pax_leaf(payload, count, columns)
-      directory = layout[:col_dir]
-      starts = payload.byteslice(directory, 2 * (columns.length + 1)).unpack('n*')
-      count.times do |row|
-        columns.each_with_index do |column, index|
-          next if @codec.fixed_width(column)
-          start = starts[index]
-          next unless payload.getbyte(start) == FileFormat::REGION_PLAIN
-          previous = row.zero? ? 0 : payload.byteslice(start + 1 + 2 * (row - 1), 2).unpack1('n')
-          finish = payload.byteslice(start + 1 + 2 * row, 2).unpack1('n')
-          next if previous == finish
-          offset = start + 1 + 2 * count + previous
-          tag = payload.getbyte(offset)
-          next unless [FileFormat::TAG_EXTERNAL, FileFormat::TAG_EXTERNAL_COMP].include?(tag)
-          @source_codec.note_external(payload.byteslice(offset, finish - previous))
-          original = payload.byteslice(offset + 1, 4).unpack1('N')
-          length = payload.byteslice(offset + 5, 4).unpack1('N')
-          first = copy_overflow(pool, original, length)
-          payload[offset + 1, 4] = [first].pack('N')
-          if @codec.encrypted?
-            width = tag == FileFormat::TAG_EXTERNAL ? FileFormat::EXTERNAL_PTR_LEN : FileFormat::EXTERNAL_COMP_PTR_LEN
-            payload[offset + width, Crypto::TAG] = @codec.tag_of(first)
-          end
-        end
+      starts = payload.unpack("n#{columns.length}", offset: layout[:col_dir])
+      pointers = columns.each_with_index.flat_map do |column, index|
+        next [] if @codec.fixed_width(column)
+        external_pointers(payload, starts[index], count).map { |row, offset| [row, index, offset] }
       end
+      pointers.sort.each { |_, _, offset| rewrite_pointer(payload, offset, pool) }
       payload
+    end
+
+    # The row and the offset of each value of a column region that is a pointer to an overflow chain. A
+    # dictionary holds such a value too, in an entry that only its row refers to.
+    def external_pointers(payload, start, count)
+      case payload.getbyte(start)
+      when FileFormat::REGION_PLAIN then spans, directory = count, start + 1
+      when FileFormat::REGION_DICT then spans, directory = payload.unpack1('n', offset: start + 1), start + 3
+      else return []
+      end
+      body, low = directory + 2 * spans, 0
+      found = payload.unpack("n#{spans}", offset: directory).each_with_index.filter_map do |finish, span|
+        offset, empty = body + low, finish == low
+        low = finish
+        [span, offset] if !empty && [FileFormat::TAG_EXTERNAL, FileFormat::TAG_EXTERNAL_COMP].include?(payload.getbyte(offset))
+      end
+      return found if found.empty? || payload.getbyte(start) == FileFormat::REGION_PLAIN
+      codes = payload.unpack("C#{count}", offset: body + low)
+      found.map { |entry, offset| [codes.index(entry), offset] }
+    end
+
+    def rewrite_pointer(payload, offset, pool)
+      width = payload.getbyte(offset) == FileFormat::TAG_EXTERNAL ? FileFormat::EXTERNAL_PTR_LEN : FileFormat::EXTERNAL_COMP_PTR_LEN
+      @source_codec.note_external(payload.byteslice(offset, width + Crypto::TAG))
+      original, length = payload.unpack('N2', offset: offset + 1)
+      first = copy_overflow(pool, original, length)
+      payload[offset + 1, 4] = [first].pack('N')
+      payload[offset + width, Crypto::TAG] = @codec.tag_of(first) if @codec.encrypted?
     end
 
     def copy_overflow(pool, original, remaining)

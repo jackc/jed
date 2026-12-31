@@ -8,6 +8,33 @@ module RubyRewriteTest
     raise message unless condition
   end
 
+  # A leaf that stores a column as a dictionary keeps the pointers to its large values there.
+  def self.dictionary_chains(directory)
+    texts = (1..3).map { |seed| Random.new(seed).bytes(5000).unpack1('H*') }
+    rows = [['x'], [texts[0]], ['x'], [texts[1]], ['x'], [nil], ['x'], [texts[2]], ['x'], ['x'], ['x']]
+    { 'plain' => nil, 'encrypted' => JedNative::Credential.key("\x4A".b * 32) }.each do |name, credential|
+      path, copy = File.join(directory, "#{name}.jed"), File.join(directory, "#{name}-copy.jed")
+      JedNative.create(path, fsync: false, credential: credential) do |database|
+        session = database.session
+        session.execute('CREATE TABLE t (id i32 PRIMARY KEY, v text)')
+        rows.each_with_index { |(text), id| session.execute('INSERT INTO t VALUES ($1, $2)', id, text) }
+        leaf = database.engine.instance_variable_get(:@tables)['t'][:rows].tree
+        regions = leaf.pool.page(leaf.page)[:payload]
+        assert(regions.include?([JedNative::FileFormat::REGION_DICT, 5].pack('Cn')), 'the leaf has no dictionary of five entries')
+        database.backup(copy, form: :compacted)
+        database.compact
+        assert(session.query('SELECT v FROM t ORDER BY id').rows == rows, "compaction changed the large values of a dictionary (#{name})")
+        assert(database.integrity_check.findings.empty?, "compaction damaged a dictionary's chains (#{name})")
+      end
+      [path, copy].each do |file|
+        JedNative.open(file, credential: credential) do |database|
+          assert(database.query('SELECT v FROM t ORDER BY id').rows == rows, "a rewritten file lost a large value (#{name})")
+          assert(database.integrity_check.findings.empty?, "a rewritten file is damaged (#{name})")
+        end
+      end
+    end
+  end
+
   def self.run
     fixtures = File.expand_path('../../../spec/fileformat/fixtures', __dir__)
     count = 0
@@ -87,6 +114,7 @@ module RubyRewriteTest
       reopened = JedNative.open(path)
       assert(reopened.execute('SELECT v FROM t WHERE id=1').rows == [[text]], 'compaction changed overflow text')
       reopened.close
+      dictionary_chains(directory)
       puts 'ruby-native rewrite: backup forms, compaction, overflow and fixed point passed'
     ensure
       session&.close
