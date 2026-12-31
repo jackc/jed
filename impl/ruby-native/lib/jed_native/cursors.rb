@@ -16,8 +16,8 @@ module JedNative
     end
     # Takes rows that are already projected. Each is paid for as it is delivered: one unit when `priced`,
     # which stops before the row a ceiling refuses, or what `prices` says, which are known to fit. A row
-    # leaves only while `spare` units are left after it.
-    def append(rows, priced: false, prices: nil, spare: 1)
+    # leaves only while `spare` units are left after it. `release` gives up what the statement holds for one.
+    def append(rows, priced: false, prices: nil, spare: 1, release: nil)
       index = 0
       while index < rows.length
         taken = [rows.length - index, BATCH].min
@@ -26,7 +26,7 @@ module JedNative
           next @engine.charge_checked if taken < 1
         end
         @count += taken
-        @engine.cursor_yield_all(rows[index, taken], @columns, prices ? prices[index, taken] : priced && ONE_EACH, spare)
+        @engine.cursor_yield_all(rows[index, taken], @columns, prices ? prices[index, taken] : priced && ONE_EACH, spare, release)
         index += taken
       end
     end
@@ -187,32 +187,22 @@ module JedNative
       @native_cursor_emitted = true
       @native_cursor.accept_row(row, columns)
     end
-    def cursor_yield_all(rows, columns, prices, spare)
+    def cursor_yield_all(rows, columns, prices, spare, release)
       @native_cursor_emitted = true
-      @native_cursor.accept_rows(rows, columns, prices, spare)
+      @native_cursor.accept_rows(rows, columns, prices, spare, release)
     end
     def cursor_buffered_result(relation)
       rows = relation.rows
       owner = relation.instance_variable_get(:@native_memory_owner)
       mask = relation.instance_variable_get(:@native_memory_mask)
-      output = CursorOutput.new(self, relation.columns)
-      unless @query_memory && owner
-        relation.rows = output
-        output.append(rows)
-        return relation
+      relation.rows = output = CursorOutput.new(self, relation.columns)
+      # A buffered row transfers out of the engine before a collecting host admits its copy.
+      if @query_memory && owner
+        even = MemorySchedule::ROW + relation.columns.length * MemorySchedule::VALUE if relation.columns.all? { |column| JoinFootprint::SIZELESS.include?(column[:type]) }
+        release = ->(row) { query_memory_release(owner, even || query_memory_row_bytes(row, relation.columns, mask)) }
       end
-      index = 0
-      while index < rows.length
-        row = rows[index]
-        rows[index] = nil
-        index += 1
-        # A buffered row transfers out of the engine before a materializing
-        # host collector admits its copy. Keep the statement account alive
-        # across suspension, instead of yielding after Engine#run unwinds it.
-        query_memory_release(owner, query_memory_row_bytes(row, relation.columns, mask))
-        output << row
-      end
-      relation.rows = output
+      return relation.tap { output.append(rows) } unless release
+      output.append(rows.shift(CursorOutput::BATCH), release: release) until rows.empty?
       relation
     ensure
       query_memory_release(owner) if @query_memory && owner
@@ -350,21 +340,23 @@ module JedNative
     end
 
     # Rows that are ready together wait here while the host takes them one by one, so the executor is not
-    # resumed for each. What `prices` says is owed for a row once it is taken: under a ceiling it is paid
-    # at once, and otherwise with the other rows taken since, of which the first `paid` have been.
+    # resumed for each. What `prices` says is owed for a row once it is taken: under a lifetime ceiling, whose
+    # rest other statements of the session may spend meanwhile, it is paid at once. Otherwise the rows are
+    # known to fit, and it is paid with the other rows taken since, of which the first `paid` have been.
     # `held`: a host that keeps the rows pays memory for them.
-    ReadyRows = Struct.new(:rows, :columns, :prices, :spare, :position, :paid, :held)
+    ReadyRows = Struct.new(:rows, :columns, :prices, :spare, :position, :paid, :held, :release)
 
-    def accept_rows(rows, columns, prices, spare)
+    def accept_rows(rows, columns, prices, spare, release)
       held = @engine.instance_variable_get(:@query_memory) ? true : false
       if @captured_plan || @collecting && held
         return rows.each_with_index do |row, index|
           @engine.debit(prices[index]) if prices
+          release&.call(row)
           accept_row(row, columns)
         end
       end
       describe(columns) unless @row_type
-      Fiber.yield(ReadyRows.new(rows, columns, prices || nil, spare, 0, (0 if prices && !@engine.cost_limited?), held))
+      Fiber.yield(ReadyRows.new(rows, columns, prices || nil, spare, 0, (0 if prices && !@engine.lifetime_max_cost.positive?), held, release))
     end
 
     def describe(columns)
@@ -391,6 +383,7 @@ module JedNative
       end
       @engine.pay_delivered(ready.prices[position], ready.spare) if ready.prices && !ready.paid
       row = ready.rows[position]
+      ready.release&.call(row)
       collect(row, ready.columns) if @collecting && ready.held
       detach(row)
     rescue Error
