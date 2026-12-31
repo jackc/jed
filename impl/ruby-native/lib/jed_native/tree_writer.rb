@@ -99,7 +99,10 @@ module JedNative
         keys.insert(slot, key)
         records.insert(slot, record)
       end
-      return true if measure.fits?(@codec, records, @capacity)
+      if measure.fits?(@codec, records, @capacity)
+        leaf.delete(:inline) unless record.inline?
+        return true
+      end
       if replaced
         records[slot] = replaced
       else

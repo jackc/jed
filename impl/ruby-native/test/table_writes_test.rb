@@ -159,6 +159,76 @@ module RubyTableWritesTest
     end
   end
 
+  # Notes the tables whose trees a commit reads.
+  module NoteReadTables
+    def self.names = @names ||= []
+    def initialize(...)
+      super
+      NoteReadTables.names.replace(@unsettled.map { |table| table[:name] })
+    end
+  end
+
+  # A commit reads only the trees of the tables that were written since the last one, or that a failed statement wrote.
+  def self.trees_a_commit_reads(directory)
+    JedNative::CommitPlan.prepend(NoteReadTables)
+    [JedNative::Database.new, JedNative.create(File.join(directory, 'settled'), locking: :none)].each do |database|
+      6.times { |i| database.execute("CREATE TABLE t#{i} (id i32 PRIMARY KEY, v text)") }
+      first, second = database.session, database.session
+      write = lambda do |session, name, id|
+        session.execute("INSERT INTO #{name} VALUES (#{id}, $1)", Random.new(id).bytes(9000).unpack1('H*'))
+        NoteReadTables.names.sort
+      end
+      6.times { |i| write.call(first, "t#{i}", 1) }
+      write.call(first, 't1', 2)
+      # A file's table gets its committed trees after the commit that wrote it.
+      read = write.call(second, 't2', 2)
+      raise "a commit of t2 read #{read}" unless read.include?('t2') && (read - %w[t1 t2]).empty?
+      database.set_max_storage_bytes(database.storage_bytes)
+      begin
+        write.call(first, 't3', 3)
+        raise 'the storage limit did not hold'
+      rescue JedNative::Error => error
+        raise unless error.sqlstate == '54P06'
+      end
+      database.set_max_storage_bytes(0)
+      read = write.call(second, 't4', 2)
+      raise "a commit of t4 read #{read}" unless read.include?('t4') && (read - %w[t2 t3 t4]).empty?
+      report = database.integrity_check(max_findings: 0)
+      raise report.findings.inspect unless report.ok?
+      [first, second].each(&:close)
+    ensure
+      database.close
+    end
+  end
+
+  # What a commit leaves in the page cache for the next write is what the page says.
+  def self.written_leaves(directory)
+    path = File.join(directory, 'written')
+    JedNative.create(path, locking: :exclusive) do |database|
+      database.execute('CREATE TABLE t (id i64 PRIMARY KEY, a i64, b text, c boolean, d numeric(9,2), e i32[], f bytea, g i16)')
+    end
+    JedNative.open(path, locking: :exclusive) do |database|
+      session = database.session
+      row = lambda do |id|
+        ["(#{id})", id % 5 == 0 ? 'NULL' : (id.even? ? '9223372036854775807' : '(-9223372036854775808)'), "'é#{id % 3}'", (id % 3).zero?.to_s, "#{id}.25", "'{#{id},2}'", 'NULL', '-3'].join(', ')
+      end
+      session.execute("INSERT INTO t VALUES #{(100..600).map { |id| "(#{row.call(id)})" }.join(', ')}")
+      40.times { |id| session.execute("INSERT INTO t VALUES (#{row.call(id - 9)})") }
+      session.execute('UPDATE t SET a = a, g = 4 WHERE id = 7')
+      session.execute('DELETE FROM t WHERE id = 8')
+      leaf = session.engine.instance_variable_get(:@tables)['t'][:rows].tree
+      leaf = leaf[:children].first until leaf[:children].empty?
+      written, data = leaf[:recs], leaf.data
+      raise 'the commit left no records' unless data[:records]
+      read = JedNative::ColumnarRecords.read(leaf, leaf.pool.codec, leaf.record_table, leaf.pool.codec.then { |codec|
+        page = leaf.pool.page(leaf.page)
+        keys, regions = codec.parse_pax_leaf(page[:payload], page[:item_count], leaf.columns)
+        { keys: keys, regions: regions }
+      })
+      raise 'the kept records differ from the page' unless written.columns == read.columns && written.weight == read.weight && written.map(&:key) == read.map(&:key)
+    end
+  end
+
   # A temporary table's pages are of the database's page size (temp-tables.md §6).
   def self.temporary_pages(directory)
     database = JedNative.create(File.join(directory, 'temporary.jed'), page_size: 256)
@@ -328,10 +398,12 @@ module RubyTableWritesTest
       unchanged_values(directory)
       reindex(directory)
       changed_table_exports(directory)
+      trees_a_commit_reads(directory)
+      written_leaves(directory)
       temporary_pages(directory)
     end
     puts 'ruby-native table writes: one-row edits read only their paths and compute only their keys, emptied indexes stay empty after reopen, ' \
-         'catalog-only ALTERs and REINDEX keep every table tree, mutations commit whatever values they leave, a commit describes the tables it changed, ' \
+         'catalog-only ALTERs and REINDEX keep every table tree, mutations commit whatever values they leave, a commit describes the tables it changed and reads no other, ' \
          'keys enter owned leaves in place, prepared writes keep their expressions, ' \
          'and added constraints get free names'
   end

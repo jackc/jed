@@ -88,7 +88,7 @@ module JedNative
     INDEX_TREES = %i[storage_tree_profile storage_gist_profile storage_index].freeze
 
     def initialize
-      @tables, @definitions = {}, {}
+      @tables, @definitions, @collations = {}, {}, {}
       @inputs = nil
     end
 
@@ -102,7 +102,7 @@ module JedNative
     # `referred` answers a table by name.
     def fetch(table, inputs, referred)
       known = @tables[table[:name]]
-      return known.last if known && known[0].equal?(table) && known[1].equal?(inputs) && same_objects?(known[3], definitions_of(known[2], referred))
+      return known.last if known && known[0].equal?(table) && known[1].equal?(inputs) && (known[2].empty? || same_objects?(known[3], definitions_of(known[2], referred)))
 
       names = table[:constraints].filter_map { |constraint| constraint[:table] || constraint[:ref_table] if constraint[:kind] == :foreign_key }
       referenced = definitions_of(names, referred)
@@ -128,15 +128,26 @@ module JedNative
       definition
     end
 
-    # Forget the tables that are not among `names`.
-    def retain(names)
-      return if @tables.length <= names.length && @tables.each_key.all? { |name| names.include?(name) }
-      @tables, @definitions = @tables.slice(*names), @definitions.slice(*names)
+    # Forget the tables that `tables` does not have.
+    def retain(tables)
+      return if @tables.length <= tables.length && @tables.each_key.all? { |name| tables.key?(name) }
+      @tables, @definitions, @collations = [@tables, @definitions, @collations].map { |kept| kept.slice(*tables.keys) }
+    end
+
+    # The names of the collations of a table's columns. The columns of a committed table are frozen, and last until
+    # its definition changes.
+    def collations(table)
+      columns = table[:columns]
+      known = @collations[table[:name]]
+      return known.last if known && known[0].equal?(columns)
+      names = columns.filter_map { |column| column[:collation] }
+      @collations[table[:name]] = [columns, names] if columns.frozen?
+      names
     end
 
     private
 
-    def definitions_of(names, referred) = names.empty? ? names : names.flat_map { |name| referred.call(name).values_at(:name, :columns, :constraints) }
+    def definitions_of(names, referred) = names.flat_map { |name| referred.call(name).values_at(:name, :columns, :constraints) }
 
     def same_objects?(left, right)
       return true if left.equal?(right)

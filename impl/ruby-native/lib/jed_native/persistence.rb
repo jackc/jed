@@ -101,7 +101,7 @@ module JedNative
       # adopt_storage_pages. The memory-domain caller refreshes before staging.
       @dirty = false
       @underway.changed_domains, @underway.redefined_domains = [], []
-      @exported_tables.retain(@tables.keys)
+      @exported_tables.retain(@tables)
     end
 
     # A commit's table set (change-notifications.md §2.1) from the storage signatures of the state it
@@ -207,7 +207,8 @@ module JedNative
 
     def export_collations
       stored = (@storage_collations || []).to_h { |entry| [entry[:name], entry] }
-      names = @tables.each_value.flat_map { |table| table[:temporary] || table[:database] ? [] : table[:columns].filter_map { |column| column[:collation] } }
+      names = []
+      @tables.each_value { |table| names.concat(@exported_tables.collations(table)) unless table[:temporary] || table[:database] }
       # A collation that nothing names any more leaves the file. One still named keeps the version its keys were built under.
       ((names | [default_collation]) - ['C']).sort_by(&:b).map do |name|
         entry = stored[name] || begin

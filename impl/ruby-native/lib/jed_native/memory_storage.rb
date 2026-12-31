@@ -11,6 +11,8 @@ module JedNative
   # (incremental-reclaim.md §10).
   class MemoryStorage
     attr_reader :page_size, :page_count, :state, :root, :version, :live, :generations
+    # The storage signature of `state`, or nil before the first commit.
+    attr_reader :signature
 
     # `meta`: the meta of an image that a file could have written. Such an image has a free-list chain and
     # manifest pages, which the first commit orphans, and dead pages that no list names.
@@ -50,7 +52,7 @@ module JedNative
     end
 
     # Adopts a prepared commit whose root is now the committed one. `quiet`: no reader holds an older one.
-    def adopt(plan, state, quiet: true)
+    def adopt(plan, state, signature, quiet: true)
       rebuild = leaks_due?
       @page_count, @root, @live = plan.page_count, plan.root, plan.live
       remaining = plan.allocator.remaining
@@ -58,7 +60,7 @@ module JedNative
       @base = remaining
       plan.adopt(@page_ids, @overflow_ids)
       @catalog = { tree: plan.catalog_tree, entries: plan.catalog_entries, source: plan.catalog_source }
-      @state = state
+      @state, @signature = state, signature
       @version += 1
       orphans = plan.retired.to_a.concat(@image_pages)
       @image_pages = []

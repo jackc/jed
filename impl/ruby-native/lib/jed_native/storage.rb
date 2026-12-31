@@ -329,7 +329,7 @@ module JedNative
         @free_generation = @free_retirements.values.max || txid
         @image.invalidate(pages.pages.keys)
         overlay.publish
-        kept_leaves.each { |leaf, node| leaf.keep(@codec.leaf_data(node, leaf.columns)) }
+        kept_leaves.each { |leaf, node| leaf.keep(@codec.leaf_data(node, leaf.columns), node) }
         @snapshot = prepared_snapshot.merge(meta: @meta, free_pages: @free_pages)
         if @synchronous == :on
           reset_durability_floor(@meta)
@@ -559,9 +559,12 @@ module JedNative
       # A commit that applies the deferred pointers also writes the interiors of trees it did not edit.
       in_place = ->(before, tree) { before.equal?(tree) && !(tree && plan.written_page(tree)) }
       sources = @snapshot[:table_sources] || {}
+      # What was given for a table that was written also holds its new leaves, so that is not kept.
+      replaced = []
       tables = plan.table_catalog.map do |source|
         entry, old, table = source, previous[source[:name]], exported.fetch(source[:name])
-        next old if old && same_entry?(sources[source[:name]], source) && stays_in_place?(old, table, in_place)
+        next old if old && (plan.settled?(source[:name]) || same_entry?(sources[source[:name]], source) && stays_in_place?(old, table, in_place))
+        replaced << source[:name]
         tree = table[:physical_tree]
         known = old && same_columns?(old[:columns], entry[:columns]) && old[:rows].is_a?(PagedRows)
         entry = entry.merge(columns: old[:columns]) if known
@@ -592,6 +595,7 @@ module JedNative
         entry.merge(pk_order: entry[:pk], indexes: indexes, rows: rows, storage_keys: rows.keys, tree_profile: rows.profile)
       end
       catalog = published_tree(plan, LeafPool.new(reader, image, @page_size, FileFormat::CATALOG_POOL_LEAVES, private_cache: true), FileFormat::CATALOG_COLS, plan.catalog_tree, kept_leaves)
+      plan.catalog_source.release(replaced)
       snapshot.merge(tables: tables, meta: @meta, free_pages: @free_pages, live_pages: LivePages.new(tables, catalog), catalog_tree: catalog, catalog_entries: plan.catalog_entries, catalog_source: plan.catalog_source, foreign_commit: false,
                      table_sources: plan.table_catalog.to_h { |source| [source[:name], source] })
     end

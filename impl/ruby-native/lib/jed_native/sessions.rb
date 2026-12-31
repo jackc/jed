@@ -286,6 +286,7 @@ module JedNative
     def shared_publish(child)
       @shared_mutex.synchronize do
         before = @main_publication_tag
+        private_tables = false
         @domain_versions ||= {}
         child.engine.instance_variable_get(:@memory_domains).each do |name, domain|
           next if name == 'main' || name == 'temp'
@@ -293,6 +294,11 @@ module JedNative
         end
         CATALOGS.each do |name|
           values = child.engine.instance_variable_get(name)
+          if name == :@tables
+            tables = published_tables(values)
+            private_tables = tables.nil?
+            next @engine.instance_variable_set(name, tables) if tables
+          end
           values = values.reject { |_, value| value.is_a?(Hash) && value[:temporary] } unless REPLACED_CATALOGS.include?(name)
           if name == :@tables
             values = values.to_h do |key, table|
@@ -309,9 +315,29 @@ module JedNative
         current = shared_tag
         @logical_version = current if before != current
         @main_publication_tag = current
+        # The child has what it published, unless it sees tables of its own beside that.
+        if !private_tables && child.instance_variable_get(:@captured_generation) == @publication_generation
+          child.instance_variable_set(:@captured_generation, @publication_generation + 1)
+        end
         @publication_generation += 1
       end
     end
+
+    # The tables of a session as the others get them, or nil when it has temporary ones. Those that the
+    # others have already need no look.
+    def published_tables(tables)
+      known, published = @engine.instance_variable_get(:@tables), {}
+      tables.each do |name, table|
+        unless table.equal?(known[name])
+          return if table[:temporary] || table[:shadowed_main]
+          table[:columns].freeze
+          table.freeze
+        end
+        published[name] = table
+      end
+      published
+    end
+
     def shared_release(child)
       @shared_mutex.synchronize do
         if @writer.equal?(child)

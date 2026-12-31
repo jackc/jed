@@ -73,6 +73,8 @@ module JedNative
       leaf = { keys: keys, recs: records, children: [] }
       measure = take_measure(node)
       leaf[:measure] = measure if measure && changes.all? { |before, after| measure.replace(self, before, after) }
+      # What CommitPlan#place_chains found holds for the new leaf too.
+      leaf[:inline] = true if node.is_a?(Hash) && node[:inline] && changes.all? { |_, after| after.nil? || after.inline? }
       leaf
     end
 

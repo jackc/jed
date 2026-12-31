@@ -33,18 +33,7 @@ module JedNative
     # `tables` are committed or exported tables; `catalog` is the catalog tree. A resident tree's nodes
     # have their pages in `page_ids`, and its leaves their chains in `overflow_ids`.
     def initialize(tables, catalog, page_ids: nil, overflow_ids: nil)
-      @page_ids, @overflow_ids = page_ids, overflow_ids
-      @roots, @gists = [catalog], []
-      tables.each do |table|
-        @roots << (table[:rows].is_a?(PagedRows) ? table[:rows].tree : table[:physical_tree])
-        table.fetch(:indexes, []).each do |index|
-          if index[:kind] == 'gist'
-            @gists << (index.key?(:physical_gist) ? index[:physical_gist] : index.dig(:gist_profile, :tree))
-          else
-            @roots << (index.key?(:physical_tree) ? index[:physical_tree] : index.dig(:tree_profile, :tree))
-          end
-        end
-      end
+      @tables, @catalog, @page_ids, @overflow_ids = tables, catalog, page_ids, overflow_ids
     end
 
     def each(&block)
@@ -52,11 +41,12 @@ module JedNative
       except({}).each(&block)
     end
 
-    # The B+tree roots, without the catalog's.
-    def data_roots = @roots.drop(1).compact
+    # The roots of the B+trees of the tables, without those that `settled` names.
+    def data_roots(settled = {}) = roots(settled).first.compact
 
-    # The pages outside the subtrees `kept` names by page. A commit reads only the paths it replaced.
-    def except(kept)
+    # The pages outside the subtrees `kept` names by page and the tables `settled` names. A commit reads only the
+    # paths it replaced.
+    def except(kept, settled = {})
       reached = Set.new
       nodes = []
       walk = lambda do |node|
@@ -70,7 +60,8 @@ module JedNative
           node[:children].each { |child| walk.call(child) }
         end
       end
-      @roots.each { |root| walk.call(root) if root }
+      trees, gists = roots(settled)
+      [@catalog, *trees].each { |root| walk.call(root) if root }
       walk_gist = lambda do |node|
         page = page_of(node)
         next if kept.key?(page)
@@ -78,7 +69,7 @@ module JedNative
         nodes << node
         node[:children].each { |_, child| walk_gist.call(child) } unless node[:leaf]
       end
-      @gists.each { |root| walk_gist.call(root) if root }
+      gists.each { |root| walk_gist.call(root) if root }
       @walked = nodes
       reached
     end
@@ -87,6 +78,23 @@ module JedNative
     attr_reader :walked
 
     private
+
+    # The roots of the B+trees and those of the GiST trees.
+    def roots(settled)
+      trees, gists = [], []
+      @tables.each do |table|
+        next if settled.key?(table[:name])
+        trees << (table[:rows].is_a?(PagedRows) ? table[:rows].tree : table[:physical_tree])
+        table.fetch(:indexes, []).each do |index|
+          if index[:kind] == 'gist'
+            gists << (index.key?(:physical_gist) ? index[:physical_gist] : index.dig(:gist_profile, :tree))
+          else
+            trees << (index.key?(:physical_tree) ? index[:physical_tree] : index.dig(:tree_profile, :tree))
+          end
+        end
+      end
+      [trees, gists]
+    end
 
     def page_of(node) = @page_ids && @page_ids[node] || node[:page]
     def overflow_of(leaf) = @overflow_ids && @overflow_ids[leaf] || leaf[:overflow_pages] || []
@@ -170,8 +178,8 @@ module JedNative
       end
     end
 
-    # A committed page has no measure to hand to the leaf that replaces it.
-    def take_measure = nil
+    # Only a leaf that a commit wrote has a measure to hand to the leaf that replaces it.
+    def take_measure = @pool.decoded_cache.peek(@cache_key)&.delete(:measure)
     def data = @pool.leaf(@page, @columns, @cache_key)
     def long_value(row, column) = @pool.long_value(row, column)
     def keep_long_value(row, column, value) = @pool.keep_long_value(row, column, value)
@@ -285,8 +293,8 @@ module JedNative
     end
 
     def records
-      codec = @pool.codec
-      columns = ColumnarRecords.read(self, codec, record_table, data)
+      codec, data = @pool.codec, self.data
+      columns = data[:records]&.dup || ColumnarRecords.read(self, codec, record_table, data)
       @unchained = true unless columns.own_values?
       columns
     rescue Error
@@ -295,9 +303,13 @@ module JedNative
       raise Error.new('XX001', error.message)
     end
 
-    # Put the decoded form of the page a commit just wrote in the cache, so the next read of the leaf
-    # need not decode it.
-    def keep(data) = @pool.keep_leaf(@cache_key, data)
+    # Put the decoded form of the page that a commit just wrote from `node` in the cache, so the next read of the
+    # leaf need not decode it, and with it what the next write needs, which would be made from every record.
+    def keep(data, node)
+      data[:records] = node[:recs].written(self, record_table, data)
+      data[:measure] = @pool.codec.take_measure(node) if data[:records]
+      @pool.keep_leaf(@cache_key, data)
+    end
 
     # The row of a slot in storage form: a variable-width value stays as the page has it.
     def stored_row(regions, slot)

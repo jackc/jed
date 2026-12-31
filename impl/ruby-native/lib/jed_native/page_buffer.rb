@@ -20,7 +20,9 @@ module JedNative
     # What a decoded leaf takes, near enough: its keys, and the bytes and ends of its columns.
     def self.weight(leaf)
       return GIST_NODE_BYTES unless leaf[:regions]
-      leaf[:regions].sum(LEAF_BYTES + elements_weight(leaf[:keys])) do |region|
+      # The measure of a written leaf holds its values once more.
+      written = leaf[:records] ? 2 * leaf[:records].columns.sum { |column| elements_weight(column) } : 0
+      leaf[:regions].sum(LEAF_BYTES + written + elements_weight(leaf[:keys])) do |region|
         region.sum(REGION_BYTES) do |_, part|
           case part
           when String then part.bytesize
@@ -60,6 +62,9 @@ module JedNative
     end
 
     def held_bytes = @mutex.synchronize { @held_bytes }
+
+    # The entry of `key` if there is one.
+    def peek(key) = @mutex.synchronize { @entries[key] }
 
     def fetch(key)
       generation = nil

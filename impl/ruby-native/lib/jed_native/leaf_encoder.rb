@@ -12,6 +12,8 @@ module JedNative
     BARE = [FileFormat::TAG_INLINE_BARE].pack('C').freeze
     PLAIN = [FileFormat::REGION_PLAIN].pack('C').freeze
     ZERO = "\0".b.freeze
+    # Its stored form is eight zero bytes.
+    LOWEST = -(1 << 63)
 
     # A record's values by column, nil for NULL and for an elided key column: the integer of a
     # base-plus-offsets column (SLOT_SHIFT), 0 or 1 for a boolean, the slot's bytes for another
@@ -89,7 +91,9 @@ module JedNative
         case shape.kinds[i]
         when :elided
           at = shape.cols[i][:key_at]
-          { width: width, bitmap: ZERO * ((keys.length + 7) / 8), elided: true, body: keys.map { |key| key.byteslice(at, width) }.join.b }
+          # The key of a table with one key column is that column.
+          whole = shape.fixed_key && keys[0].bytesize == width
+          { width: width, bitmap: ZERO * ((keys.length + 7) / 8), elided: true, body: (whole ? keys : keys.map { |key| key.byteslice(at, width) }).join.b }
         when :offsets then { width: width, bitmap: null_bitmap(slots), body: pack_integers(slots, width) }
         when :bits then { width: width, bitmap: null_bitmap(slots), body: slots.map(&:to_i).pack('C*') }
         when :fixed then { width: width, bitmap: null_bitmap(slots), body: fixed_body(slots, width) }
@@ -134,8 +138,18 @@ module JedNative
 
     def region_integers(body, width)
       return body.unpack(width == 2 ? 'n*' : 'N*') unless width == 8
-      halves = body.unpack('N*')
-      Array.new(halves.length / 2) { |slot| ((halves[2 * slot] - 0x8000_0000) << 32) | halves[2 * slot + 1] }
+      flip_signs(body.dup).unpack('q>*')
+    end
+
+    # Between a signed eight-byte integer and its stored form, which is biased: their sign bits differ. The biased
+    # value itself is too large for a native integer.
+    def flip_signs(bytes)
+      at, length = 0, bytes.bytesize
+      while at < length
+        bytes.setbyte(at, bytes.getbyte(at) ^ 0x80)
+        at += 8
+      end
+      bytes
     end
 
     def clear_nulls(slots, bitmap)
@@ -261,9 +275,7 @@ module JedNative
 
     def pack_integers(slots, width)
       return (slots.all? ? slots : slots.map { |slot| slot || 0 }).pack(width == 2 ? 'n*' : 'N*') unless width == 8
-      halves = []
-      slots.each { |slot| slot ? halves << (slot >> 32) + 0x8000_0000 << (slot & 0xFFFF_FFFF) : halves << 0 << 0 }
-      halves.pack('N*')
+      flip_signs((slots.all? ? slots : slots.map { |slot| slot || LOWEST }).pack('q>*'))
     end
 
     # A dictionary's entries stand in the order of their first use.

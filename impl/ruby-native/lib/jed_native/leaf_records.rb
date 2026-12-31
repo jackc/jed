@@ -67,13 +67,19 @@ module JedNative
       tag = codec.encrypted? ? Crypto::TAG : 0
       own = false
       columns = codec.region_slots(shape, data[:regions], keys.length) { own = true }
-      new(leaf, codec, table, data, shape, tag, Array.new(keys.length) { |slot| slot }, columns, own)
+      new(leaf, codec, table, data, shape, tag, (0...keys.length).to_a, columns, own)
     end
 
     # `places[i]` is a record, or the slot of the page that record i is read from.
     def initialize(leaf, codec, table, data, shape, tag, places, columns, own, weight = nil, sizes = nil)
       @leaf, @codec, @table, @data, @shape, @tag = leaf, codec, table, data, shape, tag
       @places, @columns, @own, @weight, @sizes = places, columns, own, weight, sizes
+    end
+
+    # These records as the page that they were written to has them, or nil when its layout is another.
+    def written(leaf, table, data)
+      shape = @codec.leaf_shape(table)
+      ColumnarRecords.new(leaf, @codec, table, data, shape, @tag, (0...length).to_a, @columns, false, weight) if shape.same_layout?(@shape)
     end
 
     def length = @places.length

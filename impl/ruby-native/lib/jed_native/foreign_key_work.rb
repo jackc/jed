@@ -41,10 +41,9 @@ module JedNative
       # An action reads and writes the tables this statement's own rows are in.
       merge_cte_write if @underway.cte_mutation && !@underway.cte_mutation[:merged]
       event = operation == :delete ? :on_delete : :on_update
-      references = @tables.values.flat_map do |child|
-        child[:constraints].filter_map { |foreign| [child[:name], foreign] if foreign[:kind] == :foreign_key && foreign[:table] == parent[:name] }
-      end
-      references.sort_by! { |child, foreign| [child.b, foreign[:name].b] }
+      references = references_to(parent[:name])
+      return if references.empty?
+      references = references.sort_by { |child, foreign| [child.b, foreign[:name].b] }
       checked, acting = references.partition { |_, foreign| [nil, :no_action, :restrict].include?(foreign[event]) }
       acting.each do |name, foreign|
         transitions = reference_transitions(parent, foreign, changes)
@@ -70,6 +69,21 @@ module JedNative
         fk_reverse_check(child, parent, check.foreign, check.columns, check.tuple)
       end
       @underway.queued_references = []
+    end
+
+    # The foreign keys that refer to a table, each with the name of its own table. The lists of constraints
+    # last until a definition changes.
+    def references_to(name)
+      known, references = @kept.references
+      unless known && known.length == @tables.length && @tables.all? { |child, table| table[:constraints].equal?(known[child]) }
+        known, references = {}, {}
+        @tables.each do |child, table|
+          known[child] = table[:constraints]
+          table[:constraints].each { |item| (references[item[:table]] ||= []) << [table[:name], item] if item[:kind] == :foreign_key }
+        end
+        @kept.references = [known, references]
+      end
+      references[name] || []
     end
 
     private

@@ -223,7 +223,7 @@ leaves it has replaced, so a later record of the statement enters such a leaf in
 A leaf read from its page is edited as one array of slots for each column
 (`ColumnarRecords`), and is encoded from those arrays; `LeafMeasure` keeps the exact
 size of a leaf up to date through its edits. The commit gives the page cache the decoded form
-of each page it wrote, so the next write does not parse it. A resident table holds its
+of each page it wrote, with those arrays and the measure, so the next write does not parse it. A resident table holds its
 rows in runs of bounded length (`EntryList`), and a write replaces the runs it touches;
 its commit assigns pages and catalog entries but encodes no page. The definition a
 commit exports for a table, and what the codec derives from it, last until DDL changes the table. A
@@ -235,9 +235,9 @@ An INSERT keeps what it resolves from its table's definition for as long as the 
 lasts: the target columns, checks, generated columns and unique keys, and, when a VALUES
 list holds nothing but literals and parameters, its slots (`WriteParts`). Both caches are bounded.
 After a statement only the tables that it wrote have their row runs and statistics
-derived again, and a commit exports and compares only the tables whose version changed. The catalog edits
-follow from that comparison, and the catalog tree stays resident between commits. The
-storage key that the unique probe computes for a new row is the key it is stored under.
+derived again, and a commit exports and compares only the tables whose version changed
+and reads no tree of the others. The catalog edits follow from that comparison, and the
+catalog tree stays resident between commits. The storage key that the unique probe computes for a new row is the key it is stored under.
 A result row copies only the cells of columns whose values a caller could change.
 
 What a handle keeps has bounds. A database keeps the current version of each table, and a reader an older one for
@@ -246,7 +246,8 @@ done must be closed. An engine keeps the bindings, metadata and plans of its las
 long ones (over 16 KiB of SQL) as come to 64 KiB of text, or one, since a syntax tree takes some twenty times its
 text. Kept plans go when a table they read changes or is dropped. The page cache of a file holds `cache_bytes` of
 pages, and beside it decoded leaves and their typed columns that come to `cache_bytes` as well; a decoded leaf
-of numbers and short text takes about three times its page, with typed columns five times.
+of numbers and short text takes about three times its page, with typed columns five times. A leaf that a commit wrote
+also has its records there, which count twice their values.
 
 In-memory domains list the pages each commit orphans and reuse them from the next
 commit ([incremental-reclaim.md §10](incremental-reclaim.md)). Files report a

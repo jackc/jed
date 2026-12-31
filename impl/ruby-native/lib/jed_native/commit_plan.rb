@@ -52,7 +52,9 @@ module JedNative
 
     # The leaves of `replaced` left the tree, and this commit's records are committed.
     def adopt(replaced)
-      replaced.each { |node| node[:recs].each { |record| @committed.delete(record) } if node[:children]&.empty? && node[:recs] }
+      replaced.each do |node|
+        node[:recs].each { |record| @committed.delete(record) } if node[:children]&.empty? && node[:recs] && !(node.is_a?(Hash) && node[:inline])
+      end
       @written.each_key { |record| record.carried = nil }
       @committed.merge!(@written)
     end
@@ -61,26 +63,36 @@ module JedNative
   # What the entries of a committed catalog were made from. A commit that replaced no definition edits only
   # the state entries of the tables whose trees or row counts it changed.
   class CatalogSource
-    # The page numbers of a table's trees and its row count.
-    State = Struct.new(:definition, :root, :index_roots, :rows)
+    # The page numbers of a table's trees and its row count. `table` is the table itself, as it was given to the
+    # commit: one that is given to the next as well has not changed.
+    State = Struct.new(:definition, :root, :index_roots, :rows) do
+      attr_accessor :table
+    end
 
     attr_reader :context, :states
 
-    # `context`: everything but the tables that has catalog entries, the types first.
-    def initialize(context, tables, data_roots, index_roots)
+    # `context`: everything but the tables that has catalog entries, the types first. `written` maps a table to the
+    # pages of its trees. `settled` are the states that the source before has for the other tables, by name.
+    def initialize(context, written, settled)
       # A host type's stand-in equals the built-in type of its class, so its descriptor is compared too.
       hosts = context.first.flat_map { |type| [type[:base], *type[:fields]&.map { |field| field[:type] }] }.grep(HostStandIn).map(&:host)
       @context = [*context, hosts]
-      @states = tables.each_with_index.to_h do |table, position|
-        [table[:name], State.new(table[:encoding]&.definition, data_roots[position], index_roots[position], table[:row_count] || table[:rows].length)]
+      @written = written.to_h do |table, (root, index_roots)|
+        state = State.new(table[:encoding]&.definition, root, index_roots, table[:row_count] || table[:rows].length)
+        state.table = table
+        [table[:name], state]
       end
+      @states = settled.merge(@written)
     end
+
+    # Forgets the tables that hold more than their committed pages do.
+    def release(names) = names.each { |name| @states[name].table = nil }
 
     # The names of the tables whose state entries differ from those of `earlier`, or nil when another
     # entry may differ too.
     def changed_states(earlier)
       return unless earlier && @states.length == earlier.states.length && @context == earlier.context
-      @states.filter_map do |name, state|
+      @written.filter_map do |name, state|
         before = earlier.states[name]
         return unless before && state.definition && state.definition.equal?(before.definition)
         name unless state == before
@@ -126,12 +138,11 @@ module JedNative
       sequences = snapshot.fetch(:sequences, []).sort_by { |sequence| sequence[:name].b }
       collations = snapshot.fetch(:collations, []).sort_by { |collation| collation[:name].b }
       views = snapshot.fetch(:views, []).sort_by { |view| view[:name].b }
-      tables = snapshot.fetch(:tables, []).sort_by { |table| table[:name].b }
-      @table_catalog, @tables = [], tables
+      @tables = tables = snapshot.fetch(:tables, [])
+      settle_tables(catalog)
       prepare_deferral(tables, catalog && catalog[:tree]) if previous
-      data_roots = []
-      index_roots = []
-      tables.each do |table|
+      written = {}.compare_by_identity
+      by_name(@unsettled).each do |table|
         tree = table.key?(:physical_tree) ? table[:physical_tree] : fresh_table_tree(table)
         data_root = write_tree(tree)
         roots = table.fetch(:indexes, []).map do |index|
@@ -144,20 +155,20 @@ module JedNative
             write_tree(tree)
           end
         end
-        data_roots << data_root
-        index_roots << roots
-        next unless previous
-        @table_catalog << (table[:encoding] ? table[:encoding].committed([data_root, *roots]) { |earlier| committed_entry(table, data_root, roots, earlier) } : committed_entry(table, data_root, roots))
+        written[table] = [data_root, roots]
       end
       # v56: the catalog tree is edited once every other tree is allocated, since its table state
       # entries hold their roots (format.md *Catalog*, *Commit*), then planned and written last.
       definitions = snapshot.fetch(:definitions, [])
-      @catalog_source = CatalogSource.new([types, sequences, collations, views, definitions], tables, data_roots, index_roots)
+      @catalog_source = CatalogSource.new([types, sequences, collations, views, definitions], written, @settled)
+      @table_catalog = by_name(tables).map { |table| table_entry(table, previous) } if previous
       changed = @catalog_source.changed_states(catalog && catalog[:source])
       @catalog_tree = if changed
         edit_catalog(catalog, state_edits(catalog[:entries], changed), force_page)
       else
-        records = @codec.catalog_records(types, sequences, collations, tables, data_roots, index_roots, views, definitions)
+        named = by_name(tables)
+        roots = named.map { |table| @catalog_source.states[table[:name]] }
+        records = @codec.catalog_records(types, sequences, collations, named, roots.map(&:root), roots.map(&:index_roots), views, definitions)
         @catalog_entries = records.to_h
         if catalog
           edit_catalog(catalog, catalog_edits(catalog[:entries]), force_page)
@@ -170,7 +181,7 @@ module JedNative
       @root = write_tree(@catalog_tree)
       @live = @live_pages.size
       if @committed
-        replaced = @committed.except(@kept)
+        replaced = @committed.except(@kept, @settled)
         shared = committed_live - replaced.size
         raise Error.new('XX001', 'invalid live page count') if shared < @kept.size
         @live += shared
@@ -195,7 +206,10 @@ module JedNative
     # The page of each node this commit wrote, and of each interior it kept in place.
     def written_page(node) = @next_page_ids[node]
 
-    # Whether a committed page still roots an unchanged subtree.
+    # Whether the table is the committed one.
+    def settled?(name) = @settled.key?(name)
+
+    # Whether a committed page still roots an unchanged subtree. Not asked of the tables that are settled.
     def kept?(page) = @kept.key?(page)
 
     # Bring the resident nodes' pages and chains up to date.
@@ -224,6 +238,27 @@ module JedNative
     private
 
     def page_of(node) = @page_ids[node] || node[:page]
+
+    # Tells the tables that are the committed ones, whose trees need not be read, from the others. With the fold of
+    # the deferred pointers a commit may write any tree.
+    def settle_tables(catalog)
+      states = catalog&.dig(:source)&.states || {}
+      @settled = {}
+      @unsettled = @tables.reject do |table|
+        state = states[table[:name]]
+        @settled[table[:name]] = state if state&.table.equal?(table)
+      end
+    end
+
+    def by_name(tables) = tables.sort_by { |table| table[:name].b }
+
+    # A table's entry as a reader of the committed file has it.
+    def table_entry(table, previous)
+      return previous[:table_sources].fetch(table[:name]) if @settled.key?(table[:name])
+      state = @catalog_source.states[table[:name]]
+      return committed_entry(table, state.root, state.index_roots) unless table[:encoding]
+      table[:encoding].committed([state.root, *state.index_roots]) { |earlier| committed_entry(table, state.root, state.index_roots, earlier) }
+    end
 
     # Whether a table's trees hold a record that the committed ones do not. A GiST entry is new only
     # beside a new row, unless the index was built again.
@@ -262,7 +297,6 @@ module JedNative
       old.row.map(&stored) == record.row.map(&stored)
     end
 
-    # A table's entry as a reader of the committed file has it.
     # `earlier` is the entry of a commit with the same definition.
     def committed_entry(table, data_root, roots, earlier = nil)
       if earlier
@@ -427,16 +461,14 @@ module JedNative
         gone.add(page) unless kept.key?(page)
         node[:children].each { |child| walk.call(child) }
       end
-      @committed.data_roots.each { |root| walk.call(root) }
+      @committed.data_roots(@settled).each { |root| walk.call(root) }
       gone
     end
 
     # Decide retention and the exact entry count before allocating. Origins
     # name the persisted one-for-one predecessor, never a chain of edits.
     def prepare_deferral(tables, catalog_root)
-      roots = tables.flat_map do |table|
-        [table[:physical_tree]] + table.fetch(:indexes, []).reject { |index| index[:kind] == 'gist' }.map { |index| index[:physical_tree] }
-      end.compact
+      roots = tree_roots(@unsettled)
       visit = lambda do |node|
         next if node[:children].empty? || page_of(node)
         origin = node[:origin]
@@ -471,8 +503,15 @@ module JedNative
         @forced[node] = true if changed
         changed
       end
-      roots.each { |root| force.call(root) }
+      tree_roots(tables).each { |root| force.call(root) }
       force.call(catalog_root) if catalog_root
+      settle_tables(nil)
+    end
+
+    def tree_roots(tables)
+      tables.flat_map do |table|
+        [table[:physical_tree]] + table.fetch(:indexes, []).reject { |index| index[:kind] == 'gist' }.map { |index| index[:physical_tree] }
+      end.compact
     end
 
     def fresh_table_tree(table)
@@ -551,6 +590,9 @@ module JedNative
 
     # The overflow chains of a leaf whose bytes are not written, allocated as emit_leaf_pax does.
     def place_chains(node, overflow)
+      return if node[:inline]
+      # The leaf's next version takes the mark along (PersistentTrees#edited_leaf).
+      node[:inline] = true if node.is_a?(Hash) && node[:recs].all?(&:inline?)
       slab = @codec.chain_capacity(@capacity)
       node[:recs].each do |record|
         next if record.inline?

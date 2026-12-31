@@ -64,19 +64,19 @@ module JedNative
       oldest, cursors = @readers_provider ? @readers_provider.call : [nil, false]
       states.each do |name, state|
         domain = @memory_domains[name] ||= MemoryStorage.new(new_codec, page_size: storage_page_size)
-        signature, committed = storage_signature(state), storage_signature(domain.state)
+        signature, committed = storage_signature(state), domain.signature || storage_signature(domain.state)
         next if signature == committed && !(name != 'temp' && @underway.changed_domains.include?(name == 'main' ? nil : name))
         limit = name == 'temp' ? 0 : @storage_limits.fetch(name, 0)
         plan = domain.prepare(state, merge: mergeable_version(name, oldest, cursors), limit: limit, name: name)
         set = commit_table_set(committed, signature, name == 'main' ? nil : name) if @commit_listener && name != 'temp'
-        staged << [domain, plan, state, name, set]
+        staged << [domain, plan, state, name, set, signature]
       end
       super
-      staged.each do |domain, plan, state, name|
-        domain.adopt(plan, state, quiet: name == 'temp' ? !cursors : oldest.nil?)
+      staged.each do |domain, plan, state, name, _, signature|
+        domain.adopt(plan, state, signature, quiet: name == 'temp' ? !cursors : oldest.nil?)
       end
       # In-memory domains report their commits through the handle's notifier (change-notifications.md §4).
-      staged.select { |*, set| set }.sort_by { |_, _, _, name| [name == 'main' ? 0 : 1, name.b] }.each do |domain, _, _, name, set|
+      staged.select { |stage| stage[4] }.sort_by { |_, _, _, name| [name == 'main' ? 0 : 1, name.b] }.each do |domain, _, _, name, set|
         @commit_listener.call(name, domain.version, set[0], set[1])
       end
     end

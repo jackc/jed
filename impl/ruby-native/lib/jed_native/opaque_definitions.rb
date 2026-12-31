@@ -215,9 +215,9 @@ module JedNative
       end
       require_parsed_indexes(table)
       return unless %i[update delete].include?(statement[:kind])
-      @tables.each_value do |child|
-        child[:constraints].each do |constraint|
-          next unless constraint[:kind] == :foreign_key && constraint[:table] == table[:name]
+      references_to(table[:name]).group_by(&:first).each do |child, references|
+        child = @tables[child]
+        references.each do |_, constraint|
           action = constraint[statement[:kind] == :delete ? :on_delete : :on_update]
           next unless %i[cascade set_null set_default].include?(action)
           if statement[:kind] == :update && statement[:assignments]
