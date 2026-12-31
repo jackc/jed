@@ -265,7 +265,8 @@ module JedNative
       !left.nil? && left == right ? nil : left
     end
 
-    # Every argument is evaluated, in order, before they are compared.
+    # Every argument is evaluated, in order. Each is compared with the best before it, which tests the meter.
+    # An argument tests it where it starts, so only the last comparison needs a test of its own.
     def evaluate_integer_greatest(expression, row, group = nil)
       integer_arguments(expression, row, group).max
     end
@@ -277,8 +278,10 @@ module JedNative
     def integer_arguments(expression, row, group)
       charge_checked
       values = expression.args.map { |argument| evaluate(argument, row, group) }
-      guard_comparison(values)
-      values.compact
+      last = values.last
+      values.compact!
+      guard if last && values.length > 1
+      values
     end
 
     def evaluate_coalesce(expression, row, group = nil)
@@ -290,17 +293,11 @@ module JedNative
       nil
     end
 
-    # Each argument is compared with the best before it, which tests the meter. An argument tests it where
-    # it starts, so only the last comparison needs a test of its own.
-    def guard_comparison(values)
-      guard if !values.last.nil? && values.count(nil) < values.length - 1
-    end
-
     # GREATEST and LEAST answer one of their arguments, in the type they share.
     def evaluate_extreme(expression, row, group = nil)
       charge_checked
       args = expression.args.map { |argument| evaluate(argument, row, group) }
-      guard_comparison(args)
+      guard if !args.last.nil? && args.count(nil) < args.length - 1
       cast_value(Functions.call(expression.value, args, context: self, arg_types: argument_types(expression)), expression.type)
     end
 
