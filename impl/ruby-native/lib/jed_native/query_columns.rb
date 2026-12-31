@@ -18,6 +18,33 @@ module JedNative
       columns.select { |column| (column[:binding_scope] || 0) == level }
     end
 
+    # The columns of `*` or `t.*`; a label is the nearest relation's.
+    def self.star(expression, scope)
+      columns = scope.reject { |column| column[:star_hidden] }
+      return columns.reject { |column| column[:qualified_only] } unless expression[:table]
+
+      as_declared(nearest(columns.select { |column| column[:table] == expression[:table] }))
+    end
+
+    # The columns of an item of FROM under its label and names. A parenthesized join without an alias
+    # leaves its members theirs, with their own order.
+    def self.labeled(source, columns)
+      member = source[:kind] == :join_group && !source[:alias]
+      columns.each_with_index.map do |column, index|
+        column = column.merge(table: RelationFields.qualifier(source, column), name: source[:columns]&.at(index) || column[:name])
+        member ? column : column.merge(source_ordinal: index)
+      end
+    end
+
+    # What a column is in the query that reads its relation, and no longer in that query's output.
+    READ_MARKS = %i[qualified_only source_ordinal function_label virtual row_version lateral_only lateral_refused].freeze
+
+    # What `*` gives. The collation of an output is resolved with its expression.
+    def self.output(columns) = columns.map { |column| column.except(:collation, *READ_MARKS) }
+
+    # The columns of a parenthesized join that has an alias.
+    def self.joined(columns) = columns.reject { |column| column[:qualified_only] }.map { |column| column.except(*READ_MARKS) }
+
     def view_query_columns(query, ctes = nil, outer = [])
       ctes ||= @ctes.transform_values(&:columns)
       ctes = ctes.dup
@@ -69,8 +96,7 @@ module JedNative
         expanded = projections.flat_map do |item|
           expr = item[:expr]
           if expr[:kind] == :star
-            read = scope.select { |column| !column[:star_hidden] && (expr[:table] ? column[:table] == expr[:table] : !column[:qualified_only]) }
-            (expr[:table] ? QueryColumns.as_declared(read) : read).map do |column|
+            QueryColumns.star(expr, scope).map do |column|
               { expr: { kind: :column, name: column[:name], table: column[:table] }, modifier: column[:type_mod], domain: column[:domain] }
             end
           elsif expr[:kind] == :field_star
@@ -188,12 +214,9 @@ module JedNative
                 else analyzer.relation_columns(source, outer)
                 end
       label = source[:alias] || source[:name]
-      if source[:kind] == :join_group && label
-        columns = columns.reject { |column| column[:qualified_only] }.map { |column| column.except(:function_label) }
-      end
+      columns = QueryColumns.joined(columns) if source[:kind] == :join_group && label
       raise Error.new('42P10', 'too many relation column aliases') if source[:columns] && source[:columns].length > columns.length
-      columns = columns.each_with_index.map { |column, index| column.merge(table: RelationFields.qualifier(source, column), name: source[:columns]&.[](index) || column[:name]) }
-      WholeRowColumns.decorate(source, columns, self, ctes)
+      WholeRowColumns.decorate(source, QueryColumns.labeled(source, columns), self, ctes)
     end
 
     def common_query_modifier(values)

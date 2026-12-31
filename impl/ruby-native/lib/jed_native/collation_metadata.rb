@@ -57,7 +57,7 @@ module JedNative
         projections.to_a.flat_map do |projection|
           expression = projection[:expr]
           if expression[:kind] == :star
-            scope.select { |column| !column[:star_hidden] && (expression[:table] ? column[:table] == expression[:table] : !column[:qualified_only]) }.map { |column| column_collation(column) }
+            QueryColumns.star(expression, scope).map { |column| column_collation(column) }
           elsif expression[:kind] == :field_star
             type = analyzer.send(:expression, expression[:expr], scope)
             (@types[type] || []).map { |column| column_collation(column) }

@@ -40,8 +40,8 @@ module JedNative
       if dependencies.keys.any? { |dependency| (@tables[dependency] || @views[dependency])&.dig(:temporary) }
         raise Error.new('0A000', 'a materialized view cannot read a temporary relation')
       end
-      columns = view_query_columns(frozen_query)
       resolve_view_body(query)
+      columns = view_query_columns(query)
       if columns.any? { |column| (label = column[:collation_label]) && (label.none || label.conflict) }
         raise CollationRules.indeterminate('materialized view column needs a determinate collation')
       end

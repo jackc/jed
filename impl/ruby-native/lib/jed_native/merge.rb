@@ -135,7 +135,7 @@ module JedNative
       (node[:returning] || []).flat_map do |item|
         expr = item[:expr]
         if expr[:kind] == :star
-          returning_scope.select { |column| expr[:table] ? column[:table] == expr[:table] : !column[:qualified_only] && column[:binding_scope] == @scope_depth }
+          QueryColumns.output(returning_scope.select { |column| expr[:table] ? column[:table] == expr[:table] : !column[:qualified_only] && column[:binding_scope] == @scope_depth })
         else
           [{ name: item[:alias] || @engine.expression_name(expr), type: expression(expr, returning_scope) }]
         end

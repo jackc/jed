@@ -350,7 +350,7 @@ module JedNative
           # INSERT … SELECT types a bare item where it would adapt a string literal (grammar.md §24).
           constrain(expr, targets[output_index][:type]) if targets&.[](output_index) && @engine.untyped_item?(node, projection, output_index)
           if expr[:kind] == :star
-            star_columns(expr, scope)
+            QueryColumns.output(star_columns(expr, scope))
           elsif expr[:kind] == :field_star
             type = expression(expr[:expr], scope)
             @engine.instance_variable_get(:@types)[type] || record_fields(expr[:expr], scope) || raise(Error.new('42809', 'star requires a composite value'))
@@ -425,7 +425,7 @@ module JedNative
         (node[:returning] || []).flat_map do |item|
           expr = star_expression(item, returning_scope)
           if expr[:kind] == :star
-            returning_scope.select { |column| expr[:table] ? column[:table] == expr[:table] : !column[:qualified_only] }
+            QueryColumns.output(returning_scope.select { |column| expr[:table] ? column[:table] == expr[:table] : !column[:qualified_only] })
           else
             [{ name: item[:alias] || @engine.expression_name(expr), type: expression(expr, returning_scope) }]
           end
@@ -564,9 +564,9 @@ module JedNative
         end
       else []
       end
-      columns = columns.reject { |column| column[:qualified_only] } if node[:kind] == :join_group && name
+      columns = QueryColumns.joined(columns) if node[:kind] == :join_group && name
       raise Error.new('42P10', 'too many relation column aliases') if node[:columns] && node[:columns].length > columns.length
-      columns.each_with_index.map { |column, i| column.merge(table: RelationFields.qualifier(node, column), name: node[:columns]&.[](i) || column[:name]) }
+      QueryColumns.labeled(node, columns)
     end
 
     def expression(node, scope, wanted = nil)

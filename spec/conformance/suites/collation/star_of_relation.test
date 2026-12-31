@@ -1,0 +1,55 @@
+# `t.*` over a relation whose columns USING merged keeps each column's own collation
+# (spec/design/collation.md §2), in a view and in CREATE TABLE AS.
+# Format: ../../../design/conformance.md.
+# requires: ddl.create_table, ddl.create_table_as, ddl.primary_key, ddl.view, ddl.collate_column, dml.insert, dml.insert_multi_row, query.select, query.order_by, query.derived_table, query.join_inner, query.join_using, query.table_alias, types.i32, types.text
+# load-collation: unicode = collation/17.0.0/root.allkeys
+
+statement ok
+CREATE TABLE p (u text COLLATE "unicode", c text COLLATE "C", id i32 PRIMARY KEY)
+
+statement ok
+CREATE TABLE k (c text COLLATE "C" PRIMARY KEY)
+
+statement ok
+INSERT INTO p VALUES ('a', 'a', 1), ('B', 'B', 2), ('b', 'b', 3), ('A', 'A', 4)
+
+statement ok
+INSERT INTO k VALUES ('a'), ('B'), ('b'), ('A')
+
+statement ok
+CREATE TABLE n AS SELECT q.* FROM (SELECT u, c, id FROM p) q JOIN k USING (c)
+
+statement ok
+CREATE VIEW v AS SELECT q.* FROM (SELECT u, c, id FROM p) q JOIN k USING (c)
+
+query T nosort
+SELECT u FROM n ORDER BY u
+----
+a
+A
+b
+B
+
+query T nosort
+SELECT c FROM n ORDER BY c
+----
+A
+B
+a
+b
+
+query T nosort
+SELECT u FROM v ORDER BY u
+----
+a
+A
+b
+B
+
+query T nosort
+SELECT c FROM v ORDER BY c
+----
+A
+B
+a
+b
