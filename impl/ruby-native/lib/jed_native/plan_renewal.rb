@@ -35,19 +35,19 @@ module JedNative
         PlanExecution::CustomPlan.new(custom.planner.rested, plan, [])
       end
       cached.tables[name] = facts
+      (cached.rested ||= []) << name
       true
     end
 
     # Gives rested plans the current version of their tables. False when that calls for another plan.
     def wake_plans(cached)
-      rested = cached.tables.select { |_, table| table.is_a?(RestedTable) }
-      return true if rested.empty?
-      return false unless rested.all? { |name, facts| (table = @tables[name]) && (now = planning_facts(table)) && facts == now }
+      return false unless cached.rested.all? { |name| (now = planning_facts(@tables[name])) && cached.tables[name] == now }
       cached.plans.each do |custom|
         custom.planner.serve(self)
         custom.plan.relations.each { |relation| relation.stored = @tables.fetch(relation.stored) if relation.stored.is_a?(String) }
       end
-      rested.each_key { |name| cached.tables[name] = @tables[name] }
+      cached.rested.each { |name| cached.tables[name] = @tables[name] }
+      cached.rested = nil
       true
     end
 

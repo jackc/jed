@@ -18,7 +18,7 @@ module JedNative
     def keyed_statement?(statement)
       ast = @native_domain_routes&.[](statement)&.first
       kept = ast && @native_execution_plans&.[](ast)
-      kept&.admitted && (kept.rested? || kept.plans.any? { |custom| keyed_program(custom.plan, ast) })
+      kept&.admitted && (kept.rested || kept.plans.any? { |custom| keyed_program(custom.plan, ast) })
     end
 
     # The read a kept plan of this statement makes, with the statement's names, types and parameters.

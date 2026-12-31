@@ -21,16 +21,14 @@ module JedNative
     # unchanged. Each serves the parameters its planner would read alike. `programs`
     # is where they find the column programs of the last one (plan_columns.rb). `reads` names the tables the
     # statement reads, nil for one that may read any. `admitted` says that the statement has run, so that
-    # every check of it that no parameter can change has passed.
-    CachedPlans = Struct.new(:types, :context, :tables, :reads, :views, :names, :outer, :plans, :programs, :admitted) do
+    # every check of it that no parameter can change has passed. `rested` names the tables whose current
+    # version the plans wait for (plan_renewal.rb), nil for none.
+    CachedPlans = Struct.new(:types, :context, :tables, :reads, :views, :names, :outer, :plans, :programs, :admitted, :rested) do
       # The kept plan that serves the parameters.
       def serving(params)
         counts = {}
         plans.find { |custom| custom.planner.same_reads?(params, counts) }
       end
-
-      # Whether the plans wait for the current version of a table (plan_renewal.rb).
-      def rested? = tables.any? { |_, table| table.is_a?(PlanRenewal::RestedTable) }
     end
     # `renderings` are its EXPLAIN lines, each with the planner that estimated
     # them: an estimate can read more of a parameter than the choice did.
@@ -208,7 +206,7 @@ module JedNative
         # The older version would keep its pages alive.
         tables[name] = current
       end
-      resting || wake_plans(cached)
+      resting || cached.rested.nil? || wake_plans(cached)
     end
 
     # The names of the tables a query reads, or nil when it could read any: a write, or one that reads the
@@ -253,7 +251,7 @@ module JedNative
     end
 
     def same_objects?(left, right)
-      left.length == right.length && left.all? { |name, object| object.equal?(right[name]) }
+      left.equal?(right) || left.length == right.length && (left.empty? || left.all? { |name, object| object.equal?(right[name]) })
     end
 
     def same_scopes?(scopes)
