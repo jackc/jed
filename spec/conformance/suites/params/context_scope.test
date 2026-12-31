@@ -3,7 +3,7 @@
 # function's slot, and the assignments whose column types only the parameter itself. Each
 # `# params:` record binds host values (conformance.md §1.2).
 # Format + the `requires` directive: ../../../design/conformance.md.
-# requires: harness.params, ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, dml.insert_column_list, dml.insert_select, dml.insert_on_conflict, dml.update, query.select, query.select_no_from, query.where_eq, query.order_by, expr.in_list, expr.coalesce, expr.unary_minus, expr.date_trunc, expr.numeric_transcendental, query.subquery_in, query.subquery_row_valued, types.i16, types.i32, types.i64, types.f64, types.decimal, types.text, types.boolean, types.bytea, types.uuid, types.timestamp, types.interval, types.array, types.jsonb, func.unknown_args, func.array_containment, func.jsonb_access, func.bool_and, func.corr, func.string_agg
+# requires: resource.cost_metering, query.values_query, query.values_order_by, query.distinct_on, query.offset, query.union, query.set_returning, query.hypothetical_set_aggregate, query.ordered_set_array_fraction, types.composite, types.date, types.timestamptz, types.json, expr.at_time_zone, expr.text_concat, func.json_each, func.json_record, func.json_object, func.regexp_split_to_table, query.order_by_expr, harness.params, ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, dml.insert_column_list, dml.insert_select, dml.insert_on_conflict, dml.update, query.select, query.select_no_from, query.where_eq, query.order_by, expr.in_list, expr.coalesce, expr.unary_minus, expr.date_trunc, expr.numeric_transcendental, query.subquery_in, query.subquery_row_valued, types.i16, types.i32, types.i64, types.f64, types.decimal, types.text, types.boolean, types.bytea, types.uuid, types.timestamp, types.interval, types.array, types.jsonb, func.unknown_args, func.array_containment, func.jsonb_access, func.bool_and, func.corr, func.string_agg
 
 statement ok
 CREATE TABLE t (id i32 PRIMARY KEY, w i16, n numeric, s text, b bytea, a i32[], g text[], j jsonb)
@@ -169,3 +169,124 @@ INSERT INTO t (id) VALUES ($1), (1, 2)
 # No unique index holds the target, which is found before a row of the source is computed.
 statement error 42P10
 INSERT INTO t (id, w) SELECT 1 / (w - 1), 1 FROM t ON CONFLICT (w) DO NOTHING
+
+# --- Clauses that hold a parameter of their own ---
+
+# params: 10
+query I
+VALUES (3), (1), (2) ORDER BY column1 * -$1::i32
+----
+3
+2
+1
+
+# params: 1, 1
+query I
+VALUES (3), ($1) ORDER BY "*VALUES*".column1 OFFSET $2
+----
+3
+
+# params: 1
+query I
+SELECT DISTINCT ON (w > $1) id FROM t WHERE id < 3
+----
+1
+2
+
+# params: 1
+statement error 0A000
+SELECT id FROM t UNION SELECT 9 ORDER BY id + $1::i32
+
+# --- A constructor has the type of its elements, whatever the array is cast to or compared with ---
+
+# params: 1
+query T nosort
+SELECT ARRAY[$1::i32, NULL, 3]::text[]
+----
+{1,NULL,3}
+
+# params: '2024-01-01'
+query B nosort
+SELECT '2024-01-01' = ANY(ARRAY[$1::text::date])
+----
+true
+
+# params: 1
+statement error 42883
+SELECT ARRAY[2, $1::i32] @> ARRAY['a', 'b']
+
+# params: 'z'
+query T nosort
+SELECT 'a'::text || ARRAY[$1]
+----
+{a,z}
+
+# --- A slot with one type gives it to a bare parameter ---
+
+# params: 'UTC'
+query T nosort
+SELECT '2024-01-01 12:00:00+00'::timestamptz AT TIME ZONE $1
+----
+2024-01-01 12:00:00
+
+# params: '{"a": 1}'
+query TT nosort
+SELECT * FROM jsonb_each($1)
+----
+a
+1
+
+# params: '{"a": 1}'
+query I nosort
+SELECT * FROM json_to_record($1) AS r(a i32)
+----
+1
+
+# params: 'abc', 'b'
+query T rowsort
+SELECT * FROM regexp_split_to_table($1, $2)
+----
+a
+c
+
+# params: '{b,2}'
+query TT nosort
+SELECT jsonb_object('{a,1}'), jsonb_object($1)
+----
+{"a": "1"}
+{"b": "2"}
+
+# params: 2
+query I nosort
+SELECT rank($1) WITHIN GROUP (ORDER BY w) FROM t WHERE id < 3
+----
+2
+
+# params: 0.5
+query T nosort
+SELECT percentile_disc(ARRAY[0.0, $1]) WITHIN GROUP (ORDER BY id) FROM t WHERE id < 3
+----
+{1,1}
+
+statement ok
+CREATE TYPE pt AS (x i32, y text)
+
+# params: 5, 'z'
+query T nosort
+SELECT ROW($1, $2)::pt
+----
+(5,z)
+
+# An anonymous row types nothing in it.
+# params: 5
+statement error 42P18
+SELECT ROW($1, 1)
+
+# A second cast to the same type adds no node (cost.md §3).
+# params: 'a'
+# cost: 1
+query TT nosort
+SELECT $1::text::text, 'b'
+----
+a
+b

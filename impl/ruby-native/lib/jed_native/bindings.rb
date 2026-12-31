@@ -334,28 +334,26 @@ module JedNative
         in_clause(3) { expression(node[:having], scope + group_output, 'boolean') } if node[:having]
         in_clause(4) { select_expression(node[:where], scope, 'boolean') } if node[:where]
         @clause_rank = 5
-        (node[:order_by] || []).each do |order|
-          key = order[:expr]
-          key = key[:expr] if key[:kind] == :collate
-          # Only a bare name reads the output columns (grammar.md §10).
-          expression(order[:expr], key[:kind] == :column && !key[:table] ? order_output + scope : scope)
-        end
-        expression(node[:limit], scope, 'i64') if node[:limit].is_a?(Hash)
-        expression(node[:offset], scope, 'i64') if node[:offset].is_a?(Hash)
+        order_keys((node[:distinct_on] || []) + (node[:order_by] || []).map { |order| order[:expr] }, order_output, scope)
+        row_counts(node, scope)
         (node[:windows] || {}).each_value { |window| window_expressions(window, scope) }
         output
       when :values
         rows = node[:rows] || []
         width = rows.first&.length || 0
         raise Error.new('42601', 'VALUES lists must all be the same length') if rows.any? { |row| row.length != width }
-        Array.new(width) do |i|
+        output = Array.new(width) do |i|
           nodes = rows.map { |row| row[i] }
           { name: "column#{i + 1}", type: values_type(nodes, outer), record_fields: unified_record_fields(nodes, outer) }
         end
+        @clause_rank = 5
+        order_keys((node[:order_by] || []).map { |order| order[:expr] }, [], output.map { |column| column.merge(table: '*VALUES*', binding_scope: @scope_depth) } + outer)
+        row_counts(node, outer)
+        output
       when :set_operation, :setop
-        expression(node[:limit], outer, 'i64') if node[:limit].is_a?(Hash)
-        expression(node[:offset], outer, 'i64') if node[:offset].is_a?(Hash)
+        row_counts(node, outer)
         left, right = statement(node[:left], outer), statement(node[:right], outer)
+        (node[:order_by] || []).each { |order| @engine.require_output_key(order[:expr]) unless order[:expr][:kind] == :literal }
         left.each_with_index.map do |column, i|
           column.merge(type: (right[i] && @engine.set_literal_column(node[:left], node[:right], i, column[:type], right[i][:type])&.first) || common(column[:type], right[i]&.dig(:type)), record_fields: common_record_fields([column[:record_fields], right[i]&.dig(:record_fields)]))
         rescue Error => error
@@ -414,12 +412,37 @@ module JedNative
       @metadata_depth = stack_depth
     end
 
+    # Only a bare name reads the output columns (grammar.md §10).
+    def order_keys(keys, output, scope)
+      keys.each do |key|
+        named = key[:kind] == :collate ? key[:expr] : key
+        expression(key, named[:kind] == :column && !named[:table] ? output + scope : scope)
+      end
+    end
+
+    def row_counts(node, scope)
+      %i[limit offset].each { |clause| expression(node[clause], scope, 'i64') if node[clause].is_a?(Hash) }
+    end
+
     # A column types the parameter assigned to it, bare, signed, in arithmetic or as an array element.
     # Any other expression has the type it chooses itself (api.md §5).
     def assignment(node, column, scope)
       return unless column
+      row_fields(node, column[:type], scope)
       @assigned = node
       expression(node, scope, %i[param binary array].include?(node[:kind]) || signed_param(node) ? column[:type] : nil)
+    end
+
+    # A row converted to a composite type gives each bare parameter in it the type of its field.
+    def row_fields(node, type, scope)
+      return unless node[:kind] == :row && @count.positive? && (fields = @engine.instance_variable_get(:@types)[type])
+      (node[:args] || node[:elements] || node[:values] || []).zip(fields) do |item, field|
+        next unless field
+        type = @engine.domain_param_type(Types.normalize(field[:type]))
+        if item[:kind] == :row then row_fields(item, type, scope)
+        elsif %i[param array].include?(item[:kind]) then expression(item, scope, type)
+        end
+      end
     end
 
     def input_columns(node, outer)
@@ -502,7 +525,8 @@ module JedNative
           @engine.compile_json_table_columns(call[:columns])
           @engine.json_table_columns(call[:columns])
         elsif defined?(JsonRelations) && JsonRelations::JSON_RELATIONS.include?(call[:name])
-          arguments = (call[:args] || []).map { |arg| Expression.new(kind: :metadata, type: expression(arg, outer)) }
+          slots = DEDICATED_ARGUMENTS.fetch(call[:name], [])
+          arguments = (call[:args] || []).each_with_index.map { |arg, i| Expression.new(kind: :metadata, type: expression(arg, outer, arg[:kind] == :param ? slots[i] : nil)) }
           @engine.json_relation_columns(node, arguments)
         else
           type = expression(call, outer)
@@ -574,6 +598,7 @@ module JedNative
       when :cast
         @engine.require_cast_type(node)
         type = @engine.domain_param_type(Types.normalize(node[:type]))
+        row_fields(node[:expr], type, scope)
         expression(node[:expr], scope, type)
         type
       when :binary then binary(node, scope, wanted)
@@ -633,10 +658,10 @@ module JedNative
         'boolean'
       when :array
         args = node[:args] || node[:elements] || node[:values] || []
-        # A parameter-free constructor has its own source type. An explicit
-        # outer cast may convert that array, and multidimensional constructors
-        # keep the same SQL element type rather than adding a type dimension.
-        element = wanted&.end_with?('[]') && parameterized?(args) ? wanted[0...-2] : nil
+        # A constructor has the type of its elements, which a cast around it
+        # may convert. Only an element without a type takes one from outside. A
+        # multidimensional constructor keeps the element type.
+        element = wanted[0...-2] if wanted&.end_with?('[]') && @count.positive? && args.any? { |arg| !known?(expression(arg, scope)) && !null_literal?(arg) }
         text_elements(unify(args, scope, element).sub(/\[\]\z/, '') + '[]')
       when :row
         (node[:args] || node[:elements] || node[:values] || []).each { |arg| expression(arg, scope) }
@@ -729,12 +754,13 @@ module JedNative
           return @engine.binary_type(op, lt, rt)
         end
         anchor = [lt, rt].find { |type| type.end_with?('[]') }
+        # As in PostgreSQL, a constructor that only parameters fill is a text[] beside an element.
+        anchor = 'text[]' if anchor == 'unknown[]' && [lt, rt].any? { |type| !type.end_with?('[]') }
         anchor ||= %w[jsonb bytea].find do |wanted_type|
           [lt, rt].include?(wanted_type) && [[left, lt], [right, rt]].all? { |arg, type| [wanted_type, UNKNOWN].include?(type) || arg[:kind] == :literal && arg[:untyped] }
         end
         anchor ||= 'text'
-        expression(left, scope, anchor) if left[:kind] == :param
-        expression(right, scope, anchor) if right[:kind] == :param
+        [[left, lt], [right, rt]].each { |arg, type| expression(arg, scope, anchor) if arg[:kind] == :param || arg[:kind] == :array && !known?(type) }
         return anchor
       end
       # A bare parameter next to NULL has no numeric anchor. Wait for the
@@ -829,8 +855,6 @@ module JedNative
       type
     end
 
-    def parameterized?(node) = DeepStack.any_node?(node) { |part| part[:kind] == :param }
-
     # The parameter below the signs of `node`, if that is all there is.
     def signed_param(node)
       operand = node
@@ -859,7 +883,7 @@ module JedNative
     def function(node, scope, wanted)
       name, args = node[:name].downcase, node[:args] || []
       if node[:within_group] && %w[mode percentile_disc percentile_cont].include?(name)
-        args.each { |arg| expression(arg, scope, arg[:kind] == :param ? 'f64' : nil) }
+        args.each { |arg| expression(arg, scope, { param: 'f64', array: 'f64[]' }[arg[:kind]]) }
         type = expression(node[:within_group].first[:expr], scope)
         type = 'f64' if name == 'percentile_cont' && type != 'interval'
         type += '[]' if args.first && expression(args.first, scope).end_with?('[]')
@@ -877,6 +901,10 @@ module JedNative
       return ScalarEdges.modulo(node) { |operation| expression(operation, scope, wanted) } if name == 'mod' && args.length == 2 && !node[:arg_names]
       return json_path_function(node, name, args, scope) if node[:arg_names]&.any? && JsonPathFunctions.function?(name)
       window_parameters(name, args, scope) if node[:over] && Functions::WINDOWS.include?(name)
+      # Each argument of a hypothetical-set aggregate is compared with its sort key.
+      if node[:within_group] && !node[:over]
+        node[:within_group].zip(args) { |order, arg| expression(arg, scope, expression(order[:expr], scope)) if arg && arg[:kind] == :param }
+      end
       types = args.map { |arg| expression(arg, scope) }
       args.each_with_index { |arg, index| types[index] = UNKNOWN if typed_later?(arg) }
       if @final && args.length == 1 && args.first[:kind] == :param && !known?(types.first) &&
@@ -886,7 +914,7 @@ module JedNative
       dedicated = name == 'string_agg' ? [types.include?('bytea') ? 'bytea' : 'text'] : DEDICATED_ARGUMENTS[name]
       if dedicated
         if name.start_with?('json')
-          fits = args.length <= dedicated.length && args.each_index.all? { |i| !known?(types[i]) || types[i] == 'null' || Types.untyped_string?(args[i]) || types[i] == dedicated[i] }
+          fits = args.length <= dedicated.length && args.each_index.all? { |i| dedicated[i].nil? || !known?(types[i]) || types[i] == 'null' || Types.untyped_string?(args[i]) || types[i] == dedicated[i] }
           raise Error.new('42883', "function #{name} has no matching overload") unless fits
         end
         args.each_with_index do |arg, index|
@@ -992,12 +1020,20 @@ module JedNative
     # Dedicated resolvers' concrete slots (functions.md §9.1).
     DEDICATED_ARGUMENTS = {
       'date_trunc' => ['text', nil, 'text'],
+      'timezone' => ['text', nil],
+      'regexp_matches' => %w[text],
+      'regexp_split_to_table' => %w[text],
       'jsonb_set' => %w[jsonb text[] jsonb boolean],
       'jsonb_insert' => %w[jsonb text[] jsonb boolean],
       'jsonb_set_lax' => %w[jsonb text[] jsonb boolean text],
-      'json_object' => %w[text[] text[]]
+      'json_object' => %w[text[] text[]],
+      'jsonb_object' => %w[text[] text[]]
     }.merge(%w[jsonb_path_exists jsonb_path_match jsonb_path_query jsonb_path_query_array jsonb_path_query_first]
       .flat_map { |name| [name, "#{name}_tz"] }.to_h { |name| [name, %w[jsonb jsonpath jsonb boolean]] })
+      .merge(%w[json jsonb].flat_map do |type|
+        %w[each each_text array_elements array_elements_text object_keys to_record to_recordset].map { |name| ["#{type}_#{name}", [type]] } +
+          %w[populate_record populate_recordset].map { |name| ["#{type}_#{name}", [nil, type]] }
+      end.to_h)
       .merge(%w[bool_and bool_or every].to_h { |name| [name, %w[boolean]] })
       .merge(AggregateExecution::PAIRS.to_h { |name| [name, %w[f64 f64]] }).freeze
 
@@ -1045,7 +1081,7 @@ module JedNative
     def window_expressions(window, scope)
       (window[:partition_by] || []).each { |expr| expression(expr, scope) }
       (window[:order_by] || []).each { |order| expression(order[:expr], scope) }
-      @engine.check_frame_offsets(window[:frame], window[:base] ? nil : window[:order_by] || []) if window[:frame]
+      @engine.check_frame(window[:frame], window[:base] ? nil : window[:order_by] || []) if window[:frame]
     end
   end
 

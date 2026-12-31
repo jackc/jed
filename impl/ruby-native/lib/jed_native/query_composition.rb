@@ -226,6 +226,15 @@ module JedNative
       query_tail_keys(stmt, columns, set_operation: true)
     end
 
+    # A set operation sorts by an output column or a position alone.
+    def require_output_key(node)
+      node = node[:expr] while node[:kind] == :collate
+      if node[:kind] == :column && node[:table]
+        raise Error.new('42P01', 'table qualifier is not visible after a set operation', position: SourcePosition.of(node))
+      end
+      raise Error.new('0A000', 'set-operation ORDER BY accepts output columns or positions') unless node[:kind] == :column
+    end
+
     private
 
     # The ORDER BY keys of a VALUES or set-operation body over its output.
@@ -237,14 +246,7 @@ module JedNative
           raise Error.new('42P10', 'ORDER BY position is not in select list', position: SourcePosition.of(node)) unless index.between?(0, columns.length - 1)
           Expression.new(kind: :column, type: columns[index][:type], value: index)
         else
-          if set_operation
-            output = node
-            output = output[:expr] while output[:kind] == :collate
-            if output[:kind] == :column && output[:table]
-              raise Error.new('42P01', 'table qualifier is not visible after a set operation', position: SourcePosition.of(output))
-            end
-            raise Error.new('0A000', 'set-operation ORDER BY accepts output columns or positions') unless output[:kind] == :column
-          end
+          require_output_key(node) if set_operation
           old_values_tail = @underway.values_order_subquery
           begin
             @underway.values_order_subquery = stmt[:kind] == :values

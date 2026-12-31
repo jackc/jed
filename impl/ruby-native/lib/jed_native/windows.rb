@@ -211,17 +211,7 @@ module JedNative
     def prepare_window_frame(spec, columns, order_exprs)
       frame = spec[:frame] || { mode: :range, start: { kind: :unbounded, direction: :preceding }, end: { kind: :current_row } }
       frame = frame.transform_values { |value| value.is_a?(Hash) ? value.dup : value }
-      if frame[:start][:kind] == :unbounded && frame[:start][:direction] == :following
-        raise Error.new('42P20', 'frame cannot start with UNBOUNDED FOLLOWING')
-      end
-      if frame[:end][:kind] == :unbounded && frame[:end][:direction] == :preceding
-        raise Error.new('42P20', 'frame cannot end with UNBOUNDED PRECEDING')
-      end
-      rank = ->(bound) { bound[:kind] == :current_row ? 1 : (bound[:direction] == :preceding ? 0 : 2) }
-      if rank.call(frame[:start]) > rank.call(frame[:end])
-        raise Error.new('42P20', 'frame end cannot precede its start category')
-      end
-      check_frame_offsets(frame, order_exprs)
+      check_frame(frame, order_exprs)
       type = order_exprs.first&.type
       [:start, :end].each do |side|
         bound = frame[side]
@@ -242,9 +232,19 @@ module JedNative
 
     public
 
-    # What the text of a frame's offsets decides: each is a numeric literal (window.md §6). `orders`
+    # What the text of a frame decides: its bounds are in order and each offset is a numeric literal (window.md §6). `orders`
     # is nil where another window gives the order.
-    def check_frame_offsets(frame, orders)
+    def check_frame(frame, orders)
+      if frame[:start][:kind] == :unbounded && frame[:start][:direction] == :following
+        raise Error.new('42P20', 'frame cannot start with UNBOUNDED FOLLOWING')
+      end
+      if frame[:end][:kind] == :unbounded && frame[:end][:direction] == :preceding
+        raise Error.new('42P20', 'frame cannot end with UNBOUNDED PRECEDING')
+      end
+      rank = ->(bound) { bound[:kind] == :current_row ? 1 : (bound[:direction] == :preceding ? 0 : 2) }
+      if rank.call(frame[:start]) > rank.call(frame[:end])
+        raise Error.new('42P20', 'frame end cannot precede its start category')
+      end
       raise Error.new('42P20', 'GROUPS mode requires an ORDER BY clause') if frame[:mode] == :groups && orders&.empty?
       offsets = [frame[:start], frame[:end]].select { |bound| bound[:kind] == :offset }
       return if offsets.empty?
