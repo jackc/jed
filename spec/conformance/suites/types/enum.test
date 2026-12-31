@@ -406,3 +406,14 @@ query T nosort
 SELECT enum_range(NULL::empty_e)
 ----
 {}
+
+# An array and a single value are never the string form of each other, on either side of a cast. A
+# cast that does not exist is refused before what is wrong around it.
+statement error 42846
+SELECT NULL::char(3)[]::mood
+
+statement error 42846
+SELECT NULL::mood::char(3)[]
+
+statement error 42846
+SELECT 1 WHERE ARRAY[1]::mood[] = nope(1)

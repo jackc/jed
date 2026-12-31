@@ -368,10 +368,10 @@ module JedNative
       expression = super
       if expression.is_a?(Expression)
         if expression.kind == :cast
-          enum_check_cast(expression)
+          enum_check_cast(expression.args.first.type, expression.type)
           # A precision is applied by a cast of its own.
           inner = expression.args.first
-          enum_check_cast(inner) if inner.kind == :cast && expression.extra&.dig(:type_mod)
+          enum_check_cast(inner.args.first.type, inner.type) if inner.kind == :cast && expression.extra&.dig(:type_mod)
         end
         enum_adapt(expression)
       end
@@ -380,25 +380,25 @@ module JedNative
 
     # Casts with an enum on either side (enum.md §2): text / varchar ↔ enum, an enum to itself, and
     # the element-wise text[] ↔ enum[]; every other one is 42846.
-    def enum_check_cast(expression)
-      target = expression.type
-      source = expression.args.first.type
+    def enum_check_cast(source, target)
       return if target == source || %w[unknown null].include?(source)
 
-      element = ->(type) { type.end_with?('[]') ? type[0...-2] : nil }
-      target_enum = @enums.key?(target) || @enums.key?(element.(target).to_s)
-      source_enum = @enums.key?(source) || @enums.key?(element.(source).to_s)
-      return unless target_enum || source_enum
+      from, to = source.delete_suffix('[]'), target.delete_suffix('[]')
+      return unless @enums.key?(from) || @enums.key?(to)
+      return if %w[text bpchar].include?(target) || source == 'text'
 
-      return if %w[text bpchar].include?(target) || (source == 'text' && target_enum)
-      if element.(target) || element.(source)
-        return if element.(target) && element.(source) &&
-                  [[element.(source), element.(target)]].all? { |s, t| (@enums.key?(t) && s == 'text') || (@enums.key?(s) && t == 'text') }
-      end
-      if [source, target].any? { |type| type.delete_suffix('[]') == 'bpchar' }
+      alike = source.end_with?('[]') == target.end_with?('[]')
+      return if alike && (from == 'text' || to == 'text')
+      # PostgreSQL reads any type from a string, and the elements of an array as it reads single values.
+      if source == 'bpchar' || alike && [from, to].include?('bpchar')
         raise Error.new('0A000', "casting #{source} to #{target} is not supported yet")
       end
       raise Error.new('42846', "cannot cast type #{source} to #{target}")
+    end
+
+    def validate_cast_types(source, target)
+      enum_check_cast(source, target)
+      super
     end
 
     def literal_adapts?(expression, target)

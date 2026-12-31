@@ -631,7 +631,7 @@ module JedNative
         row_fields(node[:expr], type, scope)
         source = expression(node[:expr], scope, type)
         # A cast that does not exist comes before what is wrong around it.
-        @engine.validate_cast_types(source, type) if known?(source) && node[:expr][:kind] != :literal
+        @engine.validate_cast_types(source, type) if known?(source) && node[:expr][:kind] != :literal && !@engine.empty_array_constructor?(node[:expr])
         type
       when :binary then binary(node, scope, wanted)
       when :unary
