@@ -40,6 +40,7 @@ module JedNative
       @plan_tables = {}.compare_by_identity
       @existence_joins = {}.compare_by_identity
       @subqueries = {}
+      @scan_inventories = {}
       @view_shapes = {}.compare_by_identity
     end
 
@@ -102,9 +103,11 @@ module JedNative
 
     def integer_operand?(side) = integer_type?(side.type) && (side.kind == :param || side.kind == :literal && side.value.is_a?(Integer))
 
-    # The literals are left behind: a question's answer may be all that the other parameters share.
+    # The literals and the estimates are left behind: a question's answer may be all that the other
+    # parameters share.
     def own_memos(params)
       @params = params
+      @scan_inventories = {}
       @bound_literals = {}.compare_by_identity
       @answers = @answers.dup
       instance_variables.each do |name|

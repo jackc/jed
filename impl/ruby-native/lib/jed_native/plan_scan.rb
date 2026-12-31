@@ -359,8 +359,9 @@ module JedNative
       units
     end
 
+    # A join search asks for the same scans with every pair of them.
     def bound_scan_estimate(table, access, filter, covered: false)
-      inventory = scan_inventory([access], table, filter)
+      inventory = @scan_inventories[[table.object_id, access.object_id, access.endpoint, filter.object_id]] ||= scan_inventory([access], table, filter)
       scan_estimate(inventory.estimates.first, inventory.population, covered: covered)
     end
   end
