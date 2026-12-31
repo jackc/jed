@@ -5,7 +5,7 @@ import { cancellationCheckpoint } from "./cancel.ts";
 import type { ColType } from "./catalog.ts";
 import { COSTS } from "./costs.ts";
 import { COOPERATE, shouldCooperate, type Steps } from "./execution.ts";
-import { physicalRelOrdinal, type EvalEnv, type SelectPlan } from "./executor.ts";
+import { collectTouched, physicalRelOrdinal, type EvalEnv, type SelectPlan } from "./executor.ts";
 import { buildPositionHash } from "./join_keys.ts";
 import {
   type Budget,
@@ -122,6 +122,7 @@ function* indexedPositions(
   stats: JoinCounts,
   inputs: Input[],
   probes: (IndexProbe | null)[],
+  survive: boolean[],
 ): Steps<Input | null> {
   const m = stats.meter;
   const order = plan.phys.relationOrder;
@@ -137,9 +138,7 @@ function* indexedPositions(
     const { r, c } = slots[slot]!;
     return inputs[r]!.get(c, at[r]!);
   };
-  const columns = plan.relMasks.flatMap((mask, r) =>
-    mask.flatMap((used, c) => (used ? [{ r, c, target: plan.rels[r]!.offset + c }] : [])),
-  );
+  const columns = slots.flatMap((s, target) => (s && survive[target] ? [{ ...s, target }] : []));
   const tests = [];
   for (const edge of plan.phys.joinSteps) {
     const on = bindOn(
@@ -232,11 +231,42 @@ function copySlot(out: Input, target: number, src: Input, c: number, row: number
   } else out.cols[target]![out.n] = src.get(c, row);
 }
 
+// Last physical step that reads each logical slot. The terminal consumer
+// includes any residual predicate. A lookup can have sibling constraints
+// that aren't present in the remaining ON expression.
+function lastUses(plan: SelectPlan, survive: boolean[]) {
+  const last = survive.map((used) => (used ? plan.joins.length : -1));
+  const needed = survive.slice();
+  // The first step reads the scans directly. Only later dependencies
+  // require carrying values across a prefix.
+  for (let p = plan.joins.length - 1; p > 0; p--) {
+    const step = plan.phys.joinSteps[p];
+    for (const i of step?.onIndices ?? [p]) {
+      const on = joinOn(plan, i);
+      if (on) collectTouched(on, 0, needed);
+    }
+    for (const k of step?.hashJoin?.keys ?? []) needed[k.left] = needed[k.right] = true;
+    const lookup = plan.phys.relINLBounds[physicalRelOrdinal(plan, p + 1)];
+    const bound =
+      lookup?.kind === "pk" ? lookup.pk : lookup?.kind === "index" ? lookup.index : null;
+    if (bound) {
+      for (const eq of bound.eqCols) {
+        for (const src of eq.srcs) collectTouched(src, 0, needed);
+        if ("ranges" in eq) for (const t of eq.ranges) collectTouched(t.src, 0, needed);
+      }
+      for (const t of bound.range?.terms ?? []) collectTouched(t.src, 0, needed);
+    }
+    for (let c = 0; c < needed.length; c++) if (needed[c] && last[c]! < 0) last[c] = p;
+  }
+  return last;
+}
+
 function* stagedPositions(
   plan: SelectPlan,
   stats: JoinCounts,
   inputs: Input[],
   probes: (IndexProbe | null)[],
+  survive: boolean[],
 ): Steps<Input | null> {
   const m = stats.meter;
   const driver = physicalRelOrdinal(plan, 0);
@@ -253,7 +283,8 @@ function* stagedPositions(
   current.n = base.n;
   current.payload = base.payload;
   current.sizes = base.sizes;
-  const prefix: number[] = [];
+  const lastUse = lastUses(plan, survive);
+  let prefix: number[] = [];
   const extend = (r: number) =>
     plan.relMasks[r]!.flatMap((used, c) => (used ? [plan.rels[r]!.offset + c] : []));
   for (const c of extend(driver)) {
@@ -302,7 +333,10 @@ function* stagedPositions(
       hash && (yield* buildPositionHash(hash, current, 0, inner, rel.offset, running, stats));
     if (hash && !table) return null;
     if (table && bound) stats.prior -= inner.bytes;
-    const right = extend(ordinal);
+    // Retire the current keys after probing. Preserve logical widths and
+    // payload sizes even when the next prefix only needs multiplicity.
+    prefix = prefix.filter((c) => lastUse[c]! > p);
+    const right = extend(ordinal).filter((c) => lastUse[c]! > p);
     const next = new Input(count);
     const row = width(full ? count : end);
     const buildRow = width(rel.colCount);
@@ -388,6 +422,7 @@ export function* prefixPositions(
   storeAt: (i: number) => TableStore,
   stats: JoinCounts,
   probes: (IndexProbe | null)[],
+  survive: boolean[],
 ) {
   const inputs: Input[] = [];
   for (let i = 0; i < plan.rels.length; i++) {
@@ -413,8 +448,8 @@ export function* prefixPositions(
   }
   const out =
     stats.work && indexedChainEligible(plan)
-      ? yield* indexedPositions(plan, stats, inputs, probes)
-      : yield* stagedPositions(plan, stats, inputs, probes);
+      ? yield* indexedPositions(plan, stats, inputs, probes, survive)
+      : yield* stagedPositions(plan, stats, inputs, probes, survive);
   if (!out) return null;
   return yield* selectedMatches(plan, stats, out, out.bytes, stats.types);
 }

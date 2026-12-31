@@ -241,6 +241,13 @@ impl<'a> Lookup<'a> {
         Self::new(plan, inner, env, cover, seek, *key, same)
     }
 
+    pub(super) fn require_keys(&self, live: &mut [bool]) {
+        live[self.key] = true;
+        for &c in &self.same {
+            live[c] = true;
+        }
+    }
+
     // Cyclic join graphs can constrain one indexed component from
     // several earlier relations. A disagreement or NULL empties the
     // interval before even the first page read.
@@ -436,8 +443,9 @@ pub(super) fn loops(
     env: &EvalEnv,
     m: &mut Meter,
     b: &mut Budget,
-    bodies: &[usize],
+    slots: &Slots,
 ) -> Result<Option<Produced>> {
+    let bodies = &slots.bodies;
     let [edge] = plan.joins.as_slice() else {
         return Ok(None);
     };
@@ -458,6 +466,11 @@ pub(super) fn loops(
     if dynamic.is_none() && plan.phys.rel_inl_bounds[inner].is_some() {
         return Ok(None);
     }
+    // When only multiplicity survives a probe, reuse its columns for
+    // the next seek. A post-join selection still needs per-pair sizes.
+    let reuse = dynamic.is_some()
+        && filter.0.is_empty()
+        && !slots.required_after_join(plan)[rel.offset..rel.offset + rel.col_count].contains(&true);
     let mut inputs = [Input::default(), Input::default()];
     let mut scans = [0; 2];
     let mut prior = 0;
@@ -531,17 +544,19 @@ pub(super) fn loops(
             if !b.phase(m, &[running, candidates, joined]) {
                 return Ok(None);
             }
-            if dynamic.is_some() {
+            pairs.positions.push(if reuse {
+                pair(i, usize::MAX)
+            } else if dynamic.is_some() {
                 pairs.inputs[inner].retain_at(accepted, j);
-            }
-            pairs.positions.push(if dynamic.is_some() {
                 pair(i, accepted)
             } else {
                 p
             });
             accepted += 1;
         }
-        if dynamic.is_some() && accepted != end {
+        if reuse {
+            pairs.inputs[inner].truncate(0);
+        } else if dynamic.is_some() && accepted != end {
             pairs.inputs[inner].truncate(accepted);
         }
         if accepted == start && matches!(edge.kind, JoinKind::Left) {

@@ -271,7 +271,7 @@ func (x *typedLoop) seek(left *typedBlock, at int, m *costMeter) error {
 
 // Each driver position is repeated over one bounded run of right slots.
 // Populate only the columns read by ON or by the downstream consumer.
-func (x *typedLoop) fillLeft(b *typedBlock, at, rows int) {
+func (x *typedLoop) fillLeft(b *typedBlock, at, rows int, onOnly bool) {
 	x.input.rows = rows
 	// A full-width prefix has placeholders for this edge. Its hit
 	// columns may already be in the window, including their NULLs.
@@ -296,7 +296,7 @@ func (x *typedLoop) fillLeft(b *typedBlock, at, rows int) {
 	}
 	for j := range b.columns {
 		dst := x.base + j
-		if x.touched[dst] && (dst < r.offset || dst >= end) {
+		if x.touched[dst] && (!onOnly || x.onInputs[dst]) && (dst < r.offset || dst >= end) {
 			c := &x.input.columns[dst]
 			clear(c.nulls[:])
 			for i := range rows {
@@ -306,7 +306,22 @@ func (x *typedLoop) fillLeft(b *typedBlock, at, rows int) {
 	}
 }
 
-func (x *typedLoop) window(m *costMeter) (bool, error) {
+// A static nested loop may reject a whole block. Borrow the right
+// columns and broadcast only ON inputs. Complete surviving positions
+// from the original left slot, including values owed to a possible spill.
+func (x *typedLoop) completeLeft(left *typedBlock, at, i int) {
+	r := &x.plan.rels[x.inner]
+	for j := range left.columns {
+		dst := x.base + j
+		if x.touched[dst] && !x.onInputs[dst] && (dst < r.offset || dst >= r.offset+r.colCount) {
+			col := &x.input.columns[dst]
+			col.nulls[i/8] &^= 0x80 >> (i % 8)
+			col.copySlot(i, &left.columns[j], at)
+		}
+	}
+}
+
+func (x *typedLoop) window(m *costMeter, deferred *typedBlock, at int) (bool, error) {
 	before := m.Accrued
 	indexed := x.dst.spool != nil
 	unit := costs.NestedPair
@@ -356,6 +371,9 @@ func (x *typedLoop) window(m *costMeter) (bool, error) {
 		} else if keep[i/64]&(uint64(1)<<(63-i%64)) == 0 {
 			continue
 		}
+		if deferred != nil {
+			x.completeLeft(deferred, at, i)
+		}
 		matched = true
 		x.kept++
 		if x.child != nil {
@@ -386,8 +404,14 @@ func (x *typedLoop) probe(left *typedBlock, at int, right *rowSpool, m *costMete
 				window = 1 // the following seek precedes the next ON
 			}
 			for first := 0; first < b.rows; first += window {
-				x.fillLeft(left, at, window)
-				if !placed {
+				var deferred *typedBlock
+				if x.dst.spool == nil && !x.eager && window > 1 {
+					deferred = left
+				}
+				x.fillLeft(left, at, window, deferred != nil)
+				if x.dst.spool == nil {
+					copy(cols, b.columns)
+				} else if !placed {
 					for j := range cols {
 						if x.touched[rel.offset+j] {
 							clear(cols[j].nulls[:])
@@ -397,7 +421,7 @@ func (x *typedLoop) probe(left *typedBlock, at int, right *rowSpool, m *costMete
 						}
 					}
 				}
-				ok, err := x.window(m)
+				ok, err := x.window(m, deferred, at)
 				if err != nil {
 					return err
 				}
@@ -409,14 +433,14 @@ func (x *typedLoop) probe(left *typedBlock, at int, right *rowSpool, m *costMete
 		// its original position and the same left-extension decision.
 		x.env.exec.paths.add("fallback/join", right.count, right.count, -1)
 		if err := right.each(func(row storedRow) error {
-			x.fillLeft(left, at, 1)
+			x.fillLeft(left, at, 1, false)
 			for j := range cols {
 				if x.touched[rel.offset+j] {
 					clear(cols[j].nulls[:])
 					cols[j].put(0, row[j])
 				}
 			}
-			ok, err := x.window(m)
+			ok, err := x.window(m, nil, 0)
 			matched = matched || ok
 			return err
 		}); err != nil {
@@ -424,9 +448,13 @@ func (x *typedLoop) probe(left *typedBlock, at int, right *rowSpool, m *costMete
 		}
 	}
 	if !matched && x.emitLeft {
-		x.fillLeft(left, at, 1)
+		x.fillLeft(left, at, 1, false)
 		for j := range cols {
-			cols[j].put(0, NullValue())
+			if x.dst.spool == nil {
+				cols[j] = missingJoinColumn
+			} else {
+				cols[j].put(0, NullValue())
+			}
 		}
 		return x.retain(x.out, 0, m, x.eager)
 	}
@@ -438,6 +466,13 @@ func (x *typedLoop) runStep(pos int, left, right *rowSpool, work []int64, m *cos
 	if x.dst.spool != nil {
 		right = x.dst.spool
 		defer right.close()
+	} else {
+		// Inner headers can point into the input only for this step.
+		// Other edges own the original shared match scratch.
+		rel := &p.rels[x.inner]
+		cols := x.input.columns[rel.offset : rel.offset+rel.colCount]
+		original := slices.Clone(cols)
+		defer func() { copy(cols, original) }()
 	}
 	for k := range left.native.source.blocks {
 		b := &left.native.source.blocks[k]

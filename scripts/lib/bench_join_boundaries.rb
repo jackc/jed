@@ -89,6 +89,19 @@ module BenchJoinInputs
              steps: [["index", 128, inner.size], ["index", inner.size, kept.size]],
              access: "scan/index", hits: inner.size, arg: "s.v+d.w+e.w", bodies: %w[s.t s.r d.l d.m e.l e.m])
 
+    # Only the last value reaches the consumer. The chain can retire
+    # each key after probing, but hybrid still needs s.id for a later ON
+    # and preserved needs s.k even for a NULL-extended first match.
+    %w[deep hybrid fetch preserved].each do |name|
+      source, edges, strategies, sizes, hits = MULTI.fetch(name)
+      setup = fixture(source, 128, true, type: MULTI_KEYS.fetch(name), point: edges.include?(:left_pk))
+      from, operands = multi_relation(edges)
+      matches = multi_expected(edges, 128, false)
+      matches.each { |row| row.terms = [row.terms.last] }
+      boundary(result, "narrow_#{name}", setup, from, matches, arg: operands.last,
+               steps: strategies.zip(sizes, sizes.drop(1)), access: access_path(source, true), hits: hits)
+    end
+
     # With a duplicate the second candidate can rescue a rejected
     # first. With a singleton the comparison changes 48 decisions.
     single = fixture("large", 4096, true, type: "text", extra_columns: true, target_rows: 48)

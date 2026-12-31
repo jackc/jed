@@ -611,6 +611,25 @@ Account separately for probes, prefix outputs and final aggregate
 inputs. An intermediate row reconstructed to evaluate an ON condition
 or a bound still counts as reconstruction.
 
+**Last use of a join column.** Separate the slots a scan must provide
+from the slots that survive a physical join step. Start with the
+post-join filter, grouping, reduction inputs (including filters and
+distinct arguments), projection and any later ordering or window work.
+Walk the physical steps backwards. Include every later ON operand,
+hash component and sibling source of a lookup, including additional
+equalities and range terms. Respect logical offsets through reordering,
+aliases and NULL extension. Keep a conservative superset when a reader
+or spill handover needs the original values.
+
+Carry positions or gather just the surviving slots. A step can preserve
+multiplicity with no value columns. A subsequent key, filter or callback
+must still see every input it reads. A borrowed position lasts only as
+long as its source. Before reusing a dynamic probe, transfer surviving
+values to an owner with the required lifetime. Keep the [logical size
+of each position](memory.md#resident-hash-aggregation-and-indexed-join-chains)
+independent of the chosen representation. Apply the same rule with
+both cost ceilings, cancellation and operator profiling enabled.
+
 **Variable-width join payloads.** The equality and lookup capabilities
 of a join key constrain that key. Bind non-key columns independently.
 An integer probe can carry text and arbitrary byte bodies from either

@@ -213,6 +213,29 @@ impl Slots {
         (output.sources.len() <= COLUMNS).then_some(output)
     }
 
+    // The scan mask also contains columns used only to find a match.
+    // Start at the actual consumer, before any computed projection has
+    // replaced its operands with a synthetic slot.
+    fn required_after_join(&self, plan: &SelectPlan) -> Vec<bool> {
+        let mut live = vec![false; self.input_width];
+        for &c in &self.sources {
+            if c < live.len() {
+                live[c] = true;
+            }
+        }
+        if !self.expressions.is_empty() {
+            for expr in &plan.projections {
+                collect_touched(expr, 0, &mut live);
+            }
+        }
+        if let Some(filter) = plan.post_join_filter() {
+            for expr in &filter.conjuncts {
+                collect_touched(expr, 0, &mut live);
+            }
+        }
+        live
+    }
+
     // Count a projected alias each time it occurs. Logical widths always
     // include the full row, even when a downstream reader elides a slot.
     fn payload(&self, src: &Source, m: &mut Meter) -> Result<Vec<i64>> {
@@ -235,39 +258,50 @@ impl Slots {
         Ok(sizes)
     }
 
-    fn fill(&self, projected: &Output, start: usize, len: usize, columns: &mut [Cell]) {
+    fn column<'a>(&self, projected: &'a Output, c: usize) -> Column<'a> {
+        if c >= self.input_width {
+            return Column::Dense(&projected.computed[c - self.input_width]);
+        }
         let source = &projected.produced;
-        let (out, _) = columns.as_chunks_mut::<INTEGER_BATCH>();
-        for (&c, out) in self.sources.iter().zip(out) {
-            if c >= self.input_width {
-                let data = &projected.computed[c - self.input_width];
-                out[..len].copy_from_slice(&data[start..start + len]);
-                continue;
-            }
-            // Only the consumer window needs a length lane. Empty
-            // bodies contribute Some(0), missing positions contribute None.
-            if self.bodies.binary_search(&c).is_ok() {
-                for (i, cell) in out[..len].iter_mut().enumerate() {
+        if self.bodies.binary_search(&c).is_ok() {
+            return Column::Body(source, c);
+        }
+        match source {
+            Source::Multi(join) => Column::Dense(&join.input.cols[c]),
+            Source::Pairs(src) => Column::Pairs(&src.pairs, c),
+        }
+    }
+}
+
+// An aggregate can borrow dense words and consult body spans directly.
+// Only an ordered gather or an owning CTE block needs a copy.
+#[derive(Clone, Copy)]
+enum Column<'a> {
+    Dense(&'a [Cell]),
+    Pairs(&'a Matches, usize),
+    Body(&'a Source, usize),
+}
+
+impl Column<'_> {
+    fn copy(self, start: usize, out: &mut [Cell]) {
+        let end = start + out.len();
+        match self {
+            Self::Dense(data) => out.copy_from_slice(&data[start..end]),
+            Self::Body(source, c) => {
+                // Empty bodies contribute Some(0), missing positions None.
+                for (i, cell) in out.iter_mut().enumerate() {
                     *cell = source.span(c, start + i).map(Span::size);
                 }
-                continue;
             }
-            let pairs = match source {
-                Source::Multi(join) => {
-                    out[..len].copy_from_slice(&join.input.cols[c][start..start + len]);
-                    continue;
-                }
-                Source::Pairs(src) => &src.pairs,
-            };
-            let positions = &pairs.positions[start..start + len];
-            if c < pairs.split {
+            Self::Pairs(pairs, c) if c < pairs.split => {
                 let col = &pairs.inputs[0].cols[c];
-                for (x, &(i, _)) in out.iter_mut().zip(positions) {
+                for (x, &(i, _)) in out.iter_mut().zip(&pairs.positions[start..end]) {
                     *x = col.get(i).copied().flatten();
                 }
-            } else {
+            }
+            Self::Pairs(pairs, c) => {
                 let col = &pairs.inputs[1].cols[c - pairs.split];
-                for (x, &(_, i)) in out.iter_mut().zip(positions) {
+                for (x, &(_, i)) in out.iter_mut().zip(&pairs.positions[start..end]) {
                     *x = col.get(i).copied().flatten();
                 }
             }
@@ -453,6 +487,12 @@ pub(in crate::executor::pipeline) struct Window<'a> {
 }
 
 impl Window<'_> {
+    pub(in crate::executor::pipeline) fn present(self, slot: usize, row: usize) -> bool {
+        self.source
+            .span(self.columns[slot], self.start + row)
+            .is_some()
+    }
+
     pub(in crate::executor::pipeline) fn value(
         self,
         slot: usize,
@@ -579,7 +619,7 @@ fn produce(
         held: 0,
     };
     let (src, joined, joined_rows) = if plan.rels.len() >= 3 {
-        let Some(src) = multi::produce(plan, env, m, &mut b, &slots.bodies)? else {
+        let Some(src) = multi::produce(plan, env, m, &mut b, slots)? else {
             return Ok(None);
         };
         let rows = src.joined_rows();
@@ -591,7 +631,7 @@ fn produce(
         } else if plan.phys.hash_join.is_some() {
             hash_matches(plan, env, m, &mut b, &slots.bodies)?
         } else {
-            probes::loops(plan, env, m, &mut b, &slots.bodies)?
+            probes::loops(plan, env, m, &mut b, slots)?
         }) else {
             return Ok(None);
         };
@@ -777,19 +817,33 @@ pub(in crate::executor) fn aggregate_join(
                 .scan(n);
         }
     }
-    let mut values = vec![None; slots.sources.len() * INTEGER_BATCH];
+    let inputs: Vec<_> = slots
+        .sources
+        .iter()
+        .map(|&c| slots.column(&out, c))
+        .collect();
+    let gathers = inputs
+        .iter()
+        .filter(|c| matches!(c, Column::Pairs(..)))
+        .count();
+    let mut values = vec![None; gathers * INTEGER_BATCH];
     let rows: [u8; INTEGER_BATCH] = std::array::from_fn(|i| i as u8);
     reader.start(meter)?;
     for start in (0..n).step_by(INTEGER_BATCH) {
         let len = (n - start).min(INTEGER_BATCH);
         meter.checkpoint()?;
-        slots.fill(&out, start, len, &mut values);
         let mut columns = [&[][..]; COLUMNS];
-        for (column, cells) in columns
-            .iter_mut()
-            .zip(values.as_chunks::<INTEGER_BATCH>().0)
-        {
-            *column = cells;
+        let mut scratch = values.chunks_exact_mut(INTEGER_BATCH);
+        for (column, &input) in columns.iter_mut().zip(&inputs) {
+            *column = match input {
+                Column::Body(..) => continue,
+                Column::Dense(data) => &data[start..start + len],
+                Column::Pairs(..) => {
+                    let cells = &mut scratch.next().unwrap()[..len];
+                    input.copy(start, cells);
+                    cells
+                }
+            };
         }
         let input = BoundColumns {
             payload: Some(&PayloadSource::Joined(Window {
@@ -843,7 +897,13 @@ pub(in crate::executor) fn project_join(
         let len = (n - start).min(INTEGER_BATCH);
         m.poll()?;
         let mut columns = vec![None; slots.sources.len() * INTEGER_BATCH];
-        slots.fill(&out, start, len, &mut columns);
+        for (&c, dst) in slots
+            .sources
+            .iter()
+            .zip(columns.chunks_exact_mut(INTEGER_BATCH))
+        {
+            slots.column(&out, c).copy(start, &mut dst[..len]);
+        }
         if let Some(data) = &mut mixed {
             data.append_joined(start, len, |slot, row| {
                 out.produced.body(slots.sources[slot], row)

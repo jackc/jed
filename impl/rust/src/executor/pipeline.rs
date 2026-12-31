@@ -55,7 +55,7 @@ impl BoundColumns<'_> {
         let row = self.rows[i] as usize;
         match self.slots[c] {
             Some(BoundSlot::Payload(c)) => match *self.payload.unwrap() {
-                PayloadSource::Joined(_) => self.columns[c][row].is_some(),
+                PayloadSource::Joined(window) => window.present(c, row),
                 PayloadSource::Leaf(node, start) => !node.col_is_null(start + row, c),
                 PayloadSource::Owned(_, block, _) => block[c][row].is_some(),
             },

@@ -198,6 +198,11 @@ func (c *typedJoinChain) step(position int, left, right *rowSpool, work []int64,
 		step := typedHashStep{left: left, right: right, prefix: true, ro: p.rels[x.inner].offset, hash: hash, onIndices: x.onIndices}
 		out, err := own.db.joinTyped(p, step, x.env, m, own, position)
 		if out != nil {
+			if out.hasPrefix() && position+1 == len(c.steps) {
+				if err := out.finishPrefix(p, m); err != nil {
+					return nil, err
+				}
+			}
 			own.db.paths.join(true, false, left.count)
 			own.db.explainActual.joinStep(p, position, true, out.count, m.Accrued, work)
 		}

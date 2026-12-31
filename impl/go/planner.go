@@ -1743,6 +1743,47 @@ func (db *engine) computeRelMasks(plan *selectPlan) [][]bool {
 	for k := range plan.joins {
 		collectTouched(plan.joins[k].on, 0, touched)
 	}
+	plan.collectResultReads(&reads)
+	// A set-returning relation's arguments and a LATERAL derived table's body read real input columns
+	// too — an implicitly-lateral SRF arg / lateral body sees an earlier sibling relation (functions.md
+	// §10, grammar.md §44). Applies to aggregate and plain queries alike (an aggregate query can carry a
+	// lateral SRF). Without this the referenced column is left unfetched by the lazy/masked scan
+	// (large-values.md §14) and the SRF/body reads NULL — a memory-vs-disk divergence.
+	for i := range plan.rels {
+		if plan.rels[i].srf != nil {
+			// A LATERAL SRF (any SRF at position i>0) resolves its sibling columns as reOuterColumn at
+			// level 1 (resolveSRF's lateralParent, the same frame the runtime pushes) — so collect at
+			// depth 1, not 0. An i==0 SRF has no sibling correlation (constant/param args), so depth 1
+			// marks nothing there. functions.md §10, grammar.md §44.
+			for _, a := range plan.rels[i].srf.args {
+				collectTouched(a, 1, touched)
+			}
+		}
+		// Only a LATERAL body sees this query's columns (one frame deeper); a non-LATERAL body is
+		// planned against the enclosing scope, so its outer references never reach this query.
+		if plan.rels[i].derived != nil && plan.rels[i].lateral {
+			collectTouchedPlan(plan.rels[i].derived, 1, touched)
+		}
+	}
+	if reads.metadata != nil {
+		plan.streamBodies = touched
+		for i, read := range touched {
+			reads.metadata[i] = reads.metadata[i] || read
+		}
+		touched = reads.metadata
+	}
+	relMasks := make([][]bool, len(plan.rels))
+	for i, rel := range plan.rels {
+		relMasks[i] = touched[rel.offset : rel.offset+rel.colCount]
+	}
+	return relMasks
+}
+
+// Physical joins can defer everything used solely to find matches.
+// Share the resolver's result dependencies, including synthetic keys.
+func (plan *selectPlan) collectResultReads(reads *columnReads) {
+	touched := reads.body
+	totalCols := len(touched)
 	if plan.isAgg {
 		// A column grouping key is a real input column (mark it); an expression grouping key has a
 		// SYNTHETIC index (inputWidth+k, out of touched's range) — its real input columns are reached
@@ -1831,39 +1872,6 @@ func (db *engine) computeRelMasks(plan *selectPlan) [][]bool {
 			collectTouched(ke, 0, touched)
 		}
 	}
-	// A set-returning relation's arguments and a LATERAL derived table's body read real input columns
-	// too — an implicitly-lateral SRF arg / lateral body sees an earlier sibling relation (functions.md
-	// §10, grammar.md §44). Applies to aggregate and plain queries alike (an aggregate query can carry a
-	// lateral SRF). Without this the referenced column is left unfetched by the lazy/masked scan
-	// (large-values.md §14) and the SRF/body reads NULL — a memory-vs-disk divergence.
-	for i := range plan.rels {
-		if plan.rels[i].srf != nil {
-			// A LATERAL SRF (any SRF at position i>0) resolves its sibling columns as reOuterColumn at
-			// level 1 (resolveSRF's lateralParent, the same frame the runtime pushes) — so collect at
-			// depth 1, not 0. An i==0 SRF has no sibling correlation (constant/param args), so depth 1
-			// marks nothing there. functions.md §10, grammar.md §44.
-			for _, a := range plan.rels[i].srf.args {
-				collectTouched(a, 1, touched)
-			}
-		}
-		// Only a LATERAL body sees this query's columns (one frame deeper); a non-LATERAL body is
-		// planned against the enclosing scope, so its outer references never reach this query.
-		if plan.rels[i].derived != nil && plan.rels[i].lateral {
-			collectTouchedPlan(plan.rels[i].derived, 1, touched)
-		}
-	}
-	if reads.metadata != nil {
-		plan.streamBodies = touched
-		for i, read := range touched {
-			reads.metadata[i] = reads.metadata[i] || read
-		}
-		touched = reads.metadata
-	}
-	relMasks := make([][]bool, len(plan.rels))
-	for i, rel := range plan.rels {
-		relMasks[i] = touched[rel.offset : rel.offset+rel.colCount]
-	}
-	return relMasks
 }
 
 // joinGroupLayout is the output shape of an unaliased parenthesized join's body (spec/design/grammar.md

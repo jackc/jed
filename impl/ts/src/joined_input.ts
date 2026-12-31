@@ -23,6 +23,7 @@ import {
   byteKey,
   type IndexEqCol,
   type PkEqCol,
+  collectResultInputs,
   collectTouched,
   gatherKey,
   integerCover,
@@ -315,6 +316,7 @@ function* loopPositions(
   lookup: Lookup,
   stats: JoinCounts,
   seek: IndexProbe | null,
+  survive: boolean[],
 ): Steps<Positions | null> {
   const driver = physicalRelOrdinal(plan, 0);
   const inner = 1 - driver;
@@ -341,6 +343,14 @@ function* loopPositions(
   const row = width(split + plan.rels[1]!.colCount);
   const hitRow = width(hits.cols.length);
   const hitSizes = (seek ? seek.variable : hits.payload) ? hits.sizes : undefined;
+  // If only the outer side survives, reuse the candidate buffer after ON.
+  // A residual still needs each candidate's logical size for admission.
+  const discard =
+    seek &&
+    (!hitSizes || !postJoinFilter(plan)) &&
+    !survive
+      .slice(plan.rels[inner]!.offset, plan.rels[inner]!.offset + hits.cols.length)
+      .some(Boolean);
   const probeSizes = probe.payload ? probe.sizes : undefined;
   const running = stats.work ? row * probe.n + probe.payload : probe.bytes;
   if (stats.work && !stats.phase(a.bytes, z.bytes, running)) return null;
@@ -381,12 +391,13 @@ function* loopPositions(
       }
       joined += hitSizes ? matched + hitSizes[j]! : matched;
       if (!stats.phase(running, candidates, joined)) return null;
-      if (seek && kept !== j) hits.move(j, kept);
+      if (seek && !discard && kept !== j) hits.move(j, kept);
       const position = seek ? kept++ : j;
       left.push(driver ? position : i);
       right.push(driver ? i : position);
     }
-    if (seek && kept !== hits.n) hits.truncate(kept, hits.payload - rejected);
+    if (discard && hits.n) hits.truncate();
+    else if (seek && kept !== hits.n) hits.truncate(kept, hits.payload - rejected);
     if (outer && start === left.length) {
       joined += matched;
       if (!stats.phase(running, candidates, joined)) return null;
@@ -650,7 +661,12 @@ function* existencePositions(
 // A blocking projection precedes the aggregate's first transition.
 // Materialize its checked expressions once in projection order. Bare
 // aliases continue borrowing match positions and require no value copy.
-function joinProjection(plan: SelectPlan, columns: ColType[], touched: boolean[]) {
+function joinProjection(
+  plan: SelectPlan,
+  columns: ColType[],
+  touched: boolean[],
+  required?: boolean[],
+) {
   const input = new ProjectedColumns();
   const types: ColType[] = [];
   const slots: number[] = [];
@@ -675,11 +691,16 @@ function joinProjection(plan: SelectPlan, columns: ColType[], touched: boolean[]
   const read = needs.flatMap((v, c) => (v ? [c] : []));
   if (read.some((c) => !touched[c])) return null;
   for (const c of read) input.columns[c] = new Float64Array(INTEGER_BATCH);
+  // Dead bare aliases need no carrier. Retain all projected body sizes
+  // for admission and all checked operands for error and cost ordering.
+  for (const [c, slot] of slots.entries())
+    if (slot >= 0 && (!required || required[c] || joinBodyColumn(types[c]!))) needs[slot] = true;
   function* compute(matches: Positions, meter: Meter): Steps<boolean> {
     if (!tasks.length) return true;
     input.rows = Uint8Array.from({ length: INTEGER_BATCH }, (_, i) => i);
     const unit = tasks.reduce((n, t) => n + t.op.cost, 0n);
-    for (const { c } of tasks) results[c] = new Float64Array(matches.n);
+    for (const { c } of tasks)
+      if (!required || required[c]) results[c] = new Float64Array(matches.n);
     for (let first = 0; first < matches.n; first += INTEGER_BATCH) {
       const count = Math.min(matches.n - first, INTEGER_BATCH);
       if (shouldCooperate(count)) yield COOPERATE;
@@ -700,14 +721,14 @@ function joinProjection(plan: SelectPlan, columns: ColType[], touched: boolean[]
             return false;
           }
           if (value !== null && !Number.isSafeInteger(Number(value))) return false;
-          results[c]![first + j] = value === null ? NULL_INTEGER : Number(value);
+          if (results[c]) results[c][first + j] = value === null ? NULL_INTEGER : Number(value);
         }
       }
       meter.charge(unit * BigInt(count));
     }
     return true;
   }
-  return { types, slots, results, compute };
+  return { types, slots, needs, results, compute };
 }
 
 // Only direct COUNT(column) consumes a validity slot. A sibling
@@ -736,6 +757,7 @@ export function bindJoinedColumns(
   work: number,
   m: Meter,
   produce: JoinProducer,
+  required?: boolean[],
 ): JoinedColumns | null {
   const n = plan.rels.length;
   const exists = plan.phys.existenceJoins;
@@ -809,7 +831,7 @@ export function bindJoinedColumns(
       if (!validity[c]) return null;
     }
   }
-  const projection = !plan.isAgg && joinProjection(plan, columns, touched);
+  const projection = !plan.isAgg && joinProjection(plan, columns, touched, required);
   // A projected value refers to the immediate logical slot, independent
   // of the optimizer's choice of probe side.
   if (!plan.isAgg) {
@@ -818,6 +840,7 @@ export function bindJoinedColumns(
       plan.limit !== null ||
       plan.offset !== null ||
       !plan.projections.length ||
+      (required && plan.projections.length > 32) ||
       !projection
     )
       return null;
@@ -850,10 +873,19 @@ export function bindJoinedColumns(
   }
   let positions: Positions;
   const types = projection ? projection.types : columns;
-  const mask = plan.isAgg ? touched : slots.map(() => true);
+  const output = projection ? projection.needs : new Array<boolean>(columns.length).fill(false);
+  if (!projection) collectResultInputs(plan, output);
+  const survive = residual ? output.slice() : output;
+  if (residual) collectTouched(residual, 0, survive);
+  const mask = projection ? (required ?? slots.map(() => true)) : output;
   const bodies = new Map<number, ByteLane>();
+  // Preserve eligibility for the existing payload reader even when the
+  // only body was a join key. Only live bodies need a lane and a size pass.
+  let hasBodies = false;
   const payloads = types.map((t, c) => {
-    if (!mask[c] || t.kind !== "scalar" || !joinBodyColumn(t)) return undefined;
+    if ((!projection && !touched[c]) || t.kind !== "scalar" || !joinBodyColumn(t)) return undefined;
+    hasBodies = true;
+    if (!projection && !mask[c]) return undefined;
     const src = slots[c] ?? c;
     if (!bodies.has(src))
       bodies.set(src, {
@@ -870,7 +902,7 @@ export function bindJoinedColumns(
     stats,
     types,
     mask,
-    payloads: bodies.size ? payloads : undefined,
+    payloads: hasBodies ? payloads : undefined,
     validity,
     payload: 0,
     length: 0,
@@ -879,12 +911,12 @@ export function bindJoinedColumns(
       const probe = probes[1 - driver];
       const matches =
         n > 2
-          ? yield* prefixPositions(plan, ctx, store, stats, probes)
+          ? yield* prefixPositions(plan, ctx, store, stats, probes, survive)
           : n === 1
             ? yield* existencePositions(plan, ctx, lookup, stats)
             : plan.phys.hashJoin
               ? yield* hashPositions(plan, ctx, store, stats, columns)
-              : yield* loopPositions(plan, ctx, lookup, stats, probe);
+              : yield* loopPositions(plan, ctx, lookup, stats, probe, survive);
       if (!matches) return false;
       positions = matches;
       // Use admitted positions to price each logical projection and

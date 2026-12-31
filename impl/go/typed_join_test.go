@@ -509,6 +509,10 @@ func TestLeafTypedJoinChain(t *testing.T) {
 	s.engine.session.capturePaths = false
 	for _, sql := range []string{
 		nested,
+		// Retire k and note before the last aggregate. A spill must
+		// still see the original text bytes and NULL extensions.
+		"SELECT count(*),sum(d.v) FROM a LEFT JOIN b ON a.k=b.k LEFT JOIN b c ON b.note=c.note LEFT JOIN b d ON d.k=c.k AND d.id<>a.id",
+		"SELECT count(*) FROM a LEFT JOIN b ON a.note=b.note LEFT JOIN b c ON c.note=b.note",
 		// Widen a primary-key match over a terminal secondary run.
 		"SELECT count(a.note),count(b.note),min(b.note),max(b.note),count(c.note),min(c.note),max(c.note),sum(c.id) FROM a JOIN fan b ON b.id=a.k JOIN fan c ON c.k=b.id WHERE a.id<=8",
 		"SELECT sum(a.v+b.v+c.v),count(c.v) FROM a JOIN b ON a.k=b.k JOIN b c ON c.k=b.k",

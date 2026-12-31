@@ -774,6 +774,14 @@ the next step. For a depth-first chain the live positions can stand
 in for the transient evaluation row below. Do not retain a buffer
 of earlier matches for a streaming depth.
 
+An executor can stop copying a column after its last use. Keep the
+ordinary logical row width and include the payload of retired columns
+in the size carried for each match. NULL extensions add no payload.
+Preserve these sizes when compacting a selection. If an ordinary
+spill or a downstream reader can still require an original value,
+retain it or a valid reference until that possibility has passed.
+Never rerun a probe, predicate or callback to recover a discarded value.
+
 A consumer of a completed resident join can gather a distinct argument
 from columns. Keep the ordinary fold's membership reservations and
 lifetimes. For bounded execution use the §6.6 set keyed by group ordinal,

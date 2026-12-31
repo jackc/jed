@@ -39506,6 +39506,7 @@ export class Engine {
         sourceWork,
         meter,
         (body, frame) => this.integerCteSteps(body, frame, env.params, env.ctes),
+        child ? plan.relMasks[0] : undefined,
       );
       if (!joined) return null;
       // The dedicated ungrouped hash reduction reads integer slots.
@@ -52942,6 +52943,30 @@ function computeRelMasks(plan: SelectPlan): boolean[][] {
   const touched: boolean[] = new Array(totalCols).fill(false);
   if (plan.filter !== null) collectTouched(plan.filter, 0, touched);
   for (const j of plan.joins) if (j.on !== null) collectTouched(j.on, 0, touched);
+  collectResultInputs(plan, touched);
+  // A set-returning relation's arguments and a LATERAL derived table's body read real input columns
+  // too — an implicitly-lateral SRF arg / lateral body sees an earlier sibling relation (functions.md
+  // §10, grammar.md §44). Applies to aggregate and plain queries alike. Without this the referenced
+  // column is left unfetched by the lazy/masked scan (large-values.md §14) and the SRF/body reads
+  // NULL — a memory-vs-disk divergence.
+  for (const r of plan.rels) {
+    if (r.srf !== undefined) {
+      // A LATERAL SRF (any SRF at position i>0) resolves its sibling columns as outerColumn at level
+      // 1 (the same frame the runtime pushes) — so collect at depth 1, not 0. An i==0 SRF has no
+      // sibling correlation, so depth 1 marks nothing there.
+      for (const a of r.srf.args) collectTouched(a, 1, touched);
+    }
+    // Only a LATERAL body sees this query's columns (one frame deeper); a non-LATERAL body is planned
+    // against the enclosing scope, so its outer references never reach this query.
+    if (r.derived !== undefined && r.lateral === true) collectTouchedPlan(r.derived, 1, touched);
+  }
+  return plan.rels.map((r) => touched.slice(r.offset, r.offset + r.colCount));
+}
+
+// Inputs read after joining and filtering. Scans need the full touched set,
+// but a join can retire slots its remaining consumers no longer reference.
+export function collectResultInputs(plan: SelectPlan, touched: boolean[]): void {
+  const totalCols = touched.length;
   if (plan.isAgg) {
     // A column grouping key is a real input column (mark it); an expression grouping key has a
     // SYNTHETIC index (inputWidth + k, out of touched's range) — its real input columns are reached
@@ -52995,23 +53020,6 @@ function computeRelMasks(plan: SelectPlan): boolean[][] {
     // resolves its keys against the FROM scope).
     for (const ke of plan.windowKeys) collectTouched(ke, 0, touched);
   }
-  // A set-returning relation's arguments and a LATERAL derived table's body read real input columns
-  // too — an implicitly-lateral SRF arg / lateral body sees an earlier sibling relation (functions.md
-  // §10, grammar.md §44). Applies to aggregate and plain queries alike. Without this the referenced
-  // column is left unfetched by the lazy/masked scan (large-values.md §14) and the SRF/body reads
-  // NULL — a memory-vs-disk divergence.
-  for (const r of plan.rels) {
-    if (r.srf !== undefined) {
-      // A LATERAL SRF (any SRF at position i>0) resolves its sibling columns as outerColumn at level
-      // 1 (the same frame the runtime pushes) — so collect at depth 1, not 0. An i==0 SRF has no
-      // sibling correlation, so depth 1 marks nothing there.
-      for (const a of r.srf.args) collectTouched(a, 1, touched);
-    }
-    // Only a LATERAL body sees this query's columns (one frame deeper); a non-LATERAL body is planned
-    // against the enclosing scope, so its outer references never reach this query.
-    if (r.derived !== undefined && r.lateral === true) collectTouchedPlan(r.derived, 1, touched);
-  }
-  return plan.rels.map((r) => touched.slice(r.offset, r.offset + r.colCount));
 }
 
 // A single-table lane can keep metadata-only columns as stored references

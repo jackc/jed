@@ -5866,3 +5866,11 @@ addition to the numeric arrays, each set may keep up to eight cleared
 arrays of 256 byte-slice headers. A cache miss changes only physical
 allocation. Keep [logical row admissions, peaks and spill boundaries](memory.md)
 and both cost ceilings identical with or without reuse.
+
+Successive physical hash steps can address immutable inputs by position.
+Carry the original source coordinates and logical size of each match in
+bounded blocks. Flatten coordinates as each edge is added so a later
+probe does not keep earlier match lists alive. A missing inner position
+reads as NULL. Keep the source blocks valid for ordered evaluation and
+ordinary spill handover. Gather consumer columns at the end of the chain
+and preserve complete rows whenever the remaining work can spill them.

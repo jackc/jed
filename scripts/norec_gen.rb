@@ -10031,6 +10031,21 @@ def host_payload_join(out, packets, rng)
     out << "# max_cost: 2000000" << "# max_query_memory_bytes: 4194304"
     q(out, "IIIII", sql, expected)
   end
+
+  # The text key dies after the fanout, but each copy of the original
+  # id must reach the point probe, even on the NULL-extended row.
+  copies = tags.drop(180).flat_map do |id, _, _, s, _|
+    hits = tags.count { |row| s && row[3] == s }
+    Array.new([hits, 1].max, packets.fetch(id))
+  end
+  expected = [copies.size, copies.sum { |row| row[1] * 3 }].map(&:to_s)
+  [["b.s", "c.id", "lane_scale(c.v,3)", ""],
+   ["(b.s||'')", "c.id+0+0", "c.v*3", ROW_FOLD_FILTER]].each do |key, pk, value, filter|
+    sql = "SELECT count(*)#{filter},sum(#{value}) FROM tags a LEFT JOIN tags b ON #{key}=a.s " \
+          "LEFT JOIN packets c ON #{pk}=a.id WHERE a.id>=180"
+    out << "# max_cost: 2000000" << "# max_query_memory_bytes: 4194304"
+    q(out, "IT", sql, expected)
+  end
 end
 
 def host_join_fold(out, probes, by_key, step)

@@ -248,11 +248,6 @@ impl Input {
         }
         Ok(true)
     }
-    fn copy_body(&mut self, c: usize, src: &Self, from: usize, i: usize) {
-        // An unmatched probe may not have populated any columns yet.
-        let body = src.bodies.get(from).and_then(|col| col.get(i));
-        self.push_body(c, body.cloned().flatten());
-    }
     // Compact accepted rows in place, including probe and WHERE rejections.
     fn retain_at(&mut self, to: usize, from: usize) {
         if to == from {

@@ -328,7 +328,7 @@ func (r *typedRelation) joinKey(dst []byte, pos int, indices []int, types []data
 		if err := m.Step(); err != nil {
 			return nil, false, err
 		}
-		c, i := r.slot(pos, index)
+		c, i := r.joinSlot(pos, index)
 		if c.missing(i) {
 			present = false
 			m.Charge(unit)
@@ -528,6 +528,9 @@ func (db *engine) joinTyped(p *selectPlan, step typedHashStep, env *evalEnv, m *
 	if step.prefix {
 		own.chain.start(position, out)
 		matches = own.chain.steps[position].typedMatches
+		if position+1 == len(own.chain.steps) || p.phys.joinSteps[position+1].hashJoin != nil {
+			out.native.source.prefix = newJoinPrefix(left, right, step.ro)
+		}
 	} else {
 		storage := takeColumnBuffers()
 		defer storage.release()
@@ -600,6 +603,12 @@ func (db *engine) joinTyped(p *selectPlan, step typedHashStep, env *evalEnv, m *
 			if matched || !emitLeft {
 				continue
 			}
+			if out.hasPrefix() {
+				if err := out.pushPrefix(left, i, right, -1, step.ro); err != nil {
+					return nil, err
+				}
+				continue
+			}
 			if out.pairs != nil {
 				if err := out.pushPair(i, -1); err != nil {
 					return nil, err
@@ -633,7 +642,7 @@ func (db *engine) joinTyped(p *selectPlan, step typedHashStep, env *evalEnv, m *
 			if !ok {
 				continue
 			}
-			if err := out.pushMatch(i, j, row, &spare); err != nil {
+			if err := step.pushOrdered(out, i, j, row, &spare); err != nil {
 				return nil, err
 			}
 			matched = true
@@ -642,7 +651,7 @@ func (db *engine) joinTyped(p *selectPlan, step typedHashStep, env *evalEnv, m *
 			for j := range right.types {
 				row[step.ro+j] = NullValue()
 			}
-			if err := out.pushMatch(i, -1, row, &spare); err != nil {
+			if err := step.pushOrdered(out, i, -1, row, &spare); err != nil {
 				return nil, err
 			}
 		}
@@ -720,7 +729,7 @@ func (db *engine) spilledProbe(p *selectPlan, env *evalEnv, m *costMeter, left *
 			return err
 		}
 		matched = true
-		return out.pushMatch(pos, j, row, &spare)
+		return step.pushOrdered(out, pos, j, row, &spare)
 	})
 	return matched, err
 }
@@ -729,13 +738,13 @@ func (db *engine) spilledProbe(p *selectPlan, env *evalEnv, m *costMeter, left *
 // original slots and append NULLs, even when ON rejected a whole bucket.
 // If this row triggers spill, the ordinary emitter owns it.
 func (s *rowSpool) appendUnmatched(left *typedRelation, pos, padding int) (bool, error) {
-	size := left.sizeAt(pos, nil) + int64(padding)*memoryValue
+	size := left.joinSize(pos) + int64(padding)*memoryValue
 	if ok, err := s.admitTyped(size); !ok || err != nil {
 		return false, err
 	}
 	dst, at := s.native.source.appendSlot()
 	for j := range left.types {
-		c, i := left.slot(pos, j)
+		c, i := left.joinSlot(pos, j)
 		dst[j].copySlot(at, c, i)
 	}
 	for j := len(left.types); j < len(dst); j++ {
@@ -745,10 +754,27 @@ func (s *rowSpool) appendUnmatched(left *typedRelation, pos, padding int) (bool,
 }
 
 func (r *typedRelation) readInto(pos int, row storedRow) {
+	if p := r.prefix; p != nil {
+		positions := p.positions(pos)
+		for j, col := range p.columns {
+			c, i := col.at(positions)
+			row[j] = c.value(i)
+		}
+		return
+	}
 	b := &r.blocks[pos/typedBatchRows]
 	for j := range b.columns {
 		row[j] = b.columns[j].value(pos % typedBatchRows)
 	}
+}
+
+func (s *rowSpool) hasPrefix() bool { return s.native != nil && s.native.source.prefix != nil }
+
+func (step *typedHashStep) pushOrdered(s *rowSpool, probe, build int, row storedRow, spare *storedRow) error {
+	if s.hasPrefix() {
+		return s.pushPrefix(step.left.native.source, probe, step.right.native.source, build, step.ro)
+	}
+	return s.pushMatch(probe, build, row, spare)
 }
 
 func (s *rowSpool) pushMatch(probe, build int, row storedRow, spare *storedRow) error {
@@ -853,10 +879,10 @@ func (x *typedMatches) gather(left *typedRelation, pos int, right *typedRelation
 		needed = &x.onInputs
 	}
 	for j := range left.types {
-		if !needed[lo+j] {
+		if !needed[lo+j] || lo+j >= ro && lo+j < ro+len(right.types) {
 			continue
 		}
-		src, i := left.slot(pos, j)
+		src, i := left.joinSlot(pos, j)
 		col := &b.columns[lo+j]
 		clear(col.nulls[:])
 		for at := range hits {
@@ -873,7 +899,7 @@ func (x *typedMatches) gather(left *typedRelation, pos int, right *typedRelation
 func (x *typedMatches) emit(left *typedRelation, pos int, right *typedRelation, hits []int, lo, ro int, out *rowSpool, m *costMeter) (bool, bool, error) {
 	b := &x.input
 	b.rows = len(hits)
-	x.gather(left, pos, right, hits, lo, ro, out.pairs != nil)
+	x.gather(left, pos, right, hits, lo, ro, out.pairs != nil || out.hasPrefix())
 	if len(x.spanPairs) != 0 && x.windowTrips(m, 0) {
 		return false, false, nil
 	}
@@ -891,11 +917,17 @@ func (x *typedMatches) emit(left *typedRelation, pos int, right *typedRelation, 
 		if keep[i/64]&(uint64(1)<<(63-i%64)) == 0 {
 			continue
 		}
-		if out.pairs != nil {
-			if err := out.pushPair(pos, hits[i]); err != nil {
+		if out.pairs != nil || out.hasPrefix() {
+			var err error
+			if out.pairs != nil {
+				err = out.pushPair(pos, hits[i])
+			} else {
+				err = out.pushPrefix(left, pos, right, hits[i], ro)
+			}
+			if err != nil {
 				return false, false, err
 			}
-			if out.pairs == nil && i+1 < len(hits) {
+			if out.pairs == nil && !out.hasPrefix() && i+1 < len(hits) {
 				// The prefix spilled. Restore complete rows for the suffix
 				// without rechecking the predicate.
 				x.gather(left, pos, right, hits, lo, ro, false)

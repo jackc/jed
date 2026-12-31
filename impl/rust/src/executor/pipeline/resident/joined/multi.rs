@@ -1,5 +1,5 @@
 //! Physical join prefixes over bound columns. Staged steps keep only
-//! touched columns in logical slots. A fully indexed chain keeps one
+//! columns needed after the step. A fully indexed chain keeps one
 //! active position per relation and copies columns only at its leaves.
 use super::*;
 use probes::Lookup;
@@ -124,6 +124,7 @@ struct Edge<'a> {
     tests: Tests,
     keys: Option<HashColumns<'a>>,
     lookup: Option<Lookup<'a>>,
+    output: Projection,
 }
 
 impl Edge<'_> {
@@ -144,26 +145,55 @@ fn empty(width: usize) -> Input {
     }
 }
 
-// Bind each demanded slot once as its relation enters the prefix. A
-// word copy never visits the reference-counted body columns.
+impl Input {
+    // Each surviving body column receives one entry for every match,
+    // including NULL extensions. Charge the whole row in finish_match.
+    fn copy_body(&mut self, c: usize, src: &Self, from: usize, i: usize) {
+        if self.bodies.is_empty() {
+            self.bodies.resize_with(self.cols.len(), Vec::new);
+        }
+        self.bodies[c].push(src.body(from, i).cloned());
+    }
+}
+
+// Distinguish demand for the actual value from the logical payload of
+// the row. Even a prefix with no live columns can carry variable bytes.
 #[derive(Default)]
 struct Projection {
     words: Vec<usize>,
     bodies: Vec<usize>,
+    sized: bool,
 }
 
 impl Projection {
-    fn include(&mut self, plan: &SelectPlan, ri: usize, bodies: &[usize]) {
-        for (i, &used) in plan.rel_masks[ri].iter().enumerate() {
-            if used {
+    fn prefix(plan: &SelectPlan, depth: usize, live: &[bool], bodies: &[usize]) -> Self {
+        let mut output = Self::default();
+        for pos in 0..=depth {
+            let ri = optimize::physical_rel_ordinal(plan, pos);
+            for (i, &used) in plan.rel_masks[ri].iter().enumerate() {
+                if !used {
+                    continue;
+                }
                 let c = plan.rels[ri].offset + i;
                 if bodies.binary_search(&c).is_ok() {
-                    self.bodies.push(c);
-                } else {
-                    self.words.push(c);
+                    output.sized = true;
+                    if live[c] {
+                        output.bodies.push(c);
+                    }
+                } else if live[c] {
+                    output.words.push(c);
                 }
             }
         }
+        output
+    }
+
+    fn finish_match(&self, out: &mut Input, extra: i64) {
+        if self.sized {
+            out.sizes.push(extra);
+            out.payload += extra;
+        }
+        out.n += 1;
     }
 }
 
@@ -172,9 +202,11 @@ pub(super) fn produce(
     env: &EvalEnv,
     m: &mut Meter,
     b: &mut Budget,
-    bodies: &[usize],
+    slots: &Slots,
 ) -> Result<Option<Joined>> {
     let n = plan.rels.len();
+    let bodies = &slots.bodies;
+    let streamed = b.bounded && plan.indexed_join_chain();
     let physical = plan.phys.relation_order.len() == n && plan.phys.join_steps.len() == n - 1;
     let ons = plan.join_ons();
     let Some(filter) = Tests::bind(plan.post_join_filter().iter(), bodies, env.params) else {
@@ -196,7 +228,10 @@ pub(super) fn produce(
         scans: (0..n).map(|_| Scan::default()).collect(),
         input: empty(plan.rels.iter().map(|r| r.col_count).sum()),
     };
-    for depth in 1..n {
+    // Walk physical edges backwards. The current ON, hash and seek
+    // operands are needed by its input, not necessarily by its output.
+    let mut live = slots.required_after_join(plan);
+    for depth in (1..n).rev() {
         let inner = optimize::physical_rel_ordinal(plan, depth);
         let pos = depth - 1;
         let (indices, hash) = if physical {
@@ -225,16 +260,38 @@ pub(super) fn produce(
         ) else {
             return Ok(None);
         };
+        let output = if streamed && depth < n - 1 {
+            Projection::default()
+        } else {
+            Projection::prefix(plan, depth, &live, bodies)
+        };
+        if !streamed && depth > 1 {
+            for on in indices.iter().filter_map(|&i| ons[i].as_ref()) {
+                for expr in &on.conjuncts {
+                    collect_touched(expr, 0, &mut live);
+                }
+            }
+            if let Some(hash) = hash {
+                for key in &hash.keys {
+                    live[key.left] = true;
+                }
+            }
+            if let Some(lookup) = &lookup {
+                lookup.require_keys(&mut live);
+            }
+        }
         edges.push(Edge {
             inner,
             keys,
             lookup,
             tests,
+            output,
             keep_left: indices
                 .iter()
                 .any(|&i| matches!(plan.joins[i].kind, JoinKind::Left)),
         });
     }
+    edges.reverse();
     let mut sources = Vec::with_capacity(n);
     let mut total = 0;
     for (ri, scan) in joined.scans.iter_mut().enumerate() {
@@ -255,8 +312,8 @@ pub(super) fn produce(
         sources.push(input);
     }
     let driver = optimize::physical_rel_ordinal(plan, 0);
-    if b.bounded && plan.indexed_join_chain() {
-        if !joined.depth_first(plan, &mut edges, &mut sources, total, b, m, bodies)? {
+    if streamed {
+        if !joined.depth_first(plan, &mut edges, &mut sources, total, b, m)? {
             return Ok(None);
         }
     } else {
@@ -290,14 +347,11 @@ pub(super) fn produce(
                 joined.input.bodies[offset + c] = body;
             }
         }
-        let mut active = Projection::default();
-        active.include(plan, driver, bodies);
         // Drop each step's retained hash frames with its source spool.
         for (pos, mut edge) in edges.into_iter().enumerate() {
             let ri = edge.inner;
             let rel = &plan.rels[ri];
             let right = &mut sources[ri];
-            active.include(plan, ri, bodies);
             let row = if full {
                 width(joined.input.cols.len())
             } else {
@@ -309,7 +363,6 @@ pub(super) fn produce(
             step.hash = edge.keys.is_some();
             let scan = &mut joined.scans[ri];
             let stage = Stage {
-                active: &active,
                 offset: rel.offset,
                 row,
                 prior: total + bytes,
@@ -346,8 +399,7 @@ pub(super) fn produce(
 // Logical layout and existing reservations while one prefix is built.
 // Only active columns need storage. Every logical slot contributes
 // to the width, including slots reserved for later physical inputs.
-struct Stage<'a> {
-    active: &'a Projection,
+struct Stage {
     offset: usize,
     row: i64,
     prior: i64,
@@ -363,7 +415,6 @@ fn extend(
     m: &mut Meter,
 ) -> Result<Option<Input>> {
     let Stage {
-        active,
         offset,
         row,
         mut prior,
@@ -441,10 +492,13 @@ fn extend(
             }
         };
         let mut append = |j: usize, m: &Meter, next: &mut Input| {
-            let mut bytes = (next.n + 1) as i64 * row;
-            if !active.bodies.is_empty() {
-                bytes += next.payload + left.extra(i) + right.extra(j);
-            }
+            let active = &edge.output;
+            let extra = if active.sized {
+                left.extra(i) + right.extra(j)
+            } else {
+                0
+            };
+            let bytes = (next.n + 1) as i64 * row + next.payload + extra;
             if !b.phase_with(m, prior + candidates, &[bytes]) {
                 return false;
             }
@@ -458,7 +512,7 @@ fn extend(
                     next.copy_body(c, left, c, i);
                 }
             }
-            next.n += 1;
+            active.finish_match(next, extra);
             true
         };
         // A loop consumes a contiguous range. A hash probe instead
@@ -494,13 +548,10 @@ impl Joined {
         mut live: i64,
         b: &mut Budget,
         m: &mut Meter,
-        bodies: &[usize],
     ) -> Result<bool> {
         let order = &plan.phys.relation_order;
         let mut slot = vec![];
-        let mut used = Projection::default();
         for (ri, mask) in plan.rel_masks.iter().enumerate() {
-            used.include(plan, ri, bodies);
             for c in 0..mask.len() {
                 slot.push((ri, c));
             }
@@ -536,14 +587,17 @@ impl Joined {
                 step.matches += 1;
             }
             if depth == edges.len() {
-                let mut size = self.input.bytes() + row;
-                if !used.bodies.is_empty() {
-                    size += inputs
+                let used = &edges.last().unwrap().output;
+                let extra = if used.sized {
+                    inputs
                         .iter()
                         .zip(&pos)
                         .map(|(r, &i)| r.extra(i))
-                        .sum::<i64>();
-                }
+                        .sum::<i64>()
+                } else {
+                    0
+                };
+                let size = self.input.bytes() + row + extra;
                 if !b.phase_with(m, live, &[size]) {
                     return Ok(false);
                 }
@@ -555,7 +609,7 @@ impl Joined {
                     let (r, i) = slot[c];
                     self.input.copy_body(c, &inputs[r], i, pos[r]);
                 }
-                self.input.n += 1;
+                used.finish_match(&mut self.input, extra);
                 pos[ri] += 1;
                 continue;
             }

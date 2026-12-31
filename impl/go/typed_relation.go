@@ -16,6 +16,7 @@ type relationBuffer struct {
 }
 
 type typedRelation struct {
+	prefix  *joinPrefix // non-nil only between physical hash steps
 	types   []colType
 	blocks  []typedBlock
 	text    retainedText
@@ -1551,6 +1552,16 @@ func (s *rowSpool) keepTyped(r *typedReader) bool {
 }
 
 func (r *typedReader) each(fn func(storedRow) error) error {
+	if r.source.prefix != nil {
+		for i := range r.source.n {
+			row := make(storedRow, len(r.source.types))
+			r.source.readInto(i, row)
+			if err := fn(row); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
 	for k := range r.source.blocks {
 		b := &r.source.blocks[k]
 		for i := range b.rows {

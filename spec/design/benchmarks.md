@@ -363,6 +363,13 @@ filter. Count variable-width values from both prefixes so a child
 overwriting a pending sibling changes the result. Measure Go allocation
 counts and bytes separately from elapsed time with `JED_BENCH_ALLOCS=1`.
 
+Pair SQL and registered expressions over four more multiway joins
+that consume just the final table's value. Hold the join conditions,
+match counts and physical steps fixed. Exercise a five-way hash chain,
+a hybrid with a late comparison, indexed fetches and a preserved
+driver whose key is needed after NULL extension. These eight cases
+separate the cost of finding matches from carrying earlier columns.
+
 Finally generate the medium issue-tracker fixture locally and run the
 eight reads aggregating join output. Use unchanged workload SQL, seeds
 and bindings, raising the iteration ceiling for calibration. Check the
@@ -385,7 +392,7 @@ Use a temporary database and retain only the ordinary benchmark
 manifests, timings and profiles. `mise run bench:join_pairs --tracker-only`
 runs just these eight reads. For queries with several sampled bindings
 the TSV lists estimates, costs, driver counts and final matches in
-execution order, separated by commas. The full matrix has **2,576
+execution order, separated by commas. The full matrix has **2,584
 cases per core**. Exercise long duplicate runs, resource errors, fresh
 executions and forced spill in the shared corpus.
 

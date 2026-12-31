@@ -694,6 +694,10 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     from retained results. Reuse probe buffers and lookup state, preserve
     unread siblings and measure allocations alongside the paired joins.
     Check nested fanout, cost limits, peak memory and spill contents.
+  - [x] Reduce [intermediate join materialization](spec/design/layout-classes.md#common-aggregate-consumer)
+    across the cores. Keep source positions or carry columns through
+    their last physical use. Preserve logical payload charges and
+    exercise late keys and narrow consumers in the 2,584-case matrix.
   - [ ] _follow-on:_ remaining index-driven streaming scans, streaming joins and join conditions,
     filters evaluated inside tree walks, filtered operands without a ready selection,
     spilled aggregate operands, remaining
