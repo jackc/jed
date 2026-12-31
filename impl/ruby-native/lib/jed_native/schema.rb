@@ -193,9 +193,6 @@ module JedNative
                 action[:domain] ? column[:domain] = action[:domain] : column.delete(:domain)
               end
               validate_type(column[:type], column[:type_mod])
-              if %w[json jsonpath].include?(column[:type]) && t[:constraints].any? { |constraint| %i[primary_key unique].include?(constraint[:kind]) && constraint[:columns].include?(column[:name]) }
-                raise Error.new('0A000', 'type is not keyable')
-              end
               retype_identity_sequence([t[:name], index], column, old_type) if column[:identity]
               retype_column_default(column, declared, action)
               # The slot of a virtual column stays NULL; reads evaluate under the new type (§6.4).

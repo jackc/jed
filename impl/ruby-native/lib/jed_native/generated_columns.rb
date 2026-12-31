@@ -24,6 +24,7 @@ module JedNative
         # A domain column arrives erased to its base, its domain kept beside it.
         columns.each { |column| check_virtual_column_type(column[:name], column[:domain] || column[:type]) if column[:virtual] }
         definition = { name: stmt[:name], columns: columns, constraints: [] }
+        resolve_key_columns(columns, inline_constraints(columns) + (stmt[:constraints] || []))
         columns.each { |column| validate_generation(definition, column) if column[:generated] }
         inline = columns.flat_map { |column| column[:constraints] || [] }.select { |constraint| constraint[:kind] == :foreign_key }
         validate_generated_foreign_keys(columns, stmt[:constraints] || [], inline)

@@ -6,23 +6,33 @@ module JedNative
   module Constraints
     def validate_definition(table)
       columns = table_columns(table)
+      resolve_key_columns(columns, table[:constraints])
       table[:constraints].each do |constraint|
-        names = constraint[:columns]
-        if names
-          names.each { |name| raise Error.new('42703', "unknown column #{name}") unless columns.any? { |c| c[:name] == name } }
-          raise Error.new('42701', 'column appears twice in constraint') unless names.uniq.length == names.length
-          if %i[primary_key unique].include?(constraint[:kind])
-            names.each { |name| key_type_gate(columns.find { |c| c[:name] == name }[:type]) }
-          end
-        end
         next unless constraint[:kind] == :check
         schema_expression_structure(constraint[:expr], :check)
         compile_boolean_value(constraint[:expr], columns)
       end
       table[:constraints].each do |constraint|
-        resolve_foreign_key(table, constraint) if constraint[:kind] == :foreign_key
+        next unless constraint[:kind] == :foreign_key
+        constraint_columns(constraint, columns)
+        resolve_foreign_key(table, constraint)
       end
       name_constraints(table)
+    end
+
+    # The columns of a table's keys are looked up before its expressions are resolved.
+    def resolve_key_columns(columns, constraints)
+      constraints.each do |constraint|
+        next unless %i[primary_key unique].include?(constraint[:kind])
+        constraint_columns(constraint, columns).each { |column| key_type_gate(column[:type]) }
+      end
+    end
+
+    def constraint_columns(constraint, columns)
+      names = constraint[:columns]
+      found = names.map { |name| columns.find { |column| column[:name] == name } || raise(Error.new('42703', "unknown column #{name}")) }
+      raise Error.new('42701', 'column appears twice in constraint') unless names.uniq.length == names.length
+      found
     end
 
     # json, jsonb and jsonpath have no key encoding (json.md §1, jsonpath.md §1): no primary key,

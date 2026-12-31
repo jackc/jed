@@ -326,13 +326,8 @@ module JedNative
       # In the order they are written: a column's stand between those of the table.
       constraints = constraints.each_with_index.sort_by { |constraint, index| [constraint[:definition_order] || -1, index] }.map(&:first)
       raise Error.new('42P16', 'multiple primary keys') if constraints.count { |c| c[:kind] == :primary_key } > 1
-      constraints.each do |constraint|
-        (constraint[:columns] || []).each do |column|
-          c = cols.find { |candidate| candidate[:name] == column }
-          raise Error.new('42703', "unknown column #{column}") unless c
-          c[:nullable] = false if constraint[:kind] == :primary_key
-        end
-      end
+      primary = constraints.find { |constraint| constraint[:kind] == :primary_key }
+      cols.each { |column| column[:nullable] = false if primary[:columns].include?(column[:name]) } if primary
       cols.each do |column|
         record_default(column, column[:default]) if column[:default] && !column[:identity]
       end

@@ -1,7 +1,7 @@
 # Several constraint clauses on one column, and the names their constraints take (constraints.md §4.3,
 # §5.2, §5.3, §6.2). A name is probed by dropping the constraint: 42704 if there is none. Verified
 # against PostgreSQL 18.
-# requires: ddl.create_table, ddl.primary_key, ddl.unique, ddl.check, ddl.foreign_key, ddl.alter_table, dml.insert, query.select, types.i32
+# requires: ddl.create_table, ddl.primary_key, ddl.unique, ddl.check, ddl.foreign_key, ddl.generated_column, ddl.alter_table, dml.insert, query.select, types.i32, types.json
 
 statement ok
 CREATE TABLE p (k i32 PRIMARY KEY, j i32 UNIQUE)
@@ -76,3 +76,21 @@ ALTER TABLE a ADD COLUMN x i32 UNIQUE
 
 statement ok
 ALTER TABLE a DROP CONSTRAINT a_x_key1
+
+# The columns of the keys are looked up first, then come the generated columns, the checks and the foreign
+# keys.
+statement error 42703
+CREATE TABLE e (x i32 GENERATED ALWAYS AS (x + 1) STORED, UNIQUE (nope))
+
+statement error 42P17
+CREATE TABLE e (x i32 GENERATED ALWAYS AS (x + 1) STORED, CHECK (nope > 1))
+
+statement error 42883
+CREATE TABLE e (x i32, FOREIGN KEY (nope) REFERENCES p, CHECK (length(x) > 1))
+
+# A conversion that does not exist comes before a key the new type cannot have.
+statement ok
+CREATE TABLE f (x i32 UNIQUE)
+
+statement error 42846
+ALTER TABLE f ALTER COLUMN x TYPE json USING x::json

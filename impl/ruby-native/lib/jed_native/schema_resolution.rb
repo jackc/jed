@@ -167,6 +167,7 @@ module JedNative
         survivor[:name] ||= constraints.filter_map { |constraint| constraint[:name] }.first if survivor
         table[:constraints] -= constraints.reject { |constraint| constraint.equal?(survivor) }
       end
+      super
       table[:constraints].each do |constraint|
         next unless constraint[:kind] == :exclude
         method = constraint[:method] || 'btree'
@@ -201,7 +202,6 @@ module JedNative
           validate_index_predicate(constraint[:where], table_columns(table))
         end
       end
-      super
     end
 
     def create_index(statement)
