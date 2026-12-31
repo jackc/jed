@@ -17,7 +17,7 @@ module JedNative
     end
     def payload(value, type = nil)
       case value
-      when nil, UUID then 0
+      when Integer, nil, UUID then 0
       when String, Bpchar then value.bytesize
       when Decimal
         coefficient = value.coefficient

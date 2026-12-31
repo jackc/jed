@@ -712,10 +712,11 @@ module JedNative
       debit(run.units + run.visited)
       if @query_memory
         gathered = query_memory_owner
-        positions = plan.projections.map { |expression| uncollated(expression).value }
-        positions = positions.each_index.uniq { |index| positions[index] }
+        slots = plan.projections.map { |expression| uncollated(expression).value }
+        positions = slots.each_index.uniq { |index| slots[index] }
+        types = plan.projections.values_at(*positions).map(&:type)
         begin
-          query_memory_add(gathered, rows.sum { |row| query_memory_key_bytes(positions.length == row.length ? row : row.values_at(*positions)) })
+          query_memory_add(gathered, query_memory_values_bytes(rows, positions, types))
         rescue Error => error
           raise unless cost_limited? && !FoldLane::ENDING_STATES.include?(error.sqlstate)
           return discard_column_run(attempt) || :declined

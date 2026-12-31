@@ -315,8 +315,13 @@ module JedNative
         end
         return bytes
       end
-      row.each_with_index do |value, index|
-        bytes += LogicalMemory.payload(value, columns && columns[index]&.dig(:type)) if !mask || index >= mask.length || mask[index]
+      index, count = 0, row.length
+      while index < count
+        value = row[index]
+        unless value.nil? || value.is_a?(Integer) || mask && index < mask.length && !mask[index]
+          bytes += LogicalMemory.payload(value, columns && columns[index]&.dig(:type))
+        end
+        index += 1
       end
       bytes
     end
@@ -325,9 +330,15 @@ module JedNative
     def query_memory_rows_bytes(rows, columns)
       return 0 if rows.empty?
       return rows.sum { |row| query_memory_row_bytes(row, columns) } unless rows.all? { |row| row.instance_of?(Array) }
-      wide = columns.each_index.reject { |index| JoinFootprint::SIZELESS.include?(columns[index][:type]) }
-      rows.length * (MemorySchedule::ROW + rows[0].length * MemorySchedule::VALUE) +
-        wide.sum { |index| rows.sum { |row| LogicalMemory.payload(row[index], columns[index][:type]) } }
+      rows.length * MemorySchedule::ROW + query_memory_values_bytes(rows, columns.each_index, columns.map { |column| column[:type] })
+    end
+
+    # The bytes of the values at some positions of rows, which have these types.
+    def query_memory_values_bytes(rows, positions, types)
+      rows.length * positions.size * MemorySchedule::VALUE + positions.each_with_index.sum do |position, index|
+        next 0 if JoinFootprint::SIZELESS.include?(types[index])
+        rows.sum { |row| LogicalMemory.payload(row[position], types[index]) }
+      end
     end
 
     # Whether an owner could take that many bytes more.
