@@ -70,7 +70,7 @@ module JedNative
       return if (labeled_collations? || @native_text_compilation_disabled) && columnar.text?
       return if fold_attempt?(plan) && !discardable_fold?(plan)
       attempt = meter_mark
-      run, sets = column_run(plan, columnar, width: plan.aggregates.length)
+      run, sets = column_run(plan, columnar, width: plan.aggregates.length, before: :scan)
       return unless run
       outcome = run.call(fits: group_allowance(columnar, sets))
       return discard_column_run(attempt) if outcome != :done || cost_limited? && run.owed >= cost_headroom
@@ -137,7 +137,7 @@ module JedNative
     def column_distinct(plan, output)
       columnar = distinct_plan(plan) or return
       attempt = meter_mark
-      run, groups = column_run(plan, columnar, width: columnar.first ? OrderUnits::FULL_SORT * CostSchedule::ORDER_WORK : 0)
+      run, groups = column_run(plan, columnar, width: columnar.first ? OrderUnits::FULL_SORT * CostSchedule::ORDER_WORK : 0, before: :scan)
       return unless run
       outcome = run.call(output: groups, fits: group_allowance(columnar, groups)) {}
       if outcome == :ceiling && !columnar.first

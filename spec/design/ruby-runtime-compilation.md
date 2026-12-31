@@ -481,12 +481,13 @@ programs both use it, and so does `x = ANY (array)` for a constant or a paramete
 kept with the plan, and that of parameters for one statement.
 
 The lookups of subqueries are made when the first row reaches the test. A subquery that fails there leaves the block to the row
-lanes, and under a ceiling an `IN` is read this way only if it has run before the block.
+lanes.
 
-What a scalar subquery may spend and hold under a limit depends on what the block has spent and holds when the
-first row asks for it. For a fold, a projection and a sort of one table that is known, so the filter is
-evaluated for the first row there, and only what its subqueries spent stays paid. A block whose first row
-does not ask for the value, or that reads all its rows before it tests one, runs by row.
+What a subquery may spend and hold under a limit depends on what the block has spent and holds when the first
+row asks for it. For a block over one table the spent units are known, so the filter is evaluated for its first
+row there, and only what the subqueries spent stays paid. The bytes are known for a fold, a projection and a
+sort. A block runs by row under a memory limit if it reads all its rows before it tests one, and under any
+limit if its first row does not ask for the value.
 
 **Correlated subqueries** (`correlated_bodies.rb`). The body of a scalar subquery, EXISTS, `IN`, ARRAY or
 LATERAL that reads the row around it runs once for each of those rows. A body over one base table that

@@ -343,12 +343,12 @@ module JedNative
         return nil
       end
       cost, lifetime, maximum, lifetime_maximum = @cost, @session_cost.total, @max_cost, @lifetime_max_cost
-      spent = @underway.initplan_spent || 0
+      spent = @underway.hoisted_spent || 0
       @max_cost, @lifetime_max_cost = 0, 0
       value = evaluate(expression, [])
       @cost, @session_cost.total, @max_cost, @lifetime_max_cost = cost, lifetime, maximum, lifetime_maximum
       cost = nil
-      ran = (@underway.initplan_spent || 0) - spent
+      ran = (@underway.hoisted_spent || 0) - spent
       debit(ran)
       value
     ensure

@@ -102,7 +102,7 @@ module JedNative
     def tested_rows(plan, index, scan, kept, whole:)
       # A subquery of the evaluator's conditions would reserve its own rows among these.
       return if (@query_memory || @spilling) && scan.rest.any? { |step| step.is_a?(Expression) && ColumnProgram.uncalled?(step) }
-      run, = column_run(plan, scan, index: index)
+      run, = column_run(plan, scan, index: index, before: :scan)
       return unless run
       reader = BatchRows.new(plan, index, touched_ordinals(plan, index), row_reference_columns(plan, index))
       slots, reserved = [], 0

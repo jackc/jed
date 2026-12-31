@@ -484,7 +484,9 @@ module JedNative
       quotient
     end
 
-    # Opens the pass of a relation of a block, or nil. `width` is what each kept row owes.
+    # Opens the pass of a relation of a block, or nil. `width` is what each kept row owes. `before` tells what
+    # the row lanes have spent and hold when they test the first row: units and bytes, from the pages of the
+    # scan, or :scan where they have read all of it, whose bytes are not known here.
     def column_run(plan, columnar, width: 0, index: 0, before: nil)
       stored = plan.relations[index].stored
       ranges = primary_ranges(stored, plan.physical.accesses[index] || PlanAccess::FULL)
@@ -493,8 +495,10 @@ module JedNative
       # A projection under a ceiling tests the large values of the rows it has reached.
       return if !plan.aggregate && cost_limited? && !primary_scan_units(stored, nil, columns).sum.zero?
       units = ranges.sum { |range| primary_range_units(stored, range, columns) }
-      if before && (cost_limited? || @query_memory) && !columnar.bulk? && (scalars = waiting_scalars(plan, columnar)).any? && (row = source.rows(0).first)
-        run_first_scalars(plan, scalars, row, before.call(units)) or return
+      if before && (cost_limited? || @query_memory) && !columnar.bulk? && (subqueries = waiting_subqueries(plan, columnar)).any? && (row = source.rows(0).first)
+        spent, held = before == :scan ? [units + source.length] : before.call(units)
+        return unless held || !@query_memory
+        run_first_subqueries(plan, subqueries, row, spent, held.to_i) or return
       end
       inputs = columnar.bulk? ? [] : column_inputs(columnar) or return
       state = columnar.state

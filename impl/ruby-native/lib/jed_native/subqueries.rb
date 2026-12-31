@@ -204,10 +204,7 @@ module JedNative
       known = @initplan_values&.[](query)
       return known[scope] if known&.key?(scope)
       data = expression.extra
-      before, spent = @cost, @underway.initplan_spent || 0
       relation = hoisted_query(query, data[:native_subplan])
-      # With what the subqueries inside it spent.
-      @underway.initplan_spent = spent + (@cost - before)
       value = query_expression_value(data[:query_kind], relation, expression.type, data[:row_value], data[:negated])
       # As in `hoisted`, this may be another table than the one read above.
       (@initplan_values[query] ||= {})[scope] = value if @initplan_values
@@ -310,7 +307,10 @@ module JedNative
     def hoisted(query, scope)
       known = @subquery_hoists[query]&.[](scope)
       return known if known
+      before, spent = @cost, @underway.hoisted_spent || 0
       result = retain_for_statement(yield)
+      # With what the subqueries inside it spent.
+      @underway.hoisted_spent = spent + (@cost - before)
       (@subquery_hoists[query] ||= {})[scope] = result
     end
 

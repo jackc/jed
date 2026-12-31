@@ -46,12 +46,12 @@ module NativeCompiledJoinsTests
   end
   JedNative::Engine.prepend(Sorts)
 
-  # Counts the scans whose scalar subqueries ran for their first row, under a limit.
-  module FirstScalars
+  # Counts the scans whose subqueries ran for their first row, under a limit.
+  module FirstSubqueries
     TALLY = Hash.new(0)
-    def run_first_scalars(...) = super.tap { |ran| TALLY[!!ran] += 1 }
+    def run_first_subqueries(...) = super.tap { |ran| TALLY[!!ran] += 1 }
   end
-  JedNative::Engine.prepend(FirstScalars)
+  JedNative::Engine.prepend(FirstSubqueries)
 
   # Counts the blocks whose joined rows were grouped or told apart by column.
   module Groups
@@ -288,15 +288,20 @@ module NativeCompiledJoinsTests
   ].freeze
 
   # Set operations over arms that have the types of the result.
-  SCALARS = [
+  FILTERED = [
     'SELECT count(*), sum(t.b) FROM t WHERE t.d > (SELECT avg(d) FROM u)',
     'SELECT t.a, count(*), max(t.d) FROM t WHERE t.b < (SELECT max(a) FROM u WHERE wide > (SELECT min(wide) FROM u)) GROUP BY t.a',
     'SELECT t.id, t.c FROM t WHERE t.id > (SELECT avg(id) FROM u)',
     'SELECT t.id, t.b FROM t WHERE t.b > (SELECT min(b) FROM t) ORDER BY t.b DESC, t.id LIMIT 7',
     'SELECT t.id, t.c FROM t WHERE t.b <> (SELECT max(b) FROM t) AND t.id > (SELECT min(id) FROM u) ORDER BY t.c, t.id',
-    # Only a later row asks for the value, and this block reads all its rows before it tests one.
-    'SELECT count(*) FROM t WHERE t.id < 5 OR t.b > (SELECT avg(b) FROM t)',
-    'SELECT count(DISTINCT t.a) FROM t WHERE t.b > (SELECT avg(b) FROM t)'
+    'SELECT t.id FROM t WHERE t.a + 0 IN (SELECT a FROM u WHERE flag)',
+    'SELECT t.id FROM t WHERE t.a NOT IN (SELECT a FROM u WHERE a IS NOT NULL) ORDER BY t.b, t.id LIMIT 5',
+    'SELECT count(*), sum(t.a) FROM t WHERE t.a NOT IN (SELECT a FROM u WHERE d > 20)',
+    # These read all their rows before they test one, which only a memory limit can tell.
+    'SELECT count(DISTINCT t.a) FROM t WHERE t.b > (SELECT avg(b) FROM t)',
+    'SELECT DISTINCT t.a FROM t WHERE t.b > (SELECT avg(b) FROM t)',
+    # Only a later row asks for the value.
+    'SELECT count(*) FROM t WHERE t.id < 5 OR t.b > (SELECT avg(b) FROM t)'
   ].freeze
 
   SETS = [
@@ -348,7 +353,7 @@ module NativeCompiledJoinsTests
   def limits_fall_where_they_did
     random = Random.new(7)
     stores do |database, _|
-      (QUERIES + KEYED_LOOPS + COMPUTED_INPUTS + SORTS + PROBED_GROUPS + JOINED_GROUPS + FREE_DECIMALS.map(&:last) + SEMI_JOINS + CORRELATED + CORRELATED_JOINS + SCALARS + SETS + FAILING).each do |sql|
+      (QUERIES + KEYED_LOOPS + COMPUTED_INPUTS + SORTS + PROBED_GROUPS + JOINED_GROUPS + FREE_DECIMALS.map(&:last) + SEMI_JOINS + CORRELATED + CORRELATED_JOINS + FILTERED + SETS + FAILING).each do |sql|
         cost = same_answers(database, sql, {})[-2]
         [cost, cost + 1, 1 + random.rand(cost), 1 + random.rand(cost)].each { |ceiling| same_answers(database, sql, max_cost: ceiling) }
         peak = same_answers(database, sql, max_query_memory_bytes: 10_000_000)[-3]
@@ -416,11 +421,11 @@ module NativeCompiledJoinsTests
         outcome(database, sql, On.merge(max_query_memory_bytes: 10_000_000))
         assert(Groups::TALLY == { true => 1 }, "#{store} ran #{sql} under a memory limit as #{Groups::TALLY}")
       end
-      SCALARS.each_with_index do |sql, index|
-        [{ max_cost: 10_000_000 }, { max_query_memory_bytes: 10_000_000 }].each do |options|
-          FirstScalars::TALLY.clear
+      [[{ max_cost: 10_000_000 }, 10], [{ max_query_memory_bytes: 10_000_000 }, 8]].each do |options, count|
+        FILTERED.each_with_index do |sql, index|
+          FirstSubqueries::TALLY.clear
           outcome(database, sql, On.merge(options))
-          assert(FirstScalars::TALLY[true].positive? == (index < 5), "#{store} ran the subquery of #{sql} with #{options} as #{FirstScalars::TALLY}")
+          assert(FirstSubqueries::TALLY[true].positive? == (index < count), "#{store} ran the subquery of #{sql} with #{options} as #{FirstSubqueries::TALLY}")
         end
       end
       SORTS.first(4).each do |sql|

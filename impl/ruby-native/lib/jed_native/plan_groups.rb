@@ -153,7 +153,7 @@ module JedNative
       return if @query_memory || plan.contradiction? || !folds_one_scan?(plan) || fold_attempt?(plan) && !discardable_fold?(plan)
       columnar = column_plan(plan) or return
       attempt = meter_mark
-      run, groups = column_run(plan, columnar, width: plan.aggregates.length)
+      run, groups = column_run(plan, columnar, width: plan.aggregates.length, before: :scan)
       rows = fold_columns(plan, columnar, run, groups, attempt) { discard_column_run(attempt) }
       return rows unless rows && cost_limited? && cost_headroom <= 0
       # At the ceiling it depends on the order of the work whether the block can go on.

@@ -29,7 +29,7 @@ module JedNative
       :cte_working_tables, :executing_set, :admitted_insert, :carried_values, :staged_tables, :written_keys,
       :rewritten_rows, :durable_writer, :queued_references, :running_statement, :applied_casts,
       :cursor_buffered_output, :select_depth, :root_buffered, :taken_aggregate_inputs, :direct_argument_meter,
-      :cursor_statement_clock, :tx_clock, :tx_clock_owner, :cast_members, :converted_members, :initplan_spent,
+      :cursor_statement_clock, :tx_clock, :tx_clock_owner, :cast_members, :converted_members, :hoisted_spent,
       :held_inputs, :changed_domains, :redefined_domains, :query_memory_materialize,
       :regex_charged, :regex_programs, :regex_dispatch_active, :scratch_stream, :host_prepared,
       :member_positions, :listed_members, :group_row, :query_memory_retained, :query_memory_window_partition_owner,
