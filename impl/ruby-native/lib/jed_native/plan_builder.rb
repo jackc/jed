@@ -143,15 +143,14 @@ module JedNative
       chain = []
       (statement[:from] || []).each_with_index do |source, index|
         joins = (statement[:joins] || []).select { |join| (join[:from_index] || 0) == index }
+        while source[:kind] == :join_group && !source[:alias]
+          joins = source[:joins] + joins
+          source = source[:from].first
+        end
+        # A RIGHT or FULL join would also keep rows of its own once for all the rows of the items before.
         if !index.zero? && joins.any? { |join| %i[right full].include?(join_kind(join[:kind])) }
           source = { kind: :join_group, from: [source], joins: joins.map { |join| join.merge(from_index: 0) } }
           joins = []
-        end
-        while source[:kind] == :join_group && !source[:alias]
-          break if joins.empty? && !index.zero? && source[:joins].any? { |join| %i[right full].include?(join_kind(join[:kind])) }
-
-          joins = source[:joins] + joins
-          source = source[:from].first
         end
         chain << [source, :cross, nil]
         joins.each { |join| chain << [join[:relation], join_kind(join[:kind]), join] }
