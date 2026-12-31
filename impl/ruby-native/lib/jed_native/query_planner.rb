@@ -29,12 +29,12 @@ module JedNative
     def initialize(engine, params = [])
       @engine = engine
       @params = params
-      @values_read, @nulls_read, @answers, @bound_pairs, @rows_between = {}, {}, [], {}, {}
+      @values_read, @nulls_read, @answers, @bound_pairs, @rows_between = {}, {}, {}, {}, {}
       @engine_answers = {}
       @shapes = {}.compare_by_identity
       @bound_literals = {}.compare_by_identity
       @localized = {}
-      @readable_intervals = {}.compare_by_identity
+      @interval_facts = {}.compare_by_identity
       @gin_term_columns = {}.compare_by_identity
       @gin_term_tables = {}
       @common_tables = {}.compare_by_identity
@@ -56,8 +56,34 @@ module JedNative
     def same_reads?(params, counts = {})
       @values_read.all? { |index, value| params[index].eql?(value) } && @nulls_read.all? { |index, null| params[index].nil? == null } &&
         (@bound_pairs.empty? || same_pairs?(params)) && same_counts?(params, counts) &&
-        (@answers.empty? || dup.same_answers?(params)) &&
+        (@answers.empty? || @engine.with_bound(params) { dup.same_answers?(params) }) &&
         (@engine_answers.empty? || @engine.with_bound(params) { @engine_answers.each_value.all? { |question, given, answer| @engine.send(question, *given) == answer } })
+    end
+
+    # Asks this planner a question about an operand, a filter or an access. Where the answer rests on the
+    # values of parameters the plan depends on the answer and not on the values, so it serves all that give
+    # it. Whether they are NULL or in order is asked again more cheaply than the question, unless its
+    # answer is true: a filter that cannot hold is one for many reasons.
+    def remembered(question, *given)
+      return send(question, *given) if @params.nil? || @params.empty?
+
+      key = [question, *given.map(&:object_id)]
+      known = @answers[key]
+      return known.last if known
+
+      read = [@values_read, @nulls_read, @bound_pairs, @rows_between]
+      @values_read, @nulls_read, @bound_pairs, @rows_between = {}, {}, {}, {}
+      begin
+        answer = send(question, *given)
+        if @values_read.empty? && (answer != true || @nulls_read.empty? && @bound_pairs.empty?)
+          [@nulls_read, @bound_pairs, @rows_between].zip(read.drop(1)) { |own, all| all.merge!(own) }
+        else
+          @answers[key] = [question, given, answer]
+        end
+        answer
+      ensure
+        @values_read, @nulls_read, @bound_pairs, @rows_between = read
+      end
     end
 
     # The engine read a bound value for this planner.
@@ -85,15 +111,24 @@ module JedNative
       dup.tap { |copy| copy.own_memos(params) }
     end
 
-    # Whether what this planner asks of other parameters needs none of its tables.
-    def tables_unread? = @rows_between.empty? && @engine_answers.empty?
+    # Whether what the plan depends on of the engine's answers can be asked of another version of its tables.
+    def restable? = @engine_answers.empty?
 
-    # A planner without tables that knows which parameters its plan serves.
-    def rested
-      self.class.new(nil, @params).tap { |planner| planner.reads_of(@values_read, @nulls_read, @answers, @bound_pairs) }
+    # A planner that knows which parameters its plan serves and holds no table. nil when `names` lacks one.
+    def rested(names)
+      asked = asked_of do |table|
+        next unless table.is_a?(PlanTable)
+        name = names[table.stored] or return
+        PlanTable::Named.new(name, table.offset, table.nullable)
+      end
+      self.class.new(nil, @params).tap { |planner| planner.reads_of(@values_read, @nulls_read, @bound_pairs, *asked) }
     end
 
-    def serve(engine) = @engine = engine
+    # Goes on with the engine's current versions of the tables.
+    def serve(engine, tables)
+      @engine = engine
+      @answers, @rows_between = asked_of { |table| PlanTable.new(engine, tables.fetch(table.name), table.offset, nullable: table.nullable) if table.is_a?(PlanTable::Named) }
+    end
 
     # The lines of a plan this planner, or the one it was forked from, made.
     def describe(plan) = @engine.with_planner(self) { rendered_lines(plan, false) }
@@ -108,14 +143,23 @@ module JedNative
 
     protected
 
-    def reads_of(values, nulls, answers, pairs) = (@values_read, @nulls_read, @answers, @bound_pairs = values, nulls, answers, pairs)
+    def reads_of(values, nulls, pairs, answers, rows)
+      @values_read, @nulls_read, @bound_pairs, @answers, @rows_between = values, nulls, pairs, answers, rows
+    end
+
+    # The questions about other parameters, over the tables that the block puts in the place of theirs.
+    def asked_of(&replace)
+      [@answers.transform_values { |question, given, answer| [question, given.map { |part| replace.call(part) || part }, answer] },
+       @rows_between.transform_values { |(table, *bounds), rows| [[replace.call(table) || table, *bounds], rows] }]
+    end
 
     # Asks a copy of the planner its questions about other parameters.
     def same_answers?(params)
-      pairs = @bound_pairs
-      @params, @values_read, @nulls_read, @bound_pairs = params, {}, {}, {}
-      @bound_literals = {}.compare_by_identity
-      @answers.all? { |parts, answer| contradictory?(parts) == answer } && pairs.each_value.all? { |pair| apart?(*pair.bounds) == pair.apart }
+      asked, pairs = @answers, @bound_pairs
+      forget_values(params)
+      @values_read, @nulls_read, @answers, @bound_pairs, @rows_between, @engine_answers = {}, {}, {}, {}, {}, {}
+      asked.each_value.all? { |question, given, answer| send(question, *given) == answer } &&
+        pairs.each_value.all? { |pair| apart?(*pair.bounds) == pair.apart }
     end
 
     def same_counts?(params, counts)
@@ -140,13 +184,17 @@ module JedNative
 
     def integer_operand?(side) = integer_type?(side.type) && (side.kind == :param || side.kind == :literal && side.value.is_a?(Integer))
 
+    # Leaves what was made of the values of parameters.
+    def forget_values(params)
+      @params = params
+      @scan_inventories = {}
+      @bound_literals, @interval_facts = {}.compare_by_identity, {}.compare_by_identity
+    end
+
     # The literals and the estimates are left behind: a question's answer may be all that the other
     # parameters share.
     def own_memos(params)
-      @params = params
-      @scan_inventories = {}
-      @bound_literals = {}.compare_by_identity
-      @answers = @answers.dup
+      forget_values(params)
       instance_variables.each do |name|
         memo = instance_variable_get(name)
         instance_variable_set(name, memo.dup) if memo.is_a?(Hash)

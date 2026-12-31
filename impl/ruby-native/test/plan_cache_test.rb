@@ -256,7 +256,6 @@ module NativePlanCacheTests
     captured.close
   end
 
-  # The rows of a table that a statement does not read are no reason to plan it again.
   # On an analyzed table a plan serves every range that the histogram gives as many rows. Its rows, cost and
   # estimates are those of a statement planned for the range.
   def analyzed_ranges(database)
@@ -286,6 +285,37 @@ module NativePlanCacheTests
     captured&.close
   end
 
+  # A plan that finds rows by a set of values serves every set with as many of them that the planner counts
+  # alike: a repeated, absent or neighbouring key counts otherwise.
+  def members(database)
+    session, captured = database.session, database.session(capture_plan: true)
+    session.execute('CREATE TABLE pc_m (id i32 PRIMARY KEY, v i32, w text)')
+    session.execute("INSERT INTO pc_m SELECT g * 2, CASE WHEN g > 900 THEN 5 ELSE g END, 'w' || (g % 40)::text FROM generate_series(1, 1000) g")
+    three = [[4, 6, 8], [10, 20, 30], [4, 4, 4], [4, 4, 8], [4, 5, 6], [4, nil, 6], [2**31 - 1, 4, 6], [7, 9, 11], [-5, 0, 40], [100, 40, 12]]
+    [false, true].each do |analyzed|
+      session.execute('ANALYZE pc_m') if analyzed
+      { 'SELECT id, v FROM pc_m WHERE id IN ($1, $2, $3)' => three, 'SELECT id, w FROM pc_m WHERE id = ANY($1)' => [*three.map { |set| [set] }, [nil], [[]], [[4]], [[6]], [[4, 6]]],
+        'SELECT count(*) FROM pc_m WHERE v = $1' => [[1], [2], [5], [2000], [nil], [3]], 'SELECT a.id, b.w FROM pc_m a JOIN pc_m b ON b.id = a.v WHERE a.id IN ($1, $2, $3) ORDER BY a.id' => three,
+        'SELECT id FROM pc_m WHERE w = ANY($1) AND id > $2' => [[%w[w1 w2], 0], [%w[w3 w4], 9], [%w[w3 w3], 2], [['w1', nil], 7], [%w[w1], 7]] }.each do |sql, sets|
+        statement, watched = session.prepare(sql), captured.prepare(sql)
+        (sets + sets.first(2)).each do |params|
+          known = outcome(session, :query_prepared, statement, sql, params)
+          assert(known == fresh(database, sql, params), "#{sql} #{params}: a kept plan answers otherwise")
+          assert(estimates(captured, captured.prepare(sql), params) == estimates(captured, watched, params), "#{sql} #{params}: a kept plan is estimated otherwise")
+        end
+      end
+    end
+    statement = session.prepare('SELECT v FROM pc_m WHERE id IN ($1, $2, $3)')
+    20.times { |low| session.query_prepared(statement, 100 + low * 2, 300 + low * 2, 500 + low * 6).rows }
+    plans = NativeCachedPlans.statements(session).last.plans.length
+    assert(plans == 1, "sets of one size were planned #{plans} times")
+    session.execute('DROP TABLE pc_m')
+  ensure
+    session&.close
+    captured&.close
+  end
+
+  # The rows of a table that a statement does not read are no reason to plan it again.
   def unrelated(database)
     session = database.session
     sql = 'SELECT a.id, b.v FROM pc_a a JOIN pc_b b ON b.id = a.k WHERE a.id > $1 ORDER BY a.id'
@@ -320,7 +350,8 @@ module NativePlanCacheTests
     touch = -> { %w[pc_a pc_b pk_a pk_b].each { |table| database.execute("UPDATE #{table} SET k = k WHERE id = 1") } }
     # The first write after an ANALYZE makes its statistics stale, which the planner reads.
     touch.call
-    [*STATEMENTS.first(5), STATEMENTS[7], *KEYED, 'SELECT id, k FROM pk_a WHERE id > $1 ORDER BY id LIMIT 3', 'SELECT count(*) FROM pc_b WHERE k = $1'].each do |sql|
+    [*STATEMENTS.first(5), STATEMENTS[7], *KEYED, 'SELECT id, k FROM pk_a WHERE id > $1 ORDER BY id LIMIT 3', 'SELECT count(*) FROM pc_b WHERE k = $1',
+     'SELECT k FROM pk_a WHERE id IN ($1, 5, 9)'].each do |sql|
       kept = [session, captured].map { |own| own.prepare(sql) }
       read = lambda do
         [outcome(session, :query_prepared, kept[0], sql, [2]), estimates(captured, kept[1], [2])]
@@ -370,6 +401,7 @@ module NativePlanCacheTests
     reuse(database)
     ranges(database)
     analyzed_ranges(database)
+    members(database)
     unrelated(database)
     keyed(database)
     keyed_in_blocks(database)

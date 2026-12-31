@@ -50,10 +50,7 @@ module JedNative
 
     def integer_type?(type) = INTEGER_TYPES.include?(type)
 
-    def integer_in_range?(type, value)
-      bits = Types::INTEGER_BITS[type]
-      value >= -(1 << (bits - 1)) && value < (1 << (bits - 1))
-    end
+    def integer_in_range?(type, value) = value.bit_length < Types::INTEGER_BITS[type]
 
     # Fixed for one execution of the relation: no column, no volatile call.
     # `outer` also admits an enclosing query's row.
@@ -195,6 +192,10 @@ module JedNative
       shape = shape(array)
       return shape.args.length if shape.kind == :array
 
+      shape.kind == :param ? remembered(:constant_array_length, array) : constant_array_length(array)
+    end
+
+    def constant_array_length(array)
       known = constant(array)
       return nil unless known
       return 0 if known.value.nil?

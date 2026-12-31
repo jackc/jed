@@ -96,6 +96,10 @@ module JedNative
     def &(other) = Selectivity.new(:and, self, other)
     def |(other) = Selectivity.any([self, other])
     def invert = Selectivity.new(:not, self)
+    def ==(other)
+      equal?(other) || other.is_a?(Selectivity) && @kind == other.kind && @left == other.left && @right == other.right
+    end
+
     def zero? = @kind == :zero
     def unique? = @kind == :unique
 

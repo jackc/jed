@@ -158,6 +158,15 @@ module JedNative
         combine_conjuncts(expression) do |left, right|
           left ? paired_range_statistics(left, right, table) || Selectivity.of(:paired_range) : selectivity(right, table)
         end
+      when :const, :null then structural_selectivity(expression)
+      else remembered(:condition_selectivity, expression, table)
+      end
+    end
+
+    # The same of a condition that is not a conjunction.
+    def condition_selectivity(expression, table)
+      shape = shape(expression)
+      case shape.kind
       when :or, :in_list then disjunction_selectivity([expression], table)
       when :not
         size = size_filter(expression, table)

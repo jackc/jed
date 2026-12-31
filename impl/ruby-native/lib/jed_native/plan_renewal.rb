@@ -29,10 +29,13 @@ module JedNative
       table = cached.tables[name]
       return true if table.is_a?(RestedTable)
       return false unless cached.reads && (facts = planning_facts(table)) && cached.plans.all? { |custom| renewable?(custom) }
-      cached.plans.map! do |custom|
+      names = {}.compare_by_identity
+      cached.tables.each { |known, version| names[version] = known }
+      planners = cached.plans.map { |custom| custom.planner.rested(names) or return false }
+      cached.plans = cached.plans.zip(planners).map do |custom, planner|
         plan = custom.plan.unread
         plan.relations.each { |relation| relation.stored = name if relation.stored.equal?(table) }
-        PlanExecution::CustomPlan.new(custom.planner.rested, plan, [])
+        PlanExecution::CustomPlan.new(planner, plan, [])
       end
       cached.tables[name] = facts
       (cached.rested ||= []) << name
@@ -43,7 +46,7 @@ module JedNative
     def wake_plans(cached)
       return false unless cached.rested.all? { |name| (now = planning_facts(@tables[name])) && cached.tables[name] == now }
       cached.plans.each do |custom|
-        custom.planner.serve(self)
+        custom.planner.serve(self, @tables)
         custom.plan.relations.each { |relation| relation.stored = @tables.fetch(relation.stored) if relation.stored.is_a?(String) }
       end
       cached.rested.each { |name| cached.tables[name] = @tables[name] }
@@ -56,7 +59,7 @@ module JedNative
     def renewable?(custom)
       plan = custom.plan
       plan.is_a?(QueryPlan::SelectPlan) && !plan.statement[:plan_request] && plan.relations.all?(&:base?) &&
-        plan.physical.existence.empty? && plan.group_before_join.nil? && custom.planner.tables_unread? && !nested_query?(plan.statement)
+        plan.physical.existence.empty? && plan.group_before_join.nil? && custom.planner.restable? && !nested_query?(plan.statement)
     end
 
     def nested_query?(statement)

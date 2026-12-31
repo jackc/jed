@@ -6,6 +6,9 @@ module JedNative
   class PlanTable
     attr_reader :stored, :offset, :nullable, :engine
 
+    # A table by the name it has among those of the engine, for a planner that waits for another version.
+    Named = Struct.new(:name, :offset, :nullable)
+
     def initialize(engine, stored, offset, nullable: false)
       @engine = engine
       @stored = stored
@@ -41,6 +44,9 @@ module JedNative
       ordinal = global - @offset
       ordinal if ordinal >= 0 && ordinal < columns.length
     end
+
+    # Whether the table has been analyzed.
+    def statistics? = !@stored[:storage_statistics].to_a.empty?
 
     def fact(ordinal)
       @facts ||= (@stored[:storage_statistics] || []).to_h { |entry| [entry[:column], entry] }

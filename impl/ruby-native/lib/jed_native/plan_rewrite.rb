@@ -120,23 +120,8 @@ module JedNative
 
     # Filters -------------------------------------------------------------
 
-    # No row satisfies the conjunction, whatever the data. The plan depends on the
-    # answer and not on the parameters it was found from, so it serves all that give it.
-    # What a filter that may hold read of them is asked again more cheaply than the filter is.
-    def contradiction?(parts)
-      read = [@values_read, @nulls_read, @bound_pairs]
-      @values_read, @nulls_read, @bound_pairs = {}, {}, {}
-      answer = contradictory?(parts)
-      if answer || !@values_read.empty?
-        @answers << [parts, answer] unless [@values_read, @nulls_read, @bound_pairs].all?(&:empty?)
-      else
-        read[1].merge!(@nulls_read)
-        read[2].merge!(@bound_pairs)
-      end
-      answer
-    ensure
-      @values_read, @nulls_read, @bound_pairs = read
-    end
+    # No row satisfies the conjunction, whatever the data.
+    def contradiction?(parts) = remembered(:contradictory?, parts)
 
     def contradictory?(parts)
       parts.any? do |part|

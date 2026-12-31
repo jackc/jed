@@ -9,13 +9,25 @@ module JedNative
     ScanInventory = Struct.new(:estimates, :population, :filter, :selectivity, :filter_nodes)
 
     def access_selectivity(access, table, structural: false)
-      estimate = case access.kind
-                 when :full then Selectivity::ALL
-                 when :primary, :secondary then prefix_selectivity(access, table, structural)
-                 when :gin, :gist then auxiliary_selectivity(access, table)
-                 else members_selectivity(access, table, structural)
-                 end
-      structural ? estimate : partial_selectivity(estimate, access, table)
+      return Selectivity::ALL if access.full?
+
+      # Without statistics the estimate is that of the structure, which reads nothing of the table.
+      structural ||= !table.statistics? && access.partial.nil?
+      return remembered(:structural_rows, access) if structural && !%i[gin gist].include?(access.kind)
+
+      remembered(structural ? :matching_rows : :estimated_rows, access, table)
+    end
+
+    def structural_rows(access) = bound_selectivity(access, nil, true)
+    def matching_rows(access, table) = bound_selectivity(access, table, true)
+    def estimated_rows(access, table) = partial_selectivity(bound_selectivity(access, table, false), access, table)
+
+    def bound_selectivity(access, table, structural)
+      case access.kind
+      when :primary, :secondary then prefix_selectivity(access, table, structural)
+      when :gin, :gist then auxiliary_selectivity(access, table)
+      else members_selectivity(access, table, structural)
+      end
     end
 
     def prefix_selectivity(access, table, structural)
@@ -177,8 +189,8 @@ module JedNative
       end
       return 0 unless access.kind == :primary_interval
 
-      # The ranges the scan will read tell a point apart, also at the largest key, which has none after it.
-      return @engine.primary_ranges(table.stored, access).count(&:point?) if readable_intervals(access, table)
+      points, = interval_facts(access, table)
+      return points if points
 
       if access.key_count == 1
         member = access.members.first
@@ -192,13 +204,22 @@ module JedNative
       product
     end
 
-    # The key intervals of a set whose every source is known, or nil.
-    def readable_intervals(access, table)
-      @readable_intervals.fetch(access) do
-        @readable_intervals[access] = if access.members.all? { |member| readable_member?(member) }
-          @engine.send(:pk_plan_intervals, table.stored, access_descriptor(access))
-        end
+    # What a plan depends on of the key intervals of a set whose every source is known, or nil. A kept plan
+    # holds the key of the table for it, not the rows.
+    def interval_facts(access, table)
+      @interval_facts.fetch(access) do
+        key = table.stored.slice(:native_primary_codec).merge(native_primary_metadata: table.stored[:native_primary_metadata].slice(:types, :collations))
+        @interval_facts[access] = remembered(:count_intervals, access, key)
       end
+    end
+
+    # How many ranges the scan will read are points, also at the largest key, which has none after it, and
+    # whether there are any.
+    def count_intervals(access, key)
+      return unless access.members.all? { |member| readable_member?(member) }
+
+      ranges = @engine.primary_ranges(key, access)
+      [ranges.count(&:point?), ranges.empty?]
     end
 
     def readable_member?(member)
@@ -212,30 +233,6 @@ module JedNative
 
       shape = shape(source)
       shape.kind == :array && shape.args.all? { |item| readable?(item) }
-    end
-
-    # The form access execution takes.
-    def access_descriptor(access)
-      case access.kind
-      when :full then { kind: :full, terms: [] }
-      when :gin, :gist then access.bound.merge(kind: access.kind, terms: [])
-      when :primary, :secondary
-        parts = access.equalities.map do |equality|
-          { key: equality.key, comparisons: equality.sources.map { |source| ['=', source.expression] }, point: true, terms: equality.sources.map(&:term) }
-        end
-        if access.range
-          parts << { key: access.range.key, comparisons: access.range.terms.map { |term| [term.op, term.source] }, point: false, terms: access.range.terms.map(&:term) }
-        end
-        { kind: access.kind, name: access.name, parts: parts, terms: parts.flat_map { |part| part[:terms] }, unique: access.unique, partial: access.partial }
-      else
-        members = access.members.map do |member|
-          { key: member.key, source: member.source, clips: member.clip.map(&:term), point: member.point,
-            intervals: member.intervals ? member.intervals.length : 0, arrays: (member.intervals || []).count(&:array) }
-        end
-        { kind: access.kind, name: access.name, tuple_members: members, key: members.first[:key], source: members.find { |member| member[:source] }[:source],
-          intervals: members.sum { |member| member[:intervals] }, arrays: members.sum { |member| member[:arrays] },
-          terms: members.flat_map { |member| [member[:source], *member[:clips]].compact }, unique: access.unique, partial: access.partial, key_count: access.key_count }
-      end
     end
 
     # Inventory estimates -------------------------------------------------
@@ -270,7 +267,7 @@ module JedNative
 
     def provably_empty?(access, table, structure)
       return false if access.full?
-      return true if access.kind == :primary_interval && readable_intervals(access, table)&.empty?
+      return true if access.kind == :primary_interval && interval_facts(access, table)&.last
 
       structure.zero?
     end

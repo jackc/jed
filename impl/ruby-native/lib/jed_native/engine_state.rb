@@ -21,7 +21,7 @@ module JedNative
       :capability_preflight, :cte_structure_active, :definition_depth, :domain_checks_deferred,
       :host_alter_checks, :host_typmod_deferred, :jsonpath_source_compile, :regex_source_compile, :compile_depth,
       :compile_nested, :deep_compilation, :constant_depth, :domain_plan_depth, :estimate_membership, :expression_work_depth,
-      :fold_depth, :interval_reduce_depth, :matview_filling, :nested_with, :planning_expression, :pushdown_depth,
+      :fold_depth, :matview_filling, :nested_with, :planning_expression, :pushdown_depth,
       :query_metadata_depth, :subquery_plan_frame, :values_order_subquery, :opaque_replacement_name,
       :opaque_replacement_schema, :reference_action_depth, :session_reads, :zone_metered,
       :view_conflict_visibility, :view_stars, :view_write_checks, :stored_binding_scope, :dml_scan,

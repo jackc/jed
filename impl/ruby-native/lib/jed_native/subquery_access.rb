@@ -4,14 +4,8 @@ module JedNative
   module SubqueryAccess
     private
 
-    def reduce_intervals(expression, key, encoder)
-      return [[nil, nil]] if expression.kind == :query_membership && expression.extra[:native_unfolded] && interval_set_source?(expression) && same_key_expression?(key, expression.args.first)
-      super
-    end
-
+    # Whether the members of `IN` or `= ANY` over a subquery can be points of a key.
     def interval_set_source?(expression)
-      return super unless expression.kind == :query_membership
-      return false unless super
       data = expression.extra
       left = expression.args.first
       label = left.instance_variable_get(:@native_collation)

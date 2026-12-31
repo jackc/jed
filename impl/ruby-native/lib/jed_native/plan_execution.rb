@@ -644,7 +644,7 @@ module JedNative
         passed = passing_rows(row_places(plan), filter, rows.rows)
         return rows.pick(passed) if passed
       end
-      test = row_test(filter, rows: rows.length)
+      test = plan_test(plan, filter, rows: rows.length)
       rows.keep { |row| test.call(self, row, @params) == true }
     end
 

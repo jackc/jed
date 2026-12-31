@@ -121,18 +121,6 @@ module JedNative
     ensure
       @underway.pushdown_depth = depth
     end
-
-    def reduce_intervals(expression, key, encoder)
-      depth = @underway.interval_reduce_depth || 0
-      if depth >= STACK_SLICE
-        @underway.interval_reduce_depth = 0
-        return HostRegistry.on_new_stack { reduce_intervals(expression, key, encoder) }
-      end
-      @underway.interval_reduce_depth = depth + 1
-      super
-    ensure
-      @underway.interval_reduce_depth = depth
-    end
   end
   Engine.prepend(DeepStack)
 end

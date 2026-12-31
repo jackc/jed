@@ -140,30 +140,9 @@ module JedNative
       expression.kind == :binary && expression.value == 'and' ? expression.args.flat_map { |arg| conjunctions(arg) } : [expression]
     end
 
-    def key_comparisons(key, terms)
-      return [] unless key.type == 'bpchar' || tuple_scalar_key?(key.type)
-
-      terms.filter_map do |term|
-        if term.kind == :unary && term.value == 'is null' && same_key_expression?(key, term.args[0])
-          next ['is null', nil]
-        end
-        next unless term.kind == :binary && %w[= < <= > >=].include?(term.value)
-        left, right = term.args
-        next if [left, right].any? { |argument| argument.extra&.dig(:subquery_origin) }
-        operator = term.value
-        if same_key_expression?(key, right)
-          left, right = right, left
-          operator = { '=' => '=', '<' => '>', '<=' => '>=', '>' => '<', '>=' => '<=' }.fetch(operator)
-        end
-        next unless same_key_expression?(key, left) && %i[literal param outer].include?(right.kind)
-        # An integer literal against a decimal key never bounds it (cost.md §3).
-        next if key.type == 'decimal' && right.extra&.dig(:native_integer_bound)
-        compatible = key.type == right.type || %w[null unknown].include?(right.type) || Types::INTEGER_BITS.key?(key.type) && Types::INTEGER_BITS.key?(right.type)
-        compatible ||= [key.type, right.type].sort == %w[f32 f64]
-        compatible ||= right.kind == :outer && (Types::INTEGER_BITS.key?(key.type) && right.type == 'decimal' || key.type == 'decimal' && Types::INTEGER_BITS.key?(right.type))
-        next unless compatible
-        [operator, right]
-      end
+    # A host-typed key element keys as its layout class's scalar (indexes.md §5.1).
+    def tuple_scalar_key?(type)
+      FileFormat::STORAGE_WIDTH.key?(type) || %w[text bytea decimal interval].include?(type) || host_scalar_type?(type)
     end
 
     # A bound term `col operator value` as the key column's class keys it: [operator, value], :empty
@@ -171,12 +150,9 @@ module JedNative
     # an integer their type cannot hold.
     def scan_term_bound(type, operator, value)
       bits = Types::INTEGER_BITS[type]
-      return [operator, value] unless bits && value.is_a?(Integer)
+      return [operator, value] unless bits && value.is_a?(Integer) && value.bit_length >= bits
 
-      above = value >= 1 << (bits - 1)
-      return [operator, value] unless above || value < -(1 << (bits - 1))
-
-      (above ? %w[< <=] : %w[> >=]).include?(operator) ? :drop : :empty
+      (value.positive? ? %w[< <=] : %w[> >=]).include?(operator) ? :drop : :empty
     end
 
     def normalize_scan_bound(type, value)
