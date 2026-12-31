@@ -134,13 +134,20 @@ module JedNative
     def close = @computed.each_value(&:close)
 
     # The bytes of a frame that a scan of relation `index` leaves, whose own columns start at `offset`.
-    def scanned_bytes(index, frame, offset) = frame.length * row(@plan.relations[index].width) + payload(index, offset).total(frame)
+    def scanned_bytes(index, frame, offset) = row_bytes(index, frame.length, payload(index, offset).total(frame))
+
+    # The bytes of `count` rows of relation `index` whose values hold `payload` beside their slots.
+    def row_bytes(index, count, payload) = count * row(@plan.relations[index].width) + payload
+
+    # What the values of a scan's parts hold beside their slots.
+    def payload_of(index, parts) = parts.sum { |part| payload(index, 0).total(JoinFrames::ScanFrame.new(*part, 0)) }
 
     # The rows of a relation, by a frame of them.
-    def scan(index, frame, offset)
-      bytes = payload(index, offset).total(frame)
-      @scanned[index] += frame.length * row(@plan.relations[index].width) + bytes unless @computed.key?(index)
-      @driver += frame.length * row(width(index)) + bytes if index == @order[0]
+    def scan(index, frame, offset) = scanned(index, frame.length, payload(index, offset).total(frame))
+
+    def scanned(index, count, payload)
+      @scanned[index] += row_bytes(index, count, payload) unless @computed.key?(index)
+      @driver += count * row(width(index)) + payload if index == @order[0]
       JoinFrames.decline if @scanned[index] > @room
     end
 
@@ -167,6 +174,9 @@ module JedNative
       @left += frame.length
       @kept += frame.length * row(@plan.input_width) + whole.total(frame)
     end
+
+    # What each row of a frame that leaves takes up, or one number for all.
+    def sizes(frame) = whole.each(frame, row(@plan.input_width))
 
     # The most held at once. The lane declines where that does not fit, for the row lanes to end the
     # statement or to use scratch.

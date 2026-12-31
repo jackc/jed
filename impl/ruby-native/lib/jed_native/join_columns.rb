@@ -242,14 +242,18 @@ module JedNative
     # when it did.
     def sort_join(plan, output)
       keep = plan.physical.top_k
-      # Without a LIMIT the rows may have to go to scratch.
-      return if !typed_operators? || plan.order.any?(&:collation) || @spilling && !keep
+      # Without a LIMIT the rows may have to go to scratch, which only their account tells.
+      return if !typed_operators? || plan.order.any?(&:collation) || @spilling && !keep && !@query_memory
+      return if @query_memory && !plan.order_expressions.empty?
       rows = projected = nil
-      done = join_attempt(plan, :sort) do |join, frames|
+      done = join_attempt(plan, :sort) do |join, frames, footprint|
         reader = JoinedRowReader.new(self, plan, join.definitions)
-        taken = ColumnSort::HeldRows.new(join, plan.order, keep)
+        sizes = RowSizes.new(footprint) if footprint && keep && !@spilling
+        taken = ColumnSort::HeldRows.new(join, plan.order, keep, sizes)
+        seen = keys = 0
         order = catch(:wide) do
-          seen = sort_frames(join, frames, taken, order_units(keep) * CostSchedule::ORDER_WORK) do |frame, slots|
+          source = JoinSource.new(frames, footprint)
+          seen, keys = sort_frames(join, source, taken, order_units(keep) * CostSchedule::ORDER_WORK) do |frame, slots|
             next reader.point(frame, slots, taken.rows) if reader.late?
             reader.read(frame, slots).tap { throw(:wide, :full) if @spilling && (taken.rows.length + slots.length) * reader.widest > work_mem }
           end
@@ -257,6 +261,7 @@ module JedNative
           taken.sorted
         end
         JoinFrames.decline if order == :full
+        account_sort(plan, footprint, seen * plan.order.length * MemorySchedule::VALUE + keys, sizes&.sum(order)) if footprint
         projected = reader.projected?
         rows = reader.finished(KeyOrder.gather(taken.rows, row_window(plan, order)))
         true
@@ -268,12 +273,46 @@ module JedNative
       true
     end
 
-    # Hands the rows of a join to a sort, and pays `width` for each and for its keys. Answers how many came.
-    def sort_frames(join, frames, taken, width)
+    # Holds what the row lanes would for a sort after the join: `kept` for the rows that it leaves, or all
+    # rows without a LIMIT. A statement that may spill copies them with their `keys`, once for the sort and
+    # once as they come from it (`sort_spooled`).
+    def account_sort(plan, footprint, keys, kept)
+      most, keyed = footprint.peak, footprint.kept + keys
+      JoinFrames.decline if @spilling && (keyed > work_mem || !query_memory_room?(2 * keyed))
+      owner = query_memory_owner
+      query_memory_add(owner, most)
+      query_memory_release(owner, @spilling ? most : most - (kept || footprint.kept))
+      footprint.close
+      return unless @spilling
+      query_memory_add(owner, 2 * keyed)
+      query_memory_release(owner)
+      input_buffer(plan).hold([], keyed)
+    end
+
+    # What each of the rows that a sort holds takes up as a joined row.
+    class RowSizes
+      def initialize(footprint)
+        @footprint, @sizes = footprint, []
+      end
+
+      def ranks? = false
+
+      def take(frame, slots)
+        @frame, @measured = frame, @footprint.sizes(frame) unless @frame.equal?(frame)
+        @sizes.concat(@measured.is_a?(Array) ? @measured.values_at(*slots) : Array.new(slots.length, @measured))
+      end
+
+      def keep(numbers) = @sizes = KeyOrder.gather(@sizes, numbers)
+      def sum(numbers) = KeyOrder.gather(@sizes, numbers).sum
+    end
+
+    # Hands the rows of a join to a sort, and pays `width` for each and for its keys. Answers how many came,
+    # and what their keys owed.
+    def sort_frames(join, source, taken, width)
       inputs = column_inputs(join) or JoinFrames.decline
       state = join.state
       seen = 0
-      frames.call do |frame|
+      source.each do |frame|
         columns = join.layout(false).ordinals.map { |slot| frame.column(slot) }
         dense = !inputs.include?(nil) && columns.all?(&:dense)
         values = join.layout(dense).ordinals.map { |slot| frame.column(slot).values }
@@ -284,10 +323,11 @@ module JedNative
         end
         seen += frame.length
       end
-      owed = state[ColumnProgram::FOLDING] + seen * width + taken.units
+      keys = state[ColumnProgram::FOLDING] + taken.units
+      owed = seen * width + keys
       JoinFrames.decline if cost_limited? && owed >= cost_headroom
       debit(owed)
-      seen
+      [seen, keys]
     end
 
     # The rows of a frame as a sort holds them: finished ones where every projection names a column.
@@ -521,7 +561,7 @@ module JedNative
     end
 
     def join_plan(plan, role)
-      return if @native_compilation_disabled || @native_columns_disabled || @plan_run.profile || @host_batch_source_charges || @query_memory && !%i[rows fold].include?(role) || labeled_collations?
+      return if @native_compilation_disabled || @native_columns_disabled || @plan_run.profile || @host_batch_source_charges || @query_memory && role == :project || labeled_collations?
       plans = plan.instance_variable_get(:@native_join_plans) || plan.instance_variable_set(:@native_join_plans, {})
       known = plans[role]
       return if known == false
@@ -655,7 +695,7 @@ module JedNative
     # What was kept of a relation that holds the same rows in each run of the statement, or nil.
     def kept_input(run, index)
       return if run.kept.nil? || run.inputs.key?(index) || !run.kept.fixed?(self, index)
-      run.kept.input(self, index, run.purse, input_stage(run.plan, index)) { |purse, take| each_input(run, index, purse, &take) }
+      run.kept.input(self, index, run.purse, input_stage(run.plan, index), run.footprint) { |purse, take| each_input(run, index, purse, &take) }
     end
 
     # The same for the rows that an index finds.
@@ -718,6 +758,7 @@ module JedNative
         run.footprint&.scan(index, side, 0) if side.length.positive?
         return side
       end
+      run.footprint&.scanned(index, kept.rows, kept.payload)
       kept.side ||= gathered_input(run, index) { |&take| kept.parts.each(&take) }
     end
 
@@ -896,6 +937,7 @@ module JedNative
       driver = join_order(plan).first
       offset = plan.relations[driver].offset
       if (kept = kept_input(run, driver))
+        run.footprint&.scanned(driver, kept.rows, kept.payload)
         whole = kept_driver(run, kept, driver, steps[0]) if kept.lasting? && steps[0].is_a?(JoinSteps::HashStep) && steps[0].few?(kept.rows)
         if whole then steps[0].join_whole(kept.whole, whole) { |found| walk.call(1, found) }
         else (kept.frames ||= kept.parts.map { |part| JoinFrames::ScanFrame.new(*part, offset) }).each { |frame| walk.call(0, frame) }

@@ -346,7 +346,10 @@ far. DISTINCT is a grouped fold without aggregates, and DISTINCT ON keeps the fi
 equal keys in the sorted order. A block with one DISTINCT aggregate groups by the aggregate's argument as
 well: the groups are the values each group has seen, and counts, sums of integers and extremes beside it
 are put together from their parts. A sort pays for its keys and reserves its rows as the row operators do. One
-that would spill, or that query memory or a ceiling would stop, goes to them.
+that would spill, or that query memory or a ceiling would stop, goes to them. Under a query-memory limit rows
+of different sizes are measured as they are held (`SortFootprint`). With a LIMIT the heap of the row operators
+is then replayed over the ranks of the held rows, which tells which of them entered and what was held beside
+them. The program only skips rows that would not have entered.
 
 **Windows by pass** (`typed_windows.rb`). Each definition sorts the rows once, by partition, order and
 arrival packed as above, and marks where partitions and groups of peers start. A function is then one pass
@@ -404,8 +407,9 @@ later step reads it. A step finds the rows of its relation for a whole frame:
 
 The body of a correlated subquery joins the same tables for each row around it. From the second run on
 (`kept_joins.rb`) a scan that does not depend on that row is kept, with the key table of its hash step, and
-each run pays for it again. A kept relation has at most 2^16 rows, and none is kept with a query-memory limit
-or in a write. Where the first relation is one of those kept, and the next has few rows, these are looked up
+each run pays for it again. A kept relation has at most 2^16 rows, and none is kept in a write. Under a
+query-memory limit it is an extra that the account does not have, and is kept only while there would be room
+for its rows and as much again. Where the first relation is one of those kept, and the next has few rows, these are looked up
 among the keys of the first.
 
 ON clauses and the WHERE that is left run as filter programs over a frame. An ON clause that only repeats
@@ -433,7 +437,8 @@ stages release their input. It is reserved once the join is complete. A join tha
 cost ceiling, starts over in the row lanes, which find the limit that is reached first. Inputs that are not
 base tables are read first, beside the rows of the scans that come before them, and their rows count with what
 is reserved for them. Only joins whose conditions cannot fail run this way. They fold where the block would hold its joined rows
-anyway and has no WHERE left, and hand rows to the next stage otherwise. In a statement that may spill, RIGHT
+anyway and has no WHERE left, sort by columns of the joined rows with what `sort_rows` or `sort_spooled` would
+hold, and hand rows to the next stage otherwise. In a statement that may spill, RIGHT
 and FULL joins and chains of lookups stay with the row lanes.
 
 **Subqueries by lookup** (`column_lookups.rb`). A program over one table can test subqueries by

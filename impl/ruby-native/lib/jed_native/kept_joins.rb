@@ -11,7 +11,8 @@ module JedNative
     # The parts of a scan as JoinColumns#each_input yields them, what it owed, and whether its last charge
     # was tested (JoinSteps::Purse#close). `closed` says that there was one. A step keeps the `side` it made
     # of them and its key `table`. The first relation of a join keeps `frames`, or itself `whole` and by key.
-    Input = Struct.new(:parts, :rows, :units, :closed, :tested, :side, :table, :frames, :whole, :runs) do
+    # `payload` are the bytes of its rows beside their slots, where the runs account for them.
+    Input = Struct.new(:parts, :rows, :units, :closed, :tested, :side, :table, :frames, :whole, :runs, :payload) do
       # Pays for the scan again.
       def pay(purse, stage)
         self.runs = runs.to_i + 1
@@ -56,15 +57,18 @@ module JedNative
 
     def known(index) = @inputs[index]
 
-    # What was kept of a relation. The block reads it for the first time, and is given a purse.
-    def input(engine, index, purse, stage)
+    # What was kept of a relation. The block reads it for the first time, and is given a purse. Under a
+    # query-memory limit it is kept only while there would be room for its rows and as much again.
+    def input(engine, index, purse, stage, footprint = nil)
       known = @inputs[index]
       return known.tap { known.pay(purse, stage) } if known
       tally, parts = Tally.new(purse), []
       rows, allocated = 0, engine.scalar_bytes
       yield tally, ->(batch, first, count, slots) { parts << [batch, first, count, slots]; rows += slots ? slots.length : count }
       input = Input.new(parts, rows, tally.units, tally.closed, tally.tested)
-      if rows <= MAX_ROWS && engine.scalar_bytes == allocated then @inputs[index] = input
+      input.payload = footprint.payload_of(index, parts) if footprint
+      room = footprint.nil? || engine.query_memory_room?(2 * footprint.row_bytes(index, rows, input.payload))
+      if room && rows <= MAX_ROWS && engine.scalar_bytes == allocated then @inputs[index] = input
       else @fixed[index] = false
       end
       input
@@ -75,7 +79,7 @@ module JedNative
     # The kept parts of a join that has run in this statement before, or nil. They are an extra that no
     # limit accounts for (memory.md §5.4), and the tables of a write can change under them.
     def kept_join(plan)
-      return if @query_memory || @paths || @plan_run.write
+      return if @paths || @plan_run.write
       kept = (@plan_run.joins ||= {}.compare_by_identity)[plan]
       return kept if kept
       # The first run only leaves a mark.

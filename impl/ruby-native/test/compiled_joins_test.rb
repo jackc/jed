@@ -39,10 +39,17 @@ module NativeCompiledJoinsTests
   end
   JedNative::Engine.prepend(Bodies)
 
+  # Counts the sorts of one table that ran by column.
+  module Sorts
+    TALLY = Hash.new(0)
+    def column_sort(...) = super.tap { |done| TALLY[!!done] += 1 }
+  end
+  JedNative::Engine.prepend(Sorts)
+
   # Counts the scans that a run of a join takes from an earlier one.
   module Kept
     TALLY = Hash.new(0)
-    def input(engine, index, purse, stage, &read)
+    def input(_, index, *, &)
       TALLY[known(index) ? :kept : :read] += 1
       super
     end
@@ -158,6 +165,17 @@ module NativeCompiledJoinsTests
   COMPUTED_INPUTS = [
     'WITH g AS MATERIALIZED (SELECT a, max(c) AS c FROM u GROUP BY a) SELECT t.id, x.c, y.c FROM t JOIN g x ON x.a = t.a LEFT JOIN g y ON y.a = t.a + 1',
     'SELECT v.k, count(t.id), min(u.c) FROM t JOIN (VALUES (1, true), (2, false)) v(k, f) ON v.f = t.flag JOIN u ON u.id = t.a GROUP BY v.k'
+  ].freeze
+
+  # Sorts of one table and of a join, whose rows differ in size.
+  SORTS = [
+    'SELECT * FROM t ORDER BY b LIMIT 7',
+    'SELECT id, c, d FROM t WHERE a > 3 ORDER BY c DESC NULLS LAST, d LIMIT 40 OFFSET 30',
+    'SELECT c, free FROM t ORDER BY free, id DESC LIMIT 90',
+    'SELECT id, c FROM t ORDER BY d',
+    'SELECT t.id, u.c, t.c FROM t JOIN u ON t.a = u.id ORDER BY u.c, t.d DESC',
+    'SELECT t.c, u.c FROM t LEFT JOIN u ON t.a = u.id ORDER BY t.c DESC, t.id LIMIT 70',
+    'SELECT x.c FROM (SELECT t.id, u.c FROM t JOIN u ON t.a = u.id ORDER BY t.b, t.id LIMIT 40) x JOIN u ON u.id = x.id ORDER BY 1'
   ].freeze
 
   SEMI_JOINS = [
@@ -277,7 +295,7 @@ module NativeCompiledJoinsTests
   def limits_fall_where_they_did
     random = Random.new(7)
     stores do |database, _|
-      (QUERIES + KEYED_LOOPS + COMPUTED_INPUTS + SEMI_JOINS + CORRELATED + CORRELATED_JOINS + SETS + FAILING).each do |sql|
+      (QUERIES + KEYED_LOOPS + COMPUTED_INPUTS + SORTS + SEMI_JOINS + CORRELATED + CORRELATED_JOINS + SETS + FAILING).each do |sql|
         cost = same_answers(database, sql, {})[-2]
         [cost, cost + 1, 1 + random.rand(cost), 1 + random.rand(cost)].each { |ceiling| same_answers(database, sql, max_cost: ceiling) }
         peak = same_answers(database, sql, max_query_memory_bytes: 10_000_000)[-3]
@@ -327,7 +345,7 @@ module NativeCompiledJoinsTests
   # Under a query-memory limit a join runs by column where it accounts for its rows as the row lanes do.
   def joins_account_for_their_rows
     stores do |database, store|
-      [[:fold, QUERIES[1]], [:fold, QUERIES[3]], [:rows, QUERIES[4]], [:fold, QUERIES[7]], [:rows, QUERIES[16]], [:rows, QUERIES[17]], [:rows, QUERIES[18]]].each do |role, sql|
+      [[:fold, QUERIES[1]], [:fold, QUERIES[3]], [:rows, QUERIES[4]], [:fold, QUERIES[7]], [:sort, QUERIES[16]], [:rows, QUERIES[17]], [:rows, QUERIES[18]], [:sort, SORTS[4]], [:sort, SORTS[5]]].each do |role, sql|
         Observed::TALLY.clear
         outcome(database, sql, On.merge(max_query_memory_bytes: 10_000_000))
         assert(Observed::TALLY[role] == 1, "#{store} ran #{sql} under a memory limit as #{Observed::TALLY}")
@@ -340,6 +358,16 @@ module NativeCompiledJoinsTests
           outcome(database, sql, On.merge(options))
           assert(Observed::TALLY.except(:skipped, :declined).values.sum == 1, "#{store} ran #{sql} with #{options} as #{Observed::TALLY}")
         end
+      end
+      SORTS.first(4).each do |sql|
+        Sorts::TALLY.clear
+        outcome(database, sql, On.merge(max_query_memory_bytes: 10_000_000))
+        assert(Sorts::TALLY == { true => 1 }, "#{store} ran #{sql} under a memory limit as #{Sorts::TALLY}")
+      end
+      CORRELATED_JOINS.first(4).each do |sql|
+        Kept::TALLY.clear
+        outcome(database, sql, On.merge(max_query_memory_bytes: 10_000_000))
+        assert(Kept::TALLY[:kept] > Kept::TALLY[:read], "#{store} kept the scans of #{sql} under a memory limit as #{Kept::TALLY}")
       end
       CORRELATED[1, 7].each do |sql|
         Bodies::TALLY.clear
