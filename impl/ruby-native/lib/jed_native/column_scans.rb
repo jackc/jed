@@ -93,10 +93,11 @@ module JedNative
       scan if scan.ready?(self) { long_scan?(plan, index) }
     end
 
-    # Hands the rows of a batch to the next stage.
-    def keep_batch(kept, rows)
-      return kept.rows.concat(rows) if kept.is_a?(RowBuffer) && kept.owner.nil?
-      rows.each { |row| kept << row }
+    # Hands the rows of a batch to the next stage, which hold `bytes` together if that is known.
+    def keep_batch(kept, rows, bytes = nil)
+      return rows.each { |row| kept << row } unless kept.is_a?(RowBuffer) && (kept.owner.nil? || bytes && query_memory_room?(bytes))
+      query_memory_add(kept.owner, bytes) if kept.owner
+      kept.rows.concat(rows)
     end
 
     # The filter of a block narrows a relation that was read as a `whole`: all of its rows are reserved, and
@@ -157,7 +158,8 @@ module JedNative
       return if cost_limited? && units + stored[:rows].length >= cost_headroom
       reader = BatchRows.new(plan, index, ordinals, row_reference_columns(plan, index))
       source.each do |batch, first, last|
-        keep_batch(kept, batch.is_a?(LeafBatch) ? reader.read(batch, (first...last).to_a) : batch.slice(first, last))
+        bytes = scanned_bytes(plan, index, batch, first, last - first) if accounts_memory? && !@spilling
+        keep_batch(kept, batch.is_a?(LeafBatch) ? reader.read(batch, (first...last).to_a) : batch.slice(first, last), bytes)
       end
       debit(units + kept.length)
       trace_scan(plan, source, index)
