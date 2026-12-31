@@ -11,7 +11,7 @@
 # forms); a distinct grammar node — not a catalog function — so `greatest` / `least` stay usable as
 # column names and carry no EXECUTE privilege. Output names `greatest` / `least`. Oracle-checked
 # against PostgreSQL 18. Format + `requires`: ../../../design/conformance.md.
-# requires: query.constant_folding, ddl.create_table, ddl.primary_key, ddl.check, ddl.column_default_expr, ddl.secondary_index, ddl.index_expr, dml.insert, dml.insert_multi_row, query.select, query.select_no_from, query.where_eq, query.comparison_order, query.order_by, query.order_by_expr, query.index_expr, query.aggregates, query.group_by, query.group_by_expr, expr.greatest_least, expr.comparison_value, expr.arithmetic, cast.explicit, error.division_by_zero, types.i16, types.i32, types.i64, types.text, types.decimal, types.f32, types.f64, types.boolean, types.bytea, types.uuid, types.timestamp, types.timestamptz, types.date, types.interval, types.array, types.range, func.range_constructors, types.composite, types.jsonb_compare, types.json, types.jsonpath, null.three_valued, resource.cost_metering
+# requires: query.constant_folding, ddl.create_table, ddl.primary_key, ddl.check, ddl.column_default_expr, ddl.secondary_index, ddl.index_expr, dml.insert, dml.insert_multi_row, query.select, query.select_no_from, query.where_eq, query.comparison_order, query.order_by, query.order_by_expr, query.index_expr, query.aggregates, query.group_by, query.group_by_expr, expr.greatest_least, expr.comparison_value, expr.arithmetic, cast.explicit, error.division_by_zero, types.i16, types.i32, types.i64, types.text, types.decimal, types.f32, types.f64, types.boolean, types.bytea, types.uuid, types.timestamp, types.timestamptz, types.date, types.interval, types.array, types.range, func.range_constructors, types.composite, types.jsonb_compare, types.json, types.jsonpath, null.three_valued, resource.cost_metering, expr.decimal_arithmetic, query.order_by_keys
 
 statement ok
 CREATE TABLE t (id i32 PRIMARY KEY, a i32, b i32, s text)
@@ -406,3 +406,49 @@ SELECT id FROM ei WHERE GREATEST(a, 0) = 0
 ----
 2
 4
+
+# The answer has the type the arguments share, whichever argument wins: an integer that wins over a
+# decimal is a decimal, and falls in one group with an equal decimal.
+statement ok
+CREATE TABLE mixed (id i32 PRIMARY KEY, d numeric, f f64, i i32)
+
+statement ok
+INSERT INTO mixed VALUES (1, 0.5, 0.5, 3), (2, 3.0, 3.0, 1), (3, NULL, NULL, NULL), (4, 4.5, 4.5, 4)
+
+# cost: 75
+query DI nosort
+SELECT greatest(d, 3), count(*) FROM mixed GROUP BY greatest(d, 3) ORDER BY 2 DESC
+----
+3
+3
+4.5
+1
+
+# cost: 45
+query DR nosort
+SELECT greatest(d, i, 3) / 2, least(f, i, 7) / 2 FROM mixed ORDER BY id
+----
+1.5000000000000000
+0.25
+1.5000000000000000
+0.5
+1.5000000000000000
+3.5
+2.2500000000000000
+2
+
+query DD nosort
+SELECT greatest(7, 1.5) / 2, least(7, 9.5) / 2
+----
+3.5000000000000000
+3.5000000000000000
+
+# An integer that wins is sorted as the decimal it is.
+# cost: 93
+query D nosort
+SELECT greatest(d, 99999999) FROM mixed ORDER BY 1
+----
+99999999
+99999999
+99999999
+99999999

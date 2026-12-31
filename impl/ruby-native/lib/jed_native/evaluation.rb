@@ -47,7 +47,7 @@ module JedNative
     BINARY_FORMS = { 'and' => :evaluate_and, 'or' => :evaluate_or, 'is distinct from' => :evaluate_distinct,
                      'is not distinct from' => :evaluate_not_distinct, '@>' => :evaluate_array_match,
                      '<@' => :evaluate_array_match, '&&' => :evaluate_array_match }.freeze
-    CALL_FORMS = { 'coalesce' => :evaluate_coalesce, 'nextval' => :evaluate_sequence_call, 'currval' => :evaluate_sequence_call,
+    CALL_FORMS = { 'coalesce' => :evaluate_coalesce, 'greatest' => :evaluate_extreme, 'least' => :evaluate_extreme, 'nextval' => :evaluate_sequence_call, 'currval' => :evaluate_sequence_call,
                    'setval' => :evaluate_sequence_call, 'lastval' => :evaluate_sequence_call,
                    'length' => :evaluate_length, 'char_length' => :evaluate_length, 'character_length' => :evaluate_length,
                    'octet_length' => :evaluate_length, 'bit_length' => :evaluate_length }.freeze
@@ -284,6 +284,9 @@ module JedNative
       end
       nil
     end
+
+    # GREATEST and LEAST answer one of their arguments, in the type they share.
+    def evaluate_extreme(expression, row, group = nil) = cast_value(evaluate_function(expression, row, group), expression.type)
 
     def evaluate_sequence_call(expression, row, group = nil)
       charge_checked
