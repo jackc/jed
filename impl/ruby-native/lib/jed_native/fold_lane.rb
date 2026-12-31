@@ -130,13 +130,9 @@ module JedNative
       exact.call(left) && exact.call(right) && !(left == 'decimal' && right == 'decimal')
     end
 
-    def stateful_query?(node)
-      case node
-      when Array then node.any? { |child| stateful_query?(child) }
-      when Hash
-        return true if node[:kind] == :call && (PreparedSelect::STATEFUL_FUNCTIONS.include?(node[:name]) || host_function_name?(node[:name]))
-        node.each_value.any? { |child| stateful_query?(child) }
-      else false
+    def stateful_query?(query)
+      DeepStack.any_node?(query) do |node|
+        node[:kind] == :call && (PreparedSelect::STATEFUL_FUNCTIONS.include?(node[:name]) || host_function_name?(node[:name]))
       end
     end
 

@@ -80,7 +80,7 @@ module JedNative
 
     # A sort key may add a COLLATE to an item written without one (grammar.md §11).
     def distinct_key_match?(item, key, columns)
-      return true if item == key || same_column?(item, key, columns)
+      return true if DeepStack.same?(item, key) || same_column?(item, key, columns)
       return false unless key[:kind] == :collate
       return distinct_key_match?(item, key[:expr], columns) unless item[:kind] == :collate
       item[:name] == key[:name] && distinct_key_match?(item[:expr], key[:expr], columns)

@@ -98,7 +98,7 @@ module JedNative
     end
 
     def part_key(part)
-      return aggregate_expression_key(part) if part.is_a?(Expression)
+      return HostRegistry.nested_level(self, :@key_depth) { aggregate_expression_key(part) } if part.is_a?(Expression)
       return part.map { |item| part_key(item) } if part.instance_of?(Array)
       return part.transform_values { |item| part_key(item) } if part.instance_of?(Hash)
 

@@ -19,6 +19,37 @@ module JedNative
     end
     SHALLOW_KINDS = %i[column outer literal param collate cast unary binary call case quantified].freeze
 
+    # Whether the block holds for some node of a written statement. A list of
+    # the parts still to visit, since a statement nests deeper than the stack.
+    def self.any_node?(root)
+      pending = [root]
+      while (part = pending.pop)
+        return true if part.is_a?(Hash) && yield(part)
+        (part.is_a?(Hash) ? part.each_value : part).each { |child| pending << child if child.is_a?(Hash) || child.is_a?(Array) }
+      end
+      false
+    end
+
+    # Whether two trees of arrays and hashes are equal. Array#== would recurse
+    # as deeply as the statement nests.
+    def self.same?(left, right)
+      pending = [left, right]
+      until pending.empty?
+        right, left = pending.pop, pending.pop
+        next if left.equal?(right)
+        if left.instance_of?(Array) && right.instance_of?(Array)
+          return false unless left.length == right.length
+          left.each_with_index { |item, index| pending << item << right[index] }
+        elsif left.instance_of?(Hash) && right.instance_of?(Hash)
+          return false unless left.length == right.length && left.each_key.all? { |key| right.key?(key) }
+          left.each { |key, item| pending << item << right[key] }
+        elsif left != right
+          return false
+        end
+      end
+      true
+    end
+
     def compile(node, columns)
       depth = @underway.compile_depth || 0
       if depth >= STACK_SLICE

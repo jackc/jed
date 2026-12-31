@@ -829,13 +829,7 @@ module JedNative
       type
     end
 
-    def parameterized?(node)
-      case node
-      when Array then node.any? { |child| parameterized?(child) }
-      when Hash then node[:kind] == :param || node.each_value.any? { |child| parameterized?(child) }
-      else false
-      end
-    end
+    def parameterized?(node) = DeepStack.any_node?(node) { |part| part[:kind] == :param }
 
     # The parameter below the signs of `node`, if that is all there is.
     def signed_param(node)

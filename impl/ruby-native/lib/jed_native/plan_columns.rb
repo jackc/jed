@@ -33,19 +33,34 @@ module JedNative
         [plan.residual_filter, plan.aggregate, plan.projections, plan.aggregates, plan.group_keys, plan.group_expressions]
       end
 
+      # A list of the pairs still to compare, since expressions nest as deeply as the statement. `met`
+      # holds the expressions already on it: a call keeps its arguments twice, and comparing both each
+      # time would double the work with every nested call.
       def self.same?(left, right)
-        return true if left.equal?(right)
-        return false unless left.instance_of?(right.class)
-        case left
-        when Array then left.length == right.length && left.each_index.all? { |index| same?(left[index], right[index]) }
-        when Hash then left.length == right.length && left.all? { |name, value| right.key?(name) && same?(value, right[name]) }
-        when Expression
-          same?(left.kind, right.kind) && same?(left.type, right.type) && same?(left.value, right.value) &&
-            MARKS.all? { |mark| left.instance_variable_get(mark).equal?(right.instance_variable_get(mark)) } &&
-            same?(left.extra, right.extra) && same?(left.args, right.args)
-        when Integer, Float, String, Symbol, Decimal, DateValue then left.eql?(right)
-        else false
+        pending = [left, right]
+        met = nil
+        until pending.empty?
+          right, left = pending.pop, pending.pop
+          next if left.equal?(right)
+          return false unless left.instance_of?(right.class)
+          case left
+          when Array
+            return false unless left.length == right.length
+            left.each_with_index { |item, index| pending << item << right[index] }
+          when Hash
+            return false unless left.length == right.length && left.each_key.all? { |name| right.key?(name) }
+            left.each { |name, value| pending << value << right[name] }
+          when Expression
+            met ||= {}.compare_by_identity
+            next if met[left].equal?(right)
+            return false unless left.kind == right.kind && left.type == right.type && MARKS.all? { |mark| left.instance_variable_get(mark).equal?(right.instance_variable_get(mark)) }
+            met[left] = right
+            pending << left.extra << right.extra << left.args << right.args << left.value << right.value
+          when Integer, Float, String, Symbol, Decimal, DateValue then return false unless left.eql?(right)
+          else return false
+          end
         end
+        true
       end
       MARKS = %i[@native_filter_conjunction @native_in_list @native_collation @native_deep_evaluation @native_iterative_arithmetic].freeze
 

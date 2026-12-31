@@ -9,7 +9,7 @@ module JedNative
     Relation = QueryPlan::Relation
 
     ORDER_EXPRESSION = 1 << 40
-    LIFT_STACK_SLICE = 256
+    LIFT_STACK_SLICE = 96
 
     def plan_query(statement, pushed = [])
       return plan_with(statement) unless statement[:with].to_a.empty?
@@ -265,9 +265,10 @@ module JedNative
       when :subquery, :derived, :join_group
         query = source[:query] || join_group_query(source)
         query = query.merge(native_relation: true) if query[:kind] == :values && %i[with order_by limit offset].all? { |clause| [nil, []].include?(query[clause]) }
-        body = plan_lateral_body(query, source, scope) if !first && !right_side && lateral_item?(source)
-        relation = Relation.new(**base, kind: :derived, name: source[:alias], lateral: !body.nil?,
-                                        **(body || plan_body(query, ctes: @engine.planning_ctes, outer: item_outer(source))))
+        body = if !first && !right_side && lateral_item?(source) then plan_lateral_body(query, source, scope)
+               else plan_body(query, ctes: @engine.planning_ctes, outer: item_outer(source))
+               end
+        relation = Relation.new(**base, kind: :derived, name: source[:alias], **body)
         relation.columns = relation.body.group_columns if joined
         relation
       else plan_function(source, scope, base, lateral: !first && !right_side)
@@ -280,13 +281,19 @@ module JedNative
       (source[:from] + source[:joins].map { |join| join[:relation] }).any? { |item| lateral_item?(item) }
     end
 
-    # The body of an item read again for each row before it, or nil when it
-    # reads no outer row. The rows of an enclosing query count too, except for a
-    # parenthesized join.
+    # The body of an item that may name the rows before it, and whether it is
+    # read again for each of them: only if it reads an outer row. The rows of
+    # an enclosing query count too, except for a parenthesized join.
     def plan_lateral_body(query, source, scope)
       scope = scope.map { |column| column.merge(lateral_only: true) } if source[:kind] == :join_group
-      planned = plan_body(query, ctes: @engine.planning_ctes, outer: item_outer(source) + [[scope.dup, []]])
-      planned if reads_outer?(planned[:body], exact: source[:kind] == :join_group)
+      around = item_outer(source)
+      planned = plan_body(query, ctes: @engine.planning_ctes, outer: around + [[scope.dup, []]])
+      return planned.merge(lateral: true) if reads_outer?(planned[:body], exact: source[:kind] == :join_group)
+
+      # Planning the body again would double the work with each nested item. It
+      # is needed only where the levels of the rows around the query change.
+      return plan_body(query, ctes: @engine.planning_ctes, outer: around) if reads_outer?(planned[:body])
+      planned.merge(scope: planned[:scope].merge(outer: around))
     end
 
     # The scopes around this query as an item of its FROM sees them, or its join conditions for nil. In
@@ -901,7 +908,8 @@ module JedNative
         raise Error.new('42P10', 'SELECT DISTINCT ON expressions must match initial ORDER BY expressions', position: position)
       end
       items.each do |target, _|
-        hits = identities.each_index.select { |index| identities[index] == identity.call(target) }
+        written = identity.call(target)
+        hits = identities.each_index.select { |index| DeepStack.same?(identities[index], written) }
         hits.each { |index| matched[index] = true }
         if hits.empty? then skipped = true
         elsif skipped then mismatch.call(hits.first)
@@ -910,7 +918,7 @@ module JedNative
       end
       effective = items.dup
       keys.each_with_index do |target, index|
-        next if matched[index] || identities.first(index).include?(identities[index])
+        next if matched[index] || identities.first(index).any? { |earlier| DeepStack.same?(earlier, identities[index]) }
 
         mismatch.call(index) if skipped
         effective << [target, {}]
