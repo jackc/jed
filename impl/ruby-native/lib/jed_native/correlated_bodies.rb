@@ -402,7 +402,8 @@ module JedNative
   # stays as it is till the statement ends, so equal values find the same rows and owe the same.
   class Recall
     MAX_ENTRIES, MAX_ROWS, MAX_BYTES = 1024, 4, 256
-    # Runs without an answer at hand, for each that had one, after which it is not asked again.
+    # Runs without an answer at hand that each one with an answer makes up for. Past that and the first
+    # MAX_ENTRIES, since equal values may come back only after all others, it is not asked again.
     MISSES = 8
     KEY_TYPES = %w[i16 i32 i64 boolean text uuid date].freeze
 
@@ -419,7 +420,7 @@ module JedNative
       @hits = @misses = 0
     end
 
-    def useful? = !@reads.nil? && @misses <= (@hits + MISSES) * MISSES
+    def useful? = !@reads.nil? && @misses <= MAX_ENTRIES + @hits * MISSES
 
     # nil for a lone NULL, which finds nothing.
     def key(engine)
