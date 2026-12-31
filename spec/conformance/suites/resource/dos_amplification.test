@@ -269,3 +269,45 @@ SELECT count(*), sum(n) FROM (SELECT (SELECT max(length(substring(g.s from 'w.+'
 ----
 20
 60
+
+# === 7. A character count — paid by the text it read, and tested before anything else runs ===
+
+statement ok
+CREATE TABLE long_text (id i32 PRIMARY KEY, k i32, s text)
+
+statement ok
+INSERT INTO long_text VALUES (1, 5, repeat('ab', 1000))
+
+# cost: 67
+query I nosort
+SELECT length(s) + 1 FROM long_text
+----
+2001
+
+# max_cost: 33
+statement error 54P01
+SELECT length(s) + 1 FROM long_text
+
+# max_cost: 33
+statement error 54P01
+SELECT length(s), k FROM long_text
+
+# max_cost: 33
+statement error 54P01
+SELECT k <> length(s) FROM long_text
+
+# The same after a subquery that is a condition: without an ELSE, a NULL is evaluated after it.
+# cost: 10
+query I nosort
+SELECT CASE WHEN (SELECT b.k = 6 FROM long_text b WHERE b.id = a.id) THEN 1 END FROM long_text a
+----
+NULL
+
+# max_cost: 10
+statement error 54P01
+SELECT CASE WHEN (SELECT b.k = 6 FROM long_text b WHERE b.id = a.id) THEN 1 END FROM long_text a
+
+# GREATEST tests the ceiling when it compares the last argument.
+# max_cost: 9
+statement error 54P01
+SELECT greatest(k, 1, (SELECT b.k FROM long_text b WHERE b.id = a.id)) FROM long_text a

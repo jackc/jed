@@ -267,13 +267,18 @@ module JedNative
 
     # Every argument is evaluated, in order, before they are compared.
     def evaluate_integer_greatest(expression, row, group = nil)
-      charge_checked
-      expression.args.map { |argument| evaluate(argument, row, group) }.compact.max
+      integer_arguments(expression, row, group).max
     end
 
     def evaluate_integer_least(expression, row, group = nil)
+      integer_arguments(expression, row, group).min
+    end
+
+    def integer_arguments(expression, row, group)
       charge_checked
-      expression.args.map { |argument| evaluate(argument, row, group) }.compact.min
+      values = expression.args.map { |argument| evaluate(argument, row, group) }
+      guard_comparison(values)
+      values.compact
     end
 
     def evaluate_coalesce(expression, row, group = nil)
@@ -285,8 +290,19 @@ module JedNative
       nil
     end
 
+    # Each argument is compared with the best before it, which tests the meter. An argument tests it where
+    # it starts, so only the last comparison needs a test of its own.
+    def guard_comparison(values)
+      guard if !values.last.nil? && values.count(nil) < values.length - 1
+    end
+
     # GREATEST and LEAST answer one of their arguments, in the type they share.
-    def evaluate_extreme(expression, row, group = nil) = cast_value(evaluate_function(expression, row, group), expression.type)
+    def evaluate_extreme(expression, row, group = nil)
+      charge_checked
+      args = expression.args.map { |argument| evaluate(argument, row, group) }
+      guard_comparison(args)
+      cast_value(Functions.call(expression.value, args, context: self, arg_types: argument_types(expression)), expression.type)
+    end
 
     def evaluate_sequence_call(expression, row, group = nil)
       charge_checked
@@ -315,6 +331,11 @@ module JedNative
       result = Functions.call(expression.value, args, context: self, arg_types: argument_types(expression))
       character_work(args[0], result) if result && ScalarWork::CHARACTER_COUNTS.include?(expression.value)
       result
+    end
+
+    # A character count that its row evaluates another node after (nested_checkpoints.rb).
+    def evaluate_followed_length(expression, row, group = nil)
+      evaluate_length(expression, row, group).tap { guard }
     end
 
     def evaluate_function(expression, row, group = nil)

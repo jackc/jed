@@ -38,9 +38,9 @@ module JedNative
         return Types.binary(operator, left, right, type: expression.type)
       end
       return divide_decimals(left, right) if operator == '/'
+      units = operator == '%' && right.zero? ? 1 : ScalarWork.decimal_units(operator, left, right)
+      charge_decimal_work(units)
       raise Error.new('22012', 'division by zero') if operator == '%' && right.zero?
-      units = ScalarWork.decimal_units(operator, left, right)
-      charge_checked(units - 1) if units > 1
       case operator
       when '+' then left + right
       when '-' then left - right
@@ -52,12 +52,18 @@ module JedNative
     end
 
     def divide_decimals(left, right)
-      raise Error.new('22012', 'division by zero') if right.zero?
+      if right.zero?
+        guard
+        raise Error.new('22012', 'division by zero')
+      end
       scale = left.division_scale(right)
-      units = ScalarWork.division_units(left, right, scale)
-      charge_checked(units - 1) if units > 1
+      charge_decimal_work(ScalarWork.division_units(left, right, scale))
       left.divide(right, scale)
     end
+
+    # Pays for the work past the operator's own unit, and tests the meter in any case: an operand may
+    # have left it untested.
+    def charge_decimal_work(units) = units > 1 ? charge_checked(units - 1) : guard
 
     # The size-scaled decimal_work of one operator over two decimals (cost.md §3).
     def self.decimal_units(operator, left, right)
@@ -91,9 +97,8 @@ module JedNative
       return if left.nil? || right.nil? || left.is_a?(EnumValue) || left.is_a?(UUID)
       if left.is_a?(Decimal) && (right.is_a?(Decimal) || right.is_a?(Integer)) || right.is_a?(Decimal) && left.is_a?(Integer)
         left, right = Decimal.parse(left), Decimal.parse(right)
-        return if %w[/ %].include?(operator) && right.zero?
-        units = ScalarWork.decimal_units(operator, left, right)
-        charge_checked(units - 1) if units > 1
+        return guard if %w[/ %].include?(operator) && right.zero?
+        charge_decimal_work(ScalarWork.decimal_units(operator, left, right))
       elsif operator == 'is distinct from' || operator == 'is not distinct from'
         # IS [NOT] DISTINCT FROM charges no varlen_compare (cost.md).
       elsif left.is_a?(Bpchar) && right.is_a?(Bpchar)
