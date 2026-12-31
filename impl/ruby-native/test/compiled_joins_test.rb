@@ -78,7 +78,7 @@ module NativeCompiledJoinsTests
     maybe = ->(text) { random.rand(7).zero? ? 'NULL' : text }
     name = -> { "'#{%w[a bb été xxxxxxxxxxxxxxxxxxxxxxxx].sample(random: random)}#{random.rand(9)}'" }
     (1..300).each_slice(100) do |ids|
-      session.execute("INSERT INTO t VALUES #{ids.map { |id| "(#{id}, #{maybe[random.rand(120)]}, #{maybe[[random.rand(150), 10**12].sample(random: random)]}, #{maybe[name[]]}, #{random.rand(90)}.25, #{maybe[random.rand(2).zero?]}, #{random.rand(5)}.5)" }.join(', ')}")
+      session.execute("INSERT INTO t VALUES #{ids.map { |id| "(#{id}, #{maybe[random.rand(120)]}, #{maybe[[random.rand(150), 10**12].sample(random: random)]}, #{maybe[name[]]}, #{random.rand(90)}.25, #{maybe[random.rand(2).zero?]}, #{random.rand(5)}.5#{[nil, 0, 25][id % 3]})" }.join(', ')}")
     end
     session.execute("INSERT INTO u VALUES #{(1..90).map { |id| "(#{id}, #{maybe[random.rand(60)]}, #{maybe[random.rand(120)]}, #{maybe[name[]]}, #{random.rand(90)}.25, #{maybe[random.rand(2).zero?]})" }.join(', ')}")
     session.execute("INSERT INTO pairs VALUES #{(0...80).map { |v| "(#{v % 20}, #{v})" }.join(', ')}")
@@ -165,6 +165,15 @@ module NativeCompiledJoinsTests
   COMPUTED_INPUTS = [
     'WITH g AS MATERIALIZED (SELECT a, max(c) AS c FROM u GROUP BY a) SELECT t.id, x.c, y.c FROM t JOIN g x ON x.a = t.a LEFT JOIN g y ON y.a = t.a + 1',
     'SELECT v.k, count(t.id), min(u.c) FROM t JOIN (VALUES (1, true), (2, false)) v(k, f) ON v.f = t.flag JOIN u ON u.id = t.a GROUP BY v.k'
+  ].freeze
+
+  # Decimals of any scale, in conditions, folds, projections and sorts.
+  FREE_DECIMALS = [
+    [:fold, 'SELECT count(*), sum(t.free), avg(t.free * 2) FROM t LEFT JOIN u ON t.a = u.id AND t.free > u.d'],
+    [:rows, 'SELECT DISTINCT t.free, u.id FROM t RIGHT JOIN u ON t.a = u.id WHERE t.free < u.a OR t.free IS NULL'],
+    [:project, 'SELECT t.id, t.free, u.c FROM t JOIN u ON t.a = u.id WHERE t.free > 2.5'],
+    [:sort, 'SELECT t.id, t.free FROM t JOIN u ON t.a = u.id ORDER BY u.d, t.free DESC, t.id LIMIT 90'],
+    [:project, 'WITH x AS (SELECT a, sum(free) AS s FROM t GROUP BY a) SELECT p.a, p.s FROM x p JOIN x q ON p.a = q.a + 1 WHERE p.s > q.s']
   ].freeze
 
   # Sorts of one table and of a join, whose rows differ in size.
@@ -295,7 +304,7 @@ module NativeCompiledJoinsTests
   def limits_fall_where_they_did
     random = Random.new(7)
     stores do |database, _|
-      (QUERIES + KEYED_LOOPS + COMPUTED_INPUTS + SORTS + SEMI_JOINS + CORRELATED + CORRELATED_JOINS + SETS + FAILING).each do |sql|
+      (QUERIES + KEYED_LOOPS + COMPUTED_INPUTS + SORTS + FREE_DECIMALS.map(&:last) + SEMI_JOINS + CORRELATED + CORRELATED_JOINS + SETS + FAILING).each do |sql|
         cost = same_answers(database, sql, {})[-2]
         [cost, cost + 1, 1 + random.rand(cost), 1 + random.rand(cost)].each { |ceiling| same_answers(database, sql, max_cost: ceiling) }
         peak = same_answers(database, sql, max_query_memory_bytes: 10_000_000)[-3]
@@ -310,7 +319,7 @@ module NativeCompiledJoinsTests
   def joins_run_by_column
     stores do |database, store|
       [[:fold, QUERIES[0]], [:fold, QUERIES[7]], [:fold, QUERIES[13]], [:project, QUERIES[4]], [:sort, QUERIES[16]], [:rows, QUERIES[17]], [:project, QUERIES[20]], [:sort, QUERIES[21]], [:rows, SEMI_JOINS[12]],
-       *%i[project fold fold sort project].zip(QUERIES[-7, 5])].each do |role, sql|
+       *%i[project fold fold sort project].zip(QUERIES[-7, 5]), *FREE_DECIMALS].each do |role, sql|
         [{}, { max_cost: 10_000_000 }].each do |options|
           Observed::TALLY.clear
           outcome(database, sql, options, runs: 1)

@@ -266,7 +266,7 @@ which was checked when it was written, and parsed only where something asks for 
 
 A numeric column without a precision may have a scale for each value, so its values are the engine's decimals. They
 are decoded in bulk and kept with the leaf in the same way. A program compares, adds and multiplies them as they are,
-and works out the digit groups of each pair, which it knows beforehand only for a column of one scale. Joins and
+and works out the digit groups of each pair, which it knows beforehand only for a column of one scale. Join keys and
 grouping keys leave such a column to the row operators.
 
 A program that groups by a float gives up at NaN and at negative zero, which a Ruby `Hash` does not group as

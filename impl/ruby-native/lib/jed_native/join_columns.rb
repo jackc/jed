@@ -36,7 +36,7 @@ module JedNative
         # A fold tests the WHERE in its own loop.
         filter = plan.residual_filter
         @filter_test = condition(engine, filter) if filter && role != :fold
-        prepare(engine, @definitions, role == :fold ? filter : nil)
+        prepare(engine, @definitions, role == :fold ? filter : nil, scales: true)
         describe(engine, plan)
       end
 
@@ -343,7 +343,8 @@ module JedNative
         @frames, @taken = {}, 0 if keep && keep <= LATE_ROWS
         forms = @slots.uniq.to_h { |slot| [slot, ColumnForms.of(definitions[slot])] }
         @texts = forms.filter_map { |slot, form| slot if form == :text }
-        @widest = @fixed = forms.value?(nil) ? Float::INFINITY : PlanStreams::HEAP_ROW + (PlanStreams::HEAP_VALUE + JoinedRowSize::DECIMAL) * forms.length
+        @free, others = forms.filter_map { |slot, form| slot if form.nil? }.partition { |slot| ColumnForms.free_decimal?(definitions[slot]) }
+        @widest = @fixed = others.any? ? Float::INFINITY : PlanStreams::HEAP_ROW + (PlanStreams::HEAP_VALUE + JoinedRowSize::DECIMAL) * forms.length
       end
 
       def projected? = !@projected.nil?
@@ -374,7 +375,7 @@ module JedNative
       end
 
       def read(frame, slots)
-        @widest = [@widest, @fixed + @texts.sum { |slot| frame.column(slot).widest }].max
+        @widest = [@widest, @fixed + @texts.sum { |slot| frame.column(slot).widest } + @free.sum { |slot| JoinedRowSize.decimals(frame, slot).max }].max
         return @slots.map { |slot| frame.values(slot, slots) }.transpose if @projected
         columns = Array.new(@width, Array.new(slots.length))
         @slots.each { |slot| columns[slot] = frame.values(slot, slots) }
@@ -471,13 +472,17 @@ module JedNative
         forms = touched.to_h { |slot| [slot, ColumnForms.of(definitions[slot])] }
         @texts = touched.select { |slot| forms[slot] == :text }
         @row = MemorySchedule::ROW + definitions.length * MemorySchedule::VALUE + DECIMAL * forms.count { |_, form| form == :decimal }
-        @limit = -1 if forms.value?(nil)
+        @free, others = touched.select { |slot| forms[slot].nil? }.partition { |slot| ColumnForms.free_decimal?(definitions[slot]) }
+        @limit = -1 if others.any?
       end
 
       def take(frame)
-        @taken += frame.length * (@row + @texts.sum { |slot| frame.column(slot).widest }) unless @limit.negative?
+        @taken += frame.length * (@row + @texts.sum { |slot| frame.column(slot).widest }) + @free.sum { |slot| JoinedRowSize.decimals(frame, slot).sum } unless @limit.negative?
         @taken <= @limit
       end
+
+      # What decimals of any scale hold beside their slots.
+      def self.decimals(frame, slot) = frame.values(slot).map { |value| value.nil? ? 0 : LogicalMemory.payload(value) }
     end
 
     # One run of a join: its plan, what that compiles to, the rows of the relations that no scan by column
