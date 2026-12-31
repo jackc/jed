@@ -126,7 +126,7 @@ module JedNative
         begin
           @native_binding_types = binding.types
           @resolving_cursor_columns = true
-          columns = query_metadata(ast)[:columns]
+          columns = (planned_columns(ast) if binding.count.zero?) || query_metadata(ast)[:columns]
         ensure
           @cost, @session_cost.total = cost, lifetime
           @resolving_cursor_columns = resolving
@@ -137,6 +137,21 @@ module JedNative
           [@environment, timezone, default_collation], [ast, binding, columns].freeze]
       end
       entry[2]
+    end
+
+    # The columns of a query that no parameter waits for, from the plan it will run with. A query that does
+    # not plan leaves its error to the ways that report it in order.
+    def planned_columns(statement)
+      return if statement[:kind] != :select || (statement[:from] || []).empty? || statement[:into] || statement[:plan_request]
+      return if labeled_collations? || !@outer.empty? || !@ctes.empty? || !host_registry.empty? || !HostRegistry.current.empty?
+      params, @params = @params, []
+      plan = with_query_shapes { execution_plan(statement) }
+      plan = plan.body while plan.is_a?(QueryPlan::WithPlan)
+      plan.columns
+    rescue Error
+      nil
+    ensure
+      @params = params if params
     end
 
     def select(statement)

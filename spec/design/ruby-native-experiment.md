@@ -201,7 +201,9 @@ plan depends on are kept as answers, not as parameter values: whether two bounds
 contradict each other, and that a bound on the primary key is never dearer than reading the whole table when
 those are the only paths. One plan therefore serves every key range of a statement. A plan is
 dropped when the tables it read change, or the definition of any table. A cursor whose kept plan
-has run before starts it directly. The first run of a plan evaluates its
+has run before starts it directly. A query without parameters is planned
+when its cursor opens, which also names its columns; one that does not plan leaves its error to the first
+pull, as before. The first run of a plan evaluates its
 expressions, and later runs use the methods compiled for them. The older executors,
 their estimators and the retained join planning described above are removed, so the
 follow-up reports about them are history. Two host cursors resolve a statement on
