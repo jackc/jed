@@ -83,20 +83,35 @@ module JedNative
     # The groups of a block whose only relation is computed first: a CTE that is kept, or a body that
     # groups, sorts or combines. The row operators go on with the same rows when no program can.
     def buffered_groups(plan)
-      return if !typed_operators? || @query_memory || @plan_run.profile || @paths || @host_batch_source_charges || plan.contradiction?
+      return if !typed_operators? || @plan_run.profile || @paths || @host_batch_source_charges || plan.contradiction?
       relation = plan.relations.first
       return unless plan.relations.length == 1 && %i[cte derived].include?(relation.kind) && !relation.lateral && block_facts(plan).filters.first.nil?
       columnar = plan.instance_variable_get(:@native_buffer_plan)
       return if columnar == false || !folds_by_row?(plan)
       input = computed_rows(plan, 0, nil)
       fold_buffer(plan, relation, input) || begin
+        kept = @spilling && passing_copy(plan, input)
         input = stage_rows(plan.touched.first).take(input) if @spilling
-        grouped_rows(plan, tested_input(plan, input))
+        grouped_rows(plan, kept ? input : tested_input(plan, input))
       end
     end
 
+    # Narrows a buffer to the rows that pass the filter, as a spool that stays in memory is copied: they are held
+    # beside all the rows. False where the spool has to do it.
+    def passing_copy(plan, input)
+      return false unless @query_memory && plan.residual_filter && input.reserved <= work_mem
+      attempt = meter_mark
+      passed = passing_rows(row_places(plan), plan.residual_filter, input.rows) or return false
+      held = input.reserved
+      copy = input.rows.values_at(*passed).sum { |row| query_memory_row_bytes(row, nil, input.mask) }
+      return !!discard_column_run(attempt) unless query_memory_room?(copy)
+      input.pick(passed)
+      query_memory_release(query_memory_owner.tap { |owner| query_memory_add(owner, held) })
+      true
+    end
+
     def fold_buffer(plan, relation, input)
-      return if input.length < ColumnScans::MIN_ROWS
+      return if input.length < ColumnScans::MIN_ROWS || @query_memory && !measured_buffer?(plan, input)
       modifiers = buffer_modifiers(plan, relation, input.rows) or return
       columnar = plan.instance_variable_get(:@native_buffer_plan)
       unless columnar && columnar.modifiers == modifiers
@@ -116,8 +131,44 @@ module JedNative
       groups = PlanColumns::ColumnGroups.new(columnar.keys.length) if columnar.grouped?
       run = PlanColumns::ColumnRun.new(self, columnar, BufferSource.new(input.rows, columnar.definitions), inputs,
                                        state: columnar.state, units: 0, width: plan.aggregates.length, read: 0, groups: groups)
+      return buffer_fold(plan, columnar, run, groups, input) if @query_memory
       attempt = meter_mark
       fold_columns(plan, columnar, run, groups, attempt) { discard_column_run(attempt) }
+    end
+
+    # Whether what the row operators would hold to fold `input` follows from how many rows pass the filter.
+    def measured_buffer?(plan, input)
+      return false unless plan.group_expressions.empty? && GroupFootprint.measures?(self, plan, @spilling)
+      return false if @spilling && (input.reserved > work_mem || plan.aggregates.any? { |call| call.value == 'max' && call.args.first.type == 'decimal' })
+      plan.residual_filter.nil? || JoinFootprint::Payload.new(plan.relations.first.columns, touched_ordinals(plan, 0)).none?
+    end
+
+    # The same groups under a query-memory limit. The rows of `input` are held while a filter tests them, beside
+    # the copy it makes of those that pass where a statement may spill, and then only the latter.
+    def buffer_fold(plan, columnar, run, groups, input)
+      attempt = meter_mark
+      return discard_column_run(attempt) if run.call != :done || unbounded_sum?(columnar, run.state)
+      count = groups ? groups.length : 1
+      owed = run.owed + (groups ? count * CostSchedule::STATE_ENTRY : 0)
+      return discard_column_run(attempt) if cost_limited? && owed >= cost_headroom
+      keys = groups ? group_key_columns(columnar, groups) : []
+      results = columnar.folds.map { |fold| groups ? fold_results(fold, run.state) : [fold_result(fold, run.state)] }
+      rows = [*keys, *results].transpose
+      kept = plan.residual_filter ? run.folded * (MemorySchedule::ROW + plan.input_width * MemorySchedule::VALUE) : input.reserved
+      footprint = GroupFootprint.new(self, plan, @spilling ? kept : 0, (work_mem if @spilling))
+      footprint.open(keys, columnar.keys.to_a.map(&:type), count)
+      columnar.folds.zip(results) { |fold, values| footprint.states(fold.call, [], (values if fold.form == :decimal), values) }
+      footprint.close(rows, false)
+      dropped = input.reserved - kept
+      return discard_column_run(attempt) unless footprint.fits?(dropped) && (!@spilling || query_memory_room?(kept))
+      debit(owed)
+      query_memory_release(query_memory_owner.tap { |owner| query_memory_add(owner, kept) }) if @spilling
+      query_memory_release(input.owner, dropped)
+      footprint.account
+      input.close
+      rows.each_with_object(stage_rows) { |row, output| output << row }
+    rescue GroupedColumns::Declined
+      discard_column_run(attempt)
     end
 
     # The digits a decimal column is taken to have: the first of these that holds its values.

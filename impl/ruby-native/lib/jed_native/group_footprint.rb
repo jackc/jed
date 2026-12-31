@@ -160,7 +160,8 @@ module JedNative
       reach(@level)
     end
 
-    def fits? = @engine.query_memory_room?(@most + (@varies ? SLACK : 0))
+    # Whether there is room for it, once `spare` bytes are given back.
+    def fits?(spare = 0) = @engine.query_memory_room?(@most + (@varies ? SLACK : 0) - spare)
 
     # Reserves the most that was held, and gives it back.
     def account
