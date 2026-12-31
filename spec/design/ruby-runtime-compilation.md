@@ -453,7 +453,7 @@ stages release their input. It is reserved once the join is complete. A join tha
 cost ceiling, starts over in the row lanes, which find the limit that is reached first. Inputs that are not
 base tables are read first, beside the rows of the scans that come before them, and their rows count with what
 is reserved for them. Only joins whose conditions cannot fail run this way. They fold where the block would hold its joined rows
-anyway and has no WHERE left, sort by columns of the joined rows with what `sort_rows` or `sort_spooled` would
+anyway, after a WHERE that is left has picked the rows of a frame, sort by columns of the joined rows with what `sort_rows` or `sort_spooled` would
 hold, and hand rows to the next stage otherwise. In a statement that may spill, the notes of the rows that a RIGHT
 or FULL join has matched count as well, and chains of lookups stay with the row lanes. Counts and sums over
 lookups by primary key have a join of their own there, which holds no joined rows (memory.md §6.6). The fold by

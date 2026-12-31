@@ -21,7 +21,8 @@ module JedNative
       # How many runs in a row left the join to the row lanes.
       attr_accessor :declined
 
-      # `role` is :fold, :project, :sort, :rows, or :untested for rows that leave before the WHERE.
+      # `role` is :fold, :project, :sort, :rows, :untested for rows that leave before the WHERE, or :measured
+      # for a fold that gets only the rows that pass it, which are accounted for.
       def initialize(engine, plan, role)
         @role, @declined = role, 0
         @definitions = JoinPlan.definitions(plan)
@@ -92,7 +93,7 @@ module JedNative
       def describe(engine, plan)
         @openings = []
         case @role
-        when :fold then describe_folds(engine, plan)
+        when :fold, :measured then describe_folds(engine, plan)
         when :sort then describe_sort(engine, plan, plan.physical.top_k)
         when :project
           @outputs = plan.projections
@@ -171,7 +172,7 @@ module JedNative
       return if probes && conditional_sums(plan, probes)
       # The row lanes compute the keys of every row before the first is folded.
       return if cost_limited? && !plan.group_expressions.all? { |key| trap_free?(key) }
-      join_attempt(plan, :fold) do |join, frames, footprint|
+      join_attempt(plan, measured && plan.residual_filter ? :measured : :fold) do |join, frames, footprint|
         state = join.state
         groups = PlanColumns::ColumnGroups.new(join.keys.length) if join.grouped?
         inputs = join.bulk? ? [] : column_inputs(join) || JoinFrames.decline
@@ -182,7 +183,7 @@ module JedNative
         end
         JoinFrames.decline if unbounded_sum?(join, run.state)
         charge_state_entry(groups.length) if groups
-        @paths&.filter(run.visited) if plan.residual_filter
+        @paths&.filter(run.visited) if plan.residual_filter && !join.filter_test
         @paths&.aggregate(plan, run.folded)
         next measured_groups(plan, join, run, groups, footprint) if footprint
         next finish_column_groups(plan, join, run, groups) if groups
@@ -193,7 +194,7 @@ module JedNative
     # Whether the size of what a fold holds follows from its joined rows and its groups. In scratch the
     # least or greatest text so far is measured, which may shrink.
     def measured_fold?(plan)
-      plan.residual_filter.nil? && plan.group_expressions.all? { |key| JoinFootprint::SIZELESS.include?(key.type) } &&
+      plan.group_expressions.all? { |key| JoinFootprint::SIZELESS.include?(key.type) } &&
         !(@spilling && plan.aggregates.any? { |call| %w[min max].include?(call.value) && !JoinFootprint::SIZELESS.include?(call.args.first.type) })
     end
 
