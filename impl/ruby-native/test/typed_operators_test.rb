@@ -260,8 +260,16 @@ module NativeTypedOperatorsTests
     end
   end
 
+  # The memory account of the last statement, whose peak is part of its answer.
+  module Accounts
+    LAST = []
+    def initialize(*) = (super; LAST.replace([self]))
+  end
+  JedNative::QueryMemoryAccount.prepend(Accounts)
+
   def outcome(database, sql, api, options)
     session = database.session
+    Accounts::LAST.clear
     options.each { |name, value| name.start_with?('@') ? session.engine.instance_variable_set(name, value) : session.public_send("#{name}=", value) }
     rows = []
     result = begin
@@ -274,7 +282,7 @@ module NativeTypedOperatorsTests
     # How many rows a cursor hands out before a limit stops it depends on the operator.
     rows = [] unless result[0] == :ok
     # An operator may owe a whole run of rows when its error comes.
-    [*result, (session.lifetime_cost if result[0] == :ok), spell(rows)]
+    [*result, *([session.lifetime_cost, Accounts::LAST[0]&.peak] if result[0] == :ok), spell(rows)]
   ensure
     session&.close
   end
@@ -297,7 +305,8 @@ module NativeTypedOperatorsTests
           next unless outcome[0] == :ok
           cost = outcome[1]
           [cost, cost + 1, 1 + random.rand(cost + 1), 1 + random.rand(cost + 1)].each { |ceiling| same_answers(database, sql, api, max_cost: ceiling) }
-          [500, 3000, 1000 + random.rand(60_000), 10_000_000].each { |bytes| same_answers(database, sql, api, max_query_memory_bytes: bytes) }
+          peak = same_answers(database, sql, api, max_query_memory_bytes: 10_000_000)[-2]
+          [500, 3000, 1000 + random.rand(60_000), peak, peak - 1].each { |bytes| same_answers(database, sql, api, max_query_memory_bytes: bytes) if bytes.positive? }
           [256, 5000].each { |bytes| same_answers(database, sql, api, work_mem: bytes) }
           same_answers(database, sql, api, work_mem: 256, max_query_memory_bytes: 60_000)
         end
@@ -436,10 +445,10 @@ module NativeTypedOperatorsTests
 
   # The answers of the row operators are the same, so only a tally shows which of them ran.
   def programs_need_no_evaluator(database)
-    (PROGRAMS + PASSES).each do |sql|
+    (PROGRAMS + PASSES).product([{}, { max_cost: 10_000_000, max_query_memory_bytes: 100_000_000 }]).each do |sql, limits|
       Rows::TALLY.clear
-      result = outcome(database, sql, :query, TYPED.merge(timezone: 'America/New_York'))
-      assert(result[0] == :ok && Rows::TALLY.empty?, "#{sql} was left to #{Rows::TALLY}, #{result[0]}")
+      result = outcome(database, sql, :query, TYPED.merge(limits, timezone: 'America/New_York'))
+      assert(result[0] == :ok && Rows::TALLY.empty?, "#{sql} with #{limits} was left to #{Rows::TALLY}, #{result[0]}")
     end
   end
 

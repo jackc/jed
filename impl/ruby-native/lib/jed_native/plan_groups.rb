@@ -330,7 +330,7 @@ module JedNative
       return if rows.empty?
       facts = block_facts(plan)
       facts.windows ||= plan.windows.map { |window| resolved_plan_window(plan, window) }
-      rows.append_values(plan.window_keys)
+      rows.append_values(plan.window_keys, row_places(plan))
       enclosing = [@underway.query_memory_window_partition_owner]
       @underway.query_memory_window_partition_owner = query_memory_owner if @query_memory
       # What the entry operators evaluate over. The rows stay the same objects for every call.
@@ -346,7 +346,7 @@ module JedNative
         order = shared[resolved.definition]
         typed = typed_window_values(rows.rows, order, resolved) if order.is_a?(TypedWindows::WindowOrder)
         (typed || entry_window_values(resolved, order, contexts ||= rows.map { |row| [row, nil] })).tap do |values|
-          values.each { |value| query_memory_add(rows.owner, LogicalMemory.value_bytes(value, resolved.call.type)) } if @query_memory
+          query_memory_add_values(rows.owner, values, resolved.call.type) if @query_memory
         end
       end
       position = -1

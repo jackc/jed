@@ -53,7 +53,7 @@ module JedNative
       keys = partition_codes.map { |codes| KeyOrder::Key.new(codes, false, false) }
       parts, = KeyOrder.combine(keys) unless keys.empty?
       if @query_memory
-        bytes = window_partition_bytes(partition, parts)
+        bytes = window_partition_bytes(partition, resolved.partition.map(&:type), parts)
         return if bytes > @query_memory.limit - @query_memory.used
         query_memory_add(@underway.query_memory_window_partition_owner, bytes)
       end
@@ -67,8 +67,9 @@ module JedNative
     end
 
     # The entry of each partition, whose key is that of the first row to arrive (memory.md §6.4).
-    def window_partition_bytes(columns, parts)
-      return MemorySchedule::ENTRY + query_memory_key_bytes([]) unless parts
+    def window_partition_bytes(columns, types, parts)
+      return MemorySchedule::ENTRY unless parts
+      return parts.uniq.length * (MemorySchedule::ENTRY + types.length * MemorySchedule::VALUE) if types.all? { |type| JoinFootprint::SIZELESS.include?(type) }
       seen = {}
       parts.each_with_index.sum do |part, number|
         next 0 if seen[part]
@@ -201,6 +202,7 @@ module JedNative
     # The most that the operands of one partition hold (memory.md §6.8).
     def window_held(order, values, type)
       return 0 unless @query_memory
+      return order.starts.each_cons(2).map { |first, last| last - first }.max * MemorySchedule::VALUE if JoinFootprint::SIZELESS.include?(type)
       order.starts.each_cons(2).map { |first, last| order.rows[first...last].sum { |number| LogicalMemory.value_bytes(values[number], type) } }.max
     end
 
@@ -211,7 +213,6 @@ module JedNative
       frames = window_frames(order, resolved) unless extent
       return unless extent || frames
       filter, computed = call.extra[:filter_expr], !%i[star column].include?(argument.kind)
-      return if (filter || computed) && @query_memory
       # A frame that is written out evaluates the filter again for each row it is asked for.
       return if filter && resolved.spec[:frame]
       # Only a row that passes the filter has its operand computed.

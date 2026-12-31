@@ -672,7 +672,7 @@ module JedNative
       facts = block_facts(plan)
       keep = plan.physical.top_k
       charge_order_work(rows.length, row_number_sort?(plan) ? 0 : order_units(keep))
-      if @query_memory then rows.append_values(plan.order_expressions)
+      if @query_memory then rows.append_values(plan.order_expressions, row_places(plan))
       elsif !plan.order_expressions.empty? then rows.extend_rows { |row| code.keys.call(self, row, @params) }
       end
       if (sorted = sorted_by_columns(rows.rows, plan.order, plan.order.map(&:slot), facts, keep))
@@ -916,7 +916,9 @@ module JedNative
     # Hands over projected rows, for each of which `prices` says what is owed before it leaves.
     def stream(rows, prices)
       return if rows.empty?
-      return rows.each_with_index { |values, index| @engine.debit(prices[index]); emit(values) } if @spool || @owner
+      if @spool || @owner && !hold_all(rows, prices)
+        return rows.each_with_index { |values, index| @engine.debit(prices[index]); emit(values) }
+      end
       return @rows.append(rows, prices: prices) if cursor?
       @engine.debit(prices.sum)
       @rows.concat(rows)
@@ -930,9 +932,9 @@ module JedNative
       @rows.concat(rows)
     end
 
-    # Reserves rows at once that a limit would not stop among them.
-    def hold_all(rows)
-      return if cursor? || @engine.cost_limited? && @engine.cost_headroom <= rows.length
+    # Reserves rows at once that a limit would not stop among them. Those with `prices` are known to fit a ceiling.
+    def hold_all(rows, prices = nil)
+      return if cursor? || prices.nil? && @engine.cost_limited? && @engine.cost_headroom <= rows.length
       bytes = @engine.query_memory_rows_bytes(rows, @columns)
       return unless @engine.query_memory_room?(bytes)
       @engine.query_memory_add(@owner, bytes)

@@ -115,6 +115,18 @@ module JedNative
       discard_column_run(attempt)
     end
 
+    # The values of each expression for all rows, paid for and reserved by `owner`, or nil where the evaluator
+    # has to take them one by one: a limit or an error may come between two of them.
+    def computed_columns(places, expressions, rows, owner)
+      attempt = meter_mark
+      columns = expressions.map { |expression| computed_values(places, expression, rows) || (return discard_column_run(attempt)) }
+      return columns unless owner
+      bytes = columns.each_with_index.sum { |values, index| values.length * MemorySchedule::VALUE + LogicalMemory.payloads(values, expressions[index].type) }
+      return discard_column_run(attempt) unless query_memory_room?(bytes)
+      query_memory_add(owner, bytes)
+      columns
+    end
+
     # Where a plan keeps what its parts compute from rows.
     def row_places(plan) = block_facts(plan).programs ||= {}.compare_by_identity
 

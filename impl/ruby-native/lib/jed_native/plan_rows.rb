@@ -53,9 +53,15 @@ module JedNative
     end
 
     # Appends the values of expressions over each row, each reserved before the
-    # next is evaluated.
-    def append_values(expressions)
+    # next is evaluated. `places` is where the plan keeps the programs that compute them together.
+    def append_values(expressions, places = nil)
       return self if expressions.empty?
+      if places && (columns = @engine.computed_columns(places, expressions, @rows, @owner))
+        index = -1
+        appended = columns.transpose
+        @rows = @rows.map { |row| row + appended[index += 1] }
+        return self
+      end
       @rows = @rows.map do |row|
         values = expressions.map do |expression|
           value = @engine.evaluate(expression, row)
