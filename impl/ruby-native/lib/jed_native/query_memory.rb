@@ -336,10 +336,11 @@ module JedNative
 
     # The same for all of `rows` together.
     def query_memory_rows_bytes(rows, columns)
-      return 0 if rows.empty?
+      # Looking at the types pays from a few rows on.
+      return rows.sum { |row| query_memory_row_bytes(row, columns) } if rows.length < 8
       types = columns.map { |column| column[:type] }
-      sizeless = types.all? { |type| JoinFootprint::SIZELESS.include?(type) }
-      return rows.sum { |row| query_memory_row_bytes(row, columns) } unless sizeless || rows.all? { |row| row.instance_of?(Array) }
+      return rows.length * (MemorySchedule::ROW + types.length * MemorySchedule::VALUE) if types.all? { |type| JoinFootprint::SIZELESS.include?(type) }
+      return rows.sum { |row| query_memory_row_bytes(row, columns) } unless rows.all? { |row| row.instance_of?(Array) }
       rows.length * MemorySchedule::ROW + query_memory_values_bytes(rows, types.each_index, types)
     end
 

@@ -69,7 +69,11 @@ module JedNative
       @slots = @outputs.map(&:value) if @outputs.all? { |expression| expression.kind == :column }
       @asked = @failures = 0
       @reads = Recall.reads(engine, plan)
-      @footprint = (@width ? BodyFootprint : RowsFootprint).open(plan, access, @exact) if !staged && plan.relations.first.base?
+      unless staged
+        @footprint = if !plan.relations.first.base? then WorkingFootprint.open(plan)
+                     else (@width ? BodyFootprint : RowsFootprint).open(plan, access, @exact)
+                     end
+      end
       # Bare columns need no program.
       @bare = (staged || !plan.aggregate) && @filter.nil? && !@slots.nil?
     end
@@ -323,6 +327,27 @@ module JedNative
       private
 
       def measures? = @gathers || @sorted
+    end
+
+    # What a block holds at once that projects the rows of a common table: a reference to each of them, and
+    # then those that pass the filter beside the finished rows.
+    class WorkingFootprint < FoundRows
+      def self.open(plan) = (new(plan, scans: false) unless plan.aggregate || plan.sorted?)
+
+      def initialize(plan, scans:)
+        super
+        @filtered = !plan.residual_filter.nil?
+      end
+
+      def most(kept, _left, taken, _budget, free)
+        least = @filtered ? kept * @row : @found
+        most = @filtered ? [@found, kept * (@row + @largest)].min : @found
+        bounded([@found, least + taken].max, [@found, most + taken].max, free)
+      end
+
+      private
+
+      def measures? = true
     end
 
     # What the block of a fold without groups holds at once. One that folds a range of the table, or the
