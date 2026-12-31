@@ -42,6 +42,7 @@ module NativeSpillTests
     rows.close
     raise 'scratch state charge leaked' unless account.used.zero?
     spilled_nan_groups
+    spilled_json
     puts 'ruby-native spill: bounded runs, stable merge, repeatable spools, disk state and memory release passed'
   end
 
@@ -55,6 +56,18 @@ module NativeSpillTests
         expected = (1..400).reject { |i| (i % 3).zero? }.group_by { |i| (i % 40).to_f }.sort.map { |key, ids| [key, ids.length, 1] }
         raise 'spilled groups changed' unless rows[0...-1] == expected
         raise 'spilled NaN keys split their group' unless rows.last[0].nan? && rows.last.drop(1) == [133, 1]
+      end
+    end
+  end
+
+  # A json is read only when something asks for its value, also after scratch gives it back.
+  def spilled_json
+    Dir.mktmpdir do |directory|
+      JedNative.create(File.join(directory, 'json.jed'), locking: :exclusive, work_mem: 600) do |database|
+        database.execute('create table d (id int primary key, k int)')
+        database.execute('insert into d select i, i % 200 from generate_series(1, 400) g(i)')
+        lists = database.execute('select json_agg(id order by id) from d group by k order by k').rows.map { |row| row[0].value.map(&:to_s) }
+        raise 'a spilled json lost its value' unless lists == [%w[200 400], *(1..199).map { |k| [k.to_s, (k + 200).to_s] }]
       end
     end
   end

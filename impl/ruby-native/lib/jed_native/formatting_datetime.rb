@@ -3,8 +3,12 @@ require_relative 'formatting_tables'
 
 module JedNative
   module DateFormatting
+    TEMPLATES = KeptTemplates.new
+    private_constant :TEMPLATES
+
     module_function
-    def template(text)
+    def template(text) = TEMPLATES.fetch(text) { parse_template(text).freeze }
+    def parse_template(text)
       nodes, i = [], 0
       while i < text.length
         modifiers = []
@@ -74,7 +78,7 @@ module JedNative
         year = trunc(value.months, 12)
         month = remainder(value.months, 12)
         seconds = trunc(value.micros, 1_000_000)
-        [year, month, value.days, trunc(seconds, 3600), trunc(remainder(seconds, 3600), 60), remainder(seconds, 60), remainder(value.micros, 1_000_000), 0, value.months * 30 + value.days, 0, nil]
+        [year, month, value.days, trunc(seconds, 3600), trunc(remainder(seconds, 3600), 60), remainder(seconds, 60), remainder(value.micros, 1_000_000), 0, 0, nil]
       else
         micros, offset, zone = value.micros, 0, value.zoned ? 'UTC' : nil
         if value.zoned
@@ -87,13 +91,17 @@ module JedNative
         days, rest = micros.divmod(TimestampValue::DAY)
         seconds, fraction = rest.divmod(1_000_000)
         year, month, day = DateValue.new(days).parts
-        [year, month, day, seconds / 3600, seconds / 60 % 60, seconds % 60, fraction, (days + 4) % 7, days - DateValue.from_parts(year, 1, 1).days + 1, offset, zone]
+        [year, month, day, seconds / 3600, seconds / 60 % 60, seconds % 60, fraction, (days + 4) % 7, offset, zone]
       end
+    end
+    def year_day(year, month, day, interval)
+      return (year * 12 + month) * 30 + day if interval
+      DateValue.from_parts(year, month, day).days - DateValue.from_parts(year, 1, 1).days + 1
     end
     def to_char(value, text, context: nil)
       return nil if text.empty? || value.is_a?(TimestampValue) && value.micros.is_a?(Float)
       interval = value.is_a?(IntervalValue)
-      year, month, day, hour, minute, second, micro, week_day, year_day, offset, zone = decompose(value, context)
+      year, month, day, hour, minute, second, micro, week_day, offset, zone = decompose(value, context)
       nodes = template(text)
       nodes.map do |node|
         next node[:literal] unless node[:key]
@@ -102,13 +110,23 @@ module JedNative
         translate = node[:modifiers].include?('TM')
         width = ->(n, value = 0) { fill ? 0 : n + (value.negative? ? 1 : 0) }
         number = nil
+        # The usual parts come first, since a JIT tests them one after another.
         result = case key
-        when 'HH', 'HH12'
-          h = remainder(hour, 12); h = 12 if h.zero?
-          number = padded(h, width.call(2, hour))
+        when 'YYYY','YYY','YY','Y','IYYY','IYY','IY','I'
+          y = key.start_with?('I') ? iso_year(year, month, day) : year
+          y = 1 - y if !interval && y <= 0
+          digits = key == 'I' ? 1 : key.start_with?('I') ? key.length : key.length
+          y = remainder(y, 10**digits) if digits < 4
+          # The sign of the calendar year makes room for a sign, an ISO year's too.
+          number = padded(y, digits == 1 ? 1 : width.call(digits, !interval && year <= 0 ? 1 - year : year))
+        when 'MM' then number = padded(month, width.call(2, month))
+        when 'DD' then number = padded(day, width.call(2))
         when 'HH24' then number = padded(hour, width.call(2, hour))
         when 'MI' then number = padded(minute, width.call(2, minute))
         when 'SS' then number = padded(second, width.call(2, second))
+        when 'HH', 'HH12'
+          h = remainder(hour, 12); h = 12 if h.zero?
+          number = padded(h, width.call(2, hour))
         when 'FF1', 'FF2', 'FF3', 'FF4', 'FF5', 'FF6', 'MS', 'US'
           digits = key == 'MS' ? 3 : key == 'US' ? 6 : key[-1].to_i
           number = padded(trunc(micro, 10**(6 - digits)), digits)
@@ -143,14 +161,12 @@ module JedNative
           value = value.upcase if key == key.upcase
           value = value.downcase if key == key.downcase
           %w[months_full days_full].include?(words) && !fill && !translate ? value.ljust(9) : value
-        when 'MM' then number = padded(month, width.call(2, month))
-        when 'DDD' then number = padded(year_day, width.call(3))
+        when 'DDD' then number = padded(year_day(year, month, day, interval), width.call(3))
         when 'IDDD' then number = padded(julian(year, month, day) - iso_start(iso_year(year, month, day)) + 1, width.call(3))
-        when 'DD' then number = padded(day, width.call(2))
         when 'D','ID'
           raise Error.new('22007', 'invalid format specification for an interval value') if interval
           number = (key == 'D' ? week_day + 1 : week_day.zero? ? 7 : week_day).to_s
-        when 'WW' then number = padded(trunc(year_day - 1, 7) + 1, width.call(2))
+        when 'WW' then number = padded(trunc(year_day(year, month, day, interval) - 1, 7) + 1, width.call(2))
         when 'IW' then number = padded(iso_week(year, month, day), width.call(2))
         when 'Q' then month.zero? ? '' : (number = (trunc(month - 1, 3) + 1).to_s)
         when 'CC'
@@ -160,13 +176,6 @@ module JedNative
           y = !interval && year <= 0 ? 1 - year : year
           k = trunc(y, 1000)
           number = k.to_s + ',' + padded(y - k * 1000, 3)
-        when 'YYYY','YYY','YY','Y','IYYY','IYY','IY','I'
-          y = key.start_with?('I') ? iso_year(year, month, day) : year
-          y = 1 - y if !interval && y <= 0
-          digits = key == 'I' ? 1 : key.start_with?('I') ? key.length : key.length
-          y = remainder(y, 10**digits) if digits < 4
-          # The sign of the calendar year makes room for a sign, an ISO year's too.
-          number = padded(y, digits == 1 ? 1 : width.call(digits, !interval && year <= 0 ? 1 - year : year))
         when 'RM','rm'
           if month.zero? && year.zero? then ''
           else

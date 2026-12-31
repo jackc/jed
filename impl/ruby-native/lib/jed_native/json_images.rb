@@ -35,21 +35,18 @@ module JedNative
     end
 
     def json_image_text(value, type, expression = nil, pretty: false)
-      return 'null' if value.nil?
-      return value.to_s if value.is_a?(JsonValue)
-      if value.is_a?(Float)
+      case value
+      when nil then return 'null'
+      when JsonValue, Integer, Decimal then return value.to_s
+      when String then return JsonValue.escape(value) if value.instance_of?(String)
+      when Float
         text = Types.format(value, type)
         return value.finite? ? text : JsonValue.escape(text)
       end
-      fields = @types[type]
-      if fields || type == 'record' || value.is_a?(CompositeValue)
-        names = fields&.map { |field| field[:name] } || (value.field_names if value.is_a?(CompositeValue)) || value.each_index.map { |i| "f#{i + 1}" }
-        elements = value.each_with_index.map do |item, i|
-          child = expression&.kind == :row ? expression.args[i] : nil
-          child_type = fields&.[](i)&.dig(:type) || child&.type || Types.infer(item)
-          JsonValue.escape(names[i]) + ':' + json_image_text(item, child_type, child)
-        end
-        return '{' + elements.join(pretty ? ",\n " : ',') + '}'
+      if json_record?(value, type)
+        elements = []
+        each_json_field(value, type, expression) { |name, item, item_type, child| elements << "#{JsonValue.escape(name)}:#{json_image_text(item, item_type, child)}" }
+        return "{#{elements.join(pretty ? ",\n " : ',')}}"
       elsif value.is_a?(ArrayValue) || type.end_with?('[]')
         element_type = type.end_with?('[]') ? type[0...-2] : value.element_type
         dimensions = value.is_a?(ArrayValue) ? value.dimensions : [value.length]
@@ -78,20 +75,36 @@ module JedNative
       JsonValue.render(value, spaces: false)
     end
 
+    def json_record?(value, type) = value.is_a?(CompositeValue) || type == 'record' || @types.key?(type)
+
+    # The name and value of each field of a record, its type, and the expression that it comes from.
+    def each_json_field(value, type, expression)
+      fields = @types[type]
+      names = value.field_names if value.is_a?(CompositeValue)
+      value.each_with_index do |item, i|
+        child = expression.args[i] if expression&.kind == :row
+        yield (fields ? fields[i][:name] : names ? names[i] : "f#{i + 1}"), item, fields&.[](i)&.dig(:type) || child&.type || Types.infer(item), child
+      end
+    end
+
     def json_image_value(value, type, expression = nil, binary: true)
       return JsonValue.new(json_image_node(value, type, expression)) if binary
-      JsonValue.new(json_image_node(value, type, expression, binary: false), binary: false, source: json_image_text(value, type, expression))
+      JsonValue.written(json_image_text(value, type, expression))
     end
 
     # What reading the image's text gives, without the text where the value shows it.
-    def json_image_node(value, type, expression = nil, binary: true)
+    def json_image_node(value, type, expression = nil)
       case value
       when nil, true, false, Decimal then return value
       when Integer then return Decimal.new(value)
       when String then return value if value.instance_of?(String)
       when JsonValue then return value.value if value.binary
+      when CompositeValue
+        node = {}
+        each_json_field(value, type, expression) { |name, item, item_type, child| node[name] = json_image_node(item, item_type, child) }
+        return node
       end
-      JsonValue.parse(json_image_text(value, type, expression), binary: binary).value
+      JsonValue.parse(json_image_text(value, type, expression), binary: true).value
     end
 
     def json_key_text(value, type)
@@ -134,8 +147,8 @@ module JedNative
 
     def built_json_array(values, args, binary)
       charge_checked(values.length + zone_render_count(values))
-      text = "[#{values.each_with_index.map { |value, i| json_image_text(value, args[i].type, args[i]) }.join(', ')}]" unless binary
-      JsonValue.new(values.each_with_index.map { |value, i| json_image_node(value, args[i].type, args[i], binary: binary) }, binary: binary, source: text)
+      return JsonValue.written("[#{values.each_with_index.map { |value, i| json_image_text(value, args[i].type, args[i]) }.join(', ')}]") unless binary
+      JsonValue.new(values.each_with_index.map { |value, i| json_image_node(value, args[i].type, args[i]) })
     end
 
     def built_json_object(values, args, binary)
@@ -150,10 +163,10 @@ module JedNative
       0.step(values.length - 1, 2) do |i|
         key, value, argument = json_key_text(values[i], args[i].type), values[i + 1], args[i + 1]
         key = String.new(key) unless key.instance_of?(String)
-        object[key] = json_image_node(value, argument.type, argument, binary: binary)
-        members << "#{JsonValue.escape(key)} : #{json_image_text(value, argument.type, argument)}" unless binary
+        next object[key] = json_image_node(value, argument.type, argument) if binary
+        members << "#{JsonValue.escape(key)} : #{json_image_text(value, argument.type, argument)}"
       end
-      JsonValue.new(object, binary: binary, source: binary ? nil : "{#{members.join(', ')}}")
+      binary ? JsonValue.new(object) : JsonValue.written("{#{members.join(', ')}}")
     end
 
     # An object of the texts in one or two arrays, or nil when one of them is NULL.

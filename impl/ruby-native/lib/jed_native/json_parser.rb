@@ -29,6 +29,11 @@ module JedNative
     end
 
     def parse
+      unless @spans
+        found = catch(:irregular) { plain_text }
+        return found.first if found
+        @finish, @depth = 0, 0
+      end
       advance
       result = value
       expected('end of input') if @token
@@ -36,6 +41,86 @@ module JedNative
     end
 
     private
+
+    # Most texts are well formed, have no escapes and are not deep. Those are read here without tokens, and the
+    # value comes in an Array. Any other text is irregular, and the parser below reads it or reports what is wrong.
+    def plain_text
+      @encoded = @text.match?(ENCODED)
+      value = plain_value
+      irregular if skip_space
+      [value]
+    end
+
+    def irregular = throw(:irregular)
+
+    # The next byte that is no space, which stays to be read.
+    def skip_space
+      byte = @text.getbyte(@finish)
+      byte = @text.getbyte(@finish += 1) while byte == 32 || byte == 10 || byte == 13 || byte == 9
+      byte
+    end
+
+    def plain_value
+      byte = skip_space
+      case byte
+      when 34 then plain_string
+      when 123, 91
+        irregular if (@depth += 1) >= STACK_SLICE
+        @finish += 1
+        content = byte == 123 ? plain_object : plain_array
+        @finish += 1
+        @depth -= 1
+        content
+      when 45, 48..57
+        return @content if short_number(byte)
+        start = @finish
+        @finish = match(NUMBER) || irregular
+        Decimal.parse(@text.byteslice(start, @finish - start))
+      else
+        start = @finish
+        @finish = match(WORD) || irregular
+        KEYWORDS.fetch(@text.byteslice(start, @finish - start)) { irregular }
+      end
+    end
+
+    def plain_object
+      content = {}
+      byte = skip_space
+      return content if byte == 125
+      loop do
+        irregular unless byte == 34
+        name = plain_string
+        irregular unless skip_space == 58
+        @finish += 1
+        content[name] = plain_value
+        byte = skip_space
+        return content if byte == 125
+        irregular unless byte == 44
+        @finish += 1
+        byte = skip_space
+      end
+    end
+
+    def plain_array
+      content = []
+      return content if skip_space == 93
+      loop do
+        content << plain_value
+        byte = skip_space
+        return content if byte == 93
+        irregular unless byte == 44
+        @finish += 1
+      end
+    end
+
+    def plain_string
+      start = @finish + 1
+      finish = @text.byteindex('"', start) || irregular
+      content = @text.byteslice(start, finish - start)
+      irregular if @encoded && content.match?(ENCODED)
+      @finish = finish + 1
+      content
+    end
 
     def malformed(detail) = raise(Error.new('22P02', 'invalid input syntax for type json', detail: detail))
 

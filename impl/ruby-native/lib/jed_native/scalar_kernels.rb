@@ -77,10 +77,10 @@ module JedNative
         reserve(context, items.sum(&:bytesize) + [items.length - 1, 0].max * b.bytesize)
         items.join(b)
       when 'concat'
-        args.each_with_index.filter_map { |value, i| scalar_output_text(value, types[i], context) unless value.nil? }.join
+        output_texts(args, types, 0, context).join
       when 'concat_ws'
         return nil if a.nil?
-        items = args.each_with_index.filter_map { |value, i| scalar_output_text(value, types[i], context) if i.positive? && !value.nil? }
+        items = output_texts(args, types, 1, context)
         reserve(context, items.sum(&:bytesize) + [items.length - 1, 0].max * a.bytesize)
         items.join(a)
       when 'format'
@@ -103,7 +103,20 @@ module JedNative
       end
     end
 
+    # The texts of the arguments from `first` on that are not NULL.
+    def output_texts(args, types, first, context)
+      texts, count = [], args.length
+      while first < count
+        value = args[first]
+        texts << scalar_output_text(value, types[first], context) unless value.nil?
+        first += 1
+      end
+      texts
+    end
+
     def scalar_output_text(value, type, context)
+      return value if type == 'text' && value.instance_of?(String)
+      return value.to_s if value.instance_of?(Integer) && Types::INTEGER_BITS.key?(type)
       context&.charge_zone_renders(value)
       scalar_text(value, type, context)
     end
@@ -255,9 +268,10 @@ module JedNative
     def evaluate_text_builder(expression, row, group = nil)
       charge_checked
       values = expression.args.map { |arg| evaluate(arg, row, group) }
-      types = expression.args.map(&:type)
+      types = argument_types(expression)
       if expression.extra[:variadic]
         array = values.pop
+        types = types.to_a
         type = types.pop.delete_suffix('[]')
         return nil if array.nil? && expression.value != 'format'
         values.concat(array || [])

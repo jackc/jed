@@ -171,13 +171,11 @@ module JedNative
         next if strict && value.nil?
         charge_checked(1 + zone_render_count(value))
         next data << json_image_node(value, argument.type, argument) if binary
-        converted = json_image_value(value, argument.type, argument, binary: false)
-        data << converted.value
         # PostgreSQL starts a new line before an array or composite element.
         texts << (value.is_a?(ArrayValue) || value.is_a?(CompositeValue) ? ", \n " : ', ') unless texts.empty?
-        texts << converted.to_s
+        texts << json_image_text(value, argument.type, argument)
       end
-      AggregateState.new(add, -> { JsonValue.new(data.dup, binary: binary, source: binary ? nil : "[#{texts.join}]") if seen })
+      AggregateState.new(add, -> { binary ? JsonValue.new(data.dup) : JsonValue.written("[#{texts.join}]") if seen })
     end
 
     def json_object_state(expression)
@@ -200,11 +198,9 @@ module JedNative
         keys[key] = true
         next if skipped
         next data[key] = json_image_node(value, expression.args[1].type, expression.args[1]) if binary
-        converted = json_image_value(value, expression.args[1].type, expression.args[1], binary: false)
-        data[key] = converted.value
-        pairs << "#{JsonValue.escape(key)} : #{converted}"
+        pairs << "#{JsonValue.escape(key)} : #{json_image_text(value, expression.args[1].type, expression.args[1])}"
       end
-      AggregateState.new(add, -> { JsonValue.new(data.dup, binary: binary, source: binary ? nil : "{ #{pairs.join(', ')} }") if seen })
+      AggregateState.new(add, -> { binary ? JsonValue.new(data.dup) : JsonValue.written("{ #{pairs.join(', ')} }") if seen })
     end
 
     def sample_moment?(name) = %w[var_samp variance stddev_samp stddev].include?(name)

@@ -6,36 +6,38 @@ module JedNative
   class JsonValue
     include Comparable
     attr_reader :binary, :source
-    def initialize(value, binary: true, source: nil)
-      self.class.validate_depth(value) if value.is_a?(Hash) || value.is_a?(Array)
+    # `measured` says that the reader of the value has counted its levels.
+    def initialize(value, binary: true, source: nil, measured: false)
+      self.class.validate_depth(value) if !measured && (value.is_a?(Hash) || value.is_a?(Array))
       @value, @binary, @source = value, binary, source
       freeze
     end
 
-    UNREAD = Object.new.freeze
+    # A Symbol stays itself when scratch gives a value back.
+    UNREAD = :unread
     private_constant :UNREAD
 
     # A json whose text was checked when it was written. Most uses need only the text.
     def self.stored(text) = new(UNREAD, binary: false, source: text)
+    # The same for a text that was put together from values. Only a deep one has to be read to see its depth.
+    def self.written(text) = text.count('[{') <= JsonParser::MAX_DEPTH ? stored(text) : parse(text)
     def unread? = @value.equal?(UNREAD)
     def value = unread? ? JsonParser.new(@source, unicode: false).parse : @value
     def sql_type = @binary ? 'jsonb' : 'json'
     def self.validate_depth(value)
-      pending = [[value, 0]]
-      until pending.empty?
-        node, depth = pending.pop
+      depth, level = 1, containers(value)
+      until level.empty?
         depth += 1
         raise Error.new('54001', "json nesting depth exceeds the maximum of #{JsonParser::MAX_DEPTH}") if depth > JsonParser::MAX_DEPTH
-        if node.is_a?(Hash) then node.each_value { |child| pending << [child, depth] if child.is_a?(Hash) || child.is_a?(Array) }
-        else node.each { |child| pending << [child, depth] if child.is_a?(Hash) || child.is_a?(Array) }
-        end
+        level = level.flat_map { |node| containers(node) }
       end
     end
+    def self.containers(node) = (node.is_a?(Hash) ? node.values : node).select { |child| child.is_a?(Hash) || child.is_a?(Array) }
     def self.parse(text, binary: false)
       text = text.to_s if text.is_a?(self)
       raise Error.new('22P02', 'invalid input syntax for type json') unless text.is_a?(String)
       parser = JsonParser.new(text, unicode: binary)
-      new(parser.parse, binary: binary, source: binary ? nil : text)
+      new(parser.parse, binary: binary, source: binary ? nil : text, measured: true)
     end
     def self.from_ruby(value, binary: true)
       return new(value.value, binary: binary) if value.is_a?(self)

@@ -8,7 +8,7 @@ module JedNative
     def self.read(bytes, low, high)
       return unless bytes.getbyte(low) == 0
       reader = new(bytes, low + 1, high)
-      catch(:irregular) { JsonValue.new(reader.whole) }
+      catch(:irregular) { JsonValue.new(reader.whole, measured: true) }
     end
 
     def initialize(bytes, at, finish)

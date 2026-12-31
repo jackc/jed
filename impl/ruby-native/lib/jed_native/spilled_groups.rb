@@ -334,10 +334,10 @@ module JedNative
       data, text = [], +''
       retained(state) do |(image)|
         # PostgreSQL starts a new line before an array or composite element.
-        text << (data.empty? ? '' : @breaks && image ? ", \n " : ', ') << (image || 'null').to_s unless binary?
-        data << image&.value
+        next data << image&.value if binary?
+        text << (text.empty? ? '' : @breaks && image ? ", \n " : ', ') << (image || 'null').to_s
       end
-      JsonValue.new(data, binary: binary?, source: binary? ? nil : "[#{text}]")
+      binary? ? JsonValue.new(data) : JsonValue.written("[#{text}]")
     end
   end
 
@@ -358,12 +358,11 @@ module JedNative
 
     def build(state)
       return build_binary(state) if binary?
-      data, pairs = {}, []
+      pairs = []
       retained(state) do |key, image|
-        data[key] = image&.value
         pairs << "#{JsonValue.escape(key)} : #{image || 'null'}"
       end
-      JsonValue.new(data, binary: false, source: "{ #{pairs.join(', ')} }")
+      JsonValue.written("{ #{pairs.join(', ')} }")
     end
 
     # The members in the canonical order of their keys, the last of equal ones.

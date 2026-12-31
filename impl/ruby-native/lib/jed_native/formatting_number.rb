@@ -2,6 +2,22 @@
 require_relative 'formatting_tables'
 
 module JedNative
+  # The parsed forms of the format templates seen last. Most statements format every row by one template.
+  class KeptTemplates
+    LIMIT, LONGEST = 64, 256
+
+    def initialize = @parsed = {}
+
+    def fetch(text)
+      return yield if text.bytesize > LONGEST
+      @parsed[text] || begin
+        parsed = yield
+        @parsed.shift if @parsed.length >= LIMIT
+        @parsed[String.new(text).freeze] = parsed
+      end
+    end
+  end
+
   class NumberTemplate
     attr_accessor :pre, :post, :sign_position, :sign_digits, :multi, :zero_start, :zero_end
     attr_reader :nodes, :flags
@@ -30,6 +46,12 @@ module JedNative
         end
       end
     end
+    TEMPLATES = KeptTemplates.new
+    private_constant :TEMPLATES
+
+    # A copy, since formatting a value changes the counts and flags.
+    def self.of(text) = TEMPLATES.fetch(text) { new(text) }.dup
+    def initialize_copy(_) = @flags = @flags.dup
     def has?(flag) = @flags[flag]
     def invalid = raise(Error.new('42601', 'invalid number format template'))
     def prepare(id)
@@ -321,7 +343,7 @@ module JedNative
     end
     def to_char(value, template, type: nil)
       return '' if template.empty?
-      n = NumberTemplate.new(template)
+      n = NumberTemplate.of(template)
       if n.has?(:roman)
         integer = value.is_a?(Float) ? value.finite? ? value.round(half: :even) : 0 : Decimal.parse(value).round.coefficient
         return NumberProcessor.new(n, roman(integer), 0, '').run
@@ -363,7 +385,7 @@ module JedNative
     end
     def to_number(input, template, context: nil)
       return nil if template.empty?
-      n = NumberTemplate.new(template)
+      n = NumberTemplate.of(template)
       number = NumberProcessor.new(n, '', 0, '', input).run
       decimal = Decimal.parse(number)
       Types.numeric_overflow(n.pre + n.multi, n.post) if !decimal.zero? && decimal.coefficient.abs.to_s.length - decimal.scale > n.pre + n.multi
