@@ -29,6 +29,7 @@ module JedNative
 
     def length = @rows.length
     def empty? = @rows.empty?
+    def resident = @rows
     def each(&) = @rows.each(&)
 
     # The rows the block accepts; the others give up their reservation.
@@ -116,6 +117,7 @@ module JedNative
     def length = @spool.length
     def empty? = @spool.empty?
     def spilled? = @spool.spilled?
+    def resident = @spool.resident
     def each(&) = @spool.each(&)
 
     # The rows the block accepts.

@@ -331,6 +331,18 @@ value has no typed form, the window entries do the work and report the error. An
 an expression is evaluated once for each row, where the window has no frame clause. A running sum of
 floats adds in window order, and leaves infinity, NaN and an overflow to the entries.
 
+**Groups by column** (`grouped_columns.rb`). The fold programs leave several grouping sets, and aggregates
+that filter, order or collect their inputs, to rows. When those rows are in memory, each key and argument is
+taken as one column and evaluated once for all sets. A `Hash` numbers the values of a key as they appear, the
+numbers of a set's keys together give each row the number of its group, and an aggregate is one pass over its
+values beside those numbers. The ORDER BY of an aggregate sorts all rows once by Integer, and that order
+serves each group. Counts, sums, extremes, `string_agg`, `array_agg`, percentiles and `mode` have a pass of
+their own; the rest feed the row operators' fold state one group after another. Decimals of several scales are
+added at the largest scale a group has met, as the row operators do. What is owed is computed beside the
+results and paid at the end. An error, or a sum that would reach a ceiling, puts the meter back and leaves the
+block to the row operators, and so do volatile expressions, regular expressions, subqueries, host code and a
+query-memory limit.
+
 **Fused blocks** (`column_pipelines.rb`). A block over derived tables, views or CTEs that are read once,
 down to one base table, compiles with the blocks below it into one program: the filter and the projections
 of each block in turn, then the folds or output of the outermost one. A block that folds a relation which

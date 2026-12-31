@@ -828,6 +828,7 @@ module JedNative
         type = expression(node[:within_group].first[:expr], scope)
         type = 'f64' if name == 'percentile_cont' && type != 'interval'
         type += '[]' if args.first && expression(args.first, scope).end_with?('[]')
+        expression(node[:filter], scope, 'boolean') if node[:filter]
         return type
       end
       if %w[coalesce greatest least].include?(name)

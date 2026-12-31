@@ -255,6 +255,8 @@ module JedNative
     alias << push
     def empty? = @length.zero?
     def spilled? = !@file.nil?
+    # The rows while all of them are in memory.
+    def resident = @rows
     def each(&block)
       return enum_for(:each) unless block
       @file ? @file.each(&block) : @rows.each(&block)

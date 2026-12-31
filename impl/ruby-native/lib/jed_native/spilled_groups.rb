@@ -480,12 +480,12 @@ module JedNative
     end
 
     def mode(rows)
-      winner = image = nil
+      winner = first = nil
       count = best = 0
       rows.each do |row|
-        count = image && Types.compare(image, row.last).zero? ? count + 1 : 1
-        image = row.last
-        winner, best = row.first, count if count > best
+        count = first && Types.compare(first.last, row.last).zero? ? count + 1 : 1
+        first = row if count == 1
+        winner, best = first.first, count if count > best
       end
       winner
     end

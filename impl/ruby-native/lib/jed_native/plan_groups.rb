@@ -17,6 +17,11 @@ module JedNative
     def grouped_rows(plan, input, columnar: false)
       @plan_run.profile&.at(:aggregate)
       @paths&.aggregate(plan, input.length)
+      rows = grouped_columns(plan, input)
+      if rows
+        input.is_a?(SpooledRows) ? discard(input) : input.close
+        return rows.each_with_object(stage_rows) { |row, output| output << row }
+      end
       return spooled_groups(plan, input) if input.is_a?(SpooledRows)
       append_group_keys(plan, input)
       output = RowBuffer.new(self)

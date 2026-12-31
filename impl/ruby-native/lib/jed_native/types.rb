@@ -659,7 +659,7 @@ module JedNative
     INTEGER_BOUNDS = INTEGER_BITS.transform_values { |bits| [-(1 << (bits - 1)), 1 << (bits - 1)].freeze }.freeze
     RANGES = {'i32range' => 'i32', 'i64range' => 'i64', 'numrange' => 'decimal', 'tsrange' => 'timestamp', 'tstzrange' => 'timestamptz', 'daterange' => 'date'}.freeze
     BUILTIN_NAMES = (ALIASES.keys + ALIASES.values + RANGES.keys + %w[unknown null record date time interval bytea uuid json jsonb jsonpath boolean decimal i16 i32 i64 f32 f64 text bpchar timestamp timestamptz]).uniq.freeze
-    CANONICAL_NAMES = (BUILTIN_NAMES - ALIASES.keys - ['null']).to_h { |name| [name, name] }.freeze
+    CANONICAL_NAMES = (BUILTIN_NAMES - ALIASES.keys - ['null']).flat_map { |name| [name, "#{name}[]"] }.to_h { |name| [name, name] }.freeze
     module_function
     # The name of a result column's type; a bare NULL's is "unknown".
     def result_name(type) = type == 'null' ? 'unknown' : type.dup

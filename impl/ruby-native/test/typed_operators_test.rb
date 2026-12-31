@@ -129,7 +129,36 @@ module NativeTypedOperatorsTests
       "#{call} OVER (#{partition}#{keys}#{frame})"
     end
 
+    def fold
+      order = " ORDER BY #{order(some(COLUMNS, 2))}"
+      call = case @random.rand(12)
+             when 0 then "count(#{pick('*', *COLUMNS)})"
+             when 1, 2 then "#{pick('sum', 'avg', 'sum', 'stddev_pop')}(#{pick(*NUMBERS, 'a + 1', 'free * 2')})"
+             when 3 then "#{pick('min', 'max')}(#{pick(*(COLUMNS - ['flag']), 'upper(c)')})"
+             when 4 then "string_agg(c, #{pick("','", "''", 'name', 'NULL')}#{pick('', order, order)})"
+             when 5 then "array_agg(#{pick(*COLUMNS, 'n * 2')}#{pick('', order, order)})"
+             when 6 then "array_agg(DISTINCT #{pick('a', 'c', 'free', 'f', 'day')})"
+             when 7 then "#{pick('jsonb_agg', 'json_agg')}(#{pick('a', 'free', 'c', 'at')}#{pick('', order)})"
+             when 8 then "percentile_cont(#{pick('0', '0.5', '0.9')}) WITHIN GROUP (ORDER BY #{pick(*NUMBERS)}#{direction})"
+             when 9 then "percentile_disc(#{pick('0', '0.5', '0.9', '1')}) WITHIN GROUP (ORDER BY #{pick(*COLUMNS)}#{direction})"
+             when 10 then "mode() WITHIN GROUP (ORDER BY #{pick(*COLUMNS)}#{direction})"
+             else "#{pick('sum', 'count', 'avg')}(DISTINCT #{pick('a', 'b', 'free', 'n')})"
+             end
+      "#{call}#{" FILTER (WHERE #{pick('a > 3', 'flag', '10 / a > 1')})" if @random.rand(5).zero?}"
+    end
+
+    def folds
+      keys = some(COLUMNS - ['id'] + ['a % 3', 'upper(c)'], 3)
+      list = keys.join(', ')
+      sets = pick(list, list, "ROLLUP (#{list})", "CUBE (#{list})", "GROUPING SETS ((#{list}), (#{keys.last}), ())")
+      calls = Array.new(1 + @random.rand(3)) { fold }
+      return "SELECT #{calls.join(', ')} FROM #{table}#{where}" if @random.rand(5).zero?
+      calls << "grouping(#{list})" unless sets == list
+      "SELECT #{list}, #{calls.join(', ')} FROM #{table}#{where} GROUP BY #{sets}#{pick('', '', ' HAVING count(*) > 1')}"
+    end
+
     def query
+      return folds if @random.rand(5).zero?
       case @random.rand(19)
       when 0, 1, 2
         "SELECT #{some(COLUMNS + ['a + 1', 'length(c)'], 4).join(', ')} FROM #{table}#{where} ORDER BY #{order(some(COLUMNS + ['a % 3'], 3))}#{limit}"
@@ -230,7 +259,8 @@ module NativeTypedOperatorsTests
     'SELECT DISTINCT g FROM t ORDER BY g DESC',
     'SELECT DISTINCT f FROM t ORDER BY f',
     'SELECT id, sum(h) OVER (PARTITION BY a ORDER BY id), avg(h) OVER (ORDER BY day) FROM (SELECT id, a, day, id / 7.0::f64 AS h FROM t) x',
-    "SELECT id, sum(a * 2) OVER (ORDER BY id), count(*) FILTER (WHERE a > 5) OVER (ORDER BY id) FROM t"
+    "SELECT id, sum(a * 2) OVER (ORDER BY id), count(*) FILTER (WHERE a > 5) OVER (ORDER BY id) FROM t",
+    'SELECT flag, mode() WITHIN GROUP (ORDER BY free) FROM t GROUP BY flag'
   ].freeze
 
   def named_queries_answer_as_the_row_operators_do
