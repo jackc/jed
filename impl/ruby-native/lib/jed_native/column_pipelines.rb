@@ -143,7 +143,10 @@ module JedNative
         attempt = meter_mark
         run, groups = column_run(base, columnar, width: plan.aggregates.length)
         # The row pipeline folds everything itself where the groups may not fit.
-        fold_columns(plan, columnar, run, groups, attempt) { discard_column_run(attempt) }
+        rows = fold_columns(plan, columnar, run, groups, attempt) { discard_column_run(attempt) }
+        # Without a group no row of the result tests the ceiling after the last row read.
+        next discard_column_run(attempt) if rows&.empty? && cost_limited? && cost_headroom < 1
+        rows
       end
     end
 

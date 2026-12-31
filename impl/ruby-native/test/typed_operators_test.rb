@@ -263,14 +263,15 @@ module NativeTypedOperatorsTests
     'SELECT flag, mode() WITHIN GROUP (ORDER BY free) FROM t GROUP BY flag',
     'SELECT a, mode() WITHIN GROUP (ORDER BY flag), mode() WITHIN GROUP (ORDER BY flag DESC) FROM t GROUP BY a',
     'SELECT id, sum(free) OVER (PARTITION BY a ORDER BY id), avg(free) OVER (ORDER BY id) FROM t',
-    'SELECT DISTINCT free, a / 2 FROM t'
+    'SELECT DISTINCT free, a / 2 FROM t',
+    'SELECT a, min(c) FROM (SELECT * FROM t) x WHERE a + 40 < 2 GROUP BY a'
   ].freeze
 
   def named_queries_answer_as_the_row_operators_do
     stores(260, true) do |database, _|
       NAMED.each do |sql|
         cost = same_answers(database, sql, :query, {})[1]
-        [cost, cost / 2].each { |ceiling| same_answers(database, sql, :query, max_cost: ceiling) }
+        [cost, cost - 1, cost / 2].each { |ceiling| same_answers(database, sql, :query, max_cost: ceiling) }
         same_answers(database, sql, :query, work_mem: 256)
       end
     end
