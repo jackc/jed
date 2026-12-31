@@ -10,10 +10,21 @@ module JedNative
     # where each group of peers does, or nil where no two rows of a partition are peers. Both lists end
     # with the number of rows.
     WindowOrder = Struct.new(:rows, :starts, :groups, :order_values) do
-      # The entries that WindowExecution#window_partitions makes.
+      # The entries that WindowExecution#window_partitions makes. Its partitions are in the order of their
+      # first rows, which decides the error of a statement and what is paid before it.
       def partitions(contexts)
-        @partitions ||= starts.each_cons(2).map do |first, last|
-          bounds = [*(groups ? groups.select { |start| start >= first && start < last } : first...last), last].map { |start| start - first }
+        return @partitions if @partitions
+        group = 0
+        spans = starts.each_cons(2).map do |first, last|
+          next [first, last, (0..last - first).to_a] unless groups
+          bounds = []
+          while groups[group] < last
+            bounds << groups[group] - first
+            group += 1
+          end
+          [first, last, bounds << last - first]
+        end
+        @partitions = spans.sort_by { |first, last,| rows[first...last].min }.map do |first, last, bounds|
           entries = rows[first...last].map do |number|
             { row: contexts[number][0], group: nil, order: order_values.map { |values| values[number] }, ordinal: number, group_starts: bounds }
           end
@@ -131,9 +142,14 @@ module JedNative
         held = window_held(order, values, args[0].type)
         if (extent = running_extent(resolved.frame))
           WindowAnswer.new(WindowPasses.edges(order, values, name == 'first_value' ? nil : extent), count, held)
-        elsif (frames = window_frames(order, resolved.frame))
+        elsif (frames = window_frames(order, resolved))
           WindowAnswer.new(MovingFrames.edges(order, frames, values, name == 'first_value'), count, held)
         end
+      when 'nth_value'
+        return unless args[0].kind == :column && args[1].kind == :literal && args[1].value.is_a?(Integer) && args[1].value.positive?
+        frames = window_frames(order, resolved) or return
+        values = window_operand(rows, args[0])
+        WindowAnswer.new(MovingFrames.nth(order, frames, values, args[1].value), count, window_held(order, values, args[0].type))
       when *WINDOW_FOLDS then typed_window_aggregate(rows, order, resolved)
       end
     end
@@ -148,11 +164,14 @@ module JedNative
       end
     end
 
-    # The frame of each row, or nil where its bounds are distances between keys or it leaves rows out.
-    def window_frames(order, frame)
+    # The frame of each row, or nil where it leaves rows out or its bounds are distances between keys that
+    # are not integers.
+    def window_frames(order, resolved)
+      frame = resolved.frame
       return unless [nil, :no_others].include?(frame[:exclude])
-      return if frame[:mode] == :range && [frame[:start], frame[:end]].any? { |bound| bound[:kind] == :offset }
-      MovingFrames.bounds(order, frame)
+      return MovingFrames.bounds(order, frame) unless frame[:mode] == :range && [frame[:start], frame[:end]].any? { |bound| bound[:kind] == :offset }
+      return unless order.order_values.first.all? { |key| key.nil? || key.is_a?(Integer) }
+      MovingFrames.distances(order, frame, resolved.spec[:order_by].first[:direction] == :desc)
     end
 
     # The operand of each row as the evaluator reads it: text carries its collation.
@@ -189,11 +208,12 @@ module JedNative
       call, argument = resolved.call, resolved.call.args.first
       return unless call.args.length == 1
       extent = running_extent(resolved.frame)
-      frames = window_frames(order, resolved.frame) unless extent
+      frames = window_frames(order, resolved) unless extent
       return unless extent || frames
       filter, computed = call.extra[:filter_expr], !%i[star column].include?(argument.kind)
-      # A frame that is written out may evaluate them again for each row it is asked for.
-      return if (filter || computed) && (resolved.spec[:frame] || @query_memory)
+      return if (filter || computed) && @query_memory
+      # A frame that is written out evaluates the filter again for each row it is asked for.
+      return if filter && resolved.spec[:frame]
       # Only a row that passes the filter has its operand computed.
       return if filter && computed
       values = window_operand(rows, argument) unless argument.kind == :star || computed
@@ -203,22 +223,23 @@ module JedNative
       values = taken.each_with_index.map { |take, number| (values ? values[number] : true) if take } if filter
       # Only a frame that is written out keeps its operands, and those of the rows no frame has are never read.
       held = values && resolved.spec[:frame] ? window_held(order, values, argument.type) : 0
-      return if frames && held.positive? && !MovingFrames.whole?(order, frames)
-      units = 2 * rows.length + (spent || 0)
+      return if frames && (computed || held.positive?) && !MovingFrames.whole?(order, frames)
+      single = rows.length + (spent || 0)
+      units = rows.length + single
       case call.value
       when 'count', 'count_star'
         return WindowAnswer.new(WindowPasses.counts(order, values, extent), units, held) if extent
         answers, moved = MovingFrames.counts(order, frames, values)
-        return WindowAnswer.new(answers, rows.length + moved, held)
+        return WindowAnswer.new(answers, single + moved, held)
       when 'min', 'max'
         # Comparing text costs by its length.
         return if values.find { |value| !value.nil? }.is_a?(String)
         codes, least = KeyOrder.codes(values) || return, call.value == 'min'
         return WindowAnswer.new(WindowPasses.extremes(order, values, codes, least, extent), units, held) if extent
         answers, folded = MovingFrames.extremes(order, frames, values, codes, least)
-        return WindowAnswer.new(answers, rows.length + folded, held)
+        return WindowAnswer.new(answers, single + folded, held)
       end
-      return float_window_answer(call, argument, order, values, extent, units, held) if call.type == 'f64'
+      return float_window_answer(call, argument, order, values, extent, frames, single, held) if call.type == 'f64'
       integers, scale = window_sum_inputs(values, call.type)
       return (scaled_window_answer(call, order, values, extent, units, held) if extent) unless integers
       decimal = call.type == 'decimal' && scale
@@ -228,7 +249,7 @@ module JedNative
         units += work
       else
         totals, counts, folded = MovingFrames.sums(order, frames, integers, decimal)
-        units = rows.length + folded
+        units = single + folded
       end
       # A sum outside its type is an error wherever a row reads it.
       return if call.type == 'i64' && totals.any? { |total| total && total.bit_length > 63 }
@@ -240,17 +261,19 @@ module JedNative
       WindowAnswer.new(extent ? WindowPasses.spread(order, totals, extent) : totals, units, held)
     end
 
-    # The sum or average of finite floats up to each row, or nil. Infinity and NaN, and a total that
+    # The sum or average of the finite floats of each frame, or nil. Infinity and NaN, and a total that
     # leaves the type, are left to the fold (float.md §7).
-    def float_window_answer(call, argument, order, values, extent, units, held)
-      return unless extent && argument.type == 'f64' && values.all? { |value| value.nil? || value.finite? }
-      totals = WindowPasses.float_sums(order, values)
-      return unless totals.all? { |total| total.nil? || total.finite? }
-      if call.value == 'avg'
+    def float_window_answer(call, argument, order, values, extent, frames, single, held)
+      return unless argument.type == 'f64' && values.all? { |value| value.nil? || value.finite? }
+      if extent
+        totals, folded = WindowPasses.float_sums(order, values), values.length
         counts = WindowPasses.counts(order, values, :row)
-        totals = totals.each_with_index.map { |total, number| total && total / counts[number] }
+      else
+        totals, counts, folded = MovingFrames.float_sums(order, frames, values)
       end
-      WindowAnswer.new(WindowPasses.spread(order, totals, extent), units, held)
+      return unless totals.all? { |total| total.nil? || total.finite? }
+      totals = totals.each_with_index.map { |total, number| total && total / counts[number] } if call.value == 'avg'
+      WindowAnswer.new(extent ? WindowPasses.spread(order, totals, extent) : totals, single + folded, held)
     end
 
     # The sum or average of decimals of several scales up to each row.
@@ -542,6 +565,38 @@ module JedNative
       [lows, highs]
     end
 
+    # The same for frames whose bounds are distances between keys, which are Integers here. The keys rise
+    # with the place, or fall in descending order, so both bounds only move forward. NULLs come first or
+    # last, and the frame of one ends with its peers.
+    def distances(order, frame, descending)
+      start, finish = [frame[:start], frame[:end]].map do |bound|
+        next if bound[:kind] == :unbounded
+        bound[:kind] == :current_row ? 0 : bound[:direction] == :preceding ? -bound[:offset] : bound[:offset]
+      end
+      keys, rows = order.order_values.first, order.rows
+      ranked = rows.map { |number| (key = keys[number]) && (descending ? -key : key) }
+      lows, highs = [], []
+      WindowPasses.each_partition(order) do |first, last|
+        from, to = first, last
+        from += 1 while from < last && ranked[from].nil?
+        to -= 1 while to > from && ranked[to - 1].nil?
+        low, high = start ? from : first, finish ? from : last
+        (first...last).each do |place|
+          key = ranked[place]
+          if key.nil?
+            peers = place < from ? [first, from] : [to, last]
+            lows << (start ? peers[0] : first)
+            next highs << (finish ? peers[1] : last)
+          end
+          low += 1 while start && low < to && ranked[low] < key + start
+          high += 1 while finish && high < to && ranked[high] <= key + finish
+          lows << low
+          highs << (high > low ? high : low)
+        end
+      end
+      [lows, highs]
+    end
+
     # Where each group of peers of a partition starts, and the end of the partition.
     def peer_starts(order, first, last)
       return (first..last).to_a unless order.groups
@@ -558,8 +613,11 @@ module JedNative
     def whole?(order, frames)
       lows, highs = frames
       order.starts.each_cons(2).all? do |first, last|
-        filled = (first...last).select { |place| highs[place] > lows[place] }
-        !filled.empty? && lows[filled.first] == first && highs[filled.last] == last
+        reached = first
+        (first...last).each do |place|
+          reached = highs[place] if highs[place] > reached && lows[place] <= reached
+        end
+        reached == last
       end
     end
 
@@ -589,6 +647,17 @@ module JedNative
       order.rows.each_with_index do |number, place|
         low, high = lows[place], highs[place]
         answers[number] = values[order.rows[least ? low : high - 1]] if high > low
+      end
+      answers
+    end
+
+    # The value of the row that is `nth` in each frame, counted from 1.
+    def nth(order, frames, values, nth)
+      lows, highs = frames
+      answers = Array.new(values.length)
+      order.rows.each_with_index do |number, place|
+        wanted = lows[place] + nth - 1
+        answers[number] = values[order.rows[wanted]] if wanted < highs[place]
       end
       answers
     end
@@ -639,6 +708,27 @@ module JedNative
         answers[number] = upto[high] - upto[low] if held.positive?
       end
       folded += addition_work(order, frames, values, scale) if scale
+      [answers, counts, folded]
+    end
+
+    # The sums of floats, whose value depends on the order of the additions, so no sum is taken from another.
+    def float_sums(order, frames, values)
+      rows = order.rows
+      answers, counts = Array.new(rows.length), Array.new(rows.length)
+      total = count = nil
+      folded = each_fold(order, frames) do |place, _, high, from, anew|
+        total, count = 0.0, 0 if anew
+        while from < high
+          value = values[rows[from]]
+          from += 1
+          next unless value
+          total += value
+          count += 1
+        end
+        next if count.zero?
+        answers[rows[place]] = total
+        counts[rows[place]] = count
+      end
       [answers, counts, folded]
     end
 

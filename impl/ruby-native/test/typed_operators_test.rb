@@ -9,7 +9,7 @@ require_relative '../lib/jed_native'
 module NativeTypedOperatorsTests
   module_function
 
-  ROWS = { :@native_compilation_disabled => true }.freeze
+  ROW_OPERATORS = { :@native_compilation_disabled => true }.freeze
   TYPED = { :@native_compilation_immediate => true }.freeze
 
   TABLE = <<~SQL
@@ -125,7 +125,13 @@ module NativeTypedOperatorsTests
       frame = pick(frame, frame, '', '', '', ' ROWS UNBOUNDED PRECEDING', ' ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING',
                    " ROWS BETWEEN #{@random.rand(3)} PRECEDING AND CURRENT ROW", ' ROWS BETWEEN 1 PRECEDING AND 2 FOLLOWING',
                    ' ROWS BETWEEN 2 FOLLOWING AND 3 FOLLOWING', ' ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE CURRENT ROW')
-      call = case @random.rand(11)
+      if @random.rand(4).zero?
+        # Distances between keys, of which only integers are read by column.
+        keys = "ORDER BY #{order([pick('a', 'a', 'id', 'b', 'n', 'f')])}"
+        frame = " RANGE BETWEEN #{pick('2 PRECEDING', '0 PRECEDING', '1 FOLLOWING', 'CURRENT ROW', 'UNBOUNDED PRECEDING')} AND #{pick('1 FOLLOWING', '3 FOLLOWING', 'UNBOUNDED FOLLOWING')}"
+      end
+      call = case @random.rand(12)
+             when 11 then "nth_value(#{pick(*COLUMNS)}, #{pick(1, 2, 2, 5)})"
              when 9 then "#{pick('sum', 'min', 'max', 'count', 'avg')}(#{pick('a * 2', 'a + id', 'a % 3', 'n * 2', '100 / a')})"
              when 10 then "#{pick('sum(a)', 'count(*)', 'count(c)', 'min(b)', 'avg(n)', 'sum(a + 1)')} FILTER (WHERE #{pick('a > 5', 'flag', 'id % 3 = 1 AND b > 0', '10 / a > 1')})"
              when 0 then "#{pick('row_number', 'rank', 'dense_rank', 'percent_rank', 'cume_dist')}()"
@@ -274,7 +280,7 @@ module NativeTypedOperatorsTests
   end
 
   def same_answers(database, sql, api, options)
-    expected, actual = [ROWS, TYPED].map { |mode| outcome(database, sql, api, mode.merge(options)) }
+    expected, actual = [ROW_OPERATORS, TYPED].map { |mode| outcome(database, sql, api, mode.merge(options)) }
     assert(actual == expected, "#{sql} with #{options} through #{api}: #{actual.inspect[0, 400]} is not #{expected.inspect[0, 400]}")
     actual
   end
@@ -381,6 +387,7 @@ module NativeTypedOperatorsTests
     "SELECT id, date_trunc('day', tz), date_trunc('month', tz), date_trunc('week', at), date_trunc('hour', tz) FROM z",
     'SELECT id, extract(hour FROM tz), extract(day FROM tz), extract(year FROM tz), extract(dow FROM at) FROM z',
     'SELECT id, tz::text, at::text, day::text, tz::date, tz::timestamp, at::timestamptz, day::timestamptz FROM z',
+    "SELECT id, date_trunc('millennium', tz)::text, extract(epoch FROM at)::text FROM z",
     "SELECT date_trunc('quarter', tz) AS q, count(*), min(tz) FROM z GROUP BY 1 ORDER BY 1",
     "SELECT count(*) FROM z WHERE tz::date > '2021-06-01' AND extract(minute FROM tz) < 40",
     'SELECT id, f::text, (id % 2 = 0)::text, (id / 4.0)::text FROM z', 'SELECT id, f / (id % 9 + 1), abs(f), floor(f), ceil(f) FROM z',
@@ -403,6 +410,33 @@ module NativeTypedOperatorsTests
       session.execute("INSERT INTO z VALUES (900, 'infinity', '-infinity', 'infinity', 'NaN'), (901, NULL, NULL, NULL, NULL), (902, '-infinity', 'infinity', '-infinity', '-Infinity')")
       ZONED.each { |sql| answers_in(database, sql, 'America/New_York') }
       session.close
+      programs_need_no_evaluator(database)
+    end
+  end
+
+  # Tallies the windows that the entry operators compute, and what programs leave to the evaluator.
+  module Rows
+    TALLY = Hash.new(0)
+    def evaluate_apart(*) = (TALLY[:evaluated] += 1; super)
+    def evaluate_window_partition(*) = (TALLY[:partitions] += 1; super)
+  end
+  JedNative::Engine.prepend(Rows)
+
+  PROGRAMS = [
+    "SELECT date_trunc('day', tz), date_trunc('month', tz), extract(hour FROM tz), tz::text, tz::date, at::timestamptz FROM z WHERE id < 900",
+    'SELECT f::text, at::text, (id / 4.0)::text, sqrt(abs(f)), exp(f / 100), ln(abs(f) + 1), floor(f), f / 2.0::f64 FROM z WHERE id < 900'
+  ].freeze
+  PASSES = [
+    'SELECT id, sum(id) OVER (ORDER BY id RANGE BETWEEN 5 PRECEDING AND CURRENT ROW), avg(f) OVER (ORDER BY id ROWS 6 PRECEDING) FROM z WHERE id < 900',
+    'SELECT id, nth_value(f, 2) OVER (ORDER BY id), sum(id * 2) OVER (ORDER BY id ROWS 3 PRECEDING) FROM z'
+  ].freeze
+
+  # The answers of the row operators are the same, so only a tally shows which of them ran.
+  def programs_need_no_evaluator(database)
+    (PROGRAMS + PASSES).each do |sql|
+      Rows::TALLY.clear
+      result = outcome(database, sql, :query, TYPED.merge(timezone: 'America/New_York'))
+      assert(result[0] == :ok && Rows::TALLY.empty?, "#{sql} was left to #{Rows::TALLY}, #{result[0]}")
     end
   end
 

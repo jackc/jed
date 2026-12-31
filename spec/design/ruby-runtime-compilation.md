@@ -366,8 +366,10 @@ over that order. A frame that moves with the row is a pair of places in the orde
 differences of running totals, and the pass charges for the rows that the engine's frames fold again. An
 operator computes what it owes and holds before it changes anything. If that would reach a limit, or a
 value has no typed form, the window entries do the work and report the error. An operand or FILTER that is
-an expression is evaluated once for each row, where the window has no frame clause. A running sum of
-floats adds in window order, and leaves infinity, NaN and an overflow to the entries. Decimals of several
+an expression is evaluated once for each row. A FILTER with a frame clause is left to the entries, which
+evaluate it again for each row that reads it. RANGE distances between integer keys move both ends of the frame
+forward with the key. A sum of floats adds in window order, again for each frame whose start moves, and
+leaves infinity, NaN and an overflow to the entries. Decimals of several
 scales are added in that order as well, at the largest scale so far, where the frame starts with the partition.
 
 **Groups by column** (`grouped_columns.rb`). The fold programs leave several grouping sets, and aggregates

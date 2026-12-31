@@ -131,7 +131,7 @@ module JedNative
                      extra: node.merge(window_id: node.object_id, host_window: binding.form.entry))
     end
 
-    def evaluate_window_partition(node, expression, spec, frame, partition)
+    def evaluate_window_partition(expression, spec, frame, partition)
       return super unless (sig = expression.extra[:host_window])
       owner = query_memory_owner if @query_memory
       window = HostWindow.new(self, expression, partition, frame, spec[:order_by], owner)
@@ -139,7 +139,7 @@ module JedNative
         charge_checked
         charge_checked(sig.cost)
         value = checked_host_value(window.run(sig.kernel, index), expression.type, "window function #{expression.value}")
-        @window_values[[node.object_id, entry[:row].object_id, entry[:group]&.object_id]] = value
+        store_window_result(entry, value)
       end
     ensure
       query_memory_release(owner) if owner

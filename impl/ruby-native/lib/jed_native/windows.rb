@@ -70,12 +70,9 @@ module JedNative
       raise Error.new('42804', "default of #{name} must match the value type")
     end
 
-    def evaluate_window_call(expression, row, group = nil)
-      key = [expression.extra[:window_id], row.object_id, group&.object_id]
-      unless @window_values && @window_values.key?(key)
-        raise Error.new('42P20', 'window functions are not allowed in this context')
-      end
-      @window_values[key]
+    # The calls of a SELECT are computed for all its rows at once.
+    def evaluate_window_call(_expression, _row, _group = nil)
+      raise Error.new('42P20', 'window functions are not allowed in this context')
     end
 
     # The window calls of a SELECT over an input of these columns, each with its
@@ -237,7 +234,8 @@ module JedNative
         if frame[:mode] == :range && Types::INTEGER_BITS.key?(type) && !offset.is_a?(Integer)
           raise Error.new('0A000', "RANGE with offset PRECEDING/FOLLOWING is not supported for column type #{type} and offset type decimal")
         end
-        bound[:offset] = offset
+        # The keys are floats, and may be infinite.
+        bound[:offset] = frame[:mode] == :range && %w[f32 f64].include?(type) ? offset.to_f : offset
       end
       frame
     end

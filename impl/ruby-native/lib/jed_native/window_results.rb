@@ -4,15 +4,15 @@ module JedNative
   # Computes one window function over one sorted partition. A frame is a span
   # [low, high) of sorted positions less the rows EXCLUDE drops from it.
   module WindowResults
-    def evaluate_window_partition(node, expression, spec, frame, partition)
+    def evaluate_window_partition(expression, spec, frame, partition)
       return if partition.empty?
       owner = query_memory_owner if @query_memory
       if WindowExecution::WINDOW_ARITIES.key?(expression.value)
-        window_row_results(node, expression, spec, frame, partition, owner)
+        window_row_results(expression, spec, frame, partition, owner)
       elsif spec[:frame]
-        framed_aggregate_results(node, expression, spec, frame, partition, owner)
+        framed_aggregate_results(expression, spec, frame, partition, owner)
       else
-        running_aggregate_results(node, expression, partition, owner)
+        running_aggregate_results(expression, partition, owner)
       end
     ensure
       query_memory_release(owner) if owner
@@ -56,11 +56,11 @@ module JedNative
       end
     end
 
-    def store_window_result(node, entry, value)
-      @window_values[[node.object_id, entry[:row].object_id, entry[:group]&.object_id]] = value
+    def store_window_result(entry, value)
+      @window_values[entry[:ordinal]] = value
     end
 
-    def window_row_results(node, expression, spec, frame, partition, owner)
+    def window_row_results(expression, spec, frame, partition, owner)
       count = partition.length
       name = expression.value
       args = expression.args
@@ -88,7 +88,7 @@ module JedNative
                 when 'lag', 'lead' then shifted_window_value(name, args, entry, index, values)
                 else framed_window_value(name, args, spec, frame, partition, index, values)
                 end
-        store_window_result(node, entry, value)
+        store_window_result(entry, value)
       end
     end
 
@@ -123,7 +123,7 @@ module JedNative
 
     # The default frame is one pass over the partition, read at the end of each
     # peer group.
-    def running_aggregate_results(node, expression, partition, owner)
+    def running_aggregate_results(expression, partition, owner)
       state = aggregate_state(expression)
       retained = aggregate_retention(expression) if owner
       filter = expression.extra[:filter_expr]
@@ -140,7 +140,7 @@ module JedNative
         value = state.result.call
         peers.each do |entry|
           charge
-          store_window_result(node, entry, value)
+          store_window_result(entry, value)
         end
         position += peers.length
       end
@@ -149,7 +149,7 @@ module JedNative
     # An explicit frame carries one state while its bounds only move forward and
     # the aggregate can drop the rows that leave it. EXCLUDE and FILTER fold each
     # row's frame from nothing. Operands are evaluated once per row.
-    def framed_aggregate_results(node, expression, spec, frame, partition, owner)
+    def framed_aggregate_results(expression, spec, frame, partition, owner)
       expression = moving_aggregate(expression, frame)
       filter = expression.extra[:filter_expr]
       retained = aggregate_retention(expression) if owner
@@ -194,7 +194,7 @@ module JedNative
         end
         last_low, last_high = low, high
         charge
-        store_window_result(node, entry, state.result.call)
+        store_window_result(entry, state.result.call)
       end
     ensure
       query_memory_release(state_owner) if state_owner

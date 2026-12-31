@@ -331,8 +331,7 @@ module JedNative
       facts = block_facts(plan)
       facts.windows ||= plan.windows.map { |window| resolved_plan_window(plan, window) }
       rows.append_values(plan.window_keys)
-      enclosing = [@window_values, @underway.query_memory_window_partition_owner]
-      @window_values = {}
+      enclosing = [@underway.query_memory_window_partition_owner]
       @underway.query_memory_window_partition_owner = query_memory_owner if @query_memory
       # What the entry operators evaluate over. The rows stay the same objects for every call.
       contexts = nil
@@ -346,7 +345,7 @@ module JedNative
         resolved = facts.windows[index]
         order = shared[resolved.definition]
         typed = typed_window_values(rows.rows, order, resolved) if order.is_a?(TypedWindows::WindowOrder)
-        (typed || entry_window_values(window, resolved, order, contexts ||= rows.map { |row| [row, nil] })).tap do |values|
+        (typed || entry_window_values(resolved, order, contexts ||= rows.map { |row| [row, nil] })).tap do |values|
           values.each { |value| query_memory_add(rows.owner, LogicalMemory.value_bytes(value, resolved.call.type)) } if @query_memory
         end
       end
@@ -360,15 +359,18 @@ module JedNative
     ensure
       if enclosing
         query_memory_release(@underway.query_memory_window_partition_owner) if @query_memory && @underway.query_memory_window_partition_owner
-        @window_values, @underway.query_memory_window_partition_owner = enclosing
+        @underway.query_memory_window_partition_owner = enclosing[0]
       end
     end
 
     # The values of a call computed from the entries of its partitions.
-    def entry_window_values(window, resolved, order, contexts)
+    def entry_window_values(resolved, order, contexts)
       partitions = order.is_a?(TypedWindows::WindowOrder) ? order.partitions(contexts) : order
-      partitions.each { |partition| evaluate_window_partition(window, resolved.call, resolved.spec, resolved.frame, partition) }
-      contexts.map { |row, _| @window_values.delete([window.object_id, row.object_id, nil]) }
+      enclosing, @window_values = @window_values, Array.new(contexts.length)
+      partitions.each { |partition| evaluate_window_partition(resolved.call, resolved.spec, resolved.frame, partition) }
+      @window_values
+    ensure
+      @window_values = enclosing
     end
 
     ResolvedPlanWindow = Struct.new(:definition, :call, :spec, :partition, :order, :frame, :places)

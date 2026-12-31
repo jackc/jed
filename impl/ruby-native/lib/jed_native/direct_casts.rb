@@ -7,6 +7,9 @@ module JedNative
     # Built-in scalars whose conversion depends on the value alone.
     SCALARS = %w[i16 i32 i64 decimal f32 f64 boolean text uuid bytea].to_h { |type| [type, true] }.freeze
 
+    # The element type of an array of one of them.
+    ELEMENTS = SCALARS.keys.to_h { |type| ["#{type}[]", type] }.freeze
+
     def cast_value(value, type, source_type: nil)
       case value
       when nil then return nil
@@ -31,6 +34,11 @@ module JedNative
         return value if type == 'boolean'
       when Float
         return Types.cast_builtin(value, type, source_type) if SCALARS.key?(type)
+      when Array
+        # The elements of an array constructor.
+        if value.instance_of?(Array) && (element = ELEMENTS[type]) && value.none?(ArrayValue)
+          return ArrayValue.new(value.map { |item| Types.cast_builtin(item, element, nil) unless item.nil? }, element_type: element)
+        end
       end
       super
     end
