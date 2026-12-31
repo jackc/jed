@@ -344,6 +344,16 @@ module JedNative
       end
     end
 
+    # What an INSERT may not say, whatever its values are.
+    def check_insert(stmt)
+      return rewrite_view_mutation(stmt, :insert) { |rewritten| check_insert(rewritten) } if plain_view?(stmt[:table])
+      reject_row_functions([stmt[:rows], stmt[:on_conflict]])
+      t = table(stmt[:table])
+      names = stmt[:columns] || t[:columns].map { |column| column[:name] }
+      refuse_always_columns(t, stmt, mutation_target_indices(t, names, SourcePosition.part(names, :names)))
+      conflict_arbiters(t, stmt[:on_conflict]) if stmt[:on_conflict]
+    end
+
     # An INSERT ... VALUES slot of the wrong type. A bare literal is read as it is stored.
     def require_slot(t, expression, column, node, start)
       require_assignable(expression, column)

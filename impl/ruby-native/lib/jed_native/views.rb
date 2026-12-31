@@ -91,13 +91,11 @@ module JedNative
     end
 
     def update(statement)
-      refuse_matview_write(statement[:table])
       return super unless plain_view?(statement[:table])
       rewrite_view_mutation(statement, :update) { |rewritten| super(rewritten) }
     end
 
     def delete(statement)
-      refuse_matview_write(statement[:table])
       return super unless plain_view?(statement[:table])
       rewrite_view_mutation(statement, :delete) { |rewritten| super(rewritten) }
     end

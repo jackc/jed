@@ -1,0 +1,55 @@
+# What a write may not say is refused when it is planned: EXPLAIN reports it, and a value of the wrong type
+# for one of its parameters does not hide it. PostgreSQL reports the latter when it prepares the statement.
+# requires: harness.params, ddl.create_table, ddl.primary_key, ddl.view, ddl.materialized_view, ddl.generated_column, dml.view_write, dml.insert, dml.insert_on_conflict, dml.update, dml.delete, dml.explain, query.explain, query.select, query.where_eq, query.comparison_order, query.join_inner, query.aggregates, query.window, types.i32
+
+statement ok
+CREATE TABLE t (id i32 PRIMARY KEY, v i32)
+
+statement ok
+CREATE TABLE g (id i32 PRIMARY KEY, v i32, w i32 GENERATED ALWAYS AS (v + 1) STORED)
+
+statement ok
+CREATE MATERIALIZED VIEW mv AS SELECT id, v FROM t
+
+statement ok
+CREATE VIEW joined AS SELECT t.id, g.v FROM t JOIN g ON g.id = t.id
+
+statement error 42809
+EXPLAIN INSERT INTO mv VALUES (1, 2)
+
+statement error 42809
+EXPLAIN UPDATE mv SET v = 1
+
+statement error 42809
+EXPLAIN DELETE FROM mv
+
+statement error 42803
+EXPLAIN UPDATE t SET v = sum(1)
+
+statement error 42803
+EXPLAIN UPDATE t SET v = 1 WHERE sum(1) > 0
+
+statement error 42P20
+EXPLAIN UPDATE t SET v = row_number() OVER ()
+
+statement error 42803
+EXPLAIN DELETE FROM t WHERE sum(1) > 1
+
+statement error 42P20
+EXPLAIN DELETE FROM t WHERE row_number() OVER () > 1
+
+# params: 'x'
+statement error 42803
+INSERT INTO t (id, v) VALUES ($1, 1) ON CONFLICT (id) DO UPDATE SET v = sum(1)
+
+# params: 'x'
+statement error 428C9
+INSERT INTO g (id, w) VALUES ($1, 5)
+
+# params: 'x'
+statement error 42P20
+UPDATE t SET v = $1 WHERE row_number() OVER () = 1
+
+# params: 'x'
+statement error 55000
+UPDATE joined SET id = $1

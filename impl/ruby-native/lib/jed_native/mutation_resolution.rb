@@ -4,16 +4,6 @@ module JedNative
   # Assignment admission is static even for an empty source. Only an untouched
   # bare literal in a plain SELECT projection inherits the destination's type.
   module MutationResolution
-    def update(statement)
-      reject_row_functions([statement[:assignments], statement[:where]])
-      super
-    end
-
-    def delete(statement)
-      reject_row_functions(statement[:where])
-      super
-    end
-
     def reject_row_functions(expressions)
       raise misplaced_aggregate(expressions, 'aggregate functions are not allowed here') if local_aggregate?(expressions)
       raise Error.new('42P20', 'window functions are not allowed here') unless window_nodes(expressions).empty?

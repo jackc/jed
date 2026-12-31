@@ -24,6 +24,7 @@ module JedNative
         end
       end
 
+      @engine.send(:refuse_matview_write, statement[:table])
       stored = @engine.send(:table, statement[:table])
       table = PlanTable.new(@engine, stored, 0)
       name = "#{statement[:kind].to_s.capitalize} #{stored[:local_name] || stored[:name]}"
@@ -32,6 +33,7 @@ module JedNative
       scope = @engine.send(:table_columns, stored, statement[:alias] || stored[:name])
       assignments = plan_assignments(stored, statement[:assignments], scope) if statement[:kind] == :update
       filter = statement[:where] && compile_filter(statement[:where], scope)
+      @engine.reject_row_functions([statement[:assignments], statement[:where]])
       lasting = @values_read.empty? && @nulls_read.empty? && @answers.empty? && @engine_answers.empty? && only_plain_expressions?(statement)
       read = @engine.send(:scan_column_inventory, statement, mutation: true)[stored[:name]] || []
       plan = QueryPlan::MutationPlan.new(statement: statement, kind: statement[:kind], name: name, target: target_scan(table, filter, read),
@@ -144,6 +146,7 @@ module JedNative
     end
 
     def plan_merge(original)
+      @engine.send(:refuse_matview_write, original[:table])
       statement, view = @engine.send(:merge_target_statement, original)
       merge = @engine.send(:merge_prepare, statement, view)
       plan = plan_merge_loop(merge)
