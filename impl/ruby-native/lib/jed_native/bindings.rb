@@ -155,11 +155,12 @@ module JedNative
       @engine.instance_variable_set(:@native_binding_active, true)
       # The values are unknown here: only what the statement says counts.
       @engine.instance_variable_set(:@params, Array.new(@count))
+      @engine.send(:matview_populated_gate, @statement)
       QueryPlanner.new(@engine, @engine.instance_variable_get(:@params)).plan(@statement)
       check_inserts
       nil
     rescue Error => error
-      error if error.sqlstate.start_with?('42') || %w[22P02 22007 55000].include?(error.sqlstate)
+      error
     ensure
       state&.each { |name, value| @engine.instance_variable_set(name, value) }
     end

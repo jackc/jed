@@ -1,0 +1,26 @@
+# A literal that its type does not read, or a clause that a window call may not have, is an error of the
+# statement: it comes before a parameter whose value has the wrong type. PostgreSQL reports it on PREPARE.
+# requires: harness.params, ddl.create_table, ddl.primary_key, query.select, query.window, query.window_aggregate, query.aggregates, query.comparison_order, cast.explicit, cast.string_literal, types.i32, types.date, types.range
+
+statement ok
+CREATE TABLE t (id i32 PRIMARY KEY, v i32)
+
+# params: 'x'
+statement error 22008
+SELECT $1::i32, '2020-13-01'::date FROM t
+
+# params: 'x'
+statement error 22003
+SELECT $1::i32, '99999999999'::i32 FROM t
+
+# params: 'x'
+statement error 22000
+SELECT $1::i32, '[3,1]'::i32range FROM t
+
+# params: 'x'
+statement error 0A000
+SELECT $1::i32, sum(DISTINCT v) OVER () FROM t
+
+# The clause comes before the place of the call.
+statement error 0A000
+SELECT id FROM t WHERE sum(DISTINCT v) OVER () > 1

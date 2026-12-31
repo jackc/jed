@@ -22,13 +22,15 @@ module NativeApiTests
   end
 
   # A value that a statement returns can be given back, whatever the engine attached to it.
-  # Which index an ON CONFLICT goes by is a matter of the statement, so it comes before a value of the wrong type.
+  # Which index an ON CONFLICT goes by, and whether a materialized view is filled, comes before a value of the wrong type.
   def statement_errors_come_before_values(db)
     db.execute('CREATE TABLE unkeyed (id i32, v i32)')
     ['INSERT INTO unkeyed (id, v) VALUES ($1, 1) ON CONFLICT (id) DO NOTHING',
      'WITH q AS (INSERT INTO unkeyed (id, v) VALUES ($1, 1) ON CONFLICT (id) DO NOTHING RETURNING id) SELECT id FROM q'].each do |sql|
       error('42P10') { db.query(sql, 'x').to_a }
     end
+    db.execute('CREATE MATERIALIZED VIEW unfilled AS SELECT id FROM unkeyed WITH NO DATA')
+    error('55000') { db.query('SELECT id FROM unfilled WHERE id = $1', 'x').to_a }
     error('42804') { db.query('INSERT INTO unkeyed (id, v) VALUES ($1, 1)', 'x').to_a }
   end
 

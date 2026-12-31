@@ -39,16 +39,20 @@ module JedNative
       end
       # The JSON object aggregates have no window form.
       raise Error.new('42883', "window function #{name} does not exist") if name.match?(/\Ajsonb?_object_agg/)
-      raise Error.new('0A000', 'DISTINCT window aggregates are not supported') if node[:distinct]
-      raise Error.new('0A000', 'ordered window aggregate arguments are not supported') if node[:order_by] && !node[:order_by].empty?
-      if node[:filter] && !Functions.aggregate_call?(node)
-        raise Error.new('0A000', 'FILTER is only valid for aggregate window functions')
-      end
+      refuse_window_clauses(node)
       refuse_window(node[:args], columns, 'window function calls cannot be nested')
       result = super
       validate_window_arguments(name, node[:args], result.args) if WINDOW_ARITIES.key?(name)
       result.extra = result.extra.merge(window_id: node.object_id)
       result
+    end
+
+    def refuse_window_clauses(node)
+      raise Error.new('0A000', 'DISTINCT window aggregates are not supported') if node[:distinct]
+      raise Error.new('0A000', 'ordered window aggregate arguments are not supported') if node[:order_by] && !node[:order_by].empty?
+      if node[:filter] && !Functions.aggregate_call?(node)
+        raise Error.new('0A000', 'FILTER is only valid for aggregate window functions')
+      end
     end
 
     WINDOW_INTEGERS = { 'ntile' => [0, 'argument'], 'nth_value' => [1, 'position'], 'lag' => [1, 'offset'], 'lead' => [1, 'offset'] }.freeze

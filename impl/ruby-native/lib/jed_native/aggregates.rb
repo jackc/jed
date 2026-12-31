@@ -112,10 +112,10 @@ module JedNative
       raise misplaced_aggregate(value, message)
     end
 
-    # The same for a window call.
+    # The same for a window call, whose own clauses come first.
     def refuse_window(value, columns, message)
       return if window_nodes(value).empty?
-      resolve_names_before(value, columns) { |node| node[:over] }
+      resolve_names_before(value, columns) { |node| node[:over] && refuse_window_clauses(node).nil? }
       raise Error.new('42P20', message)
     end
 
