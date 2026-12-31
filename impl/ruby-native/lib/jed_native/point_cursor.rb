@@ -3,14 +3,18 @@
 module JedNative
   # A column-only integer-key read needs a retained table root and its ordinary
   # point operator, not a copy of every executor subsystem. The general Rows
-  # cursor still owns expressions and transactions.
+  # cursor still owns expressions. In a transaction the table is its pending version, which a later
+  # statement replaces rather than changes.
   module PointCursorPlanning
     PointRead = Struct.new(:expression, :index, :minimum, :maximum, :pages, keyword_init: true)
-    PointCursorPlan = Struct.new(:table, :binding, :point, :scan_columns, :names, :types, :ordinals,
-      :labels, :schema_types, :environment, :timezone, :collation, keyword_init: true)
+    PointCursorPlan = Struct.new(:table, :binding, :filter, :point, :scan_columns, :names, :types, :ordinals,
+      :labels, :schema_types, :environment, :timezone, :collation, keyword_init: true) do
+      # What a plan for another version of its table can start from. An open cursor may still read this one.
+      def without_rows = dup.tap { |plan| plan.table, plan.point = table.slice(:columns, :constraints), nil }
+    end
 
     def point_cursor_plan(statement)
-      return if transaction_open? || !@outer.empty? || !@ctes.empty?
+      return unless @outer.empty? && @ctes.empty?
       return unless statement[:kind] == :select
       source = statement[:from]&.first
       return unless source && source[:kind] == :table && !source[:database]
@@ -18,10 +22,9 @@ module JedNative
       return unless stored && !stored[:temporary] && !stored[:database]
       @kept.point_cursor_plans ||= {}.compare_by_identity
       cached = @kept.point_cursor_plans[statement]
-      if cached && cached.table.equal?(stored) && cached.schema_types.equal?(@types) &&
-         cached.environment.equal?(@environment) && cached.timezone == timezone && cached.collation == default_collation
-        return cached if cached.point
-        return nil
+      if cached && same_objects?(cached.schema_types, @types) && cached.environment.equal?(@environment) && cached.timezone == timezone && cached.collation == default_collation
+        cached = @kept.point_cursor_plans[statement] = point_after_write(cached, stored) || cached unless cached.table.equal?(stored)
+        return (cached if cached.point) if cached.table.equal?(stored)
       end
 
       plan = PointCursorPlan.new(table: stored, schema_types: @types, environment: @environment,
@@ -38,7 +41,8 @@ module JedNative
           scope = table_columns(stored, source[:alias] || source[:name])
           items = expand_stars(ast[:columns], scope)
           expressions = items.map { |item| compile(item[:expr], scope) }
-          point = point_read(stored, compile_filter(ast[:where], scope))
+          filter = compile_filter(ast[:where], scope)
+          point = point_read(stored, filter)
         rescue Error
           # The metadata names the error that a statement reports first.
           cursor_metadata(statement) unless metadata
@@ -48,7 +52,7 @@ module JedNative
         end
         if point && binding.types.all? { |type| Types::INTEGER_BITS.key?(type) } &&
            expressions.all? { |expression| expression.kind == :column }
-          plan.binding, plan.point, plan.scan_columns = binding, point, scan_column_inventory(ast)
+          plan.binding, plan.filter, plan.point, plan.scan_columns = binding, filter, point, scan_column_inventory(ast)
           names = metadata ? metadata.map { |column| column[:name] } : items.map { |item| item[:alias] || item[:expr][:name] }
           plan.names = names.map { |name| name.dup.freeze }.freeze
           plan.types = (metadata ? metadata.map { |column| column[:type] } : expressions.map(&:type)).map { |type| type.dup.freeze }.freeze
@@ -62,6 +66,14 @@ module JedNative
     end
 
     private
+
+    # The plan for a table that only a write has replaced: it keeps the published columns, and nothing else
+    # of the table shapes this plan but its key.
+    def point_after_write(plan, stored)
+      return unless plan.filter && stored[:columns].frozen? && stored[:columns].equal?(plan.table[:columns]) && stored[:constraints].equal?(plan.table[:constraints])
+      point = point_read(stored, plan.filter) or return
+      plan.dup.tap { |kept| kept.table, kept.point = stored, point }
+    end
 
     # The statement, its parameters and its output columns. Without parameters the columns are left to
     # the compiled expressions, which here are the columns themselves.
@@ -136,11 +148,12 @@ module JedNative
       @max_cost, @lifetime_max_cost = @meter.max_cost, @meter.lifetime_max_cost
       @session_cost = @meter.instance_variable_get(:@session_cost)
       limit = @meter.max_query_memory_bytes
-      @account = QueryMemoryAccount.new(limit) if limit.positive?
+      @account = QueryMemoryAccount.new(limit, @meter.instance_variable_get(:@query_memory_pending)) if limit.positive?
       @columns, @column_types = plan.names.map(&:dup), plan.types.map { |type| Types.result_name(type) }
       @service_roles = session.engine.instance_variable_get(:@service_roles)&.dup
       @cost = 0
-      @closed = @started = @block_bound = @collecting = false
+      @closed = @started = @collecting = false
+      @block_bound = @meter.transaction_open?
       @database.shared_cursor_pin(self, session)
       session.register_cursor(self)
     end
@@ -209,6 +222,7 @@ module JedNative
       refuse_memory if @account && @collecting && !@account.reserve(LogicalMemory.row_bytes(values))
       Row.of(@plan.names)[*values]
     rescue Exception
+      fail_block
       finish
       raise
     end

@@ -94,7 +94,8 @@ module JedNative
       @native_execution_plans&.delete_if { |_, cached| !same_tables?(cached) }
       return unless @kept.point_cursor_plans&.any?
       current = @tables.each_value.with_object({}.compare_by_identity) { |table, held| held[table] = true }
-      @kept.point_cursor_plans.delete_if { |_, plan| !current.key?(plan.table) }
+      @kept.point_cursor_plans.delete_if { |_, plan| !current.key?(plan.table) && plan.filter.nil? }
+      @kept.point_cursor_plans.transform_values! { |plan| current.key?(plan.table) ? plan : plan.without_rows }
     end
 
     # The row that an entry of an ordered index refers to. Like PagedRows#converted, these two are written

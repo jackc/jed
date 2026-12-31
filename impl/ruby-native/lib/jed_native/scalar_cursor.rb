@@ -25,7 +25,7 @@ module JedNative
 
     def scalar_cursor_plan(statement)
       return unless statement[:kind] == :select && (statement[:from] || []).empty?
-      return if transaction_open? || !@outer.empty? || !@ctes.empty?
+      return unless @outer.empty? && @ctes.empty?
       ast, binding, metadata = cursor_metadata(statement)
       @kept.scalar_cursor_plans ||= {}.compare_by_identity
       cached = @kept.scalar_cursor_plans[ast]
@@ -197,7 +197,8 @@ module JedNative
       @engine.instance_variable_set(:@types, plan.catalog_types)
       @columns, @column_types = plan.names.map(&:dup), plan.types.map { |type| Types.result_name(type) }
       @service_roles = session.engine.instance_variable_get(:@service_roles)&.dup
-      @closed = @started = @block_bound = @collecting = false
+      @closed = @started = @collecting = false
+      @block_bound = session.engine.transaction_open?
       @database.shared_cursor_pin(self, session)
       session.register_cursor(self)
     end
@@ -227,6 +228,7 @@ module JedNative
       @columns, @column_types = @plan.names.map(&:dup), @plan.types.map { |type| Types.result_name(type) }
       Row.of(@plan.names)[*values.map { |value| HostValues.copy(value) }]
     rescue Exception
+      fail_block
       finish
       raise
     end

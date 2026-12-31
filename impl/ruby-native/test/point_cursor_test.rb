@@ -98,12 +98,20 @@ module NativePointCursorTests
     session.begin
     session.execute("UPDATE t SET note = 'pending' WHERE id = 1")
     cursor = session.query_prepared(statement, 1)
-    assert(!cursor.is_a?(JedNative::PointRows), 'transaction must retain the ordinary cursor')
+    assert(cursor.is_a?(JedNative::PointRows) && cursor.block_bound?, 'a transaction kept a point read from its cursor')
     session.execute("UPDATE t SET note = 'later' WHERE id = 1")
-    assert(cursor.rows[0][1] == 'pending', 'fallback cursor lost its pending snapshot')
+    assert(cursor.rows[0][1] == 'pending', 'a cursor lost its pending snapshot')
     cursor = session.query_prepared(statement, 1)
     session.rollback
-    assert(cursor.closed?, 'rollback did not close the fallback cursor')
+    assert(cursor.closed?, 'rollback did not close the cursor')
+    assert(session.query_prepared(statement, 1).rows[0][1] == 'new', 'a read kept the table of a transaction that was rolled back')
+
+    session.begin
+    session.max_cost = 1
+    error('54P01') { session.query_prepared(statement, 1).rows }
+    session.max_cost = 0
+    assert(session.status == :failed, 'a failing point read left its block open')
+    session.rollback
 
     %i[max_cost lifetime_max_cost max_query_memory_bytes].each do |setting|
       session.public_send("#{setting}=", 1_000_000)

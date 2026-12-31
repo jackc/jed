@@ -295,7 +295,7 @@ module JedNative
         rescue CursorClosed
           # Closing a read cursor discards unread output without failing its block.
         rescue Exception => error
-          session.engine.instance_variable_set(:@failed, true) if @block_bound && session.engine.transaction_open?
+          fail_block
           @engine.complete_error(error, ast) if error.is_a?(Error)
           raise
         ensure
@@ -312,6 +312,12 @@ module JedNative
     def own_session! = (@owns_session = true; self)
     def collecting? = @collecting
     def block_bound? = @block_bound
+
+    # An error while a cursor of a block runs aborts that block.
+    def fail_block
+      @session.engine.instance_variable_set(:@failed, true) if @block_bound && @session&.engine&.transaction_open?
+    end
+
     def closed? = @closed
     def cost
       settle
@@ -568,7 +574,7 @@ module JedNative
 
     def eager_cursor(statement, params)
       ast = statement.tree
-      return unless ast[:kind] == :select && !@engine.transaction_open?
+      return unless ast[:kind] == :select
       return if ast[:plan_request]
       return if @session_closed || @engine.instance_variable_get(:@failed)
       # Fresh SQL already resolves once in the eager executor. Only repeat
@@ -592,7 +598,7 @@ module JedNative
         return unless @engine.send(:point_cursor_syntax?, ast)
       end
       @database.shared_open!
-      transient_pin = !@pinned
+      transient_pin = !@engine.transaction_open? && !@pinned
       @database.shared_capture(self, pin: true, read: true) if transient_pin
       # The ordinary eager entry checks service health before resetting cost or
       # binding parameters. Keep that order ahead of cursor construction too.

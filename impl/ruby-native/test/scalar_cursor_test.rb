@@ -199,7 +199,7 @@ module NativeScalarCursorTests
     error('22012') { cursor.next }
     assert(session.execute('SELECT 1').rows == [[1]], 'idle cursor failure aborted a later transaction')
     block_cursor = session.query_prepared(statement, 1)
-    assert(!block_cursor.is_a?(JedNative::ScalarRows) && block_cursor.block_bound?, 'transaction used scalar cursor')
+    assert(block_cursor.is_a?(JedNative::ScalarRows) && block_cursor.block_bound?, 'a scalar cursor outlives its transaction')
     session.rollback
     assert(block_cursor.closed?, 'rollback retained a transaction cursor')
 

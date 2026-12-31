@@ -16,7 +16,7 @@ module JedNative
 
     # The read a kept plan of this statement makes, with the statement's names, types and parameters.
     def keyed_read(statement, params)
-      return if transaction_open? || !@outer.empty? || !@ctes.empty?
+      return unless @outer.empty? && @ctes.empty?
       ast = @native_domain_routes&.[](statement)&.first
       kept = ast && @native_execution_plans&.[](ast)
       return unless kept&.admitted && kept.plans.any? { |custom| keyed_program(custom.plan, ast) }
@@ -239,6 +239,8 @@ module JedNative
 
     def initialize(session, plan, metadata, types, params)
       @session, @database, @plan, @params = session, session.database, plan, params
+      # A cast from text may read the clock, which in autocommit starts with the statement.
+      session.engine.native_transaction_clock
       @engine = session.engine.dup.prepare_light_cursor(self, types, params)
       %i[@types @enums @domains].each do |name|
         catalog = @engine.instance_variable_get(name)
@@ -247,7 +249,8 @@ module JedNative
       @metadata = metadata
       @columns = metadata.map { |column| column[:name].dup }
       @column_types = metadata.map { |column| Types.result_name(column[:type]) }
-      @closed = @started = @block_bound = @collecting = false
+      @closed = @started = @collecting = false
+      @block_bound = session.engine.transaction_open?
       @database.shared_cursor_pin(self, session)
       session.register_cursor(self)
     end
@@ -274,6 +277,7 @@ module JedNative
       describe(@metadata)
       detach(values)
     rescue Exception => error
+      fail_block
       @engine&.complete_error(error, @plan.statement) if error.is_a?(Error)
       finish
       raise

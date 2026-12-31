@@ -3,6 +3,7 @@
 require 'tmpdir'
 require_relative '../lib/jed_native'
 require_relative 'cached_plans'
+require_relative 'ordinary_cursor'
 
 # The corpus prepares each statement anew. These probes keep statements, and
 # hold a reused plan to the rows and costs of a fresh one.
@@ -132,6 +133,39 @@ module NativePlanCacheTests
   ensure
     session&.close
     writer&.close
+  end
+
+  # Reads by key between the writes of a block, of the table versions that those leave, under both limits.
+  def keyed_in_blocks(database)
+    ways = [true, false].map do |ordinary|
+      session, seen = database.session, []
+      statements = [*KEYED, 'SELECT v, k FROM pk_b WHERE id = $1', 'SELECT $1::i32 + 1'].map { |sql| [session.prepare(sql), sql] }
+      read = lambda do |api, key|
+        statements.each { |statement, sql| seen << NativeOrdinaryCursor.when(ordinary) { outcome(session, api, statement, sql, [key]) } }
+      end
+      [0, 1 << 20].each do |limit|
+        read.call(:query_prepared, 4)
+        session.max_cost = session.max_query_memory_bytes = limit
+        session.execute('BEGIN')
+        held = statements.map { |statement, _| NativeOrdinaryCursor.when(ordinary) { session.query_prepared(statement, 4) } }
+        ['UPDATE pk_b SET v = v + 1 WHERE id = 4', 'DELETE FROM pk_c WHERE id = 4', 'UPDATE pk_a SET k = 5 WHERE id = 4', "INSERT INTO pk_c VALUES (1000, 'x')"].each do |write|
+          session.execute(write)
+          %i[query_prepared execute_prepared].each { |api| read.call(api, 4) }
+        end
+        seen << held.map { |cursor| [cursor.block_bound?, cursor.map(&:to_a)] }
+        session.execute('ROLLBACK')
+        session.max_cost = session.max_query_memory_bytes = 0
+        # A failing read aborts its block.
+        session.execute('BEGIN')
+        session.max_cost = 2
+        statements.each { |statement, sql| seen << [NativeOrdinaryCursor.when(ordinary) { outcome(session, :query_prepared, statement, sql, [4]) }, session.status] }
+        session.max_cost = 0
+        session.execute('ROLLBACK')
+      end
+      session.close
+      seen
+    end
+    ways.transpose.each_with_index { |(ordinary, direct), index| assert(ordinary == direct, "read #{index} of a block differs: #{ordinary} and #{direct}") }
   end
 
   # A program made for a LIMIT that is NULL, which does not stream, is not that of one that does.
@@ -291,6 +325,7 @@ module NativePlanCacheTests
     analyzed_ranges(database)
     unrelated(database)
     keyed(database)
+    keyed_in_blocks(database)
     absent_limit(database)
     ceilings(database)
     bounds(database)
