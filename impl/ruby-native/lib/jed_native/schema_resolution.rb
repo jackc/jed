@@ -57,53 +57,46 @@ module JedNative
       @tables, @views, @sequences = previous_tables, previous_views, previous_sequences
     end
 
+    # The kinds a new table's constraints are named in the order of (constraints.md §4.2, §5.3, §6.2).
+    NAMING_ORDER = %i[primary_key check unique foreign_key exclude].freeze
+
     def name_local_constraints(table)
-      existing = @tables[table[:name]]&.dig(:constraints) || []
-      explicit = {}
-      table[:constraints].each do |constraint|
-        next if !constraint[:name] || constraint[:kind] == :primary_key
-        relation = %i[unique exclude].include?(constraint[:kind])
-        name = constraint[:name]
-        if explicit.key?(name)
-          raise Error.new(relation && %i[unique exclude].include?(explicit[name]) ? '42P07' : '42710', 'duplicate constraint name')
-        end
-        if relation && (name == table[:name] || relation_exists?(name) && existing.none? { |item| item[:name] == name })
-          raise Error.new('42P07', 'constraint index relation already exists')
-        end
-        explicit[name] = constraint[:kind]
-      end
+      creating = !@tables.key?(table[:name])
+      kept = (@tables[table[:name]]&.dig(:constraints) || []).filter_map { |constraint| constraint[:name] }
       used = @tables.values.reject { |other| other[:name] == table[:name] || !!other[:temporary] != !!table[:temporary] }.flat_map { |other| other[:constraints].filter_map { |constraint| constraint[:name] } }
-      named = []
-      # A statement's constraints are named in the order it writes them, after those the table has.
-      kept = existing.filter_map { |constraint| constraint[:name] }
+      named, relations = [], [table[:name]]
       ordered = table[:constraints].each_with_index.sort_by do |constraint, index|
-        [constraint[:name] && kept.include?(constraint[:name]) ? 0 : 1, constraint[:definition_order] || -1, index]
+        [constraint[:name] && kept.include?(constraint[:name]) ? 0 : 1, creating ? NAMING_ORDER.index(constraint[:kind]) : 0, index]
       end
       ordered.each do |constraint, _|
-        if constraint[:name]
-          next if constraint[:kind] == :primary_key
-          raise Error.new('42710', 'duplicate constraint name') if named.include?(constraint[:name])
-          named << constraint[:name]
-          used << constraint[:name]
-          next
-        end
         kind = constraint[:kind]
-        label = { primary_key: 'pkey', unique: 'key', check: 'check', foreign_key: 'fkey', exclude: 'excl' }.fetch(kind)
-        # A repeated column names an exclusion's index twice, and a check's one column once.
-        columns = constraint[:columns] || constraint[:elements]&.flat_map { |element| schema_column_names(element[:expr]) } || schema_column_names(constraint[:expr])
-        columns = [] if kind == :primary_key || kind == :check && columns.length != 1
-        part = object_name_part(columns)
-        suffix = 0
-        name = object_name(table[:name], part, label)
-        unless kind == :primary_key
-          while used.include?(name) || %i[unique exclude].include?(kind) && (explicit.key?(name) || name == table[:name] || relation_exists?(name))
+        name = constraint[:name]
+        next if name && kind == :primary_key
+        # The index of a unique or an exclusion constraint has its name.
+        relation = %i[unique exclude].include?(kind)
+        if name
+          if relation && (relations.include?(name) || relation_exists?(name) && !kept.include?(name))
+            raise Error.new('42P07', 'constraint index relation already exists')
+          end
+          raise Error.new('42710', 'duplicate constraint name') if named.include?(name)
+        else
+          label = { primary_key: 'pkey', unique: 'key', check: 'check', foreign_key: 'fkey', exclude: 'excl' }.fetch(kind)
+          # A repeated column names an exclusion's index twice, and a check's one column once.
+          columns = constraint[:columns] || constraint[:elements]&.flat_map { |element| schema_column_names(element[:expr]) } || schema_column_names(constraint[:expr])
+          columns = [] if kind == :primary_key || kind == :check && columns.length != 1
+          part = object_name_part(columns)
+          name = object_name(table[:name], part, label)
+          suffix = 0
+          while kind != :primary_key && (used.include?(name) || relation && (relations.include?(name) || relation_exists?(name)))
             suffix += 1
             name = object_name(table[:name], part, "#{label}#{suffix}")
           end
+          constraint[:name] = name
         end
-        constraint[:name] = name
+        next if kind == :primary_key
+        named << name
         used << name
-        named << name unless kind == :primary_key
+        relations << name if relation
       end
     end
 
@@ -170,8 +163,8 @@ module JedNative
       primary = table[:constraints].find { |constraint| constraint[:kind] == :primary_key }
       groups = @tables.key?(table[:name]) ? {} : table[:constraints].select { |constraint| constraint[:kind] == :unique }.group_by { |constraint| constraint[:columns] }
       groups.each do |columns, constraints|
-        survivor = constraints.find { |constraint| constraint[:name] } || constraints.first
-        survivor = nil if primary && primary[:columns] == columns
+        survivor = constraints.first unless primary && primary[:columns] == columns
+        survivor[:name] ||= constraints.filter_map { |constraint| constraint[:name] }.first if survivor
         table[:constraints] -= constraints.reject { |constraint| constraint.equal?(survivor) }
       end
       table[:constraints].each do |constraint|
@@ -251,14 +244,6 @@ module JedNative
         return @tables.values.select { |table| table[:database] == statement[:name] }.sort_by { |table| table[:name].b }.map { |table| [table, catalog_indexes(table)] }
       end
       super
-    end
-
-    def drop_table(statement)
-      names = (statement[:names] || [statement[:name]]).uniq
-      names.each do |name|
-        raise Error.new('42809', 'relation is not a table') if !@tables.key?(name) && relation_exists?(name)
-      end
-      super(statement.merge(names: names))
     end
 
     def alter_table(statement)

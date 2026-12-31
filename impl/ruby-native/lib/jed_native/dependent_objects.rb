@@ -42,7 +42,8 @@ module JedNative
       when :drop_view, :drop_matview
         dependent_lines(names.select { |name| @views.key?(name) }.reverse.map { |name| view_object(name) })
       when :drop_type, :drop_domain then first_dependent_lines(names.map { |name| Dependent.new("type #{described(name)}", :type, name) }, except: names)
-      when :drop_sequence then first_dependent_lines(names.map { |name| Dependent.new("sequence #{described(name)}", :sequence, name) })
+      when :drop_sequence
+        first_dependent_lines(names.select { |name| @sequences.key?(name) }.map { |name| Dependent.new("sequence #{described(name)}", :sequence, name) })
       when :drop_index
         first_dependent_lines(names.filter_map { |name| index_object(name) })
       else first_dependent_lines(altered_objects(@tables[statement[:name]], statement[:actions] || []))

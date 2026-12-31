@@ -1,0 +1,78 @@
+# Several constraint clauses on one column, and the names their constraints take (constraints.md §4.3,
+# §5.2, §5.3, §6.2). A name is probed by dropping the constraint: 42704 if there is none. Verified
+# against PostgreSQL 18.
+# requires: ddl.create_table, ddl.primary_key, ddl.unique, ddl.check, ddl.foreign_key, ddl.alter_table, dml.insert, query.select, types.i32
+
+statement ok
+CREATE TABLE p (k i32 PRIMARY KEY, j i32 UNIQUE)
+
+statement ok
+INSERT INTO p VALUES (1, 10)
+
+# Each REFERENCES of a column is a foreign key of its own.
+statement ok
+CREATE TABLE two (x i32 REFERENCES p (k) CONSTRAINT second REFERENCES p (j))
+
+statement error 23503
+INSERT INTO two VALUES (1)
+
+statement error 23503
+INSERT INTO two VALUES (10)
+
+statement ok
+ALTER TABLE two DROP CONSTRAINT second
+
+statement ok
+INSERT INTO two VALUES (1)
+
+statement ok
+ALTER TABLE two ADD COLUMN y i32 CONSTRAINT y1 REFERENCES p (k) CONSTRAINT y2 REFERENCES p (j)
+
+statement ok
+ALTER TABLE two DROP CONSTRAINT y1
+
+statement ok
+ALTER TABLE two DROP CONSTRAINT y2
+
+# Of two UNIQUE clauses over one column the first name stays.
+statement ok
+CREATE TABLE one (x i32 CONSTRAINT kept UNIQUE CONSTRAINT folded UNIQUE, CONSTRAINT folded_too UNIQUE (x))
+
+statement error 42704
+ALTER TABLE one DROP CONSTRAINT folded
+
+statement error 42704
+ALTER TABLE one DROP CONSTRAINT folded_too
+
+statement ok
+ALTER TABLE one DROP CONSTRAINT kept
+
+# Keys are named in the order they are written: a later one cannot have the name an earlier one took.
+statement error 42P07
+CREATE TABLE w (x i32 UNIQUE, y i32 CONSTRAINT w_x_key UNIQUE)
+
+statement ok
+CREATE TABLE w (y i32 CONSTRAINT w_x_key UNIQUE, x i32 UNIQUE)
+
+statement ok
+ALTER TABLE w DROP CONSTRAINT w_x_key1
+
+# Checks are named before keys, and keys before foreign keys, wherever they stand.
+statement ok
+CREATE TABLE v (x i32 UNIQUE REFERENCES p (k), CONSTRAINT v_x_key CHECK (x > 0), CONSTRAINT v_x_fkey CHECK (x > 0))
+
+statement ok
+ALTER TABLE v DROP CONSTRAINT v_x_key1
+
+statement ok
+ALTER TABLE v DROP CONSTRAINT v_x_fkey1
+
+# A column added with a key takes the first free name too.
+statement ok
+CREATE TABLE a (id i32, CONSTRAINT a_x_key CHECK (id > 0))
+
+statement ok
+ALTER TABLE a ADD COLUMN x i32 UNIQUE
+
+statement ok
+ALTER TABLE a DROP CONSTRAINT a_x_key1

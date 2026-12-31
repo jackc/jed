@@ -216,7 +216,7 @@ module JedNative
           hit = [column[:type], column[:domain]].find { |type| named.(type) }
           return ["column #{column[:name]} of table #{table[:name]}", base.(hit)] if hit
         end
-        stored = [table[:columns].map { |column| [column[:default], column[:generated], column[:checks]] },
+        stored = [table[:columns].map { |column| [column[:default], column[:generated]] },
                   table[:constraints], (table[:indexes] || []).map { |index| [index[:elements], index[:where]] }]
         if (hit = cast_type_named(stored, names))
           return ["an expression of table #{table[:name]}", hit]

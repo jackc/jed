@@ -31,6 +31,7 @@ module JedNative
           case action[:kind]
           when :add_column
             column = action[:column].dup
+            inline = column.delete(:constraints)
             if t[:columns].any? { |c| c[:name] == column[:name] }
               next if action[:if_not_exists]
               raise Error.new('42701', 'duplicate column')
@@ -46,7 +47,7 @@ module JedNative
             end
             if serial || identity
               options = identity ? identity[:options] : {}
-              name = create_owned_sequence(t, column, t[:columns].length, options, reserved: [column[:unique_name]].compact)
+              name = create_owned_sequence(t, column, t[:columns].length, options, reserved: inline.filter_map { |constraint| constraint[:name] if constraint[:kind] == :unique })
               column[:default] = identity_default(name)
               column[:nullable] = false
               column[:identity] = identity[:mode] if identity
@@ -74,9 +75,7 @@ module JedNative
               column[:nullable] = false
               t[:constraints] << { kind: :primary_key, columns: [column[:name]], name: "#{t[:name]}_pkey" }
             end
-            t[:constraints] << { kind: :unique, columns: [column[:name]], name: column[:unique_name] || "#{t[:name]}_#{column[:name]}_key" } if column[:unique]
-            t[:constraints].concat(column[:checks] || [])
-            t[:constraints] << column[:references].merge(kind: :foreign_key, columns: [column[:name]]) if column[:references]
+            t[:constraints].concat(inline.map(&:dup))
           when :drop_column
             index = t[:columns].index { |c| c[:name] == action[:column] }
             unless index

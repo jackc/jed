@@ -198,8 +198,8 @@ module JedNative
       return Result.new if statement[:if_not_exists] && relation_exists?(name)
       domain = statement[:native_database]
       if domain
-        forbidden = (statement[:constraints] || []).any? { |constraint| %i[foreign_key exclude].include?(constraint[:kind]) }
-        forbidden ||= (statement[:columns] || []).any? { |column| column[:references] }
+        written = [statement, *statement[:columns]].flat_map { |part| part[:constraints] || [] }
+        forbidden = written.any? { |constraint| %i[foreign_key exclude].include?(constraint[:kind]) }
         raise Error.new('0A000', 'attachment table uses an unsupported constraint') if forbidden
       end
       result = super

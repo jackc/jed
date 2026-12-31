@@ -61,11 +61,11 @@ module JedNative
       if %i[create_table create_view create_matview create_index create_sequence create_type].include?(kind)
         table(statement[:table]) if kind == :create_index
         check_reserved_catalog_name(statement[:name], kind.to_s.delete_prefix('create_'))
-        (statement[:constraints] || []).each do |constraint|
-          check_reserved_catalog_name(constraint[:name], 'constraint') if %i[unique exclude].include?(constraint[:kind])
-        end
-        (statement[:columns] || []).each do |column|
-          check_reserved_catalog_name(column[:unique_name], 'constraint') if column.is_a?(Hash)
+        [statement, *statement[:columns]].each do |part|
+          next unless part.is_a?(Hash)
+          (part[:constraints] || []).each do |constraint|
+            check_reserved_catalog_name(constraint[:name], 'constraint') if %i[unique exclude].include?(constraint[:kind])
+          end
         end
       elsif kind == :alter_sequence && statement[:action] == :rename
         check_reserved_catalog_name(statement[:new_name], 'sequence')
@@ -197,10 +197,6 @@ module JedNative
       constraints = table[:constraints].filter_map do |constraint|
         next unless %i[check unique foreign_key exclude].include?(constraint[:kind])
         next constraint if constraint[:name]
-        if constraint[:kind] == :unique && constraint[:columns]&.length == 1
-          column = table[:columns].find { |item| item[:name] == constraint[:columns][0] }
-          next constraint.merge(name: column[:unique_name]) if column && column[:unique_name]
-        end
         names = constraint[:columns] || constraint[:elements]&.map { |element| element[:expr][:name] }
         names ||= catalog_column_names(constraint[:expr]).take(1) if constraint[:kind] == :check
         suffix = { check: 'check', unique: 'key', foreign_key: 'fkey', exclude: 'excl' }.fetch(constraint[:kind])

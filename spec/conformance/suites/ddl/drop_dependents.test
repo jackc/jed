@@ -1,0 +1,46 @@
+# What a DROP looks up, and what depends on the object it names. Verified against PostgreSQL 18.
+# requires: ddl.create_table, ddl.primary_key, ddl.check, ddl.foreign_key, ddl.column_default, ddl.alter_table, ddl.view, ddl.drop_table, ddl.drop_table_if_exists, ddl.sequence, types.enum, types.i32, types.text
+
+statement ok
+CREATE TABLE p (id i32 PRIMARY KEY)
+
+statement ok
+CREATE TABLE c (x i32 REFERENCES p (id))
+
+statement ok
+CREATE VIEW v AS SELECT id FROM p
+
+# Every name is looked up before what depends on one of them.
+statement error 42P01
+DROP TABLE p, nope
+
+statement error 42P01
+DROP TABLE nope, v
+
+statement error 2BP01
+DROP TABLE IF EXISTS nope, p
+
+statement ok
+CREATE SEQUENCE s
+
+statement ok
+CREATE TABLE d (x i32 DEFAULT nextval('s'))
+
+statement error 2BP01
+DROP SEQUENCE IF EXISTS nope, s
+
+# A CHECK that is dropped no longer holds the type it named.
+statement ok
+CREATE TYPE mood AS ENUM ('a', 'b')
+
+statement ok
+CREATE TABLE m (x text CHECK (x::mood = 'a'))
+
+statement error 2BP01
+DROP TYPE mood
+
+statement ok
+ALTER TABLE m DROP CONSTRAINT m_x_check
+
+statement ok
+DROP TYPE mood

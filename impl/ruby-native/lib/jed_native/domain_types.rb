@@ -548,7 +548,7 @@ module JedNative
         refs.include?(name)
       end
       stored = @tables.values.any? do |table|
-        cast_type_named([table[:columns].map { |column| [column[:default], column[:generated], column[:checks]] },
+        cast_type_named([table[:columns].map { |column| [column[:default], column[:generated]] },
                          table[:constraints], (table[:indexes] || []).map { |index| [index[:elements], index[:where]] }], [name])
       end
       stored ||= @domains.values.any? { |domain| cast_type_named([domain[:default], domain[:checks].map { |check| check[:expr] }], [name]) }

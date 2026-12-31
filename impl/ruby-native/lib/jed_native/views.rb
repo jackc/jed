@@ -139,9 +139,13 @@ module JedNative
     end
 
     def drop_table(statement)
-      names = statement[:names] || [statement[:name]]
-      if (view = names.find { |name| @views.key?(name) })
-        raise Error.new('42809', "\"#{view}\" is not a table", hint: (DROP_HINTS[:matview] if matview?(view)))
+      names = (statement[:names] || [statement[:name]]).uniq
+      # Every name is looked up before anything that depends on one of them.
+      names.each do |name|
+        raise Error.new('42809', "\"#{name}\" is not a table", hint: (DROP_HINTS[:matview] if matview?(name))) if @views.key?(name)
+        next if @tables.key?(name)
+        raise Error.new('42809', 'relation is not a table') if relation_exists?(name)
+        raise Error.new('42P01', "relation #{name} does not exist") unless statement[:if_exists]
       end
       owned = @sequences.select { |_, sequence| sequence[:owned_by] && names.include?(sequence[:owned_by].first) }.keys
       drop_catalog_view_dependencies(:sequence_dependencies, owned, statement[:cascade])

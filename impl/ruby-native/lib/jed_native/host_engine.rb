@@ -1781,8 +1781,8 @@ module JedNative
       columns = statement[:columns]
       return unless columns.is_a?(Array)
       types = columns.to_h { |column| [column[:name], column[:type]] }
-      keyed = columns.select { |column| column[:primary_key] || column[:unique] }.map { |column| column[:name] }
-      (statement[:constraints] || []).each do |constraint|
+      keyed = columns.select { |column| column[:primary_key] }.map { |column| column[:name] }
+      [statement, *columns].flat_map { |part| part[:constraints] || [] }.each do |constraint|
         keyed.concat(Array(constraint[:columns])) if %i[primary_key unique].include?(constraint[:kind])
       end
       keyed.each do |name|

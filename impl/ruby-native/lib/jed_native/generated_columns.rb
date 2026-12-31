@@ -25,7 +25,7 @@ module JedNative
         columns.each { |column| check_virtual_column_type(column[:name], column[:domain] || column[:type]) if column[:virtual] }
         definition = { name: stmt[:name], columns: columns, constraints: [] }
         columns.each { |column| validate_generation(definition, column) if column[:generated] }
-        inline = columns.filter_map { |column| column[:references]&.merge(columns: [column[:name]]) }
+        inline = columns.flat_map { |column| column[:constraints] || [] }.select { |constraint| constraint[:kind] == :foreign_key }
         validate_generated_foreign_keys(columns, stmt[:constraints] || [], inline)
         validate_virtual_constraints(columns, inline_constraints(columns) + (stmt[:constraints] || []))
       end
@@ -321,11 +321,8 @@ module JedNative
 
     def inline_constraints(columns)
       columns.flat_map do |column|
-        result = []
-        result << { kind: :primary_key, columns: [column[:name]] } if column[:primary_key]
-        result << { kind: :unique, columns: [column[:name]] } if column[:unique]
-        result << column[:references].merge(kind: :foreign_key, columns: [column[:name]]) if column[:references]
-        result
+        key = [{ kind: :primary_key, columns: [column[:name]] }] if column[:primary_key]
+        [*key, *column[:constraints]]
       end
     end
 
@@ -389,7 +386,7 @@ module JedNative
         # The expression may read a column an earlier ADD COLUMN of the
         # same statement added (§6.1).
         validate_generation({ name: table[:name], columns: columns + [added], constraints: [] }, added)
-        inline = added[:references] ? [added[:references].merge(columns: [added[:name]])] : []
+        inline = added[:constraints].select { |constraint| constraint[:kind] == :foreign_key }
         validate_generated_foreign_keys(columns + [added], [], inline)
         validate_virtual_constraints(columns + [added], inline_constraints([added]))
       when :add_constraint

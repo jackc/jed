@@ -320,11 +320,11 @@ module JedNative
       constraints = (stmt[:constraints] || []).dup
       cols.each do |c|
         constraints << { kind: :primary_key, columns: [c[:name]] } if c[:primary_key]
-        constraints << { kind: :unique, columns: [c[:name]], name: c[:unique_name] } if c[:unique]
-        (c[:checks] || []).each { |expr| constraints << (expr[:kind] == :check ? expr : { kind: :check, expr: expr }) }
-        constraints << c[:references].merge(kind: :foreign_key, columns: [c[:name]]) if c[:references]
+        constraints.concat(c.delete(:constraints) || [])
       end
       constraints = Marshal.load(Marshal.dump(constraints))
+      # In the order they are written: a column's stand between those of the table.
+      constraints = constraints.each_with_index.sort_by { |constraint, index| [constraint[:definition_order] || -1, index] }.map(&:first)
       raise Error.new('42P16', 'multiple primary keys') if constraints.count { |c| c[:kind] == :primary_key } > 1
       constraints.each do |constraint|
         (constraint[:columns] || []).each do |column|
@@ -347,7 +347,6 @@ module JedNative
     def drop_table(stmt)
       names = stmt[:names] || [stmt[:name]]
       names.each do |name|
-        raise Error.new('42P01', "relation #{name} does not exist") unless @tables.key?(name) || stmt[:if_exists]
         @tables.each do |child_name, child|
           next if names.include?(child_name)
           dependencies = child[:constraints].select { |c| c[:kind] == :foreign_key && c[:table] == name }

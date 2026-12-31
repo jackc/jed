@@ -1881,8 +1881,9 @@ module JedNative
       column_type = @index
       type, modifier = type_name
       column = placed({ name: name, type: type, type_mod: modifier, nullable: true, primary_key: false,
-                        unique: false, checks: [] }, column_type)
+                        constraints: [] }, column_type)
       loop do
+        definition_order = @index
         if at?('constraint')
           # Only these constraints take a name (grammar.ebnf column_constraint).
           break unless %w[check unique references].any? { |word| at?(word, 2) }
@@ -1903,15 +1904,13 @@ module JedNative
           semantic('42601', 'multiple defaults or identity clauses') if column[:default] || column[:identity] || %w[smallserial serial bigserial serial2 serial4 serial8].include?(type)
           column[:default] = written { expression }
         elsif accept('unique')
-          column[:unique] = true
-          column[:unique_name] = constraint_name
+          column[:constraints] << { kind: :unique, columns: [name], name: constraint_name, definition_order: definition_order }
         elsif accept('check')
-          definition_order = @index
           expect('(')
-          column[:checks] << { kind: :check, expr: written { expression }, name: constraint_name, definition_order: definition_order }
+          column[:constraints] << { kind: :check, expr: written { expression }, name: constraint_name, definition_order: definition_order }
           expect(')')
         elsif at?('references')
-          column[:references] = references.merge(name: constraint_name)
+          column[:constraints] << references.merge(kind: :foreign_key, columns: [name], name: constraint_name, definition_order: definition_order)
         elsif accept('collate')
           column[:collation] = collation_name
         elsif at?('generated') && generation_clause?
