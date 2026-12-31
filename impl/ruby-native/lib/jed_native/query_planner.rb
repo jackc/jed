@@ -91,7 +91,7 @@ module JedNative
     def same_pairs?(params)
       @bound_pairs.each_value do |pair|
         left_operator, left, right_operator, right = pair.bounds
-        return dup.same_answers?(params) unless plain_integer?(left) && plain_integer?(right)
+        return dup.same_answers?(params) unless integer_operand?(left) && integer_operand?(right)
 
         left, right = [left, right].map { |side| side.kind == :param ? params[side.value] : side.value }
         apart = !left.nil? && !right.nil? && !ordered_bounds_meet?(left_operator, right_operator, left <=> right)
@@ -100,7 +100,7 @@ module JedNative
       true
     end
 
-    def plain_integer?(side) = integer_type?(side.type) && (side.kind == :param || side.kind == :literal && side.value.is_a?(Integer))
+    def integer_operand?(side) = integer_type?(side.type) && (side.kind == :param || side.kind == :literal && side.value.is_a?(Integer))
 
     # The literals are left behind: a question's answer may be all that the other parameters share.
     def own_memos(params)
