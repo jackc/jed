@@ -19,7 +19,21 @@ module JedNative
     PART_DIGITS = 8
     TRUNCATIONS = { 'day' => DAY, 'hour' => 3_600_000_000, 'minute' => 60_000_000, 'second' => 1_000_000, 'milliseconds' => 1000 }.freeze
 
+    # The first day of the span of `months` months that a day is in.
+    def self.first_day(days, months)
+      year, month = DateValue.civil(days)
+      DateValue.from_parts(year, (month - 1).div(months) * months + 1, 1).days
+    end
+    SPANS = { 'month' => 1, 'quarter' => 3, 'year' => 12 }.freeze
+
     private
+
+    # Replaces an instant by the wall time in the session's zone, or that by its instant, for one unit.
+    def zoned(code, to:)
+      raise Unsupported unless @calls
+      line("#{@work} += 1")
+      line("#{code} = #{engine_call("#{to == :wall ? 'wall_micros' : 'instant_micros'}(#{code})")}")
+    end
 
     def finite(code, range) = line("return if #{code} < #{constant(range[0])} || #{code} > #{constant(range[1])}")
 
@@ -100,14 +114,16 @@ module JedNative
 
     def date_part(expression, depth)
       unit, source = expression.args
-      raise Unsupported unless expression.type == 'decimal' && %w[date timestamp].include?(source.type)
+      raise Unsupported unless expression.type == 'decimal' && %w[date timestamp timestamptz].include?(source.type)
       unit = unit_of(unit)
-      raise Unsupported unless DAY_PARTS.key?(unit) || unit == 'year' || source.type == 'timestamp' && TIME_PARTS.key?(unit)
+      raise Unsupported unless DAY_PARTS.key?(unit) || unit == 'year' || source.type != 'date' && TIME_PARTS.key?(unit)
       read = loaded(source, depth + 1)
       name = strict(read) do |result|
         finite(read.code, source.type == 'date' ? DAYS : MICROS)
-        next assign(result, format(TIME_PARTS[unit], local("#{read.code} % #{DAY}"))) if TIME_PARTS.key?(unit)
-        days = source.type == 'date' ? read.code : local("#{read.code}.div(#{DAY})")
+        time = read.code
+        zoned(time = local(time), to: :wall) if source.type == 'timestamptz'
+        next assign(result, format(TIME_PARTS[unit], local("#{time} % #{DAY}"))) if TIME_PARTS.key?(unit)
+        days = source.type == 'date' ? time : local("#{time}.div(#{DAY})")
         next assign(result, format(DAY_PARTS[unit], days)) unless unit == 'year'
         # There is no year zero.
         assign(result, "::JedNative::DateValue.civil(#{days})[0]").tap { |year| line("#{year} -= 1 if #{year} <= 0") }
@@ -117,30 +133,41 @@ module JedNative
 
     def date_trunc(expression, depth)
       unit, source = expression.args
-      raise Unsupported unless expression.args.length == 2 && expression.type == 'timestamp' && source.type == 'timestamp'
+      raise Unsupported unless expression.args.length == 2 && expression.type == source.type && %w[timestamp timestamptz].include?(source.type)
       unit = unit_of(unit, truncate: true)
-      raise Unsupported unless TRUNCATIONS.key?(unit) || unit == 'month'
+      raise Unsupported unless TRUNCATIONS.key?(unit) || SPANS.key?(unit) || unit == 'week'
       read = loaded(source, depth + 1)
       name = strict(read) do |result|
         finite(read.code, MICROS)
-        if unit == 'month'
-          days = local("#{read.code}.div(#{DAY})")
-          code = assign(result, "(#{days} - ::JedNative::DateValue.civil(#{days})[2] + 1) * #{DAY}")
+        time = read.code
+        zoned(time = local(time), to: :wall) if source.type == 'timestamptz'
+        if TRUNCATIONS.key?(unit)
+          code = assign(result, "#{time} - #{time} % #{TRUNCATIONS[unit]}")
         else
-          code = assign(result, "#{read.code} - #{read.code} % #{TRUNCATIONS[unit]}")
+          days = local("#{time}.div(#{DAY})")
+          first = case unit
+                  when 'week' then "#{days} - (#{days} + 3) % 7"
+                  when 'month' then "#{days} - ::JedNative::DateValue.civil(#{days})[2] + 1"
+                  else "::JedNative::ColumnProgram.first_day(#{days}, #{SPANS[unit]})"
+                  end
+          code = assign(result, "(#{first}) * #{DAY}")
         end
-        code.tap { finite(code, MICROS) }
+        finite(code, MICROS)
+        line("#{code} = #{engine_call("instant_micros(#{code})")}") if source.type == 'timestamptz'
+        code
       end
       Value.new(code: name, form: :integer, scale: 0, nullable: read.nullable)
     end
 
-    # Between a date and a timestamp.
+    # Between a date and a timestamp, or from either to the other kind of timestamp.
     def datetime_cast(operand, source, target)
-      raise Unsupported unless [source, target].sort == %w[date timestamp]
+      raise Unsupported unless [source, target].all? { |type| %w[date timestamp timestamptz].include?(type) } && source != target
       name = strict(operand) do |result|
         finite(operand.code, source == 'date' ? DAYS : MICROS)
-        next assign(result, "#{operand.code}.div(#{DAY})") if target == 'date'
-        assign(result, "#{operand.code} * #{DAY}").tap { |code| finite(code, MICROS) }
+        time = source == 'date' ? local("#{operand.code} * #{DAY}") : operand.code
+        finite(time, MICROS) if source == 'date'
+        zoned(time = local(time), to: source == 'timestamptz' ? :wall : :instant) if [source, target].include?('timestamptz')
+        assign(result, target == 'date' ? "#{time}.div(#{DAY})" : time)
       end
       Value.new(code: name, form: :integer, scale: 0, nullable: operand.nullable)
     end

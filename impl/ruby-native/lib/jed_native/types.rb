@@ -286,6 +286,9 @@ module JedNative
       @days = days
       freeze
     end
+    # What a record keeps for an infinite date.
+    PAST, FUTURE = -(1 << 31), (1 << 31) - 1
+    def self.stored(days) = new(days == PAST ? -Float::INFINITY : days == FUTURE ? Float::INFINITY : days)
     def self.from_parts(year, month, day)
       raise Error.new('22008', 'date field value out of range') unless (1..12).cover?(month)
       leap = (year % 4).zero? && (!(year % 100).zero? || (year % 400).zero?)
@@ -325,9 +328,10 @@ module JedNative
     end
     def to_s
       return @days.positive? ? 'infinity' : '-infinity' if @days.is_a?(Float)
-      y, m, d = parts
-      format('%04d-%02d-%02d%s', y <= 0 ? 1 - y : y, m, d, y <= 0 ? ' BC' : '')
+      year, month, day = parts
+      "#{(year <= 0 ? 1 - year : year).to_s.rjust(4, '0')}-#{TWO_DIGITS[month]}-#{TWO_DIGITS[day]}#{' BC' if year <= 0}"
     end
+    TWO_DIGITS = Array.new(60) { |number| number.to_s.rjust(2, '0').freeze }.freeze
     def <=>(other) = other.is_a?(DateValue) ? @days <=> other.days : nil
     def +(days) = self.class.new(@days + days)
     def -(other) = other.is_a?(DateValue) ? @days - other.days : self.class.new(@days - other)
@@ -340,9 +344,12 @@ module JedNative
     DAY = 86_400_000_000
     attr_reader :micros, :zoned
     def initialize(micros, zoned: false) = (@micros = micros; @zoned = zoned; freeze)
+    # What a record keeps for an infinite timestamp.
+    PAST, FUTURE = -(1 << 63), (1 << 63) - 1
+    def self.stored(micros, zoned) = new(micros == PAST ? -Float::INFINITY : micros == FUTURE ? Float::INFINITY : micros, zoned: zoned)
     def self.parse(text, zoned: false)
       return new(text.micros, zoned: zoned) if text.is_a?(self)
-      return new(text.days * DAY, zoned: zoned) if text.is_a?(DateValue)
+      return new(text.days.is_a?(Float) ? text.days : TimeZoneData.finite(text.days * DAY), zoned: zoned) if text.is_a?(DateValue)
       special = text.is_a?(String) ? text.strip.downcase : nil
       return new(special == '-infinity' ? -Float::INFINITY : Float::INFINITY, zoned: zoned) if %w[infinity +infinity -infinity].include?(special)
       text = DatetimeText.new(text.to_s, zoned ? 'timestamptz' : 'timestamp') unless text.is_a?(DatetimeText)
@@ -358,11 +365,14 @@ module JedNative
       seconds, micro = time.divmod(1_000_000)
       hour, rest = seconds.divmod(3600)
       minute, second = rest.divmod(60)
-      fraction = micro.zero? ? '' : '.' + micro.to_s.rjust(6, '0').sub(/0+\z/, '')
+      fraction = '.' + micro.to_s.rjust(6, '0').sub(/0+\z/, '') unless micro.zero?
       date = DateValue.new(days).to_s
-      era = date.end_with?(' BC') ? ' BC' : ''
-      date = date.delete_suffix(' BC')
-      "#{date} #{format('%02d:%02d:%02d', hour, minute, second)}#{fraction}#{@zoned ? '+00' : ''}#{era}"
+      if date.end_with?(' BC')
+        era = ' BC'
+        date = date.delete_suffix(era)
+      end
+      two = DateValue::TWO_DIGITS
+      "#{date} #{two[hour]}:#{two[minute]}:#{two[second]}#{fraction}#{'+00' if @zoned}#{era}"
     end
     def <=>(other) = other.is_a?(TimestampValue) ? @micros <=> other.micros : nil
     def eql?(other) = other.is_a?(TimestampValue) && @micros == other.micros
@@ -452,7 +462,7 @@ module JedNative
     end
 
     def initialize(values = [], element_type: nil, lower_bound: 1, dimensions: nil, lower_bounds: nil)
-      if dimensions.nil? && values.any? { |v| v.is_a?(ArrayValue) }
+      if dimensions.nil? && values.any?(ArrayValue)
         raise Error.new('42804', 'cannot mix array and scalar elements') unless values.all? { |v| v.nil? || v.is_a?(ArrayValue) }
         # A NULL sub-array leaves the result non-rectangular (array.md §11).
         raise Error.new('2202E', 'multidimensional arrays must have matching dimensions') if values.any?(&:nil?)
@@ -1279,12 +1289,8 @@ module JedNative
       end
       case base(type)
       when 'decimal' then Decimal.parse(value)
-      when 'date'
-        days = value == -(1 << 31) ? -Float::INFINITY : value == (1 << 31) - 1 ? Float::INFINITY : value
-        DateValue.new(days)
-      when 'timestamp', 'timestamptz'
-        micros = value == -(1 << 63) ? -Float::INFINITY : value == (1 << 63) - 1 ? Float::INFINITY : value
-        TimestampValue.new(micros, zoned: type == 'timestamptz')
+      when 'date' then DateValue.stored(value)
+      when 'timestamp', 'timestamptz' then TimestampValue.stored(value, type == 'timestamptz')
       when 'interval' then IntervalValue.new(*value)
       when 'bytea' then Bytea.new(value)
       when 'uuid' then UUID.new(value)

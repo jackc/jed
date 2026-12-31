@@ -258,17 +258,10 @@ module JedNative
     end
 
     def builtin_initcap(_name, args, _context, _arg_types)
-      a = args[0]
-      beginning = true
-      a.each_char.map do |char|
-        if /[A-Za-z0-9]/.match?(char)
-          next_char = beginning ? char.tr('a-z', 'A-Z') : char.tr('A-Z', 'a-z')
-          beginning = false
-          next_char
-        else beginning = true; char
-        end
-      end.join
+      args[0].tr('A-Z', 'a-z').gsub(/(?<![a-z0-9])[a-z]/, CAPITALS)
     end
+    CAPITALS = ('a'..'z').to_h { |letter| [letter, letter.upcase] }.freeze
+    private_constant :CAPITALS
 
     def builtin_substr(_name, args, _context, _arg_types)
       a, b, c = args
@@ -309,9 +302,9 @@ module JedNative
     def builtin_translate(_name, args, _context, _arg_types)
       a, b, c = args
       mapping = {}
-      source, target = b.chars, c.chars
-      source.each_with_index { |char, i| mapping[char] = target[i] unless mapping.key?(char) }
-      a.each_char.map { |char| mapping.key?(char) ? mapping[char].to_s : char }.join
+      target = c.chars
+      b.each_char.with_index { |char, i| mapping[char] = target[i].to_s unless mapping.key?(char) }
+      a.each_char.map { |char| mapping[char] || char }.join
     end
 
     def builtin_trim(name, args, _context, _arg_types)

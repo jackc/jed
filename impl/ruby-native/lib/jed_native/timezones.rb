@@ -157,10 +157,19 @@ module JedNative
     end
 
     def resolve_timezone(name = nil)
-      name ||= timezone
       @environment ||= Environment.new
+      return session_zone unless name
       TimeZoneData.fixed(name) || @environment.timezones[name] || @environment.timezones.find { |key, _| key.casecmp?(name) }&.last || (raise Error.new('22023', "time zone #{name} is not recognized"))
     end
+    def session_zone
+      return @session_zone if @session_zone_name.equal?(timezone)
+      zone = resolve_timezone(timezone)
+      @session_zone_name = timezone
+      @session_zone = zone
+    end
+    # The same conversions as `Conversion` has, for a compiled program.
+    def wall_micros(micros) = session_zone.instant_to_local(micros)
+    def instant_micros(micros) = session_zone.local_to_instant(micros)
     def timezone_at(micros) = resolve_timezone.offset_at(micros.div(1_000_000))
     def local_to_instant(micros) = resolve_timezone.local_to_instant(micros)
 
@@ -256,8 +265,9 @@ module JedNative
         return TimestampValue.new(local_to_instant(parsed.micros), zoned: true)
       elsif type == 'timestamptz' && value.is_a?(DateValue)
         return TimestampValue.new(value.days, zoned: true) if value.days.is_a?(Float)
+        micros = TimeZoneData.finite(value.days * TimestampValue::DAY)
         charge_checked
-        return TimestampValue.new(local_to_instant(value.days * TimestampValue::DAY), zoned: true)
+        return TimestampValue.new(local_to_instant(micros), zoned: true)
       elsif value.is_a?(TimestampValue)
         if type == 'timestamptz' && !value.zoned
           return TimestampValue.new(value.micros, zoned: true) if value.micros.is_a?(Float)

@@ -375,8 +375,12 @@ module JedNative
     # The engine's value of a typed one that is not NULL.
     def engine_value(read, type)
       return "::JedNative::Decimal.new(#{read.code}, #{read.scale}, check: false)" if read.form == :decimal
-      return "::JedNative::Types.from_storage_value(#{constant(type)}, #{read.code})" if TEMPORAL.include?(type) && read.form == :integer
-      read.code
+      return read.code unless TEMPORAL.include?(type) && read.form == :integer
+      case type
+      when 'date' then "::JedNative::DateValue.stored(#{read.code})"
+      when 'time' then "::JedNative::TimeValue.new(#{read.code})"
+      else "::JedNative::TimestampValue.stored(#{read.code}, #{type == 'timestamptz'})"
+      end
     end
 
     # What the evaluator may not be called for: a query, and the host's code.
@@ -627,9 +631,9 @@ module JedNative
       owe
       raise Unsupported if expression.extra.is_a?(Hash) && expression.extra[:type_mod]
       source, target = expression.args.first.type, expression.type
-      operand = loaded(expression.args.first, depth + 1)
+      operand = loaded(expression.args.first, depth + 1, leaving: source == 'decimal' && target == 'text')
       return operand if source == target && target != 'decimal' && form_of(target) != :integer
-      return datetime_cast(operand, source, target) if %w[date timestamp].include?(target)
+      return datetime_cast(operand, source, target) if %w[date timestamp].include?(target) || target == 'timestamptz' && source != target
       if target == 'f64' && INTEGER_DIGITS.key?(source)
         return Value.new(code: strict(operand) { |result| assign(result, "#{operand.code}.to_f") }, form: :float, scale: 0, nullable: operand.nullable)
       end
@@ -640,11 +644,25 @@ module JedNative
         end
         return Value.new(code: name, form: :integer, scale: 0, digits: INTEGER_DIGITS[target], nullable: operand.nullable)
       end
-      if target == 'text' && INTEGER_DIGITS.key?(source)
-        return Value.new(code: strict(operand) { |result| assign(result, "#{operand.code}.to_s") }, form: :text, scale: 0, nullable: operand.nullable)
-      end
+      return text_of(operand, source) if target == 'text'
       raise Unsupported unless target == 'decimal' && (source == 'decimal' || INTEGER_DIGITS.key?(source))
       decimal(operand)
+    end
+
+    # A value as text. That of a timestamptz is its wall time in the session's zone.
+    def text_of(operand, source)
+      name = strict(operand) do |result|
+        next assign(result, "#{operand.code}.to_s") if INTEGER_DIGITS.key?(source) || source == 'boolean'
+        next assign(result, "::JedNative::FloatFormat.render(#{operand.code}, 64)") if source == 'f64'
+        raise Unsupported unless %w[decimal date timestamp timestamptz].include?(source)
+        value = engine_value(operand, source)
+        next assign(result, "#{value}.to_s") unless source == 'timestamptz'
+        raise Unsupported unless @calls
+        finite(operand.code, MICROS)
+        line("#{@work} += 1")
+        assign(result, engine_call("render_timestamp(#{value})"))
+      end
+      Value.new(code: name, form: :text, scale: 0, nullable: operand.nullable)
     end
 
     def unary(expression, depth)
@@ -712,14 +730,34 @@ module JedNative
 
     # A result that is not finite, or that may have lost its last digit, is left to the row lanes.
     def float_arithmetic(operator, left, right)
-      raise Unsupported unless %w[+ - *].include?(operator) && left.form == :float && right.form == :float
+      raise Unsupported unless %w[+ - * /].include?(operator) && left.form == :float && right.form == :float
       name = strict(left, right) do |result|
+        line("return if #{right.code} == 0.0") if operator == '/'
         assign(result, "#{left.code} #{operator} #{right.code}").tap do |code|
           line("return unless #{code}.finite?")
-          line("return if #{code} == 0.0 && #{left.code} != 0.0 && #{right.code} != 0.0") if operator == '*'
+          line("return if #{code} == 0.0 && #{left.code} != 0.0 && #{right.code} != 0.0") if %w[* /].include?(operator)
         end
       end
       Value.new(code: name, form: :float, scale: 0, nullable: nullable?(left, right))
+    end
+
+    # The f64 functions: what leaves an operand to the row lanes, and the result.
+    FLOAT_FUNCTIONS = {
+      'sqrt' => ['%s < 0.0', '%1$s == 0.0 ? %1$s : ::Math.sqrt(%1$s)'], 'ln' => ['%s <= 0.0', '::Math.log(%s)'],
+      'log10' => ['%s <= 0.0', '::Math.log10(%s)'], 'exp' => ['!%1$s.finite? || %1$s < -700.0 || %1$s > 700.0', '::Math.exp(%s)'],
+      'abs' => [nil, '%s.abs'], 'floor' => [nil, '::JedNative::Functions.whole_float(%s, &:floor)'],
+      'ceil' => [nil, '::JedNative::Functions.whole_float(%s, &:ceil)'], 'ceiling' => [nil, '::JedNative::Functions.whole_float(%s, &:ceil)']
+    }.freeze
+
+    def float_call(name, arguments, depth)
+      operand = loaded(arguments.first, depth + 1)
+      raise Unsupported unless operand.form == :float
+      refused, result = FLOAT_FUNCTIONS.fetch(name)
+      code = strict(operand) do |target|
+        line("return if #{format(refused, operand.code)}") if refused
+        assign(target, format(result, operand.code))
+      end
+      Value.new(code: code, form: :float, scale: 0, nullable: operand.nullable)
     end
 
     # Integers compare with integers, decimals with either, and every other value with its own type.
@@ -999,6 +1037,7 @@ module JedNative
       return text_call(name, arguments, depth) if TEXT_FUNCTIONS.include?(name) && arguments.first.type == 'text'
       type = expression.type
       return round(arguments, depth) if name == 'round' && type == 'decimal' && arguments.first.type == 'decimal'
+      return float_call(name, arguments, depth) if FLOAT_FUNCTIONS.key?(name) && arguments.length == 1 && type == 'f64' && arguments.first.type == 'f64'
       return null_if(arguments, depth) if name == 'nullif' && arguments.length == 2 && !INTEGER_DIGITS.key?(type)
       raise Unsupported unless INTEGER_FUNCTIONS.include?(name) && arguments.all? { |argument| INTEGER_DIGITS.key?(argument.type) } && INTEGER_DIGITS.key?(type)
       values = arguments.map { |argument| value(argument, depth + 1) }

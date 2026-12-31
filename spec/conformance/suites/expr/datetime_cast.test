@@ -116,6 +116,13 @@ SELECT CAST(CAST(NULL AS timestamptz) AS date)
 ----
 NULL
 
+# A date may lie beyond the last timestamp.
+statement error 22008
+SELECT (date '294277-01-10')::timestamp
+
+statement error 22008
+SELECT (date '294277-01-10')::timestamptz
+
 # (A non-datetime / non-literal-text source to a datetime target is a deferred 0A000 in jed where PG
 # differs — text->datetime is a valid PG cast, int->datetime is PG 42846 — so it is a per-core unit
 # test, not an oracle corpus entry.)

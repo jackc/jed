@@ -160,7 +160,9 @@ module JedNative
     def engine_value(type, value, scale = nil)
       case type
       when 'decimal' then value && Decimal.new(value, scale, check: false)
-      when 'date', 'time', 'timestamp', 'timestamptz' then Types.from_storage_value(type, value)
+      when 'date' then value && DateValue.stored(value)
+      when 'timestamp', 'timestamptz' then value && TimestampValue.stored(value, type == 'timestamptz')
+      when 'time' then Types.from_storage_value(type, value)
       else value
       end
     end
