@@ -333,8 +333,8 @@ tells which rows pass the filter.
 Its program also records what was owed at each output row, so a cursor pays for exactly the rows it has
 passed. A run is prepared ahead and committed only if all of it fits: at a trap or a ceiling the rows of
 that run are processed one by one. With a LIMIT the first run is as long as the LIMIT, and later runs double
-up to 256 rows. An OFFSET qualifies only when every output is a bare column, since the rows it drops are
-not projected.
+up to 256 rows. A scan from the end takes its runs from the end of each batch, with their values turned
+round. An OFFSET qualifies only when every output is a bare column, since the rows it drops are not projected.
 
 **Rows in hand** (`row_programs.rb`). The last expressions of a block that sorted, joined, grouped or
 windowed its rows run in a priced program, 256 rows at a time, over typed columns made from those rows. So

@@ -1,5 +1,6 @@
 # frozen_string_literal: true
 
+require 'tmpdir'
 require_relative '../lib/jed_native'
 
 # The shared corpus pins SQL thresholds. These tests pin the host cursor's
@@ -192,9 +193,65 @@ module NativeCursorColumnarTests
     [full, cursor.cost]
   end
 
+  # Counts the runs that a program prepared, and those that were read row by row.
+  module Runs
+    TAKEN = Hash.new(0)
+    def prepared?(...) = super.tap { |done| TAKEN[done ? :program : :rows] += 1 }
+  end
+
+  # A scan from the end pays for the same rows in the same order from columns and row by row, wherever the
+  # cursor or a ceiling stops it.
+  def descending
+    JedNative::ColumnStream.prepend(Runs)
+    fill = lambda do |database|
+      session = database.session
+      session.execute('CREATE TABLE t (id i32 PRIMARY KEY, k i32, c text)')
+      session.execute("INSERT INTO t SELECT i, CASE WHEN i % 9 <> 0 THEN i % 50 END, 'c' || i % 7 FROM generate_series(1, 1000) AS s(i)")
+      session.close
+    end
+    JedNative.memory { |database| fill.call(database); compare_descending(database) }
+    Dir.mktmpdir do |directory|
+      JedNative.create("#{directory}/t.jed", &fill)
+      JedNative.open("#{directory}/t.jed") { |database| compare_descending(database) }
+    end
+    assert(Runs::TAKEN[:program].positive? && Runs::TAKEN[:rows].positive?, "runs from the end: #{Runs::TAKEN}")
+  end
+
+  def compare_descending(database)
+    ['id, c FROM t WHERE k = 3 ORDER BY id DESC LIMIT 5', 'id, k + 1 FROM t WHERE id < 700 ORDER BY id DESC LIMIT 300',
+     "id FROM t WHERE c = 'c3' ORDER BY id DESC LIMIT 4 OFFSET 3", 'id, 100 / (k - 20) FROM t ORDER BY id DESC LIMIT 40',
+     'id, k * 2 FROM t WHERE id > 100 AND id < 900 ORDER BY id DESC'].each do |rest|
+      full = trail(database, rest, true)
+      assert(full == trail(database, rest, false), "costs of rows from the end differ: #{rest}")
+      cost = full.last
+      [cost - 1, cost, cost + 1, cost / 2, cost / 7].each do |ceiling|
+        assert(trail(database, rest, true, ceiling) == trail(database, rest, false, ceiling), "a ceiling of #{ceiling} fell elsewhere: #{rest}")
+      end
+    end
+  end
+
+  # Each row with what the session had paid when it was handed over, how the statement ended and its price.
+  def trail(database, rest, columns, ceiling = 0)
+    session = database.session
+    session.engine.instance_variable_set(columns ? :@native_compilation_immediate : :@native_columns_disabled, true)
+    runs = Runs::TAKEN.dup
+    session.max_cost = ceiling
+    seen = []
+    begin
+      session.query("SELECT #{rest}").each { |row| seen << [row.to_a, session.lifetime_cost] }
+    rescue JedNative::Error => failure
+      seen << failure.sqlstate
+    end
+    assert(columns ? ceiling.positive? || Runs::TAKEN != runs : Runs::TAKEN == runs, "#{columns ? 'no' : 'a'} program ran: #{rest}")
+    seen << session.lifetime_cost
+  ensure
+    session&.close
+  end
+
   def run
     early_close
     meter_between_rows
+    descending
     calls = []
     environment = JedNative::Environment.new.load_unicode_data(File.binread(File.expand_path('../../../spec/collation/fixtures/unicode.jucd', __dir__)))
     environment = environment.register_function(name: 'columnar_probe', args: ['i32'], returns: 'i32', cost: 1) do |value|

@@ -593,19 +593,20 @@ module JedNative
   # The batches of a base table's rows within the ranges of a scan, in the order the scan reads them.
   class ColumnSource
     # nil when the rows have no columns to offer, or the scan is of single rows.
-    def self.open(stored, ranges)
+    def self.open(stored, ranges, reverse: false)
       rows = stored[:rows]
       return unless rows.instance_of?(Array) && stored[:native_primary_entries].nil? || rows.is_a?(ResidentRows) || rows.is_a?(PagedRows)
       return if ranges.any?(&:point?)
       return if rows.instance_of?(Array) && ranges.any? { |range| range.low || range.high }
-      new(stored, ranges)
+      new(stored, ranges, reverse: reverse)
     end
 
-    def initialize(stored, ranges)
-      @rows, @definitions, @ranges = stored[:rows], stored[:columns], ranges
+    def initialize(stored, ranges, reverse: false)
+      @rows, @definitions, @ranges, @reverse = stored[:rows], stored[:columns], ranges, reverse
     end
 
-    # Yields [batch, first, last]: the slots of the batch from `first` up to `last` are in a range.
+    # Yields [batch, first, last]: the slots of the batch from `first` up to `last` are in a range. In
+    # `reverse` the batches come from the end of each range.
     def each(&)
       @ranges.each { |range| each_in(range, &) }
     end
@@ -644,11 +645,11 @@ module JedNative
 
     def each_in(range)
       case @rows
-      when PagedRows then @rows.each_leaf_range(lower: range.lower, upper: range.upper) { |leaf, first, last| yield LeafBatch.new(@rows, leaf), first, last }
-      when ResidentRows then @rows.entries.each_run(range.lower, range.upper) { |run, first, last| yield RowBatch.of(run, @definitions), first, last }
+      when PagedRows then @rows.each_leaf_range(lower: range.lower, upper: range.upper, reverse: @reverse) { |leaf, first, last| yield LeafBatch.new(@rows, leaf), first, last }
+      when ResidentRows then @rows.entries.each_run(range.lower, range.upper, reverse: @reverse) { |run, first, last| yield RowBatch.of(run, @definitions), first, last }
       else
         @slices ||= @rows.each_slice(EntryList::RUN_ENTRIES).map { |rows| RowBatch.new(@definitions, rows) }
-        @slices.each { |batch| yield batch, 0, batch.length }
+        (@reverse ? @slices.reverse_each : @slices.each).each { |batch| yield batch, 0, batch.length }
       end
     end
   end

@@ -600,8 +600,8 @@ module JedNative
     end
 
     # Yields [leaf, first, last] for the slots whose keys are in [lower, upper), in key order.
-    def each_leaf_range(lower: nil, upper: nil)
-      return leaves.each { |leaf| yield leaf, 0, leaf.data[:count] } unless lower || upper
+    def each_leaf_range(lower: nil, upper: nil, reverse: false)
+      return (reverse ? leaves.reverse_each : leaves.each).each { |leaf| yield leaf, 0, leaf.data[:count] } unless lower || upper
       walk = lambda do |node|
         keys = node[:keys]
         if node[:children].empty?
@@ -611,7 +611,7 @@ module JedNative
         else
           first = lower ? KeySearch.after(keys, lower) : 0
           last = upper ? KeySearch.from(keys, upper) : node[:children].length - 1
-          (first..last).each { |slot| walk.call(node[:children][slot]) }
+          (reverse ? last.downto(first) : first..last).each { |slot| walk.call(node[:children][slot]) }
         end
       end
       walk.call(@tree) if @tree

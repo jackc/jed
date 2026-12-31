@@ -4,7 +4,8 @@ module JedNative
   # A one-table block whose rows leave as they are found: a computed projection, or any with a LIMIT. A
   # program prepares the output of a run of rows and says what was owed when each row left, so a cursor
   # pays exactly for the rows it has passed. Nothing of a run counts until all of it is known to fit: one
-  # that a value or a ceiling would stop is read again row by row.
+  # that a value or a ceiling would stop is read again row by row. A scan from the end hands the program the
+  # values of each run turned round.
   class ColumnStream
     RUN = FoldOrder::CHECKPOINT_ROWS
 
@@ -17,6 +18,7 @@ module JedNative
       @window = plan.limit && @skip + plan.limit
       @limited = engine.cost_limited?
       @absent = inputs.include?(nil)
+      @reverse = plan.physical.reverse?
       @read = @passed = 0
       # A LIMIT is mostly met early.
       @step = @window ? @window.clamp(1, RUN) : RUN
@@ -29,9 +31,10 @@ module JedNative
         while first < last
           count = [@step, last - first].min
           @step = [@step * 2, RUN].min
-          (kernel && prepared?(kernel, values, first, count)) || row_by_row(batch, first, count)
+          start = @reverse ? last - count : first
+          (kernel && run?(kernel, values, start, count)) || row_by_row(batch, start, count)
           return false if @passed == @window
-          first += count
+          @reverse ? last = start : first += count
         end
       end
       true
@@ -44,6 +47,12 @@ module JedNative
       return if columns.include?(nil)
       dense = !@absent && columns.all?(&:dense)
       [@columnar.kernel(dense), @columnar.layout(dense).ordinals.map { |ordinal| batch.column(ordinal).values }]
+    end
+
+    def run?(kernel, values, first, count)
+      return prepared?(kernel, values, first, count) unless @reverse
+      turned = values.map { |column| column.instance_of?(Array) ? column[first, count].reverse! : Array.new(count) { |index| column[first + count - 1 - index] } }
+      prepared?(kernel, turned, 0, count)
     end
 
     # A run that is read again takes back what its values allocated.
@@ -97,7 +106,7 @@ module JedNative
 
     def row_by_row(batch, first, count)
       filter = @plan.residual_filter
-      (first...first + count).each do |slot|
+      (@reverse ? (first + count - 1).downto(first) : first...first + count).each do |slot|
         filter ? @engine.charge_checked : @engine.charge
         @read += 1
         row = batch.row(slot)
@@ -112,7 +121,7 @@ module JedNative
   module PlanColumns
     # Streams a block from columns, or answers nil when its rows have to be read one by one.
     def stream_columns(plan, output, covered)
-      return if covered || plan.distinct || plan.distinct_on || plan.physical.reverse? || plan.physical.index_order
+      return if covered || plan.distinct || plan.distinct_on || plan.physical.index_order
       access = plan.physical.accesses.first || PlanAccess::FULL
       return unless %i[full primary primary_interval].include?(access.kind)
       # A row that OFFSET drops is not projected.
@@ -121,7 +130,8 @@ module JedNative
       stored = plan.relations.first.stored
       ranges = primary_ranges(stored, access)
       return if ranges.any?(&:point?)
-      sources = ranges.map { |range| ColumnSource.open(stored, [range]) }
+      ranges = ranges.reverse if plan.physical.reverse?
+      sources = ranges.map { |range| ColumnSource.open(stored, [range], reverse: plan.physical.reverse?) }
       inputs = column_inputs(columnar)
       return if inputs.nil? || sources.include?(nil)
       stream = ColumnStream.new(self, plan, columnar, output, inputs)

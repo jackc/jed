@@ -102,7 +102,7 @@ module JedNative
     end
 
     # Yields each run that holds a part of [lower, upper) with the part's first slot and its end.
-    def each_run(lower = nil, upper = nil, &) = each_window(lower, upper, false, &)
+    def each_run(lower = nil, upper = nil, reverse: false, &) = each_window(lower, upper, reverse, &)
 
     # The run that holds `key` if any does, or nil past the last one.
     def run_of(key) = @runs[run_from(key)]
