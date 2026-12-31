@@ -248,7 +248,7 @@ module JedNative
         walk.call(current)
         entries.each_cons(2) { |x, y| raise 'catalog keys are not ascending' unless (x[0] <=> y[0]) == -1 }
         current = @meta[:root_page]
-        catalog = @codec.decode_catalog(entries)
+        catalog = @codec.decode_catalog(entries, @meta[:page_count] * @codec.payload_capacity(@ps))
       rescue Error, StandardError => error
         raise unless catalog_error?(error)
 
@@ -419,8 +419,9 @@ module JedNative
 
       found = 0
       each_derived_group(t, definition) do |group|
-        held = group.flat_map { |_, entries| entries.is_a?(Error) ? [] : entries }.sort.to_h { |entry| [entry, index_holds?(t, ix, entry)] }
-        found += held.count { |_, holds| holds }
+        derived = group.flat_map { |_, entries| entries.is_a?(Error) ? [] : entries }.sort
+        held = derived.uniq.to_h { |entry| [entry, index_holds?(t, ix, entry)] }
+        found += derived.count { |entry| held[entry] }
         group.each do |key, entries|
           if entries.is_a?(Error)
             add('index_entry_error', object: ix[:name], key: key, detail: "#{entries.sqlstate}: #{entries.message}")

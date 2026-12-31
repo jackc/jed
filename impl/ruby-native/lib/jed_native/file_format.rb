@@ -3944,6 +3944,11 @@ module JedNative
         upper, npos = decode_value(elem_type, "\x00".b + buf.byteslice(pos..), 0)
         pos += (npos - 1)
       end
+      # A stored range is canonical and not empty, so its finite bounds are in order.
+      unless lower.nil? || upper.nil?
+        order = lower.is_a?(Integer) ? lower <=> upper : key_body(elem_type, lower) <=> key_body(elem_type, upper)
+        raise "range bounds are out of order" if order.positive? || order.zero? && (flags & 0x18) != 0x18
+      end
       [{ lower: lower, upper: upper, lower_inc: (flags & 0x08) != 0, upper_inc: (flags & 0x10) != 0 }, pos]
     end
 
@@ -4503,7 +4508,7 @@ module JedNative
       @dtypes = {}
       catalog_pool = LeafPool.new(self, image, ps, CATALOG_POOL_LEAVES, private_cache: true)
       catalog = load_catalog_tree(catalog_pool, meta[:root_page])
-      decoded = decode_catalog(catalog[:entries])
+      decoded = decode_catalog(catalog[:entries], meta[:page_count] * payload_capacity(ps))
       types, sequences, collations, views = decoded.values_at(:types, :sequences, :collations, :views)
       statistics, statistics_expected = decoded.values_at(:statistics, :expected)
       tables = []
@@ -4621,17 +4626,18 @@ module JedNative
     # is given back the fields its key carries and handed to the entry's decoder, which must consume
     # it whole. A table's definition is joined with its state entry: root_data_page, row_count, and
     # each index's root_page. Statistics resolve after the tables. Sets @ctypes from the types.
-    def decode_catalog(entries)
+    # `max_rows` bounds a table's count: each record stores at least one byte in some leaf.
+    def decode_catalog(entries, max_rows)
       @ctypes ||= {}
       # The type directory (v74, group 10) sorts last but every reference reads through it: read it first.
       slots = entries.filter_map do |key, body|
         group, name, = split_catalog_key(key)
         TypeDirectory.decode_entry(name, body) if group == CAT_TYPEDIR
       end
-      with_read_directory(slots) { decode_catalog_entries(entries, slots) }
+      with_read_directory(slots) { decode_catalog_entries(entries, slots, max_rows) }
     end
 
-    def decode_catalog_entries(entries, slots)
+    def decode_catalog_entries(entries, slots, max_rows)
       types = []
       sequences = []
       collations = []
@@ -4722,6 +4728,7 @@ module JedNative
       tables.each do |t|
         st = states.fetch(t[:name].b)
         (root, row_count), pos = read_state_head(st, 0)
+        raise "table row count exceeds the file" if row_count > max_rows
         t[:indexes].each do |ix|
           rb, pos = take(st, pos, 4)
           ix[:root_page] = rb.unpack1("N")

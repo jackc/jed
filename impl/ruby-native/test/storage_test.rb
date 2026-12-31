@@ -448,6 +448,31 @@ module RubyStorageTest
     end
   end
 
+  # Values that decode but that no writer stores: a range with its bounds in the wrong order, and a
+  # row count that the file has no room for.
+  def self.impossible_values
+    codec = JedNative::FileFormat.new
+    damage = lambda do |bytes, stored, replaced|
+      copy = bytes.dup
+      at = copy.index(stored) or raise('the stored bytes were not found')
+      copy[at, replaced.bytesize] = replaced
+      page = at / 512 * 512
+      copy[page + 12, 4] = [codec.page_crc(copy.byteslice(page, 512))].pack('N')
+      copy
+    end
+    database = JedNative.memory(page_size: 512)
+    database.execute('create table r (id i32 primary key, v i32range)')
+    database.execute("insert into r values (1, '[10,20)'), (2, '[30,40)'), (3, null)")
+    image = database.to_image(page_size: 512)
+    range = ->(low, high) { [0x08, low ^ 0x80000000, high ^ 0x80000000].pack('CNN') }
+    reversed = JedNative.from_image(damage.call(image, range.call(10, 20), range.call(20, 10)))
+    error('XX001') { reversed.query('select v from r').rows.to_a }
+    assert(reversed.integrity_check(constraints: true).findings.map(&:kind) == ['value_undecodable'])
+    assert(reversed.query('select id from r').rows.length == 3)
+    error('XX001') { JedNative.from_image(damage.call(image, [3].pack('q>'), [image.bytesize].pack('q>'))) }
+    database.close
+  end
+
   def self.collation_upgrade
     bundle = File.expand_path('../../../spec/collation/fixtures/unicode.jucd', __dir__)
     environment = JedNative::Environment.new.load_unicode_data(File.binread(bundle))
