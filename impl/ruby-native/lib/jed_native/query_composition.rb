@@ -150,32 +150,36 @@ module JedNative
         lone ? held.first || [] : rows
       end
       return if units.positive? && cost_limited? && units >= cost_headroom
-      rows = combine_sets(operation, stmt[:all], *inputs)
-      relation = Relation.new(columns: columns, rows: lone ? rows.map { |value| [value] } : rows)
-      return if @query_memory && !hold_set(relation, left, right, set_entries(operation, stmt[:all], rows, inputs[1]))
+      left_rows, right_rows = inputs
+      distinct = right_rows.uniq if @query_memory && operation != 'union'
+      rows = combine_sets(operation, stmt[:all], left_rows, stmt[:all] ? right_rows : distinct || right_rows)
+      relation = Relation.new(columns: columns, rows: lone ? rows.zip : rows)
+      if @query_memory
+        held = inputs.map { |input| set_bytes(input, columns) }
+        result = set_bytes(rows, columns)
+        # The row lanes remember the keys of the right arm for INTERSECT and EXCEPT, and without ALL those of
+        # the rows they keep. An entry has a header of its own where a row does.
+        state = (distinct ? set_bytes(distinct, columns) : 0) + (stmt[:all] ? 0 : result)
+        return unless hold_set(relation, left, right, held.sum, state, result)
+      end
       debit(units)
       relation
     end
 
-    # The keys that the row lanes remember, those of the right arm for INTERSECT and EXCEPT and those of the
-    # rows they keep.
-    def set_entries(operation, all, rows, right)
-      entries = operation == 'union' ? [] : right.uniq
-      all ? entries : entries + rows
+    # What rows of these columns take up, given as values where there is one column.
+    def set_bytes(rows, columns)
+      return query_memory_rows_bytes(rows, columns) unless columns.length == 1
+      rows.length * (MemorySchedule::ROW + MemorySchedule::VALUE) + LogicalMemory.payloads(rows, columns.first[:type])
     end
 
-    # Reserves what the row lanes hold at once. nil when that does not fit.
-    def hold_set(relation, left, right, entries)
-      columns = relation.columns
-      entries = entries.map { |value| [value] } if columns.length == 1
-      bytes = [left, right].sum { |arm| query_memory_rows_bytes(arm.rows, columns) }
-      # An entry has a header of its own where a row does.
-      state = query_memory_rows_bytes(entries, columns)
+    # Reserves what the row lanes hold at once: `bytes` for the arms with the types of the result, and
+    # `state` beside them. Then keeps the bytes of the `result`. nil when that does not fit.
+    def hold_set(relation, left, right, bytes, state, result)
       held = [left, right].sum { |arm| arm.instance_variable_get(:@native_memory_owner)&.bytes || 0 }
       return unless query_memory_room?(bytes + state - held)
       owner = held_arms(left, right, bytes)
       query_memory_release(query_memory_owner.tap { |entry| query_memory_add(entry, state) })
-      resize_owner(owner, query_memory_rows_bytes(relation.rows, columns))
+      resize_owner(owner, result)
       query_memory_attach(relation, owner)
     end
 
@@ -293,14 +297,10 @@ module JedNative
         rows = keyed.map(&:first)
         query_memory_release(decoration_owner) if decoration_owner
       end
-      rows = rows.drop(offset) unless offset.zero?
-      rows = rows.take(limit) if limit
-      result = Relation.new(columns: relation.columns, rows: rows)
+      last = limit ? [offset + limit, rows.length].min : rows.length
+      result = Relation.new(columns: relation.columns, rows: last - offset == rows.length ? rows : rows[offset...last] || [])
       if @query_memory
-        kept = rows.to_h { |row| [row.object_id, true] }
-        relation.rows.each do |row|
-          query_memory_release(relation, query_memory_row_bytes(row, relation.columns)) unless kept[row.object_id]
-        end
+        query_memory_release(relation, query_memory_rows_bytes(rows, relation.columns) - query_memory_rows_bytes(result.rows, relation.columns)) unless result.rows.length == rows.length
         query_memory_transfer(relation, result)
       end
       result

@@ -37,6 +37,13 @@ module JedNative
       else 0
       end
     end
+
+    # The same for all of `values`, which have one type.
+    def payloads(values, type)
+      return 0 if JoinFootprint::SIZELESS.include?(type)
+      return values.sum { |value| value ? value.bytesize : 0 } if type == 'text'
+      values.sum { |value| payload(value) }
+    end
   end
 
   module ScalarGrowth

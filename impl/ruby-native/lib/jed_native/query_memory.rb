@@ -337,16 +337,25 @@ module JedNative
     # The same for all of `rows` together.
     def query_memory_rows_bytes(rows, columns)
       return 0 if rows.empty?
-      return rows.sum { |row| query_memory_row_bytes(row, columns) } unless rows.all? { |row| row.instance_of?(Array) }
-      rows.length * MemorySchedule::ROW + query_memory_values_bytes(rows, columns.each_index, columns.map { |column| column[:type] })
+      types = columns.map { |column| column[:type] }
+      sizeless = types.all? { |type| JoinFootprint::SIZELESS.include?(type) }
+      return rows.sum { |row| query_memory_row_bytes(row, columns) } unless sizeless || rows.all? { |row| row.instance_of?(Array) }
+      rows.length * MemorySchedule::ROW + query_memory_values_bytes(rows, types.each_index, types)
     end
 
     # The bytes of the values at some positions of rows, which have these types.
     def query_memory_values_bytes(rows, positions, types)
       rows.length * positions.size * MemorySchedule::VALUE + positions.each_with_index.sum do |position, index|
         next 0 if JoinFootprint::SIZELESS.include?(types[index])
-        rows.sum { |row| LogicalMemory.payload(row[position], types[index]) }
+        LogicalMemory.payloads(rows.map { |row| row[position] }, types[index])
       end
+    end
+
+    # Reserves a value of one type for each row of a buffer, at once where all of them fit.
+    def query_memory_add_values(owner, values, type)
+      bytes = values.length * MemorySchedule::VALUE + LogicalMemory.payloads(values, type)
+      return query_memory_add(owner, bytes) if query_memory_room?(bytes)
+      values.each { |value| query_memory_add(owner, LogicalMemory.value_bytes(value, type)) }
     end
 
     # Whether an owner could take that many bytes more.
