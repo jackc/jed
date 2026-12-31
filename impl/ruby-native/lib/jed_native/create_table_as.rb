@@ -47,8 +47,9 @@ module JedNative
       if relation
         rows = relation.rows
         columns.each_with_index do |column, index|
-          next unless column[:domain]
-          rows.each { |row| domain_check(row[index], column[:domain]) }
+          # A parameter that is wider elsewhere can exceed the integer type of its place here (api.md §5).
+          rows.each { |row| Types.check_integer(row[index], column[:type]) unless row[index].nil? } if Types::INTEGER_BITS.key?(column[:type])
+          rows.each { |row| domain_check(row[index], column[:domain]) } if column[:domain]
         end
         rows = store_created_rows(rows, columns)
         @tables[name] = @tables.fetch(name).merge(rows: rows, rowids: (0...rows.length).to_a, next_rowid: rows.length)

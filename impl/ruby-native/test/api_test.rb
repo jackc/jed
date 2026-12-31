@@ -28,6 +28,9 @@ module NativeApiTests
       db.execute('INSERT INTO items VALUES (1,10)')
       statement = db.prepare('SELECT v FROM items WHERE id = $1')
       assert(db.query_prepared(statement, 1).rows == [[10]], 'initial lookup')
+      # The first place of $1 has the type of id, and its second makes the value an i64.
+      error('22003') { db.execute('CREATE TABLE copied AS SELECT nullif($1, id) AS v, $1::i64 AS w FROM items', 70_000) }
+      error('42P01') { db.execute('SELECT v FROM copied') }
       assert(db.query_prepared(statement, 2).rows.empty?, 'bound miss')
       assert(db.query_prepared(statement, nil).rows.empty?, 'bound NULL')
       error('22003') { db.query_prepared(statement, 32768) }
