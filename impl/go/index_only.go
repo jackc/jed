@@ -184,14 +184,27 @@ func (t *tableStore) integerIndexSlots(width int) func([]byte) (*pnode, int, err
 // The fallback includes a writer's private rows in a partially edited leaf.
 func (n *pnode) indexInteger(i, c int) (int64, bool) {
 	p, at := n.stored(i)
+	return n.storedInteger(p, at, c, nil)
+}
+
+// An exact table lookup already has the complete key. Read elided
+// components from it instead of reconstructing a compressed key per
+// column. A scan without a key still uses the ordinary slot decoder.
+func (n *pnode) storedInteger(p *packedLeaf, at, c int, key []byte) (int64, bool) {
 	if p != nil {
 		d := p.dirs
-		if d.isNull(c, at) {
-			return 0, false
-		}
 		r := &d.regions[c]
+		var word uint64
+		if r.elided && key != nil {
+			start := int(r.keyAt)
+			word = beUint(key[start : start+r.width])
+		} else if d.isNull(c, at) {
+			return 0, false
+		} else {
+			word = d.fixedU64(r, at)
+		}
 		shift := uint(64 - 8*r.width)
-		return (int64(d.fixedU64(r, at)<<shift) ^ (-1 << 63)) >> shift, true
+		return (int64(word<<shift) ^ (-1 << 63)) >> shift, true
 	}
 	v := n.vals[at][c]
 	return v.num, !v.IsNull()
@@ -200,7 +213,8 @@ func (n *pnode) indexInteger(i, c int) (int64, bool) {
 // Primary probes and secondary fetches consume the same physical slots.
 // Payloads have already been staged for admission. Integer layouts can
 // transfer their words directly, including registered integer carriers.
-func (n *pnode) gatherFixed(slot int, touched []bool, cols []batchColumn, at int) error {
+func (n *pnode) gatherFixed(slot int, key []byte, touched []bool, cols []batchColumn, at int) error {
+	p, physical := n.stored(slot)
 	for j, want := range touched {
 		if !want {
 			continue
@@ -210,7 +224,7 @@ func (n *pnode) gatherFixed(slot int, touched []bool, cols []batchColumn, at int
 		case layoutVarbytes, layoutDecimal:
 			continue
 		case layoutInt16, layoutInt32, layoutInt64:
-			word, present := n.indexInteger(slot, j)
+			word, present := n.storedInteger(p, physical, j, key)
 			if !present {
 				c.nulls[at/8] |= 0x80 >> (at % 8)
 			} else if c.class == layoutInt16 {
@@ -1069,8 +1083,9 @@ func (db *engine) gatherIndex(plan *selectPlan, ri int, ib *indexBoundPlan, left
 		read := costs.IndexCover
 		var node *pnode
 		var slot int
+		var rowKey []byte
 		if parts == nil {
-			rowKey := ib.gatherKey(key, prefix, table.shape.keyLen)
+			rowKey = ib.gatherKey(key, prefix, table.shape.keyLen)
 			var err error
 			node, slot, read, err = g.lookup.hit(rowKey)
 			if err != nil {
@@ -1131,7 +1146,7 @@ func (db *engine) gatherIndex(plan *selectPlan, ri int, ib *indexBoundPlan, left
 			var err error
 			if cols != nil {
 				dst.storePayload(cols, at)
-				if err := node.gatherFixed(slot, touched, cols, at); err != nil {
+				if err := node.gatherFixed(slot, rowKey, touched, cols, at); err != nil {
 					return err
 				}
 			} else if direct {

@@ -107,6 +107,7 @@ module BenchJoinInputs
     probe_boundary(result, "adjacent", "(g%512)/2+1") { |id| (id % 512) / 2 + 1 }
     probe_boundary(result, "spaced", "(g-1)%256+1") { |id| (id - 1) % 256 + 1 }
     probe_boundary(result, "unique", "g") { |id| id }
+    primary_probe_boundary(result)
 
     # With a duplicate the second candidate can rescue a rejected
     # first. With a singleton the comparison changes 48 decisions.
@@ -126,6 +127,26 @@ module BenchJoinInputs
                  method: "#{strategy.capitalize} #{kind.capitalize} Join", arg: "s.v+1")
       end
     end
+  end
+
+  # All stored keys end in the same two bytes. Truncating either wide
+  # probe to i32 would seek zero. A repeated hit must retest the outer v.
+  def primary_probe_boundary(result)
+    setup = [
+      "CREATE TABLE s(id i32 PRIMARY KEY,k i64,v i64)",
+      "INSERT INTO s SELECT g,CASE (g-1)%16 WHEN 0 THEN NULL WHEN 1 THEN 4294967296 " \
+        "WHEN 2 THEN -4294967296 WHEN 3 THEN 1::i64 ELSE (((g-1)/2-128)*65536)::i64 END,g::i64 " \
+        "FROM generate_series(1,512) g",
+      "CREATE TABLE d(id i32 PRIMARY KEY,w i64)",
+      "INSERT INTO d SELECT (g-8192)*65536,((g-8192)*2+257)::i64 FROM generate_series(1,16384) g",
+      "ANALYZE s", "ANALYZE d"
+    ]
+    rows = (1..512).map do |id|
+      w = id - 1 if (id - 1) % 16 >= 4 && id.even?
+      Match.new(nil, [id, w], [w])
+    end
+    boundary(result, "probe_primary", setup, "s LEFT JOIN d ON d.id=s.k AND d.w<>s.v", rows,
+             method: "Nested Loop", strategy: "index", probes: 512, hits: 384, bodies: ["d.w"])
   end
 
   # One in four keys misses both indexes. Every other secondary probe

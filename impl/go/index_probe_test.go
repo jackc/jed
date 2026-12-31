@@ -5,6 +5,44 @@ import (
 	"testing"
 )
 
+// Compare the actual bytes against the general tuple builder, including
+// a driver whose global column ordinals differ from its local slots.
+func TestColumnPointKey(t *testing.T) {
+	var db engine
+	types := []colType{{}, {Scalar: scalarInt64}, {Scalar: scalarText}}
+	pk := &pkBoundPlan{memberCount: 2, eqCols: []pkEqCol{
+		{colType: scalarText, srcs: []*rExpr{{kind: reColumn, index: 2}}},
+		{colType: scalarInt16, srcs: []*rExpr{{kind: reColumn, index: 1}}},
+	}}
+	x := typedLoop{base: 1, typedMatches: &typedMatches{}}
+	x.touched[1], x.touched[2] = true, true
+	b := typedBlock{columns: make([]batchColumn, 2)}
+	if !initBlockColumns(b.columns, types[1:], false, nil) || !x.bindColumnPoint(pk, types) {
+		t.Fatal("failed to bind mixed point key")
+	}
+	for i, row := range []storedRow{
+		{NullValue(), IntValue(-32768), TextValue("")},
+		{NullValue(), IntValue(32767), TextValue("longer than one word λ")},
+		{NullValue(), IntValue(32768), TextValue("miss")},
+		{NullValue(), NullValue(), TextValue("null")},
+		{NullValue(), IntValue(1), NullValue()},
+		{NullValue(), IntValue(-1), TextValue("next")},
+	} {
+		for j := range b.columns {
+			b.columns[j].put(i, row[j+1])
+		}
+		want, _, _, empty := db.buildPKEqualityPrefix(pk, nil, nil, row, nil)
+		got := x.pointKey(&b, i)
+		if (got == nil) != empty || !bytes.Equal(got, want) {
+			t.Fatalf("row %d: key %x, want %x, empty %t", i, got, want, empty)
+		}
+	}
+	pk.eqCols[0].srcs = append(pk.eqCols[0].srcs, &rExpr{kind: reParam})
+	if x.bindColumnPoint(pk, types) {
+		t.Fatal("ignored a second equality constraint")
+	}
+}
+
 // SQL cannot distinguish a verified one-leaf descent from a new walk.
 // The first and last children here inherit an ancestor's separator.
 func TestProbeLeafFences(t *testing.T) {

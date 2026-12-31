@@ -2,6 +2,7 @@ package jed
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/binary"
 	"math"
 	"slices"
@@ -814,6 +815,7 @@ type typedMatches struct {
 	input             typedBlock
 	payload           []int
 	on                *leafPredicate
+	integerPair       bool
 	bound             int64
 	onInputs, touched [maxTypedSlots]bool
 }
@@ -844,6 +846,14 @@ func bindMatchPredicate(p *selectPlan, env *evalEnv, types []colType, onIndices 
 	}
 	for _, in := range x.inputs {
 		x.onInputs[in.column] = true
+	}
+	// Require the entire predicate to compare the two inputs themselves.
+	// An expression over the same columns may have extra work or traps.
+	if x.on != nil && x.on.kind == reCompare && len(x.inputs) == 2 {
+		test := x.on.computed
+		x.integerPair = test != nil && test.left == x.inputs[0].expr && test.right == x.inputs[1].expr &&
+			layoutClasses[x.batch.columns[test.left.slot].class].integer &&
+			layoutClasses[x.batch.columns[test.right.slot].class].integer
 	}
 	return x
 }
@@ -964,6 +974,17 @@ func (x *typedMatches) windowTrips(m *costMeter, unit int64) bool {
 // Match windows and their downstream columns have the same logical
 // layout whether candidates came from a hash bucket or an inner probe.
 func (x *typedMatches) selection() ([4]uint64, int64, bool) {
+	if x.input.rows == 1 && x.integerPair {
+		// Read the candidate in place. NULL still pays the comparison
+		// charge and, like FALSE, cannot pass ON.
+		a := &x.input.columns[x.inputs[0].column]
+		b := &x.input.columns[x.inputs[1].column]
+		var keep [4]uint64
+		if !a.missing(0) && !b.missing(0) && typedMatch(x.on.computed.op, cmp.Compare(a.integer(0), b.integer(0))) {
+			keep[0] = 1 << 63
+		}
+		return keep, x.on.charge, true
+	}
 	x.loadBlock(&x.input)
 	pb := predicateBatch{native: &x.batch, rows: x.input.rows}
 	var active [4]uint64

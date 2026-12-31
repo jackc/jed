@@ -116,7 +116,7 @@ check(!reason.call, "complete mixed equality key")
 nodes[1][5] = "inner; keys=1; on:conjuncts=2"
 check(reason.call, "accepted an incomplete mixed equality key")
 boundaries = inputs.select { |name, _| name.start_with?("join_boundary_") }
-check(boundaries.size == 58, "incomplete join boundary matrix")
+check(boundaries.size == 60, "incomplete join boundary matrix")
 boundaries.each_value { |entry| check(entry.checksum == inputs.fetch(entry.pair).checksum, "SQL/callback mismatch") }
 check(inputs.fetch("join_boundary_single_semi_sql").matches == 3024, "ignored rejected candidates")
 check(inputs.fetch("join_boundary_hash_semi_sql").matches == 3072, "lost the second candidate")
@@ -134,6 +134,9 @@ end
   check(probe.checksum == BenchJoinInputs.checksum([[sum, 896]]), "wrong sibling residual for #{name} probes")
   check(probe.hits == 768 && probe.probes == 1408 && probe.matches == 896, "incorrect #{name} probe counts")
 end
+primary = inputs.fetch("join_boundary_probe_primary_sql")
+check(primary.checksum == BenchJoinInputs.checksum([[297_792, 192, 512]]), "ignored changing point residual")
+check(primary.probes == 512 && primary.hits == 384 && primary.matches == 512, "wrong primary probe counts")
 check(inputs.fetch("join_boundary_input_materialized_sql").materialized_input == 4096, "lost the owned input")
 
 # A small first parameter can hide an expensive fallback on the last one.

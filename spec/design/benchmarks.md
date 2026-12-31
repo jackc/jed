@@ -377,6 +377,11 @@ and 896 subsequent primary-key probes, including NULL extensions.
 The same point lookup passes for one sibling and fails for another.
 Check the residual, visited hits and ordinary logical probe counts.
 
+One additional SQL and callback pair sends 512 wide integer keys to
+a sparse signed primary key. Include NULL, absent and out-of-range
+values. Verify that all 384 hits reach the changing ON predicate,
+that 192 pass and that LEFT JOIN still emits 512 rows.
+
 Finally generate the medium issue-tracker fixture locally and run the
 eight reads aggregating join output. Use unchanged workload SQL, seeds
 and bindings, raising the iteration ceiling for calibration. Check the
@@ -399,7 +404,7 @@ Use a temporary database and retain only the ordinary benchmark
 manifests, timings and profiles. `mise run bench:join_pairs --tracker-only`
 runs just these eight reads. For queries with several sampled bindings
 the TSV lists estimates, costs, driver counts and final matches in
-execution order, separated by commas. The full matrix has **2,590
+execution order, separated by commas. The full matrix has **2,592
 cases per core**. Exercise long duplicate runs, resource errors, fresh
 executions and forced spill in the shared corpus.
 

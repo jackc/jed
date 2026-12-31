@@ -226,6 +226,10 @@ func (c *typedJoinChain) indexed(driver, out *rowSpool, work []int64, m *costMet
 	}
 	root := c.steps[0]
 	for k := range driver.native.source.blocks {
+		// A whole block of NULL keys or misses can skip every ON poll.
+		if err := m.Poll(); err != nil {
+			return nil, err
+		}
 		b := &driver.native.source.blocks[k]
 		for i := range b.rows {
 			if err := root.descend(b, i, m); err != nil {

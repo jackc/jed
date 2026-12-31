@@ -18,6 +18,7 @@ type typedLoop struct {
 	pointTable   *tableStore
 	pointSource  leafSource
 	pointFetches int
+	columnPoint  bool
 	slots        []int
 	key          storedRow
 	dst          indexColumns
@@ -81,7 +82,7 @@ func (db *engine) bindLoopStep(p *selectPlan, env *evalEnv, types []colType, bas
 	x := &typedLoop{typedMatches: matches, plan: p, env: env, base: base, inner: inner, eager: eager, onIndices: onIndices, emitLeft: emitLeft}
 	sb := p.phys.relINLBounds[inner]
 	if sb != nil {
-		if !x.bindSeek(sb) {
+		if !x.bindSeek(sb, types) {
 			return nil
 		}
 		r := p.rels[inner]
@@ -102,10 +103,10 @@ func (db *engine) bindLoopStep(p *selectPlan, env *evalEnv, types []colType, bas
 	return x
 }
 
-// Bind only sibling key references into a dense seek tuple. The cached
-// bound remains immutable. Constants, parameters and outer refs keep
-// their ordinary binding and the same range/equality encoders.
-func (x *typedLoop) bindSeek(sb *scanBound) bool {
+// A column-only point can read the original slots. Otherwise bind
+// sibling references into a dense seek tuple without changing the
+// cached bound, constants, parameters or outer references.
+func (x *typedLoop) bindSeek(sb *scanBound, types []colType) bool {
 	source := func(e *rExpr) *rExpr {
 		if e.kind != reColumn {
 			return e
@@ -140,6 +141,9 @@ func (x *typedLoop) bindSeek(sb *scanBound) bool {
 		idx.rangeTerms = terms(idx.rangeTerms)
 		x.index = &idx
 	case sb.pk != nil && len(sb.pk.eqCols) == sb.pk.memberCount && len(sb.pk.rangeTerms) == 0:
+		if x.bindColumnPoint(sb.pk, types) {
+			return true
+		}
 		pk := *sb.pk
 		pk.eqCols = slices.Clone(pk.eqCols)
 		for i, c := range pk.eqCols {
@@ -162,14 +166,75 @@ func (x *typedLoop) bindSeek(sb *scanBound) bool {
 	return true
 }
 
-// Point probes charge the eager scan before transferring the sole hit
-// into a bounded spool. A spill materializes only that fallback row.
-func (x *typedLoop) point(m *costMeter) error {
-	db, env := x.env.exec, x.env
+// Each component must come from one sibling slot with the ordinary
+// class key. Keep the general encoder for duplicate constraints,
+// conversions, collations, and keys with their own comparison rules.
+func (x *typedLoop) bindColumnPoint(pk *pkBoundPlan, types []colType) bool {
+	for i := range pk.eqCols {
+		e := &pk.eqCols[i]
+		if len(e.srcs) != 1 || e.srcs[0].kind != reColumn || len(e.ranges) != 0 || e.coll != nil {
+			return false
+		}
+		j := e.srcs[0].index
+		if j < x.base || j >= len(types) || !x.touched[j] {
+			return false
+		}
+		src := &types[j]
+		integer := e.colType.IsInteger() && leafIntegerLayout(src)
+		span := (e.colType.IsText() || e.colType.isVarbytesCarrier()) && e.host == nil &&
+			src.Scalar.isClass(layoutVarbytes) && leafSpanKey(src)
+		if !integer && !span {
+			return false
+		}
+	}
+	x.pk, x.columnPoint = pk, true
+	buf := &x.dst.gather.seek
+	buf.prefix = buf.word[:0]
+	return true
+}
+
+// A nil key is a proven miss. Every present component, including
+// empty text, has a nonempty encoding.
+func (x *typedLoop) pointKey(left *typedBlock, at int) []byte {
+	buf := &x.dst.gather.seek
+	if !x.columnPoint {
+		env := x.env
+		key, _, _, empty := env.exec.buildPKEqualityPrefix(x.pk, env.params, env.outer, x.key, buf)
+		if empty {
+			return nil
+		}
+		return key
+	}
+	key := buf.prefix[:0]
+	for i := range x.pk.eqCols {
+		e := &x.pk.eqCols[i]
+		c := &left.columns[e.srcs[0].index-x.base]
+		if c.missing(at) {
+			return nil
+		}
+		if c.class == layoutVarbytes {
+			key = appendTerminated(key, c.textAt(at))
+			continue
+		}
+		v := c.integer(at)
+		if !e.colType.InRange(v) {
+			return nil
+		}
+		n, w := len(key), e.colType.WidthBytes()
+		key = slices.Grow(key, w)[:n+w]
+		putIntKey(key[n:], v)
+	}
+	buf.prefix = key
+	return key
+}
+
+// Point probes charge the scan before admitting the sole hit to the
+// match window. A spill materializes only that fallback row.
+func (x *typedLoop) point(left *typedBlock, at int, m *costMeter) error {
+	db := x.env.exec
 	store := x.pointTable
-	// bindSeek already proved a complete key that cannot widen.
-	key, _, _, empty := db.buildPKEqualityPrefix(x.pk, env.params, env.outer, x.key, &x.dst.gather.seek)
-	if empty {
+	key := x.pointKey(left, at)
+	if key == nil {
 		return m.Guard()
 	}
 	node, slot, pages, err := x.dst.gather.window.point(&store.rows, x.pointSource, key)
@@ -215,22 +280,34 @@ func (x *typedLoop) point(m *costMeter) error {
 	if err := m.Guard(); err != nil {
 		return err
 	}
-	if !x.eager {
-		dst.spool.release()
+	// The only hit already has a reservation. Carry it through the
+	// match when the spool would retain it, including child probes.
+	s := dst.spool
+	bounded := s.spill != nil && s.budget > 0
+	if !x.eager && !bounded {
+		s.release()
 	}
-	if ok, err := dst.spool.admitTyped(size); err != nil {
-		return err
-	} else if !ok {
+	if bounded && size > int64(s.budget) {
+		s.release()
+		s.native = nil
 		row := make(storedRow, len(mask))
 		if err := node.fetchedRow(slot, mask, row, dst.payload); err != nil {
 			return err
 		}
 		db.paths.add("scan/row", 1, 1, -1)
-		return dst.spool.push(row)
+		return s.push(row)
 	}
-	cols, at := dst.appendSlot()
-	dst.storePayload(cols, at)
-	if err := node.gatherFixed(slot, mask, cols, at); err != nil {
+	s.count = 1
+	// Point edges place their only candidate directly in the shared
+	// match window. No block list or reader cursor is needed.
+	cols := dst.first
+	for j, want := range mask {
+		if want {
+			cols[j].nulls[0] = 0
+		}
+	}
+	dst.storePayload(cols, 0)
+	if err := node.gatherFixed(slot, key, mask, cols, 0); err != nil {
 		return err
 	}
 	db.paths.add("scan/column", 1, 0, -1)
@@ -245,6 +322,28 @@ func (x *typedLoop) seek(left *typedBlock, at int, m *costMeter) error {
 	s := x.dst.spool
 	s.native = &x.hits
 	s.count, s.bytes, s.writer = 0, 0, nil
+	var err error
+	if x.pk != nil {
+		err = x.point(left, at, m)
+	} else {
+		err = x.rangeHits(m)
+	}
+	// A nonmatching outer value can be far larger than a stored key.
+	// Do not retain its encoding through the rest of the execution.
+	buf := &x.dst.gather.seek
+	if cap(buf.prefix) > maxPageSize {
+		buf.prefix = nil
+	}
+	if cap(buf.upper) > maxPageSize {
+		buf.upper = nil
+	}
+	if err == nil {
+		db.explainActual.scan(x.inner, s.count, s.count)
+	}
+	return err
+}
+
+func (x *typedLoop) rangeHits(m *costMeter) error {
 	x.hits.count, x.hits.retained = 0, 0
 	for _, p := range x.dst.payload {
 		if text := x.dst.first[p.column].text; text != nil {
@@ -253,16 +352,7 @@ func (x *typedLoop) seek(left *typedBlock, at int, m *costMeter) error {
 	}
 	clear(x.hits.source.blocks)
 	x.hits.source.n, x.hits.source.blocks = 0, x.hits.source.blocks[:0]
-	var err error
-	if x.index != nil {
-		err = db.gatherIndex(x.plan, x.inner, x.index, x.key, x.env, m, nil, s.push, &x.dst)
-	} else {
-		err = x.point(m)
-	}
-	if err == nil {
-		db.explainActual.scan(x.inner, s.count, s.count)
-	}
-	return err
+	return x.env.exec.gatherIndex(x.plan, x.inner, x.index, x.key, x.env, m, nil, x.dst.spool.push, &x.dst)
 }
 
 // Each driver position is repeated over one bounded run of right slots.
@@ -389,10 +479,19 @@ func (x *typedLoop) window(m *costMeter, deferred *typedBlock, at int) (bool, er
 }
 
 func (x *typedLoop) probe(left *typedBlock, at int, right *rowSpool, m *costMeter) error {
-	rel := x.plan.rels[x.inner]
+	rel := &x.plan.rels[x.inner]
 	cols := x.input.columns[rel.offset : rel.offset+rel.colCount]
 	matched := false
-	if right.native != nil {
+	if x.pk != nil && right.native != nil {
+		if right.count != 0 {
+			x.fillLeft(left, at, 1, false)
+			var err error
+			matched, err = x.window(m, nil, at)
+			if err != nil {
+				return err
+			}
+		}
+	} else if right.native != nil {
 		for _, b := range right.native.source.blocks {
 			window := b.rows
 			placed := len(cols) != 0 && &cols[0] == &b.columns[0]

@@ -5882,3 +5882,15 @@ repeats. For a neighboring interval verify the previous end slot against
 both adjacent keys before using it as a lower bound. Use the ordinary
 range walker for probes spanning multiple leaves. Primary hits and
 secondary fetches share the fixed-column reader.
+
+For a complete primary key, bind compatible sibling columns directly
+to the key's component encodings. Preserve the target width, range
+checks, NULL handling and complete byte encodings. Keep the general
+bound builder for terms requiring conversion, collation or additional
+constraints. A point yields at most one hit. Write a resident hit into
+the match window at position zero and use it there, with the same
+logical reservation, spill decision, filter and ON evaluation as the
+ordinary candidate reader. A single comparison can read its two bound
+columns directly when the layout implements the same operation and
+charge. Never infer the truth of a residual from a successful seek.
+Poll cancellation even when a driver block produces no candidates.

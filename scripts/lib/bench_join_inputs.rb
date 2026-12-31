@@ -288,7 +288,7 @@ module BenchJoinInputs
     add_sources(result, :payload)
     add_sources(result, :key)
     add_boundaries(result)
-    raise "incomplete join matrix" unless result.size == 2582
+    raise "incomplete join matrix" unless result.size == 2584
     result
   end
 
@@ -459,6 +459,8 @@ module BenchJoinInputs
     return "wrong inner access" if test.access && counts.dig(test.access, 0) != test.hits
     scans = counts.select { |path, _| path.start_with?("scan/") }
     visits = scans.values.sum(&:first)
+    # A point hit can share the driver's scan/column path.
+    return "wrong point hits" if test.hits && !test.access && visits != test.probes + test.hits
     if test.steps || ["Hash Join", "Nested Loop"].include?(test.method)
       expected = nodes.sum { |node| node[4].start_with?("Scan ") ? node[6][1] : 0 }
       return "incomplete input scans" unless expected.positive? && visits == expected

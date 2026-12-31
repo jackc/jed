@@ -10068,6 +10068,26 @@ def host_payload_join(out, packets, rng)
     out << "# max_cost: 2000000" << "# max_query_memory_bytes: 4194304"
     q(out, "IIIIT", sql, expected)
   end
+
+  # Wide siblings can share the low bytes of a sparse signed PK without
+  # naming a row. Each real hit is rejected once and accepted once.
+  stmt(out, "CREATE TABLE sparse_pk(id i32 PRIMARY KEY,w i64)")
+  stmt(out, "INSERT INTO sparse_pk SELECT (g-256)*65536,((g-256)*2+3)::i64 FROM generate_series(1,512) g")
+  stmt(out, "CREATE TABLE wide_keys(id i32 PRIMARY KEY,k i64,v i64)")
+  keys = [-65536, -65536, 0, 0, 65536, 65536, nil, 1, 1, 4_294_967_296, -4_294_967_296]
+  values = keys.each_with_index.map { |k, i| "(#{i + 1},#{k || 'NULL'},#{i + 1})" }
+  stmt(out, "INSERT INTO wide_keys VALUES #{values.join(',')}")
+  expected = keys.each_with_index.flat_map do |k, i|
+    w = {-65536 => 1, 0 => 3, 65536 => 5}[k]
+    hit = w && w != i + 1
+    [i + 1, hit ? (i + 1 + w) * 3 : "NULL", hit ? 1 : 0, 1]
+  end.map(&:to_s)
+  [["d.id", "lane_scale(s.v+d.w,3)", ""], ["d.id+0+0", "(s.v+d.w)*3", ROW_FOLD_FILTER]].each do |pk, value, filter|
+    sql = "SELECT s.id,sum(#{value}),count(d.w),count(*)#{filter} FROM wide_keys s " \
+          "LEFT JOIN sparse_pk d ON #{pk}=s.k AND d.w<>s.v GROUP BY s.id ORDER BY s.id"
+    out << "# max_cost: 2000000" << "# max_query_memory_bytes: 4194304"
+    q(out, "ITII", sql, expected)
+  end
 end
 
 def host_join_fold(out, probes, by_key, step)
