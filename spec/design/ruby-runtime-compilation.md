@@ -258,6 +258,10 @@ page cache holds the result with the leaf, under a byte limit of its own equal t
 may hold; past that the columns decoded first go, before any leaf. A run of a resident table
 keeps up to 16 columns, and the versions of the table share them until a write touches the run. `ColumnSource` answers the batches of a scan's key ranges in key order.
 
+A jsonb that stands whole in its leaf is read from its bytes straight to the engine's value
+(`stored_jsonb.rb`). A damaged, compressed or external one is left to the page codec. A json is kept as its text,
+which was checked when it was written, and parsed only where something asks for its value.
+
 A numeric column without a precision may have a scale for each value and has no form here. Its values are
 decoded in bulk to the engine's decimals, and kept with the leaf in the same way, for a sort or a stage that
 needs rows.
@@ -281,8 +285,8 @@ whole-table sum takes too.
 **Parts left to the evaluator.** An expression without a form of its own becomes one evaluator call inside the
 loop, over the engine's values of the columns it reads. `evaluate_apart` measures what the call charges and
 takes it back, so the program owes it with the rest. This needs a block whose expressions are all on the
-safe-to-discard list of cost.md §6.1 and that runs no query and no host code. A run that raises an error, or
-that a ceiling cuts short, also gives back the scalar bytes it allocated. The result of such a call can leave
+safe-to-discard list of cost.md §6.1, or match regular expressions, and that runs no query and no host code. A run that raises an error, or
+that a ceiling cuts short, also gives back the scalar bytes it allocated and the patterns it was the first to pay for. The result of such a call can leave
 the program or be counted; a program works on it further only if it is an integer, a Boolean, text, an f64, a
 date or a timestamp. Any other unsupported part declines the block.
 

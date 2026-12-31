@@ -41,14 +41,14 @@ module JedNative
     # The safe-to-discard allowlist of resolved nodes (cost.md §6.1). With
     # +groups+ the expression runs over a finished group, where an aggregate call
     # reads its result, and with +outer+ it may read the rows around its block.
-    def discard_safe?(expression, groups: false, outer: false)
+    def discard_safe?(expression, groups: false, outer: false, regex: false)
       pending = [expression]
       until pending.empty?
         node = pending.pop
         next if node.nil?
         next pending.concat(node) if node.is_a?(Array)
         next if node.kind == :star || outer && node.kind == :outer || groups && node.kind == :call && Functions.aggregate?(node.value)
-        return false unless discard_safe_node?(node)
+        return false unless discard_safe_node?(node) || regex && %i[regex_operator regex_function].include?(node.kind)
         case node.kind
         # An uncorrelated subquery runs once; a discarded attempt forgets that it ran.
         when :initplan, :query_value then next

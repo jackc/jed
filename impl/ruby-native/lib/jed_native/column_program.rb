@@ -301,6 +301,7 @@ module JedNative
       when :binary then binary(expression, depth)
       when :call then call(expression, depth)
       when :case then conditional(expression, depth)
+      when :regex_operator then pattern_match(expression, depth)
       when :query_membership then membership(expression, depth)
       when :quantified then any_equal(expression)
       when :query_value then existence(expression)
@@ -1049,6 +1050,19 @@ module JedNative
       end
       integer = INTEGER_TEXT_FUNCTIONS.include?(name)
       Value.new(code: code, form: integer ? :integer : :text, scale: 0, digits: (INTEGER_DIGITS['i32'] if integer), nullable: nullable?(*operands))
+    end
+
+    # A text and a constant pattern.
+    def pattern_match(expression, depth)
+      text, pattern = expression.args
+      raise Unsupported unless @calls && expression.extra[:program] && pattern.kind == :literal && text.type == 'text'
+      owe
+      operand = loaded(text, depth + 1)
+      code = strict(operand) do |result|
+        made = apart("regex_apart(#{pooled(expression)}, #{operand.code})")
+        result ? assign(result, made) : made
+      end
+      Value.new(code: code, form: :boolean, scale: 0, nullable: nullable?(operand))
     end
 
     def concatenate(expression, depth)

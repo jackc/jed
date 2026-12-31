@@ -265,17 +265,17 @@ module JedNative
             count = last - first if count > last - first
             return :full if fits && !fits.call(columns, count)
             kept = folded
-            allocated = @engine.scalar_bytes
+            mark = @engine.values_mark
             begin
               return :trap unless (finished = kernel.call(values, first, first + count, @inputs, @state, @groups, output))
             rescue Error
               # The row lanes run these rows again and report it.
               return :trap
             ensure
-              @engine.scalar_bytes = allocated unless finished
+              @engine.rewind_values(mark) unless finished
             end
             unless pay(output)
-              @engine.scalar_bytes = allocated
+              @engine.rewind_values(mark)
               @state[ColumnProgram::KEPT] = kept
               return :ceiling
             end
@@ -430,7 +430,18 @@ module JedNative
 
     # Whether a program may leave parts of a block to the evaluator: a pass that is discarded leaves nothing
     # behind.
-    def callable_block?(columnar, outer: false) = !labeled_collations? && columnar.expressions.all? { |expression| discard_safe?(expression, outer: outer) }
+    # A run that is given back also gives back what it paid for a pattern (`rewind_values`).
+    def callable_block?(columnar, outer: false) = !labeled_collations? && columnar.expressions.all? { |expression| discard_safe?(expression, outer: outer, regex: true) }
+
+    # What a run of rows changes beside the cost: the bytes its values allocated, and the patterns it was the
+    # first to pay for.
+    def values_mark = [@scalar_bytes, @underway.regex_charged&.length || 0]
+
+    def rewind_values(mark)
+      @scalar_bytes, patterns = mark
+      charged = @underway.regex_charged
+      charged.keys.drop(patterns).each { |key| charged.delete(key) } if charged && charged.length > patterns
+    end
 
     # What the last expression evaluated apart would have charged.
     attr_reader :apart
@@ -439,6 +450,17 @@ module JedNative
     def evaluate_apart(expression, cells)
       spent, lifetime = @cost, @session_cost.total
       evaluate(expression, cells)
+    ensure
+      @apart = @cost - spent
+      @cost, @session_cost.total = spent, lifetime
+    end
+
+    # Matches a text with a constant pattern.
+    def regex_apart(expression, text)
+      spent, lifetime = @cost, @session_cost.total
+      program = expression.extra[:program]
+      charge_regex_program(expression.extra[:charge_key] || expression, program)
+      program.match?(text, context: self) != expression.value.start_with?('!')
     ensure
       @apart = @cost - spent
       @cost, @session_cost.total = spent, lifetime

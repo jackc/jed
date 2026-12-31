@@ -76,15 +76,23 @@ module NativeTypedOperatorsTests
     def limit = pick('', '', " LIMIT #{@random.rand(20)}", " LIMIT #{@random.rand(20)} OFFSET #{@random.rand(9)}")
 
     def condition(prefix = '')
-      case @random.rand(8)
+      case @random.rand(10)
       when 0, 1 then "#{prefix}a #{pick('<', '>', '=')} #{@random.rand(8) - 3}"
       when 2 then "#{prefix}c > 'b'"
       when 3 then "#{prefix}id BETWEEN #{@random.rand(100)} AND #{100 + @random.rand(400)}"
       when 4 then "#{prefix}n > 0 AND #{prefix}flag"
       when 5 then "100 / (#{prefix}a + #{pick(1, 40)}) > 2"
       when 6 then "lower(#{prefix}c) <> 'a1'"
+      when 7, 8 then pattern(prefix)
       else "#{prefix}b IS NOT NULL OR #{prefix}flag"
       end
+    end
+
+    # A pattern is paid for by the first row that meets it, wherever a run ends.
+    def pattern(prefix = '')
+      match = "#{prefix}#{pick('c', 'name')} #{pick('~', '!~', '~*', '!~*')} #{pick("'b[0-2]'", "'^[a-c]+1$'", "'(n|b)[^3]'")}"
+      pick(match, "#{prefix}a > 3 AND #{match}", "#{match} AND 100 / (#{prefix}a + #{pick(1, 40)}) > 2", "#{match} OR #{prefix}id < 90",
+           "#{prefix}name ~ ('n' || #{prefix}a::text)", "regexp_replace(#{prefix}c, '[0-9]', '#') <> 'a#'")
     end
 
     # The table, or a block over it with the same columns.
@@ -161,7 +169,7 @@ module NativeTypedOperatorsTests
     def computed(value = nil)
       number = value || pick(*%w[a b n free id])
       other = pick('nullif(a, 0)', 'nullif(n, 0)', 'nullif(free, 0)', 'id', 'id', '3', '0.5', '100.0', '(a + 100)', 'a')
-      case @random.rand(value ? 9 : 13)
+      case @random.rand(value ? 9 : 14)
       when 0 then "#{number} / #{other}::numeric"
       when 1 then "round(100.0 * #{number} / #{other}, #{pick(0, 2, 5)})"
       when 2 then "#{other} #{pick('+', '-', '*')} #{number}"
@@ -174,6 +182,7 @@ module NativeTypedOperatorsTests
       when 9 then pick("c || '-' || a::text", 'upper(c) || name', "lpad(c, 6, '0')", 'name || c', 'length(c) + a')
       when 10 then pick('day + a', 'day', 'at', "extract(year FROM day)", "coalesce(day, '2020-01-01')")
       when 11 then pick('f * 2', 'g + 0.5', 'g * g', 'f > g', 'pad', 'name')
+      when 12 then pick(pattern, "CASE WHEN #{pattern} THEN a END", "regexp_replace(c, '[a-b]+', 'z') || name")
       else pick('10 / a', 'a % 3', '-b', 'abs(a)', 'greatest(a, id)', 'a IN (1, 2, 5)', 'flag AND a > 2')
       end
     end

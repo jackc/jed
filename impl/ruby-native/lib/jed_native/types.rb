@@ -786,6 +786,7 @@ end
         elsif value == true then number = 1
         elsif value == false then number = 0
         elsif value.is_a?(Integer) then number = value
+        elsif value.instance_of?(String) && value.match?(/\A-?[0-9]{1,18}\z/) then number = value.to_i
         else
           prefix = /\A[+-]?[0-9](?:[0-9_]*[0-9])?/.match(value.to_s.strip)
           if prefix && prefix[0].delete('_').to_i.abs > (1 << (INTEGER_BITS[type] - 1))
@@ -1284,7 +1285,7 @@ module JedNative
       when 'interval' then IntervalValue.new(*value)
       when 'bytea' then Bytea.new(value)
       when 'uuid' then UUID.new(value)
-      when 'json' then JsonValue.parse(value)
+      when 'json' then JsonValue.stored(value)
       when 'jsonb' then JsonValue.new(json_from_storage_node(value))
       when 'jsonpath' then JsonPathValue.parse(value)
       else value

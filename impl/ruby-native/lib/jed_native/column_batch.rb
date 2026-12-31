@@ -421,6 +421,14 @@ module JedNative
       nil
     end
 
+    # The same for a jsonb.
+    def jsonb(slot, ordinal)
+      region = data[:regions].fetch(ordinal)
+      StoredJsonb.read(region[:body], slot.zero? ? 0 : region[:ends][slot - 1], region[:ends][slot])
+    rescue Error
+      nil
+    end
+
     # The engine's values of a decimal column without a typed form, or nil as below.
     def decimals(ordinal)
       leaf = data
@@ -459,6 +467,7 @@ module JedNative
   module RecordColumns
     # What only a page has.
     def decimal(_slot, _ordinal) = nil
+    def jsonb(_slot, _ordinal) = nil
     def decimals(_ordinal) = nil
 
     def column(ordinal)

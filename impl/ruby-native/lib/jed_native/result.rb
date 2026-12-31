@@ -42,7 +42,9 @@ module JedNative
                            field_names: value.field_names&.map(&:dup), field_types: value.field_types&.map(&:dup))
       when Array then value.map { |element| copy(element, validate: validate) }
       when Hash then value.to_h { |key, element| [copy(key, validate: validate), copy(element, validate: validate)] }
-      when JsonValue then JsonValue.new(copy(value.value, validate: value.binary && validate), binary: value.binary, source: value.source&.dup)
+      when JsonValue
+        return JsonValue.stored(value.source.dup) if value.unread?
+        JsonValue.new(copy(value.value, validate: value.binary && validate), binary: value.binary, source: value.source&.dup)
       else value
       end
     end

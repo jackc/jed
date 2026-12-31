@@ -295,12 +295,12 @@ module JedNative
       AggregateRun.new(take, finish)
     end
 
-    MeterMark = Struct.new(:cost, :session, :scalar_bytes, :owners, :retained, :peak, :initplans, :hoists, :probes)
+    MeterMark = Struct.new(:cost, :session, :owners, :retained, :peak, :initplans, :hoists, :probes, :values)
 
     def meter_mark
-      MeterMark.new(@cost, @session_cost.total, @scalar_bytes, @query_memory_contexts&.last&.dig(:owners)&.length,
+      MeterMark.new(@cost, @session_cost.total, @query_memory_contexts&.last&.dig(:owners)&.length,
                     @underway.query_memory_retained&.length, @query_memory&.peak,
-                    copy_query_results(@initplan_values), copy_query_results(@subquery_hoists), built_probes)
+                    copy_query_results(@initplan_values), copy_query_results(@subquery_hoists), built_probes, values_mark)
     end
 
     def copy_query_results(results)
@@ -311,7 +311,8 @@ module JedNative
 
     # Forgets an attempt that a SQL error discarded, with the subqueries it ran.
     def meter_rewind(mark)
-      @cost, @session_cost.total, @scalar_bytes = mark.cost, mark.session, mark.scalar_bytes
+      @cost, @session_cost.total = mark.cost, mark.session
+      rewind_values(mark.values)
       @initplan_values, @subquery_hoists = mark.initplans, mark.hoists
       (built_probes || []).each { |probe| probe.forget unless mark.probes&.include?(probe) }
       return unless mark.owners

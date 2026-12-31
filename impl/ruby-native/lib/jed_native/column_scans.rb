@@ -48,7 +48,7 @@ module JedNative
       def tested(steps, engine)
         return steps.length if program?(steps)
         count = steps.index { |step| step.is_a?(Expression) && !program?([step]) } || steps.length
-        steps.drop(count).all? { |step| step.is_a?(Integer) || engine.discard_safe?(step) } ? count : 0
+        steps.drop(count).all? { |step| step.is_a?(Integer) || engine.discard_safe?(step, regex: true) } ? count : 0
       end
 
       def program?(steps)

@@ -133,14 +133,14 @@ module JedNative
       return false if columns.include?(nil)
       dense = !inputs.include?(nil) && columns.all?(&:dense)
       values = program.layout(dense).ordinals.map { |ordinal| batch.column(ordinal).values }
-      state, prices, projected, allocated = [0, 0, 0], [], [], @scalar_bytes
+      state, prices, projected, mark = [0, 0, 0], [], [], values_mark
       begin
         done = program.kernel(dense).call(values, 0, rows.length, inputs, state, prices, projected)
       rescue Error
         done = false
       end
       unless done && !(cost_limited? && state[ColumnProgram::FILTERING] + rows.length >= cost_headroom)
-        @scalar_bytes = allocated
+        rewind_values(mark)
         return false
       end
       paid = 0

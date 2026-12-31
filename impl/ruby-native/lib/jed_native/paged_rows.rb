@@ -444,7 +444,13 @@ module JedNative
       if (@loaded & mask).zero?
         long = @storage_leaf.long_value(self, index)
         return long if long
-        value = @storage_leaf.decimal(@storage_slot, index) if @converter && ColumnForms.decimal?(@storage_leaf.columns[index])
+        if @converter
+          column = @storage_leaf.columns[index]
+          if ColumnForms.decimal?(column) then value = @storage_leaf.decimal(@storage_slot, index)
+          # The stand-in of a host type may go by the same name.
+          elsif column[:type].instance_of?(String) && column[:type] == 'jsonb' then value = @storage_leaf.jsonb(@storage_slot, index)
+          end
+        end
         unless value
           value = @storage_leaf.value(@storage_slot, index)
           value = @converter.call(@storage_leaf.columns[index][:type], value) if @converter

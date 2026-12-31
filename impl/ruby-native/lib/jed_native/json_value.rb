@@ -5,12 +5,20 @@ module JedNative
   # native JSON extension and never convert a JSON number through Float.
   class JsonValue
     include Comparable
-    attr_reader :value, :binary, :source
+    attr_reader :binary, :source
     def initialize(value, binary: true, source: nil)
       self.class.validate_depth(value) if value.is_a?(Hash) || value.is_a?(Array)
       @value, @binary, @source = value, binary, source
       freeze
     end
+
+    UNREAD = Object.new.freeze
+    private_constant :UNREAD
+
+    # A json whose text was checked when it was written. Most uses need only the text.
+    def self.stored(text) = new(UNREAD, binary: false, source: text)
+    def unread? = @value.equal?(UNREAD)
+    def value = unread? ? JsonParser.new(@source, unicode: false).parse : @value
     def sql_type = @binary ? 'jsonb' : 'json'
     def self.validate_depth(value)
       pending = [[value, 0]]
@@ -86,7 +94,7 @@ module JedNative
       return keys if keys.length < 2
       keys.sort! { |a, b| a.bytesize == b.bytesize ? a <=> b : a.bytesize <=> b.bytesize }
     end
-    def to_s = @source || self.class.render(@value, spaces: @binary)
+    def to_s = @source || self.class.render(value, spaces: @binary)
     def tree
       parser = JsonParser.new(to_s, unicode: false, spans: true)
       parser.parse
@@ -95,7 +103,7 @@ module JedNative
     # Every object member that is not null. The text of a json value keeps its member order and its
     # repeated keys.
     def without_nulls
-      return self.class.new(self.class.strip_nulls(@value)) if @binary
+      return self.class.new(self.class.strip_nulls(value)) if @binary
       parser = JsonParser.new(to_s, spans: true)
       parser.parse
       self.class.parse(self.class.strip_null_text(parser.last_tree))
@@ -128,11 +136,11 @@ module JedNative
       else 0
       end
     end
-    def pretty = self.class.render(@value, pretty: true)
-    def text = self.class.node_text(@value)
+    def pretty = self.class.render(value, pretty: true)
+    def text = self.class.node_text(value)
     def self.node_text(node) = node.nil? || node.is_a?(String) ? node : render(node)
     def type_name
-      case @value
+      case value
       when nil then 'null'
       when true, false then 'boolean'
       when Numeric then 'number'
@@ -143,12 +151,12 @@ module JedNative
     end
     def <=>(other)
       return nil unless other.is_a?(JsonValue)
-      if @value.is_a?(Array) && @value.empty? && !other.value.is_a?(Array) && !other.value.is_a?(Hash)
+      if value.is_a?(Array) && value.empty? && !other.value.is_a?(Array) && !other.value.is_a?(Hash)
         return -1
-      elsif other.value.is_a?(Array) && other.value.empty? && !@value.is_a?(Array) && !@value.is_a?(Hash)
+      elsif other.value.is_a?(Array) && other.value.empty? && !value.is_a?(Array) && !value.is_a?(Hash)
         return 1
       end
-      self.class.compare_nodes(@value, other.value)
+      self.class.compare_nodes(value, other.value)
     end
     def self.node_rank(value)
       case value
@@ -203,21 +211,21 @@ module JedNative
       else compare_nodes(a, b).zero?
       end
     end
-    def contains?(other) = self.class.contains_node?(@value, other.is_a?(JsonValue) ? other.value : other)
+    def contains?(other) = self.class.contains_node?(value, other.is_a?(JsonValue) ? other.value : other)
     def concat_json(other)
       rhs = other.value
-      result = @value.is_a?(Hash) && rhs.is_a?(Hash) ? @value.merge(rhs) : (@value.is_a?(Array) ? @value : [@value]) + (rhs.is_a?(Array) ? rhs : [rhs])
+      result = value.is_a?(Hash) && rhs.is_a?(Hash) ? value.merge(rhs) : (value.is_a?(Array) ? value : [value]) + (rhs.is_a?(Array) ? rhs : [rhs])
       self.class.new(result)
     end
     def operator(op, key)
       return verbatim_operator(op, key) if !@binary && %w[-> ->> #> #>>].include?(op)
       case op
       when '?', '?|', '?&'
-        exists = ->(k) { @value.is_a?(Hash) ? @value.key?(k) : @value.is_a?(Array) ? @value.include?(k) : @value.is_a?(String) && @value == k }
+        exists = ->(k) { value.is_a?(Hash) ? value.key?(k) : value.is_a?(Array) ? value.include?(k) : value.is_a?(String) && value == k }
         return exists.call(key) if op == '?'
         return op == '?|' ? key.compact.any?(&exists) : key.compact.all?(&exists)
       when '->', '->>'
-        node = @value
+        node = value
         if node.is_a?(Hash) && key.is_a?(String)
           return nil unless node.key?(key)
           node = node[key]
@@ -225,11 +233,11 @@ module JedNative
           return nil unless key >= -node.length && key < node.length
           node = node[key]
         elsif !node.is_a?(Hash) && !node.is_a?(Array) && key.is_a?(Integer) && [0, -1].include?(key)
-          node = @value
+          node = value
         else return nil
         end
       when '#>', '#>>'
-        node = @value
+        node = value
         key.each do |part|
           return nil if part.nil?
           if node.is_a?(Hash)
@@ -246,7 +254,7 @@ module JedNative
       op.end_with?('>>') ? self.class.node_text(node) : self.class.new(node, binary: @binary)
     end
     def eql?(other) = other.is_a?(JsonValue) && self == other
-    def hash = @value.hash
+    def hash = value.hash
     def self.path_index(text)
       return nil unless text.is_a?(String) && /\A[ \t\r\n\v\f]*[+-]?\d+\z/.match?(text)
       number = text.to_i

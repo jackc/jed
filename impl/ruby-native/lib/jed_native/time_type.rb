@@ -221,7 +221,7 @@ module JedNative
     end
 
     def from_storage_value(type, value, composites = {})
-      if type == 'time' || (!value.nil? && !type.end_with?('[]') && base(type) == 'time')
+      if type == 'time' || (!value.nil? && type.start_with?('time') && !type.end_with?('[]') && base(type) == 'time')
         return nil if value.nil?
         return value if value.is_a?(TimeValue)
         raise Error.new('XX001', "stored time value #{value} is out of range") unless TimeValue.valid?(value)

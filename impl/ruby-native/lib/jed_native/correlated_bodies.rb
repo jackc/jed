@@ -476,10 +476,13 @@ module JedNative
       if key && (rows, held = recall.rows(self, key))
         return body_result(plan, rows, held)
       end
-      spent, lifetime, allocated = @cost, @session_cost.total, @scalar_bytes
+      spent, lifetime, allocated, mark = @cost, @session_cost.total, @scalar_bytes, values_mark
       rows = catch(JoinFrames::DECLINED) { body.rows(self) }
       # What bounds cost to evaluate is charged as they are.
-      @cost, @session_cost.total, @scalar_bytes = spent, lifetime, allocated unless rows
+      unless rows
+        @cost, @session_cost.total = spent, lifetime
+        rewind_values(mark)
+      end
       body.ran(!rows.nil?)
       return unless rows
       recall.keep(key, rows, @cost - spent, body.held) if key && @scalar_bytes == allocated && (@query_memory.nil? || body.exact?)

@@ -48,10 +48,10 @@ module JedNative
 
     # A run that is read again takes back what its values allocated.
     def prepared?(kernel, values, first, count)
-      allocated = @engine.scalar_bytes
-      done = prepare(kernel, values, first, count, allocated)
+      mark = @engine.values_mark
+      done = prepare(kernel, values, first, count, mark.first)
     ensure
-      @engine.scalar_bytes = allocated unless done
+      @engine.rewind_values(mark) unless done
     end
 
     def prepare(kernel, values, first, count, allocated)
