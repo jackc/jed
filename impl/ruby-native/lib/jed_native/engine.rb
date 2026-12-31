@@ -84,13 +84,14 @@ module JedNative
 
     def run(statement, params = [])
       raise Error.new('55000', 'database is closed') if @closed
-      cost_exhausted if @lifetime_max_cost.positive? && @session_cost.total >= @lifetime_max_cost
       session_start = @session_cost.total
       @cost, @scalar_bytes, @params = 0, 0, params
       @statement_clock, @uuid_counter = nil, 0
       @underway.running_statement = statement
       @underway.queued_references = []
       refuse_in_aborted_transaction(statement)
+      # A session that has spent its budget can still end its block, which may hold the only writer.
+      cost_exhausted if @lifetime_max_cost.positive? && @session_cost.total >= @lifetime_max_cost && !QueryMemory::TRANSACTION_CONTROL.include?(statement[:kind])
       raise Error.new('25001', 'already in transaction') if statement[:kind] == :begin && @transaction
       before = snapshot
       previous_dirty = @dirty

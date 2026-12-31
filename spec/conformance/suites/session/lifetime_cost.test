@@ -17,7 +17,7 @@
 # (one row_produced) and each `+` adds one operator_eval, so `SELECT 1 + … + 1` over ten `1`s (nine
 # `+`) costs 10 (9 operator_eval + 1 row_produced).
 # Format + the `requires` gate: ../../../design/conformance.md.
-# requires: harness.params, query.select_no_from, expr.arithmetic, types.i32, resource.cost_metering, resource.cost_limit, session.lifetime_cost
+# requires: harness.params, query.select_no_from, expr.arithmetic, types.i32, resource.cost_metering, resource.cost_limit, session.lifetime_cost, txn.explicit, txn.failed_state
 
 # Each arithmetic chain starts from a bound parameter, so it is evaluated at run time rather than
 # folded to a constant at plan time (planner.md §3.7).
@@ -69,5 +69,30 @@ statement error 54P02
 SELECT 1
 
 # ...and the rejection is permanent for the session — a second trivial statement is 54P02 too.
+statement error 54P02
+SELECT 1
+
+# --- a session that has spent its budget can still end its block ----------------------------------
+
+# Transaction control does no metered work and is admitted, so that an open block, which may hold the
+# only writer, can end. Every other statement of a failed block is 25P02 before its budget is looked at.
+statement ok
+BEGIN
+
+statement error 54P02
+SELECT 1
+
+statement error 25P02
+SELECT 1
+
+statement ok
+ROLLBACK
+
+statement ok
+BEGIN
+
+statement ok
+COMMIT
+
 statement error 54P02
 SELECT 1
