@@ -2,15 +2,15 @@
 
 module JedNative
   # Lets one plan serve the pages of a query, whose LIMIT and OFFSET are parameters. Most choices only ask
-  # whether there is a LIMIT. The two that weigh it are asked again for each page, and a page for which
-  # they come out otherwise gets a plan of its own.
+  # whether there is a LIMIT. Those that weigh it are asked again for each page, and a page for which they
+  # come out otherwise gets a plan of its own.
   module PlanPages
     PAGES = 16
 
     # The values of LIMIT and OFFSET when this plan may serve others, else nil. The planner then has not
     # read them yet.
     def page_counts(plan, statement)
-      return unless statement.equal?(@paged_statement) && pageable?(plan, statement)
+      return unless paged?(plan) && pageable?(plan)
 
       expressions = %i[limit offset].map { |clause| compile(statement[clause], []) if statement[clause] }
       return unless expressions.any? { |expression| expression&.kind == :param }
@@ -21,6 +21,9 @@ module JedNative
 
       @counts = nil
     end
+
+    # Whether `plan` is the block that the statement's own LIMIT is of.
+    def paged?(plan) = plan.statement.equal?(@paged_statement)
 
     # Whether the plan may serve other pages than the one it was made for.
     def pages? = !@counts.nil?
@@ -33,7 +36,7 @@ module JedNative
 
     # Answers a question about `plan` that LIMIT and OFFSET weigh in.
     def paged_choice(question, plan, *given)
-      return send(question, plan, *given) unless @counts
+      return send(question, plan, *given) unless @counts && paged?(plan)
 
       @page_choice = [question, [plan.dup, *given]]
       @page_answers = {}
@@ -55,11 +58,17 @@ module JedNative
 
     # The plan for that page. It shares what execution has derived from `plan`.
     def paged(plan, params)
+      if plan.is_a?(QueryPlan::WithPlan)
+        body = paged(plan.body, params)
+        return body.equal?(plan.body) ? plan : plan.dup.tap { |page| page.body = body }
+      end
       limit, offset = counts_of(params)
       return plan if plan.limit == limit && plan.offset == offset
 
       plan.dup.tap do |page|
         page.limit, page.offset = limit, offset
+        # A source names the block that pays for it.
+        page.sources = nil
         page.physical = plan.physical.dup.tap { |physical| physical.top_k = limit + (offset || 0) } if plan.physical.top_k
       end
     end
@@ -83,12 +92,9 @@ module JedNative
 
     private
 
-    # Only the statement's own block over one or two tables, without a nested query, which may weigh how
-    # many rows are asked of it.
-    def pageable?(plan, statement)
-      plan.relations.length.between?(1, 2) && plan.relations.all? { |relation| relation.base? && !relation.lateral } &&
-        plan.windows.empty? && !plan.distinct_on && @engine.planning_ctes.empty? && @engine.planning_outer.empty? && !@engine.send(:nested_query?, statement)
-    end
+    # Only the statement's own block. A greedy search for a join order compares whole plans on its way, and
+    # DISTINCT ON may be planned as if it had no LIMIT.
+    def pageable?(plan) = plan.relations.length.between?(1, EstimatorData::JOIN_DP_LIMIT) && !plan.distinct_on
 
     def counts_of(params) = @counts.zip(@fixed_counts).map { |index, fixed| index ? params[index] : fixed }
 

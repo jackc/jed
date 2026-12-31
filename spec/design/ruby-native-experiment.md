@@ -203,7 +203,7 @@ whole table when those are the only paths, how many rows an access or a conditio
 and how many points and ranges a set of keys comes to. A statement run with other parameters asks these
 questions again, which costs a fraction of planning. One plan therefore serves every key range of a statement,
 every `IN` list or `= ANY` array with as many different keys, or every value of the same estimate where
-statistics weigh. LIMIT and OFFSET parameters over one or two tables are not planned for each page either:
+statistics weigh. A statement's own LIMIT and OFFSET parameters are not planned for each page either:
 where costs weigh them, the choice between the priced paths is made again for a new page, and the plan
 serves it if that comes out the same (`plan_pages.rb`). A plan is
 dropped when the tables it read change, or the definition of any table. A cursor whose kept plan

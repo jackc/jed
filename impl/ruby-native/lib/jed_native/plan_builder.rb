@@ -395,6 +395,7 @@ module JedNative
     def plan_with(statement, top_level: false)
       engine = @engine
       main = statement.reject { |key, _| %i[with recursive].include?(key) }
+      @paged_statement = main if statement.equal?(@paged_statement)
       nested = top_level ? [] : statement[:with].map { |item| item[:name] }
       engine.planning_scope(ctes: engine.planning_ctes.dup, nested: nested) do
         tables = plan_common_tables(statement, main, top_level)
@@ -529,7 +530,7 @@ module JedNative
       plan_bodies(plan)
       plan.physical = Physical.new(plan.relations.length)
       select_requested_paths(plan, statement)
-      fix_page if plan.physical.nearest || !plan.physical.existence.empty?
+      fix_page if paged?(plan) && (plan.physical.nearest || !plan.physical.existence.empty?)
       pushed.empty? ? group_before_join(plan, statement) : plan
     end
 

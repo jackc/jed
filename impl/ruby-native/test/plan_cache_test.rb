@@ -359,7 +359,9 @@ module NativePlanCacheTests
     session.execute('INSERT INTO pc_p SELECT g, g % 300 + 1, g % 7, g * 37 % 1000 FROM generate_series(1, 1500) g')
     turned = [[5, 0], [5, 5], [5, 40], [1, 0], [200, 0], [5, 10], [900, 900], [5, 0], [2000, 1], [0, 0], [nil, 3], [4, nil], [-1, 2], [3, -1], [2**62, 2**62], [2**63 - 1, 1], [5, 5]]
     { 'SELECT id, v FROM pc_p' => 1, 'SELECT id, v FROM pc_p ORDER BY id DESC' => 1, 'SELECT id, at FROM pc_p ORDER BY w, at, id' => 2, 'SELECT id FROM pc_p WHERE w = 3 ORDER BY id DESC' => 2,
-      'SELECT v, count(*) FROM pc_p GROUP BY v ORDER BY v' => 1, 'SELECT a.id, b.at FROM pc_p a JOIN pc_p b ON b.id = a.v ORDER BY a.id' => 2, 'SELECT a.id, b.at FROM pc_p a LEFT JOIN pc_p b ON b.id = a.v ORDER BY a.at, a.id' => 1 }.each do |query, most|
+      'SELECT v, count(*) FROM pc_p GROUP BY v ORDER BY v' => 1, 'SELECT a.id, b.at FROM pc_p a JOIN pc_p b ON b.id = a.v ORDER BY a.id' => 2, 'SELECT a.id, b.at FROM pc_p a LEFT JOIN pc_p b ON b.id = a.v ORDER BY a.at, a.id' => 1,
+      'SELECT a.id, b.at, c.at FROM pc_p a JOIN pc_p b ON b.id = a.v JOIN pc_p c ON c.id = b.v ORDER BY a.id' => 2, 'SELECT id, (SELECT b.at FROM pc_p b WHERE b.id = a.v), count(*) OVER () FROM pc_p a WHERE w = 3 ORDER BY id' => 1,
+      'SELECT q.id FROM (SELECT id, v FROM pc_p WHERE w = 3) q ORDER BY q.v, q.id' => 1, 'WITH q AS (SELECT id, v FROM pc_p) SELECT q.id, b.at FROM q JOIN pc_p b ON b.id = q.v ORDER BY q.id' => 1 }.each do |query, most|
       sql = "#{query} LIMIT $1 OFFSET $2"
       statement, watched = session.prepare(sql), captured.prepare(sql)
       turned.each do |params|

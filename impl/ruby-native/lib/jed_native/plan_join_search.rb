@@ -330,9 +330,16 @@ module JedNative
       end
       full = (1 << island.length) - 1
       finished = [false, true].flat_map { |ordered| frontiers.fetch([full, ordered], []) }
+      return finished.first if finished.length < 2
+      # LIMIT weighs in only where the whole query is priced.
+      whole = finished.first.order.length == plan.relations.length
+      finished[whole ? paged_choice(:cheapest_order, plan, finished) : cheapest_order(plan, finished)]
+    end
+
+    def cheapest_order(plan, finished)
       winner = cost = nil
-      finished.each { |state| winner, cost = better_state(plan, winner, cost, state, finished.length > 1) }
-      winner
+      finished.each { |state| winner, cost = better_state(plan, winner, cost, state, true) }
+      finished.index(winner)
     end
 
     # A state survives unless another costs no more and yields no more rows.
