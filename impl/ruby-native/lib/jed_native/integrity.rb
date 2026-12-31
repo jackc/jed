@@ -12,10 +12,9 @@ module JedNative
   # The report is the cross-core contract of §4: the same findings (all but `detail`) in the same
   # order, the same skips and counters as the Rust/Go/TS cores and spec/fileformat/integrity.rb.
   #
-  # Divergence from §5.4, recorded for this experimental core: a table's decoded rows and an index's
-  # entries are held in memory for the agreement and constraint passes, so the check's memory grows
-  # with the largest table instead of being bounded by one root-to-leaf path. It is unmetered, like
-  # compaction, and charges no session account.
+  # Its memory does not grow with the rows (§5.4): a pass reads a tree again a leaf at a time, and an
+  # index is probed for the entries of a bounded group of rows. It is unmetered, like compaction, and
+  # charges no session account.
   IntegrityFinding = Struct.new(:kind, :database, :object, :page, :key, :detail, keyword_init: true)
   IntegritySkip = Struct.new(:object, :reason, keyword_init: true)
   IntegrityReport = Struct.new(:findings, :truncated, :skipped, :pages, :rows, keyword_init: true) do
@@ -61,8 +60,31 @@ module JedNative
     end
   end
 
+  # The set of the pages that a check has reached, a bit for each.
+  class IntegrityPageSet
+    attr_reader :size
+
+    def initialize(page_count)
+      @bits, @size = "\x00".b * (page_count / 8 + 1), 0
+    end
+
+    # The set, or nil when the page is already in it.
+    def add?(page)
+      return if include?(page)
+      @bits.setbyte(page / 8, @bits.getbyte(page / 8) | 1 << page % 8)
+      @size += 1
+      self
+    end
+
+    def include?(page) = @bits.getbyte(page / 8)[page % 8] == 1
+  end
+
   class IntegrityCheck
     MAX_TREE_DEPTH = 256
+    # The entries that one group of rows derives before the index is probed for them, in key order.
+    PROBE_ENTRIES = 4096
+    # The decoded nodes that the probes keep.
+    PROBE_NODES = 64
 
     class Truncated < StandardError; end
 
@@ -96,13 +118,13 @@ module JedNative
       @codec.instance_variable_set(:@remap, meta[:remap] || {})
       @findings, @skipped = [], []
       @truncated = false
-      @reached = Set.new
+      @reached = IntegrityPageSet.new(meta[:page_count])
       @rows = 0
       @damaged = false
       @free_chain_pages = 0
       @tables = {}
       @index_clean = {}
-      @index_entries = {}
+      @nodes = {}
       @first = @codec.first_body
     end
 
@@ -267,16 +289,57 @@ module JedNative
     end
 
     def check_table(t)
-      rows = []
+      before, damaged = @rows, false
       walk = BtreeWalk.new(self, t[:name], @codec.leaf_table_cols(t))
-      damaged = !walk.run(t[:root_data_page]) { |page, key, values| rows << check_row(t, page, key, values) }
-      damaged ||= rows.any?(&:nil?)
-      if !damaged && t[:row_count] != rows.size
-        add('row_count_mismatch', object: t[:name], detail: "catalog records #{t[:row_count]} rows, the tree holds #{rows.size}")
+      damaged = true unless walk.run(t[:root_data_page]) { |page, key, values| check_row(t, page, key, values) or damaged = true }
+      if !damaged && t[:row_count] != @rows - before
+        add('row_count_mismatch', object: t[:name], detail: "catalog records #{t[:row_count]} rows, the tree holds #{@rows - before}")
       end
       @damaged ||= damaged
-      @tables[t[:name]] = { table: t, rows: damaged ? nil : rows }
-      t[:indexes].sort_by { |ix| ix[:name].b }.each { |ix| check_index(t, ix, damaged ? nil : rows) }
+      @tables[t[:name]] = { table: t, readable: !damaged }
+      t[:indexes].sort_by { |ix| ix[:name].b }.each { |ix| check_index(t, ix, !damaged) }
+    end
+
+    # The rows of a table whose walk read every one of them, by storage key.
+    def each_row(t)
+      fetch = method(:read_page)
+      each_record(t[:root_data_page], @codec.leaf_table_cols(t)) do |key, values|
+        yield key, values.map { |type, raw| raw && @codec.decode_span(type, raw, fetch) }
+      end
+    end
+
+    # The records of a tree that the walk found whole, a leaf at a time.
+    def each_record(page, columns, &block)
+      return if page.zero?
+      raw = read_page(page)
+      if raw[:type] == FileFormat::PAGE_INTERIOR
+        BtreePages.interior(raw).first.each { |child| each_record(child, columns, &block) }
+      else
+        BtreePages.each_leaf_record(@codec, raw, columns, &block)
+      end
+    end
+
+    # A decoded node of an index or of a referenced table, kept while the probes are near it.
+    def probe_node(page)
+      node = @nodes.delete(page) || yield(read_page(page))
+      @nodes.shift if @nodes.size >= PROBE_NODES
+      @nodes[page] = node
+    end
+
+    # The first key of a tree at or after `key`.
+    def seek(page, key, columns = [])
+      return if page.zero?
+      children, keys = probe_node(page) do |raw|
+        next BtreePages.interior(raw) if raw[:type] == FileFormat::PAGE_INTERIOR
+        [nil, @codec.parse_pax_leaf(raw[:payload], raw[:item_count], columns).first.map(&:b)]
+      end
+      return keys.bsearch { |candidate| candidate >= key } unless children
+      first = keys.bsearch_index { |separator| separator > key } || keys.size
+      (first...children.size).each do |slot|
+        found = seek(children[slot], key, columns)
+        return found if found
+      end
+      nil
     end
 
     def overflow_fetch
@@ -288,7 +351,7 @@ module JedNative
       end
     end
 
-    # Decode one row; nil when a value does not decode (the table is then unreadable).
+    # Decode and check one row; false when a value does not decode (the table is then unreadable).
     def check_row(t, page, key, values)
       @rows += 1
       row = values.each_with_index.map do |(type, raw), ci|
@@ -303,13 +366,13 @@ module JedNative
           value
         rescue Reach => e
           add(e.kind, object: t[:name], page: e.page, key: key, detail: "#{column}: #{e.message}")
-          return nil
+          return false
         rescue Error, StandardError => e
           raise unless catalog_error?(e)
 
           external = [FileFormat::TAG_EXTERNAL, FileFormat::TAG_EXTERNAL_COMP].include?(raw.getbyte(0))
           add(external ? 'overflow_chain_corrupt' : 'value_undecodable', object: t[:name], page: page, key: key, detail: "#{column}: #{e.message}")
-          return nil
+          return false
         end
       end
       unless t[:pk].empty?
@@ -322,7 +385,7 @@ module JedNative
           add('row_key_not_primary_key', object: t[:name], page: page, key: key, detail: "stored key is not the row's primary-key encoding")
         end
       end
-      [key, row]
+      true
     end
 
     def key_body(column, value)
@@ -332,51 +395,62 @@ module JedNative
     end
 
     # An index whose walk reported anything is not checked for agreement (§5.2).
-    def check_index(t, ix, rows)
+    def check_index(t, ix, table_readable)
       before = @findings.size
-      entries = []
+      count = 0
       if ix[:kind] == 'gist'
-        ops = @codec.gist_opclasses_for(t, ix)
-        walk = GistWalk.new(self, ix[:name], ops)
+        walk = GistWalk.new(self, ix[:name], @codec.gist_opclasses_for(t, ix))
         readable = walk.run(ix[:root_page])
-        entries = walk.entries
-        count = entries.size
+        count = walk.count
       else
         walk = BtreeWalk.new(self, ix[:name], nil, gin: ix[:kind] == 'gin')
-        readable = walk.run(ix[:root_page]) { |_page, key, _values| entries << key }
-        count = ix[:kind] == 'gin' ? walk.postings : entries.size
+        readable = walk.run(ix[:root_page]) { count += 1 }
+        count = walk.postings if ix[:kind] == 'gin'
       end
       @damaged ||= !readable
       clean = readable && @findings.size == before
       @index_clean[ix[:name]] = clean
-      @index_entries[ix[:name]] = entries
       return unless @level == 'full'
 
       definition = resolve_index(t, ix)
       return skip(ix[:name], definition) if definition.is_a?(String)
-      return skip(ix[:name], 'table_unreadable') if rows.nil?
+      return skip(ix[:name], 'table_unreadable') unless table_readable
       return skip(ix[:name], 'index_unreadable') unless clean
 
-      lookup = ix[:kind] == 'btree' || ix[:kind].nil? ? entries.to_set : entries
       found = 0
-      rows.each do |key, row|
-        derived = begin
-          derive_entries(t, definition, key, row)
-        rescue Error => e
-          add('index_entry_error', object: ix[:name], key: key, detail: "#{e.sqlstate}: #{e.message}")
-          next
-        end
-        derived.each do |entry|
-          if index_holds?(ix, lookup, entry)
-            found += 1
+      each_derived_group(t, definition) do |group|
+        held = group.flat_map { |_, entries| entries.is_a?(Error) ? [] : entries }.sort.to_h { |entry| [entry, index_holds?(t, ix, entry)] }
+        found += held.count { |_, holds| holds }
+        group.each do |key, entries|
+          if entries.is_a?(Error)
+            add('index_entry_error', object: ix[:name], key: key, detail: "#{entries.sqlstate}: #{entries.message}")
           else
-            add('index_entry_missing', object: ix[:name], key: key, detail: 'no entry for the row')
+            entries.each { |entry| add('index_entry_missing', object: ix[:name], key: key, detail: 'no entry for the row') unless held[entry] }
           end
         end
       end
       return if count == found
 
       add('index_entry_count_mismatch', object: ix[:name], detail: "index holds #{count} entries, #{found} derive from rows")
+    end
+
+    # Rows with the entries that each derives, or the error that it raises, in bounded groups. The
+    # entries of a group are looked up in key order, so that they share the index's leaves.
+    def each_derived_group(t, definition)
+      group, size = [], 0
+      each_row(t) do |key, row|
+        entries = begin
+          derive_entries(t, definition, key, row)
+        rescue Error => e
+          e
+        end
+        group << [key, entries]
+        size += entries.is_a?(Error) ? 1 : entries.size + 1
+        next if size < PROBE_ENTRIES
+        yield group
+        group, size = [], 0
+      end
+      yield group
     end
 
     # The engine's form of a stored table and index, which evaluates expression keys and predicates.
@@ -511,11 +585,11 @@ module JedNative
     end
 
     # Whether the index holds a derived entry, found as its lookup finds it.
-    def index_holds?(ix, entries, entry)
+    def index_holds?(t, ix, entry)
       case ix[:kind]
       when 'gin'
         term, k = entry
-        run = entries.bsearch { |r| r >= term + k }
+        run = seek(ix[:root_page], term + k)
         return false unless run&.start_with?(term)
 
         begin
@@ -523,37 +597,45 @@ module JedNative
         rescue StandardError
           false
         end
-      when 'gist' then entries.include?(entry)
-      else entries.include?(entry)
+      when 'gist'
+        ops = @codec.gist_opclasses_for(t, ix)
+        !ix[:root_page].zero? && gist_holds?(ops, ix[:root_page], @codec.decode_gist_bound(ops, entry[0]), entry)
+      else seek(ix[:root_page], entry) == entry
       end
+    end
+
+    # Descends into each child whose bound can contain the entry's.
+    def gist_holds?(ops, page, bound, entry)
+      leaf, items = probe_node(page) { |raw| [raw[:type] == FileFormat::PAGE_GIST_LEAF, gist_items(ops, raw)] }
+      return items.any? { |_, bytes, key| bytes == entry[0] && key == entry[1] } if leaf
+      items.any? { |cover, _, child| @codec.gist_may_contain_leaf?(ops, cover, bound) && gist_holds?(ops, child, bound, entry) }
     end
 
     # --- constraints (§3.4) ---------------------------------------------------------------------------
 
     def check_constraints(t)
-      rows = @tables[t[:name]][:rows]
       named = (t[:checks] || []).map { |c| [c[:name], 0, c] } +
               t[:indexes].select { |ix| ix[:unique] && (ix[:kind].nil? || ix[:kind] == 'btree') }.map { |ix| [ix[:name], 1, ix] } +
               (t[:fks] || []).map { |fk| [fk[:name], 2, fk] } +
               (t[:exclusions] || []).map { |ex| [ex[:name], 3, ex] }
       named = named.sort_by { |name, kind, _| [name.b, kind] }
-      return ([t[:name]] + named.map(&:first)).each { |o| skip(o, 'table_unreadable') } if rows.nil?
+      return ([t[:name]] + named.map(&:first)).each { |o| skip(o, 'table_unreadable') } unless @tables[t[:name]][:readable]
 
-      check_columns(t, rows)
+      check_columns(t)
       named.each do |_name, kind, c|
         case kind
-        when 0 then check_check(t, rows, c)
+        when 0 then check_check(t, c)
         when 1 then check_unique(t, c)
-        when 2 then check_foreign_key(t, rows, c)
-        else check_exclusion(t, rows, c)
+        when 2 then check_foreign_key(t, c)
+        else check_exclusion(t, c)
         end
       end
     end
 
-    def check_columns(t, rows)
+    def check_columns(t)
       table = engine_table(t[:name])
       domains = domain_column_plans(t, table)
-      rows.each do |key, row|
+      each_row(t) do |key, row|
         t[:columns].each_with_index do |c, ci|
           # A virtual generated column's slot is never read (generated-columns.md §9).
           next if c[:virtual]
@@ -691,15 +773,15 @@ module JedNative
 
     # An EXCLUDE constraint (gist.md §7): each participating row (its predicate TRUE, no element
     # NULL, no `&&` element empty) conflicts with a row of lesser storage key when every element
-    # comparison holds. Pairwise; a clean backing index makes it equal to the write path's probe.
-    def check_exclusion(t, rows, ex)
+    # comparison holds. A clean backing index gives the rows to compare with, as it does to a write.
+    def check_exclusion(t, ex)
       ix = t[:indexes].find { |i| i[:name] == ex[:index] }
       definition = ix ? resolve_index(t, ix) : 'unparsable_definition'
       return skip(ex[:name], definition) if definition.is_a?(String)
       return skip(ex[:name], 'index_unreadable') unless @index_clean[ix[:name]]
 
-      seen = []
-      rows.each do |key, row|
+      table = engine_table(t[:name])
+      each_row(t) do |key, row|
         values = ex[:elements].map do |ci, _op|
           v = row[ci]
           v.nil? ? nil : @catalog_engine.send(:from_storage_value, t[:columns][ci][:type], v)
@@ -712,15 +794,29 @@ module JedNative
         end
         next unless takes_part
 
-        conflict = seen.any? do |other|
-          ex[:elements].each_with_index.all? { |(_, op), i| @catalog_engine.send(:exclusion_match?, op, values[i], other[i]) }
-        end
+        conflict = exclusion_conflict_before?(table, ix, ex, values, key)
         add('exclusion_violation', object: ex[:name], key: key, detail: 'the row conflicts with a row of lesser storage key') if conflict
-        seen << values
       end
     end
 
-    def check_check(t, rows, c)
+    # Whether the backing index holds a conflicting row of lesser storage key than `key`. The index
+    # alone decides, as in the supported cores, except for a host class whose bounds may be wider.
+    def exclusion_conflict_before?(table, ix, ex, values, key)
+      if ix[:kind] != 'gist'
+        prefix = @catalog_engine.send(:ordered_key, table, ex[:name], values)
+        entry = seek(ix[:root_page], prefix)
+        return !entry.nil? && entry.start_with?(prefix) && entry.byteslice(prefix.bytesize..) < key
+      end
+      found = @catalog_engine.send(:gist_candidates, table, ex[:name], values, ex[:elements].map(&:last))
+      earlier = found[:keys].select { |other| other < key }
+      return !earlier.empty? unless table[:native_auxiliary_indexes].fetch(ex[:name])[:opclasses].any? { |op| op[:kind] == :host }
+      earlier.any? do |other|
+        row = @catalog_engine.send(:stored_point, table, other)
+        row && ex[:elements].each_with_index.all? { |(ci, op), i| @catalog_engine.send(:exclusion_match?, op, values[i], row[ci]) }
+      end
+    end
+
+    def check_check(t, c)
       table = engine_table(t[:name])
       constraint = table && table[:constraints].find { |item| item[:kind] == :check && item[:name] == c[:name] }
       expr = constraint && constraint[:expr]
@@ -739,7 +835,7 @@ module JedNative
       rescue Error => e
         return skip(c[:name], resolve_skip(e))
       end
-      rows.each do |key, row|
+      each_row(t) do |key, row|
         ok = begin
           @catalog_engine.send(:unmetered_storage_evaluate, compiled, table[:columns], row, 'boolean')
         rescue Error => e
@@ -773,7 +869,7 @@ module JedNative
 
       orders = @codec.index_orders(ix)
       prev = nil
-      @index_entries[ix[:name]].each do |entry|
+      each_record(ix[:root_page], []) do |entry, _|
         split = split_index_entry(entry, types, orders)
         if split.nil?
           prev = nil
@@ -810,13 +906,13 @@ module JedNative
       nil
     end
 
-    def check_foreign_key(t, rows, fk)
+    def check_foreign_key(t, fk)
       ref = @tables[fk[:ref_table]]
       rt = ref && ref[:table]
       if rt && fk[:ref].any? { |ci| collation_unavailable?(rt[:columns][ci][:collation]) }
         return skip(fk[:name], 'missing_loaded_data')
       end
-      return skip(fk[:name], 'table_unreadable') if ref.nil? || ref[:rows].nil?
+      return skip(fk[:name], 'table_unreadable') if ref.nil? || !ref[:readable]
 
       by_pk = !rt[:pk].empty? && rt[:pk].sort == fk[:ref].sort
       via = nil
@@ -828,9 +924,9 @@ module JedNative
       end
       target = via ? via[:cols] : rt[:pk]
       full = (fk[:actions] & 0x40) != 0
-      keys = via ? @index_entries[via[:name]] : ref[:rows].map(&:first).to_set
+      columns = via ? [] : @codec.leaf_table_cols(rt)
       local_table, parent_table = engine_table(t[:name]), engine_table(rt[:name])
-      rows.each do |key, row|
+      each_row(t) do |key, row|
         vals = fk[:local].map { |ci| row[ci] }
         nulls = vals.count(&:nil?)
         next if nulls == vals.size || (nulls.positive? && !full)
@@ -848,10 +944,10 @@ module JedNative
               b = b.bytes.map { |x| x ^ 0xFF }.pack('C*') if orders[i][0]
               @codec.ordered_slot_tags(*orders[i])[0].chr.b + b
             end.join.b
-            start = keys.bsearch_index { |e| e >= prefix }
-            !start.nil? && keys[start].start_with?(prefix)
+            seek(via[:root_page], prefix)&.start_with?(prefix) || false
           else
-            keys.include?(bodies.join.b)
+            wanted = bodies.join.b
+            seek(rt[:root_data_page], wanted, columns) == wanted
           end
         end
         add('foreign_key_violation', object: fk[:name], key: key, detail: 'no referenced row') unless ok
@@ -910,7 +1006,7 @@ module JedNative
         entries = (@memory_free || []).dup
       end
       protected_pages = (@meta[:protected] || []).to_set
-      seen = Set.new
+      seen = IntegrityPageSet.new(@meta[:page_count])
       entries.each do |p|
         if p < @first || p >= @meta[:page_count]
           add('free_page_out_of_range', page: p, detail: "free page #{p} outside [#{@first}, #{@meta[:page_count]})")
@@ -932,6 +1028,90 @@ module JedNative
     def finding(kind, **args) = add(kind, **args)
     def page(index) = read_page(index)
     def decode_error?(error) = catalog_error?(error)
+
+    # [decoded bound, bound bytes, storage key or child page] per entry; nil for another page type.
+    def gist_items(ops, pg)
+      return nil unless [FileFormat::PAGE_GIST_LEAF, FileFormat::PAGE_GIST_INTERIOR].include?(pg[:type])
+
+      raise 'a GiST node has no entries' if pg[:item_count].zero?
+      payload = pg[:payload]
+      pos = 0
+      previous = nil
+      (0...pg[:item_count]).map do
+        bl, pos = codec.take(payload, pos, 2)
+        raw, pos = codec.take(payload, pos, bl.unpack1('n'))
+        bound = codec.decode_gist_bound(ops, raw.b)
+        order = codec.gist_sortkey(ops, bound)
+        if pg[:type] == FileFormat::PAGE_GIST_LEAF
+          sl, pos = codec.take(payload, pos, 2)
+          skey, pos = codec.take(payload, pos, sl.unpack1('n'))
+          order << skey.b
+          item = [bound, raw.b, skey.b]
+        else
+          cp, pos = codec.take(payload, pos, 4)
+          item = [bound, raw.b, cp.unpack1('N')]
+        end
+        comparison = previous ? previous <=> order : -1
+        raise 'unordered GiST page entries' if comparison.positive? || comparison.zero? && pg[:type] == FileFormat::PAGE_GIST_LEAF
+        previous = order
+        item
+      end
+    end
+
+    # What the walk and the later passes read of a B+tree page.
+    module BtreePages
+      def self.interior(pg)
+        n = pg[:item_count]
+        payload = pg[:payload]
+        raise 'interior directory overruns page' if 4 * (n + 1) + 4 * n > payload.bytesize
+
+        children = payload.byteslice(0, 4 * (n + 1)).unpack('N*')
+        ends = payload.byteslice(4 * (n + 1), 4 * n).unpack('N*')
+        pos = 8 * n + 4
+        raise 'interior separator directory not ascending' unless ends.each_cons(2).all? { |a, b| a <= b }
+        raise 'interior key blob overruns page' if pos + (ends.last || 0) > payload.bytesize
+
+        seps = ends.each_with_index.map do |e, i|
+          from = i.zero? ? 0 : ends[i - 1]
+          payload.byteslice(pos + from, e - from).b
+        end
+        [children, seps]
+      end
+
+      # A value's span in a parsed leaf region, for decode_span; nil for NULL.
+      def self.raw_value(region, i)
+        if region[:width]
+          w = region[:width]
+          return nil if (region[:bitmap].getbyte(i / 8) & (0x80 >> (i % 8))) != 0
+
+          "\x00".b + region[:body].byteslice(i * w, w)
+        else
+          from = i.zero? ? 0 : region[:ends][i - 1]
+          len = region[:ends][i] - from
+          len.zero? ? nil : region[:body].byteslice(from, len)
+        end
+      end
+
+      # Each record of a leaf as its key and, by column, [type, stored bytes or nil].
+      def self.each_leaf_record(codec, pg, columns, &block)
+        keys, regions = codec.parse_pax_leaf(pg[:payload], pg[:item_count], columns)
+        each_record(codec, keys.map(&:b), regions, columns, &block)
+      end
+
+      def self.each_record(codec, keys, regions, columns)
+        keys.each_with_index do |key, i|
+          values = columns.each_with_index.map do |column, ci|
+            raw = raw_value(regions[ci], i)
+            if raw && codec.fixed_decimal_width(column)
+              value = codec.decode_fixed_decimal(column, raw.byteslice(1..))
+              raw = codec.encode_value(column[:type], value)
+            end
+            [column[:type], raw]
+          end
+          yield key, values
+        end
+      end
+    end
 
     # Walk one B+tree depth-first in child order, checking page verification, node types, uniform leaf
     # depth, strict key order within a node and separator bounds. Yields each leaf record in key order.
@@ -971,7 +1151,7 @@ module JedNative
         case pg[:type]
         when FileFormat::PAGE_INTERIOR
           begin
-            children, seps = parse_interior(pg)
+            children, seps = BtreePages.interior(pg)
           rescue Error, StandardError => e
             raise unless @check.decode_error?(e)
 
@@ -1005,17 +1185,7 @@ module JedNative
               return corrupt(page, e.message)
             end
           end
-          keys.each_with_index do |key, i|
-            values = (@columns || []).each_with_index.map do |column, ci|
-              raw = raw_value(regions[ci], i)
-              if raw && @check.codec.fixed_decimal_width(column)
-                value = @check.codec.decode_fixed_decimal(column, raw.byteslice(1..))
-                raw = @check.codec.encode_value(column[:type], value)
-              end
-              [column[:type], raw]
-            end
-            @block&.call(page, key, values)
-          end
+          BtreePages.each_record(@check.codec, keys, regions, @columns || []) { |key, values| @block&.call(page, key, values) }
         else
           @readable = false
           @check.finding('page_type_wrong', object: @object, page: page, detail: "page type #{pg[:type]} in a B-tree")
@@ -1062,51 +1232,19 @@ module JedNative
 
         @check.finding('separator_violation', object: @object, page: page, detail: 'a key lies outside the bounds its parent gives it')
       end
-
-      def parse_interior(pg)
-        n = pg[:item_count]
-        payload = pg[:payload]
-        raise 'interior directory overruns page' if 4 * (n + 1) + 4 * n > payload.bytesize
-
-        children = payload.byteslice(0, 4 * (n + 1)).unpack('N*')
-        ends = payload.byteslice(4 * (n + 1), 4 * n).unpack('N*')
-        pos = 8 * n + 4
-        raise 'interior separator directory not ascending' unless ends.each_cons(2).all? { |a, b| a <= b }
-        raise 'interior key blob overruns page' if pos + (ends.last || 0) > payload.bytesize
-
-        seps = ends.each_with_index.map do |e, i|
-          from = i.zero? ? 0 : ends[i - 1]
-          payload.byteslice(pos + from, e - from).b
-        end
-        [children, seps]
-      end
-
-      # A value's span in a parsed leaf region, for decode_span; nil for NULL.
-      def raw_value(region, i)
-        if region[:width]
-          w = region[:width]
-          return nil if (region[:bitmap].getbyte(i / 8) & (0x80 >> (i % 8))) != 0
-
-          "\x00".b + region[:body].byteslice(i * w, w)
-        else
-          from = i.zero? ? 0 : region[:ends][i - 1]
-          len = region[:ends][i] - from
-          len.zero? ? nil : region[:body].byteslice(from, len)
-        end
-      end
     end
 
     # Walk a GiST R-tree: page verification, node types, uniform leaf depth, every bound decoding under
-    # the index's opclasses, and each interior bound containing every bound in its child. Collects the
-    # leaf entries as [bound bytes, storage key].
+    # the index's opclasses, and each interior bound containing every bound in its child. Counts the
+    # leaf entries.
     class GistWalk
-      attr_reader :entries
+      attr_reader :count
 
       def initialize(check, object, ops)
         @check, @object, @ops = check, object, ops
         @leaf_depth = nil
         @readable = true
-        @entries = []
+        @count = 0
       end
 
       def run(root)
@@ -1127,7 +1265,7 @@ module JedNative
         end
         begin
           pg = @check.page(page)
-          items = parse(pg)
+          items = @check.gist_items(@ops, pg)
         rescue Error, StandardError => e
           raise unless @check.decode_error?(e)
 
@@ -1150,39 +1288,9 @@ module JedNative
           @check.finding('gist_bounds_violation', object: @object, page: page, detail: "a bound lies outside its parent's bound for this page")
         end
         if leaf
-          items.each { |_, raw, skey| @entries << [raw, skey] }
+          @count += items.size
         else
           items.each { |bound, _, child| visit(child, depth + 1, bound) }
-        end
-      end
-
-      # [decoded bound, bound bytes, storage key or child page] per entry; nil for another page type.
-      def parse(pg)
-        return nil unless [FileFormat::PAGE_GIST_LEAF, FileFormat::PAGE_GIST_INTERIOR].include?(pg[:type])
-
-        raise 'a GiST node has no entries' if pg[:item_count].zero?
-        codec = @check.codec
-        payload = pg[:payload]
-        pos = 0
-        previous = nil
-        (0...pg[:item_count]).map do
-          bl, pos = codec.take(payload, pos, 2)
-          raw, pos = codec.take(payload, pos, bl.unpack1('n'))
-          bound = codec.decode_gist_bound(@ops, raw.b)
-          order = codec.gist_sortkey(@ops, bound)
-          if pg[:type] == FileFormat::PAGE_GIST_LEAF
-            sl, pos = codec.take(payload, pos, 2)
-            skey, pos = codec.take(payload, pos, sl.unpack1('n'))
-            order << skey.b
-            item = [bound, raw.b, skey.b]
-          else
-            cp, pos = codec.take(payload, pos, 4)
-            item = [bound, raw.b, cp.unpack1('N')]
-          end
-          comparison = previous ? previous <=> order : -1
-          raise 'unordered GiST page entries' if comparison.positive? || comparison.zero? && pg[:type] == FileFormat::PAGE_GIST_LEAF
-          previous = order
-          item
         end
       end
     end

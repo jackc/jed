@@ -263,6 +263,20 @@ module RubyIntegrityTest
     end
   end
 
+  # The passes after the walk read the trees again and probe them in groups, so every kind of index
+  # has several levels here and more entries than one group.
+  def self.several_groups
+    database = JedNative.memory(page_size: 512)
+    ['create table p (id i32 primary key, u text unique, r i32range, tags text[], exclude using gist (r with &&))',
+     'create index p_t on p using gin (tags)', 'create index p_e on p ((id % 7), u desc) where id > 10',
+     'create table c (pid i32 references p(id), pu text references p(u), x i32, exclude (x with =))',
+     "insert into p select g, 'user ' || g, i32range(g * 10, g * 10 + 9), array['a' || g % 13, 'b' || g % 5, 'c' || g] from generate_series(1, 1500) g",
+     "insert into c select g, 'user ' || g, 1000 - g from generate_series(1, 300) g"].each { |sql| database.execute(sql) }
+    report = database.integrity_check(constraints: true)
+    assert(report.ok? && report.skipped.empty? && report.rows == 1800, "several groups: #{contract(report)}")
+    database.close
+  end
+
   def self.run
     registry
     puts 'ruby-native integrity: registry passed'
@@ -276,6 +290,7 @@ module RubyIntegrityTest
     definition_skips
     puts 'ruby-native integrity: definition skips passed'
     host_surface
+    several_groups
     puts 'ruby-native integrity: host surface passed'
   end
 end

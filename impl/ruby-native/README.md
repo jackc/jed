@@ -125,8 +125,9 @@ form of a memory database. Every call names the form.
 `db.integrity_check('main', level: :full, constraints: false, max_findings: 100)`
 walks the pinned generation of `main` or an attachment and returns an
 `IntegrityReport` (`findings`, `truncated`, `skipped`, `pages`, `rows`, `ok?`),
-matching the shared integrity fixtures. Unlike the supported cores it holds a
-table's decoded rows and an index's entries in memory while it checks them.
+matching the shared integrity fixtures. Its memory does not grow with the rows: a
+later pass reads a tree again a leaf at a time and probes an index for a bounded
+group of entries.
 
 `Database#query` and `#execute` accept positional `$N` parameters; `#prepare` creates
 a reusable parsed statement. Each database convenience call uses a fresh session.
@@ -196,6 +197,19 @@ explicit options to `db.session` override the defaults. Sessions expose
 `max_query_memory_bytes=`, `work_mem=`, `lock_timeout_ms=` (how long a write waits for
 the writer gate, then `55P03`; 0 is no limit) and `commit_durability=`. Closing an exhausted writer rolls back
 its transaction and releases its lock without refunding the accrued cost.
+
+`set_default_collation(name)` of a database or a session is a write: it commits by
+itself, or with the open transaction. `default_collation` and `collations` read the
+state (`collations` gives each name the schema uses with its recorded version and
+whether the loaded data still has it), and `environment.loaded_collations` and
+`environment.loaded_time_zones` list the loaded data.
+
+These parts of the host API of the supported cores ([api.md](../../spec/design/api.md))
+are missing here: canceling a statement or a check (`57014`), the `temp_buffers`
+setting (temporary tables stay in memory, bounded by `max_temp_storage_bytes`),
+opening a database over a stream or serving one, reading back the privileges that a
+session holds, and listing the engine kernels and codecs that a host type or function
+may name. A single row is `db.query(sql).rows.first`.
 
 `path`, `page_size`, `read_only?`, and `resident_leaves` describe the storage host.
 `storage_bytes(name = 'main')` measures committed main or attachment storage.
