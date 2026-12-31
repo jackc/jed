@@ -474,13 +474,17 @@ module JedNative
     # A sort that may move to scratch. One with a LIMIT starts in a heap of rows
     # no wider than an equal share of the memory there is (spill.md §4.1).
     def spilling_sort(plan, ordering)
-      keep = plan.physical.top_k
-      if keep
-        widest = work_mem / keep
-        widest = [widest, (@query_memory.limit - @query_memory.used) / (keep + 1)].min if @query_memory && widest.positive?
-      end
-      return scratch(SpooledSort, plan, ordering) if widest.nil? || widest < HEAP_ROW + HEAP_VALUE * plan.relations.first.width
+      widest = heap_width(plan)
+      return scratch(SpooledSort, plan, ordering) unless widest
       scratch(HandoverSort, plan, ordering, widest)
+    end
+
+    # nil where no row would be that narrow.
+    def heap_width(plan)
+      keep = plan.physical.top_k or return
+      widest = work_mem / keep
+      widest = [widest, (@query_memory.limit - @query_memory.used) / (keep + 1)].min if @query_memory && widest.positive?
+      widest if widest >= HEAP_ROW + HEAP_VALUE * plan.relations.first.width
     end
 
     # A heap that a sorter takes over from at the first wide row it would keep.

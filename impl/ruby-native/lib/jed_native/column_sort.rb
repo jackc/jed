@@ -42,13 +42,89 @@ module JedNative
       end
     end
 
+    # What the row sort would hold of the rows that HeldRows is given, under a query-memory limit. A row that
+    # takes the place of another is held beside it for a moment (memory.md §6.4).
+    class SortFootprint
+      # The bytes held at the end, and the most that were.
+      attr_reader :level, :most
+
+      # `payload` measures a row beside its `fixed` bytes. The sort goes to scratch with a row it would keep
+      # that is over `widest`, or with more than `budget` in all.
+      def initialize(payload, fixed, keep, room, widest: nil, budget: nil)
+        @payload, @fixed, @keep = payload, fixed, keep
+        @widest = widest || Float::INFINITY
+        @room = [room, budget].compact.min
+        @sizes = []
+        # How many of the first sizes belong to rows that were kept so far.
+        @kept = @level = @most = 0
+      end
+
+      # Whether it needs the place of every row in the order.
+      def ranks? = true
+
+      def take(batch, slots)
+        # A large value that is not at hand leaves the block to the row sort.
+        sizes = catch(JoinFrames::DECLINED) { @payload.each(JoinFrames::ScanFrame.new(batch, 0, slots.length, slots, 0), @fixed) }
+        throw(:wide, :full) if sizes.nil?
+        sizes = Array.new(slots.length, sizes) unless sizes.is_a?(Array)
+        @sizes.concat(sizes)
+        return if @keep
+        hold(@level + sizes.sum)
+        @sizes.clear
+      end
+
+      # Lets the rows come one by one that have come since the last time. `order` are the numbers of all rows
+      # held in the order of the sort.
+      def pass(order)
+        return if @keep.nil? || @keep.zero?
+        ranks = Array.new(order.length)
+        order.each_with_index { |number, rank| ranks[number] = rank }
+        kept = ranks.first(@kept).sort!
+        number = @kept
+        count = ranks.length
+        while number < count
+          rank = ranks[number]
+          if kept.length < @keep then enter(@sizes[number])
+          elsif rank < kept.last
+            enter(@sizes[number])
+            @level -= @sizes[order[kept.pop]]
+          else
+            number += 1
+            next
+          end
+          place = KeySearch.from(kept, rank)
+          kept.insert(place, rank)
+          number += 1
+        end
+      end
+
+      # Goes on with the rows `numbers` only, all of which were kept.
+      def keep(numbers)
+        @sizes = KeyOrder.gather(@sizes, numbers)
+        @kept = numbers.length
+      end
+
+      private
+
+      def enter(size)
+        throw(:wide, :full) if size > @widest
+        hold(@level + size)
+      end
+
+      def hold(level)
+        throw(:wide, :full) if level > @room
+        @level = level
+        @most = level if level > @most
+      end
+    end
+
     # The rows a sort holds, and their keys: in the order they came until `sorted` answers.
     class HeldRows
       # `units` are what the keys owe that the program does not pay for.
       attr_reader :rows, :output, :cutoff, :units
 
-      def initialize(columnar, order, keep)
-        @columnar, @order, @keep = columnar, order, keep
+      def initialize(columnar, order, keep, footprint = nil)
+        @columnar, @order, @keep, @footprint = columnar, order, keep, footprint
         @rows, @slots = [], []
         @keys = order.map { [] }
         @output = [@slots, *@keys.reject.with_index { |_, index| columnar.late.key?(index) }]
@@ -66,6 +142,7 @@ module JedNative
           @units += KeyOrder.key_units(values)
           @keys[index].concat(values)
         end
+        @footprint&.take(batch, @slots)
         @slots.clear
         narrow if @keep && @rows.length >= SLACK * @keep && @rows.length >= LEAST_HELD
       end
@@ -73,7 +150,11 @@ module JedNative
       # The numbers of the rows in the order of the sort, or of the first the sort keeps.
       def sorted
         keys = @order.each_with_index.map { |slot, index| KeyOrder::Key.new(codes(index), slot.descending, slot.nulls_first) }
-        order = KeyOrder.permutation(keys, @keep)
+        order = KeyOrder.permutation(keys, (@keep unless @footprint&.ranks?))
+        if @footprint&.ranks?
+          @footprint.pass(order)
+          order = order.first(@keep) if @keep
+        end
         # The rows held are the first to come until one after them takes a place.
         @replaced ||= !@keep.nil? && order.any? { |number| number >= @keep }
         order
@@ -106,6 +187,7 @@ module JedNative
         order = @keep.zero? ? [] : sorted
         last = @keys.first[order.last] if @keep.positive?
         order.sort!
+        @footprint&.keep(order)
         [@rows, *@keys].each { |values| values.replace(KeyOrder.gather(values, order)) }
         return @cutoff.replace([false, false, nil]) if @keep.zero?
         return unless @columnar.cutoff?
@@ -133,7 +215,8 @@ module JedNative
       attempt = meter_mark
       run, = column_run(plan, columnar, width: order_units(keep) * CostSchedule::ORDER_WORK)
       return unless run
-      taken = HeldRows.new(columnar, plan.order, keep)
+      footprint = held if held.is_a?(SortFootprint)
+      taken = HeldRows.new(columnar, plan.order, keep, footprint)
       run.groups = taken.cutoff
       reader = SortedRowReader.new(self, plan)
       outcome = catch(:wide) do
@@ -142,7 +225,7 @@ module JedNative
           throw(:wide, :full) if spill_available? && taken.rows.length * reader.widest > work_mem
         end
       end
-      if outcome == :ceiling && streaming_sort?(plan)
+      if outcome == :ceiling && streaming_sort?(plan) && !held
         # Rows are left, so the scan cannot end within the ceiling. A sort that starts after its scan is
         # tested only where a row leaves it.
         debit(run.owed)
@@ -152,7 +235,8 @@ module JedNative
       return discard_column_run(attempt) if outcome != :done || order == :full || cost_limited? && run.owed + taken.units >= cost_headroom
       order = taken.leaders(order, plan.distinct_on) if plan.distinct_on
       if held
-        owner = sort_owner(held, run.folded, keep, taken.replaced?) or return discard_column_run(attempt)
+        owner = footprint ? footprint_owner(footprint) : sort_owner(held, run.folded, keep, taken.replaced?)
+        return discard_column_run(attempt) unless owner
       end
       debit(run.owed + taken.units)
       trace_column_sort(plan, run, keep)
@@ -225,14 +309,30 @@ module JedNative
       nil
     end
 
-    # The bytes that the row sort reserves for each row it holds, nil without a memory limit, or :unknown
-    # where they differ by row or the rows could move to scratch.
+    # The bytes that the row sort reserves for each row it holds, or a SortFootprint where they differ by
+    # row. nil without a memory limit, and :unknown where the rows would move to scratch or another stage
+    # holds them.
     def sort_reservation(plan)
       return unless accounts_memory?
-      return :unknown unless @query_memory && plan.order_expressions.empty? && plan.distinct_on.nil? && heap_fits?(plan)
+      return :unknown unless streaming_sort?(plan)
       definitions = plan.relations.first.stored[:columns]
-      return :unknown unless touched_ordinals(plan, 0).all? { |ordinal| %i[integer boolean float].include?(ColumnForms.of(definitions[ordinal])) }
-      query_memory_row_bytes(Array.new(definitions.length), nil, block_facts(plan).mask)
+      fixed = MemorySchedule::ROW + definitions.length * MemorySchedule::VALUE
+      payload = JoinFootprint::Payload.new(definitions, touched_ordinals(plan, 0))
+      keep = plan.physical.top_k
+      room = @query_memory.limit - @query_memory.used
+      if heap_fits?(plan) then payload.none? ? fixed : SortFootprint.new(payload, fixed, keep, room)
+      elsif keep.nil? then SortFootprint.new(payload, fixed, keep, room, budget: work_mem)
+      else
+        widest = heap_width(plan)
+        widest ? SortFootprint.new(payload, fixed, keep, room, widest: widest) : :unknown
+      end
+    end
+
+    def footprint_owner(footprint)
+      query_memory_owner.tap do |owner|
+        query_memory_add(owner, footprint.most)
+        query_memory_release(owner, footprint.most - footprint.level)
+      end
     end
 
     # Reserves the most that the row sort holds at once, and keeps what it holds at the end. It holds one
