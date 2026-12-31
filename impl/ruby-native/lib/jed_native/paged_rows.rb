@@ -562,6 +562,18 @@ module JedNative
     # Passing it through a cursor avoids reading every leaf merely to compute
     # its position in a hypothetical flat row array.
     def row_at(leaf, slot) = PagedRow.new(leaf, slot, @converter)
+
+    # One value of such a row, without the row. The few values of an enum are kept by their bytes.
+    def value_at(leaf, slot, ordinal)
+      labels = (@labels ||= {})[ordinal]
+      bytes = leaf.stored_bytes(slot, ordinal) if labels
+      return labels[bytes] if bytes && labels.key?(bytes)
+      value = leaf.value(slot, ordinal)
+      value = @converter.call(@columns[ordinal][:type], value) if @converter
+      (@labels[ordinal] ||= {})[leaf.stored_bytes(slot, ordinal)] = value if value.is_a?(EnumValue)
+      value
+    end
+
     def [](index, count = nil)
       return index if index.is_a?(PagedRow) && count.nil?
       super

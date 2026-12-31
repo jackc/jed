@@ -1251,12 +1251,14 @@ module JedNative
       else value.is_a?(CompositeValue) ? value.to_a : value
       end
     end
+    STORED_AS_IS = %w[i16 i32 i64 boolean text f32 f64].freeze
+    private_constant :STORED_AS_IS
     def from_storage_value(type, value, composites = {})
       return nil if value.nil?
       # These canonical storage scalars already use the engine's value form.
       # Retain nominal-type precedence for callers supplying a type registry.
       case type
-      when 'i16', 'i32', 'i64', 'boolean', 'text', 'f32', 'f64'
+      when *STORED_AS_IS
         return value unless composites.key?(type)
       end
       type = normalize(type)
@@ -1264,7 +1266,8 @@ module JedNative
         elem = type[0...-2]
         elements = value.is_a?(Hash) ? value.fetch(:elements) : value
         lower = value.is_a?(Hash) ? value.fetch(:lbounds, [1])[0] : 1
-        return ArrayValue.new(elements.map { |v| from_storage_value(elem, v, composites) }, element_type: elem, lower_bound: lower, dimensions: value.is_a?(Hash) ? value[:dims] : nil, lower_bounds: value.is_a?(Hash) ? value[:lbounds] : nil)
+        elements = elements.map { |v| from_storage_value(elem, v, composites) } unless STORED_AS_IS.include?(elem) && !composites.key?(elem)
+        return ArrayValue.new(elements, element_type: elem, lower_bound: lower, dimensions: value.is_a?(Hash) ? value[:dims] : nil, lower_bounds: value.is_a?(Hash) ? value[:lbounds] : nil)
       end
       if RANGES.key?(type)
         return RangeValue.new(nil, nil, element_type: RANGES[type], empty: true) if value == :empty

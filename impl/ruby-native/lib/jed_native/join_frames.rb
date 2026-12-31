@@ -121,7 +121,7 @@ module JedNative
                              Gathered.new(column, column.values.values_at(*@positions), column.dense)
                            else
                              definition = @definitions[slot]
-                             form = ColumnForms.of(definition) || (:engine if ColumnForms.free_decimal?(definition)) or JoinFrames.decline
+                             form = ColumnForms.of(definition) || (:engine if ColumnForms.engine_values?(definition)) or JoinFrames.decline
                              BatchColumn.new(form, Array.new(@length), dense: false, scale: ColumnForms.fixed_scale(definition))
                            end
       end

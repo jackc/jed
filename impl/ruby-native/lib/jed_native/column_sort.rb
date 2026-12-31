@@ -260,7 +260,7 @@ module JedNative
         @texts = @ordinals.select { |ordinal| ColumnForms.of(definitions[ordinal]) == :text }
         decimals = @ordinals.count { |ordinal| definitions[ordinal][:type] == 'decimal' }
         @fixed = PlanStreams::HEAP_ROW + PlanStreams::HEAP_VALUE * @ordinals.length + DECIMAL_BYTES * decimals
-        @unformed, others = @ordinals.reject { |ordinal| ColumnForms.of(definitions[ordinal]) }.partition { |ordinal| ColumnForms.free_decimal?(definitions[ordinal]) }
+        @unformed, others = @ordinals.reject { |ordinal| ColumnForms.of(definitions[ordinal]) }.partition { |ordinal| ColumnForms.engine_values?(definitions[ordinal]) }
         @fixed = Float::INFINITY unless others.empty?
         @bounded = engine.spill_available?
         @widest = 0

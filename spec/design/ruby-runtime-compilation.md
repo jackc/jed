@@ -264,6 +264,13 @@ A jsonb that stands whole in its leaf is read from its bytes straight to the eng
 (`stored_jsonb.rb`). A damaged, compressed or external one is left to the page codec. A json is kept as its text,
 which was checked when it was written, and parsed only where something asks for its value.
 
+json, jsonb, interval, bytea and bpchar columns, and arrays and ranges of built-in types, have no typed form
+either. Their columns hold the engine's values, each read from the leaf when a program first asks for it
+(`ValuesOnDemand`), and the page cache counts them by the bytes they come from. A leaf in which such a value is
+compressed or external has no column for it, and its rows go one by one. The values of an enum, a composite or a
+host type depend on the catalog, so a batch reads them for one scan and the leaf does not keep them. A table keeps the
+few values of an enum by their bytes.
+
 A numeric column without a precision may have a scale for each value, so its values are the engine's decimals. They
 are decoded in bulk and kept with the leaf in the same way. A program compares, adds and multiplies them as they are,
 and works out the digit groups of each pair, which it knows beforehand only for a column of one scale. Join keys and
@@ -287,8 +294,8 @@ whole-table sum takes too.
 
 **Parts left to the evaluator.** An expression without a form of its own becomes one evaluator call inside the
 loop, over the engine's values of the columns it reads. `evaluate_apart` measures what the call charges and
-takes it back, so the program owes it with the rest. This needs a block whose expressions are all on the
-safe-to-discard list of cost.md §6.1, match regular expressions or build a JSON value, and that runs no query and no host code. A run that raises an error, or
+takes it back, so the program owes it with the rest. This needs a block whose expressions are all pure (`FoldLane#pure_node?`) and that runs no query and no host code.
+The safe-to-discard list of cost.md §6.1 is shorter, because the pass it is for does not give back what values allocate. A run that raises an error, or
 that a ceiling cuts short, also gives back the scalar bytes it allocated and the patterns it was the first to pay for. The result of such a call can leave
 the program or be counted; a program works on it further only if it is an integer, a Boolean, text, an f64, a
 date or a timestamp. Any other unsupported part declines the block.

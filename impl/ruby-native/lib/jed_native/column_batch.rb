@@ -22,8 +22,10 @@ module JedNative
       @stored = @form == :text && !@dense && (@entries || @values).any?(StoredReference)
     end
 
-    def initialize(form, values, dense:, scale: nil, codes: nil, entries: nil, widest: 0)
+    # `bytes` are what the values take, where only their maker can tell.
+    def initialize(form, values, dense:, scale: nil, codes: nil, entries: nil, widest: 0, bytes: nil)
       @form, @values, @dense, @scale, @codes, @entries, @widest = form, values, dense, scale, codes, entries, widest
+      return @bytes = bytes if bytes
       @bytes = 8 * (values || codes).length * (codes ? 2 : 1)
       @bytes += (entries || values).sum { |value| value.is_a?(String) ? 40 + value.bytesize : 40 } if form == :text
       @bytes += values.length * UUID_BYTES if form == :uuid
@@ -35,7 +37,7 @@ module JedNative
 
     # What `count` values from `first` hold beside their slots (memory.md §3).
     def payload(first, count)
-      return values[first, count].sum { |value| LogicalMemory.payload(value) } if @form == :engine
+      return (first...first + count).sum { |slot| LogicalMemory.payload(values[slot]) } if @form == :engine
       return 0 unless @form == :text || @form == :decimal
       values[first, count].sum do |value|
         if value.nil? then 0
@@ -52,6 +54,30 @@ module JedNative
     def summary = @summary ||= BatchColumn.summarize(present)
     def present = @dense ? values : values.compact
     def self.summarize(present) = [present.length, present.sum, *present.minmax].freeze
+  end
+
+  # The engine's values of a column of a leaf, each read when it is first asked for: most cost more to read
+  # than the row they are in, and a filter may leave few of them.
+  class ValuesOnDemand
+    include Enumerable
+    attr_reader :length
+
+    def initialize(length, &read)
+      @length, @read = length, read
+      @values = Array.new(length, UNREAD)
+    end
+    UNREAD = Object.new.freeze
+    private_constant :UNREAD
+
+    def [](slot, count = nil)
+      return Array.new([count, @length - slot].min) { |index| self[slot + index] } if count
+      value = @values[slot]
+      UNREAD.equal?(value) ? @values[slot] = @read.call(slot) : value
+    end
+
+    def values_at(*slots) = slots.map { |slot| self[slot] }
+    def each = @length.times { |slot| yield self[slot] }
+    def to_ary = to_a
   end
 
   # How the engine's values and the typed ones become each other.
@@ -87,6 +113,18 @@ module JedNative
 
     # Whether a column holds decimals of any scale, which have no typed form.
     def free_decimal?(column) = decimal?(column) && fixed_scale(column).nil?
+
+    # Whether a column has values that a program takes only as the evaluator reads them.
+    def engine_values?(column) = column[:type].instance_of?(String) && of(column).nil?
+
+    # Whether a column holds values without a typed form that can be read without the catalog.
+    def opaque?(column)
+      type = column[:type]
+      return false unless type.instance_of?(String)
+      OPAQUE_TYPES.include?(type) || Types::RANGES.key?(type) || type.end_with?('[]') && BUILT_IN.include?(type.delete_suffix('[]'))
+    end
+    OPAQUE_TYPES = %w[json jsonb interval bytea bpchar].freeze
+    BUILT_IN = (INTEGER_TYPES + OPAQUE_TYPES + %w[boolean f32 f64 text uuid decimal]).freeze
 
     # Whether a stored column is a decimal, and not a host type that is stored as one.
     def decimal?(column) = column[:type].instance_of?(String) && column[:type] == 'decimal'
@@ -135,6 +173,7 @@ module JedNative
     # A column of the engine's values, or nil when one of them has no typed form.
     def typed(column, values)
       return scaled(values) if free_decimal?(column)
+      return BatchColumn.new(:engine, values.freeze, dense: values.none?(nil)) if engine_values?(column)
       form, dense, scale = of(column), true, nil
       case form
       when nil then return
@@ -247,6 +286,19 @@ module JedNative
       values
     end
 
+    # Whether a region has no NULL, or nil when some of its values do not stand whole in it.
+    def in_place(region)
+      return region[:bitmap].count("\0") == region[:bitmap].bytesize if region[:width]
+      body, low, dense = region[:body], 0, true
+      region[:ends].each do |high|
+        if high == low then dense = false
+        elsif (tag = body.getbyte(low)) != 0 && tag != FileFormat::TAG_INLINE_BARE then return nil
+        end
+        low = high
+      end
+      dense
+    end
+
     # Puts the NULLs of a bitmap into its values; answers whether there were none.
     def nulls(bitmap, count, values)
       return true if bitmap.count("\0") == bitmap.bytesize
@@ -345,7 +397,21 @@ module JedNative
     def length = @leaf.data[:count]
 
     # The typed column `ordinal`, or nil.
-    def column(ordinal) = @leaf.column(ordinal)
+    def column(ordinal) = @leaf.column(ordinal) || catalog_column(ordinal)
+
+    # A column whose values only the catalog tells how to read. They stay with the batch, since a leaf may
+    # outlive the types.
+    def catalog_column(ordinal)
+      definition = @rows.columns[ordinal]
+      return if !ColumnForms.engine_values?(definition) || ColumnForms.free_decimal?(definition) || ColumnForms.opaque?(definition)
+      @columns ||= {}
+      @columns.fetch(ordinal) do
+        dense = @leaf.in_place(ordinal)
+        @columns[ordinal] = unless dense.nil?
+                              BatchColumn.new(:engine, ValuesOnDemand.new(length) { |slot| @rows.value_at(@leaf, slot, ordinal) }, dense: dense, bytes: 0)
+                            end
+      end
+    end
 
     # Whether a value of the column was left in storage.
     def stored?(ordinal) = !!column(ordinal)&.stored?
@@ -364,7 +430,7 @@ module JedNative
 
     # The engine's values of a column at `slots`, among which a join has a row as often as it matched.
     def values(ordinal, slots)
-      typed = @leaf.column(ordinal)
+      typed = column(ordinal)
       return slots.map { |slot| row(slot)[ordinal] } unless typed
       values = typed.values.values_at(*slots)
       case typed.form
@@ -432,14 +498,27 @@ module JedNative
       nil
     end
 
+    # Whether a column has no NULL, or nil when some of its values do not stand whole in the leaf.
+    def in_place(ordinal) = LeafColumns.in_place(data[:regions].fetch(ordinal))
+
+    # The bytes of a value of no fixed width as the leaf has them.
+    def stored_bytes(slot, ordinal)
+      region = data[:regions].fetch(ordinal)
+      low = slot.zero? ? 0 : region[:ends][slot - 1]
+      region[:body].byteslice(low, region[:ends][slot] - low)
+    end
+
     # nil also for a column with a value that does not decode: reading that value reports it.
     def column(ordinal)
       leaf = data
       decoded = leaf[:decoded] ||= {}
       return decoded[ordinal] if decoded.key?(ordinal)
       typed = begin
-        LeafColumns.decode(@columns[ordinal], leaf[:regions].fetch(ordinal), leaf[:count]) do |slot|
-          StoredReference.new(StoredSlot.new(self, slot), ordinal)
+        if ColumnForms.opaque?(@columns[ordinal]) then opaque_column(ordinal, leaf)
+        else
+          LeafColumns.decode(@columns[ordinal], leaf[:regions].fetch(ordinal), leaf[:count]) do |slot|
+            StoredReference.new(StoredSlot.new(self, slot), ordinal)
+          end
         end
       rescue Error
         nil
@@ -448,6 +527,20 @@ module JedNative
       @pool.decoded_cache.hold(@cache_key, leaf, typed.bytes) if typed
       typed
     end
+
+    # What a value takes beside its bytes, and what each of its bytes becomes, near enough.
+    OPAQUE_VALUE, OPAQUE_GROWTH = 160, 8
+
+    # nil when a value is compressed or kept outside the leaf: a program would hold those of many rows.
+    def opaque_column(ordinal, leaf)
+      region, type = leaf[:regions].fetch(ordinal), @columns[ordinal][:type]
+      dense = LeafColumns.in_place(region)
+      return if dense.nil?
+      values = ValuesOnDemand.new(leaf[:count]) do |slot|
+        type == 'jsonb' && jsonb(slot, ordinal) || Types.from_storage_value(type, value(slot, ordinal))
+      end
+      BatchColumn.new(:engine, values, dense: dense, bytes: leaf[:count] * OPAQUE_VALUE + region[:body].bytesize * OPAQUE_GROWTH)
+    end
   end
 
   # The columns of a leaf not written yet, or of a one-leaf table, from its records.
@@ -455,18 +548,26 @@ module JedNative
     # What only a page has.
     def decimal(_slot, _ordinal) = nil
     def jsonb(_slot, _ordinal) = nil
+    def stored_bytes(slot, ordinal) = self[:recs][slot].row[ordinal]
+
+    def in_place(ordinal)
+      values = self[:recs].map { |record| record.row[ordinal] }
+      values.none?(nil) unless values.any?(StoredValue)
+    end
 
     def column(ordinal)
       @typed ||= {}
       return @typed[ordinal] if @typed.key?(ordinal)
       definition = @columns[ordinal]
-      typed = if ColumnForms.of(definition) || ColumnForms.free_decimal?(definition)
+      opaque = ColumnForms.opaque?(definition)
+      typed = if opaque || ColumnForms.of(definition) || ColumnForms.free_decimal?(definition)
                 values = Array.new(count) do |slot|
                   stored = self[:recs][slot].row[ordinal]
+                  break if opaque && stored.is_a?(StoredValue)
                   next StoredReference.new(StoredSlot.new(self, slot), ordinal) if definition[:type] == 'text' && stored.is_a?(StoredValue)
                   Types.from_storage_value(definition[:type], value(slot, ordinal))
                 end
-                ColumnForms.typed(definition, values)
+                values && ColumnForms.typed(definition, values)
               end
       @typed[ordinal] = typed
     end

@@ -144,6 +144,7 @@ module JedNative
     end
 
     def decode_value(type, buf, pos, fetch = nil) = super(host_codec_type(type), buf, pos, fetch)
+    def decode_present(type, buf, pos) = super(host_codec_type(type), buf, pos)
     def value_from_payload(type, payload) = super(host_codec_type(type), payload)
 
     # --- host GiST operator classes (host-types.md §7) ---------------------------------------------

@@ -98,8 +98,8 @@ module NativeCompiledColumnsTests
         source.each do |batch, first, last|
           names.each_with_index do |name, ordinal|
             typed = batch.column(ordinal)
-            next assert(name == 'blob', "#{store} #{name} has no typed column") unless typed
-            assert(name != 'blob', "#{store} #{name} has a typed column")
+            assert(typed, "#{store} #{name} has no column")
+            assert((typed.form == :engine) == %w[blob free].include?(name), "#{store} #{name} has the form #{typed.form}")
             seen[:codes] += 1 if typed.codes
             slots = (first...last).to_a
             expected = slots.map { |slot| batch.row(slot)[ordinal] }

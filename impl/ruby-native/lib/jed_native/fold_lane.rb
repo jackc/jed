@@ -42,7 +42,7 @@ module JedNative
     # +groups+ the expression runs over a finished group, where an aggregate call
     # reads its result, and with +outer+ it may read the rows around its block.
     # A column +program+ that is discarded also gives back its scalar bytes and pattern charges, so it may
-    # match patterns and build JSON.
+    # evaluate whatever is pure.
     def discard_safe?(expression, groups: false, outer: false, program: false)
       pending = [expression]
       until pending.empty?
@@ -50,7 +50,7 @@ module JedNative
         next if node.nil?
         next pending.concat(node) if node.is_a?(Array)
         next if node.kind == :star || outer && node.kind == :outer || groups && node.kind == :call && Functions.aggregate?(node.value)
-        return false unless discard_safe_node?(node) || program && %i[regex_operator regex_function json_image].include?(node.kind)
+        return false unless discard_safe_node?(node) || program && pure_node?(node)
         case node.kind
         # An uncorrelated subquery runs once; a discarded attempt forgets that it ran.
         when :initplan, :query_value then next
@@ -59,6 +59,26 @@ module JedNative
         end
       end
       true
+    end
+
+    # The operands of these nodes are all among their arguments.
+    PURE_KINDS = %i[regex_operator regex_function json_image json_operator json_mutator is_json jsonpath_function array subscript
+                    field row between quantified text_builder enum_function width_bucket_array variadic_count binary unary].freeze
+
+    # Whether a node has no effect but its value, its charges and what it allocates.
+    def pure_node?(node)
+      return true if PURE_KINDS.include?(node.kind)
+      args = node.args || []
+      case node.kind
+      when :literal then true
+      when :in then !node.extra[:query]
+      when :cast then [node.type, args[0].type].none? { |type| host_type(type.delete_suffix('[]')) } && !node.extra&.dig(:unify)
+      when :call
+        entries = FunctionCatalog::VOLATILITY[node.value]
+        !node.extra&.dig(:over) && !Functions.aggregate?(node.value) &&
+          (DISCARD_UNSAFE_CALLS.include?(node.value) || !entries.nil? && entries.none? { |_, volatility| volatility == 'volatile' })
+      else false
+      end
     end
 
     def discard_safe_node?(node)

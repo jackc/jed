@@ -343,7 +343,7 @@ module JedNative
         @frames, @taken = {}, 0 if keep && keep <= LATE_ROWS
         forms = @slots.uniq.to_h { |slot| [slot, ColumnForms.of(definitions[slot])] }
         @texts = forms.filter_map { |slot, form| slot if form == :text }
-        @free, others = forms.filter_map { |slot, form| slot if form.nil? }.partition { |slot| ColumnForms.free_decimal?(definitions[slot]) }
+        @free, others = forms.filter_map { |slot, form| slot if form.nil? }.partition { |slot| ColumnForms.engine_values?(definitions[slot]) }
         @widest = @fixed = others.any? ? Float::INFINITY : PlanStreams::HEAP_ROW + (PlanStreams::HEAP_VALUE + JoinedRowSize::DECIMAL) * forms.length
       end
 
@@ -375,7 +375,7 @@ module JedNative
       end
 
       def read(frame, slots)
-        @widest = [@widest, @fixed + @texts.sum { |slot| frame.column(slot).widest } + @free.sum { |slot| JoinedRowSize.decimals(frame, slot).max }].max
+        @widest = [@widest, @fixed + @texts.sum { |slot| frame.column(slot).widest } + @free.sum { |slot| JoinedRowSize.payloads(frame, slot).max }].max
         return @slots.map { |slot| frame.values(slot, slots) }.transpose if @projected
         columns = Array.new(@width, Array.new(slots.length))
         @slots.each { |slot| columns[slot] = frame.values(slot, slots) }
@@ -472,17 +472,17 @@ module JedNative
         forms = touched.to_h { |slot| [slot, ColumnForms.of(definitions[slot])] }
         @texts = touched.select { |slot| forms[slot] == :text }
         @row = MemorySchedule::ROW + definitions.length * MemorySchedule::VALUE + DECIMAL * forms.count { |_, form| form == :decimal }
-        @free, others = touched.select { |slot| forms[slot].nil? }.partition { |slot| ColumnForms.free_decimal?(definitions[slot]) }
+        @free, others = touched.select { |slot| forms[slot].nil? }.partition { |slot| ColumnForms.engine_values?(definitions[slot]) }
         @limit = -1 if others.any?
       end
 
       def take(frame)
-        @taken += frame.length * (@row + @texts.sum { |slot| frame.column(slot).widest }) + @free.sum { |slot| JoinedRowSize.decimals(frame, slot).sum } unless @limit.negative?
+        @taken += frame.length * (@row + @texts.sum { |slot| frame.column(slot).widest }) + @free.sum { |slot| JoinedRowSize.payloads(frame, slot).sum } unless @limit.negative?
         @taken <= @limit
       end
 
-      # What decimals of any scale hold beside their slots.
-      def self.decimals(frame, slot) = frame.values(slot).map { |value| value.nil? ? 0 : LogicalMemory.payload(value) }
+      # What the values of a column without a typed form hold beside their slots.
+      def self.payloads(frame, slot) = frame.values(slot).map { |value| value.nil? ? 0 : LogicalMemory.payload(value) }
     end
 
     # One run of a join: its plan, what that compiles to, the rows of the relations that no scan by column
@@ -776,12 +776,14 @@ module JedNative
       side = JoinFrames::Side.new
       row = MemorySchedule::ROW + ordinals.length * MemorySchedule::VALUE
       texts = ordinals.select { |ordinal| ColumnForms.of(definitions[ordinal]) == :text }
+      others = ordinals.select { |ordinal| ColumnForms.engine_values?(definitions[ordinal]) }
       held = 0
       scan.call do |batch, first, count, slots|
         rows = slots ? slots.length : count
         side.add(batch, first, count, slots)
         next unless spill_available?
         held += rows * (row + texts.sum { |ordinal| JoinFrames.typed(batch, ordinal).widest })
+        held += others.sum { |ordinal| batch.values(ordinal, slots || (first...first + count).to_a).sum { |value| LogicalMemory.payload(value) } }
         JoinFrames.decline if held > work_mem
       end
       side

@@ -652,6 +652,8 @@ module JedNative
       owe
       case operator
       when 'is null', 'is not null', 'is unknown', 'is not unknown'
+        # The test of a record asks for its fields.
+        raise Unsupported if @types.key?(argument.type) || argument.type == 'record'
         operand = value(argument, depth + 1)
         absent = %w[is\ null is\ unknown].include?(operator)
         code = operand.nullable ? "#{'!' unless absent}#{operand.code}.nil?" : (!absent).to_s

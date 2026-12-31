@@ -3604,7 +3604,7 @@ module JedNative
       when "jsonpath" then decode_stored_path(payload)
       when "jsonb" then decode_jsonb_body(payload, 0).first
       when "decimal" then decode_decimal_body(payload, 0).first
-      else decode_value(type, "\x00".b + payload, 0).first
+      else decode_present(type, payload, 0).first
       end
     end
 
@@ -3667,6 +3667,12 @@ module JedNative
       end
       raise "invalid value presence tag" unless t.zero?
 
+      decode_present(type, buf, pos)
+    end
+
+    # Decode the body of a value that is present, which starts at `pos`: a part of an array, a range or a
+    # composite has no tag of its own.
+    def decode_present(type, buf, pos)
       if (elem = array_elem(type))
         # An array value body (inverse of encode_array_body): ndim/flags/dims, optional bitmap, elements.
         return decode_array_body(elem, buf, pos)
@@ -3857,14 +3863,18 @@ module JedNative
       has_nulls = (flags & 0x01) != 0
       bitmap = nil
       bitmap, pos = take(buf, pos, (n + 7) / 8) if has_nulls
-      elems = []
-      n.times do |i|
-        if has_nulls && (bitmap.getbyte(i / 8) & (0x80 >> (i % 8))) != 0
-          elems << nil
-        else
-          v, npos = decode_value(elem_type, "\x00".b + buf.byteslice(pos..), 0)
-          pos += (npos - 1)
-          elems << v
+      numbers = !has_nulls && ELEMENTS[elem_type] if elem_type.instance_of?(String)
+      if numbers
+        elems, pos = decode_elements(numbers, buf, pos, n)
+      else
+        elems = []
+        n.times do |i|
+          if has_nulls && (bitmap.getbyte(i / 8) & (0x80 >> (i % 8))) != 0
+            elems << nil
+          else
+            v, pos = decode_present(elem_type, buf, pos)
+            elems << v
+          end
         end
       end
       # A default-lower-bound 1-D value decodes to the simple flat Array; anything shaped to the Hash.
@@ -3874,6 +3884,22 @@ module JedNative
                 { dims: dims, lbounds: lbounds, elements: elems }
               end
       [value, pos]
+    end
+
+    # Elements that are numbers of one width: how `unpack` reads them, their width, and what their stored
+    # form adds to them.
+    ELEMENTS = { "i16" => ["n", 2, 1 << 15], "i32" => ["N", 4, 1 << 31], "date" => ["N", 4, 1 << 31], "i64" => ["Q>", 8, 1 << 63],
+                 "timestamp" => ["Q>", 8, 1 << 63], "timestamptz" => ["Q>", 8, 1 << 63], "f32" => ["g", 4, 0], "f64" => ["G", 8, 0] }.freeze
+    private_constant :ELEMENTS
+
+    # Reads `count` of them together -> [elements, pos].
+    def decode_elements(numbers, buf, pos, count)
+      template, width, bias = numbers
+      finish = pos + count * width
+      raise "unexpected end of page data" if finish > buf.bytesize
+      elements = buf.unpack("#{template}#{count}", offset: pos)
+      elements.map! { |value| value - bias } unless bias.zero?
+      [elements, finish]
     end
 
     # Decode a range value body (inverse of encode_range_body, spec/design/ranges.md §4): the flags byte
@@ -3890,13 +3916,11 @@ module JedNative
       ub_inf = (flags & 0x04) != 0
       lower = nil
       unless lb_inf
-        lower, npos = decode_value(elem_type, "\x00".b + buf.byteslice(pos..), 0)
-        pos += (npos - 1)
+        lower, pos = decode_present(elem_type, buf, pos)
       end
       upper = nil
       unless ub_inf
-        upper, npos = decode_value(elem_type, "\x00".b + buf.byteslice(pos..), 0)
-        pos += (npos - 1)
+        upper, pos = decode_present(elem_type, buf, pos)
       end
       # A stored range is canonical and not empty, so its finite bounds are in order.
       unless lower.nil? || upper.nil?
@@ -3919,11 +3943,7 @@ module JedNative
         if (bitmap.getbyte(i / 8) & (0x80 >> (i % 8))) != 0
           vals << nil
         else
-          # A present field has no tag; re-prepend a 0x00 present tag onto the remaining buffer so
-          # `decode_value` reads the body, then advance the real cursor by the bytes it consumed past
-          # that synthetic tag (npos - 1).
-          v, npos = decode_value(f[:type], "\x00".b + buf.byteslice(pos..), 0)
-          pos += (npos - 1)
+          v, pos = decode_present(f[:type], buf, pos)
           vals << v
         end
       end

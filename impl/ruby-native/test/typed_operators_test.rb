@@ -330,7 +330,54 @@ module NativeTypedOperatorsTests
     end
   end
 
+  # Columns that a program takes as the evaluator reads them.
+  UNTYPED = [
+    'SELECT * FROM u', 'SELECT id, doc, list FROM u WHERE id % 3 = 0', "SELECT doc ->> 'a', list[1] + 1, lower(span) FROM u",
+    "SELECT count(*) FROM u WHERE doc @> '{\"a\": 3}'", 'SELECT count(*), sum(array_length(list, 1)) FROM u WHERE 5 = ANY(list)',
+    'SELECT id, raw, wait * 2, text FROM u WHERE wait > interval \'50 minutes\'', 'SELECT span, pad || \'x\', doc || \'{"z": 1}\' FROM u LIMIT 40',
+    'SELECT id, doc, words FROM u ORDER BY id DESC LIMIT 7', 'SELECT list, count(*) FROM u GROUP BY list', 'SELECT id, list || id, ARRAY[id, 1] FROM u WHERE list IS NOT NULL',
+    'SELECT x.id, y.doc, y.list FROM u x JOIN u y ON y.id = x.id + 1', 'SELECT id, lag(doc) OVER (ORDER BY id), count(list) OVER (PARTITION BY id % 5) FROM u',
+    'SELECT id, 10 / (id - 211), doc FROM u',
+    'SELECT count(*), count(place) FROM u WHERE place IS NOT NULL', "SELECT id, state, (place).x FROM u WHERE state > 'open'", 'SELECT state, count(*), max(id) FROM u GROUP BY state', 'SELECT id, place, state FROM u ORDER BY state, id LIMIT 30'
+  ].freeze
+
+  def fill_untyped(database)
+    session = database.session
+    session.execute("CREATE TYPE phase AS ENUM ('open', 'held', 'shut')")
+    session.execute('CREATE TYPE spot AS (x i32, name text)')
+    session.execute('CREATE TABLE u (id i32 PRIMARY KEY, doc jsonb, text json, list i32[], words text[], span i32range, wait interval, raw bytea, pad char(5), state phase, place spot)')
+    rows = (1..420).map do |id|
+      # The last rows have values that are compressed or kept outside the leaf.
+      long = 'xyz ' * (id > 380 ? 900 : 1)
+      values = ["'{\"a\": #{id % 9}, \"t\": \"#{long}é\"}'", "'[#{id}, {\"b\": 1.50}]'", id % 4 == 0 ? "'[2:3]={5,6}'" : "'{#{id % 6},NULL,#{id}}'", "'{a#{id % 5},\"b,\"}'",
+                id % 7 == 0 ? "'empty'" : "'[#{id % 40},#{id % 40 + 5})'", "interval '#{id} minutes'", "decode('#{format('%06x', id * 977)}', 'hex')", "'p#{id % 3}'", "'#{%w[open held shut][id % 3]}'", "ROW(#{id % 5}, #{id % 6 == 0 ? 'NULL' : "'#{long}'"})"]
+      "(#{[id, *values.each_with_index.map { |value, index| (id + index) % 11 == 0 ? 'NULL' : value }].join(', ')})"
+    end
+    session.execute("INSERT INTO u VALUES #{rows.join(', ')}")
+    session.close
+  end
+
+  def columns_without_a_typed_form_answer_as_rows_do
+    Dir.mktmpdir('jed-typed-operators-') do |directory|
+      path = File.join(directory, 'untyped.jed')
+      JedNative.create(path) { |database| fill_untyped(database) }
+      JedNative.memory do |resident|
+        fill_untyped(resident)
+        JedNative.open(path) do |paged|
+          [resident, paged].product(UNTYPED).each do |database, sql|
+            outcome, cost = same_answers(database, sql, :query, {})
+            next unless outcome == :ok
+            [cost, cost - 1, cost / 2].each { |ceiling| same_answers(database, sql, :query, max_cost: ceiling) }
+            [2_000, 60_000].each { |bytes| same_answers(database, sql, :execute, max_query_memory_bytes: bytes) }
+            same_answers(database, sql, :query, work_mem: 256)
+          end
+        end
+      end
+    end
+  end
+
   def run
+    columns_without_a_typed_form_answer_as_rows_do
     named_queries_answer_as_the_row_operators_do
     random_queries_answer_as_the_row_operators_do(Integer(ENV.fetch('SEED', '1')), Integer(ENV.fetch('QUERIES', '60')))
     puts 'ruby-native typed operators: random queries, ceilings, query memory and spilling passed'

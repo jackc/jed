@@ -139,11 +139,12 @@ module JedNative
 
       private
 
-      # With `scales` the program takes a decimal column that may have several of them as the evaluator reads it.
+      # With `scales` the program takes a column without a typed form, as a decimal that may have several scales, as the
+      # evaluator reads it.
       def prepare(engine, definitions, filter, existence: nil, scales: false)
         @types, @existence = engine.instance_variable_get(:@types), existence
         @stored, @filter = definitions, filter
-        @definitions = scales ? definitions.map { |column| ColumnForms.free_decimal?(column) ? column.merge(plain: true) : column } : definitions
+        @definitions = scales ? definitions.map { |column| ColumnForms.engine_values?(column) ? column.merge(plain: true) : column } : definitions
         @uses = 0
         @layouts, @kernels = {}, {}
       end
