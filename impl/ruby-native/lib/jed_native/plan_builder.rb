@@ -590,7 +590,9 @@ module JedNative
       # A key the primary key implies compares nothing: the primary key tells its groups apart.
       own = @engine.send(:expand_grouping_sets, explicit).flatten(1).map { |node| compile(node, scope) }
       require_equality(own)
-      frame[:constant_keys] = frame[:keys].any? { |key| key.kind != :column && @engine.send(:expression_nodes, key).any? { |part| part.kind == :literal } }
+      # Two keys that fold to the same are told apart in the same way.
+      frame[:constant_keys] = frame[:keys].any? { |key| key.kind != :column && @engine.send(:expression_nodes, key).any? { |part| part.kind == :literal } } ||
+                              frame[:keys].each_with_index.any? { |key, index| frame[:keys].index { |prior| same_written?(prior, key) } != index }
       frame[:explicit_keys] = explicit.any? { |node| %i[rollup cube grouping_sets].include?(node[:kind]) } ? frame[:keys].length : explicit.map { |node| written_key(node, scope) }.uniq.length
     end
 
