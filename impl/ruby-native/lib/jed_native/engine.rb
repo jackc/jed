@@ -648,7 +648,7 @@ module JedNative
     # others keep the node, and its cost (builtin-registration.md §7).
     def bare_identity_cast?(operand)
       return %w[time timestamptz].include?(operand.type) || user_value_type?(operand.type) if operand.kind == :literal
-      return false if operand.kind == :param
+      return !!operand.extra&.dig(:bare_identity) if operand.kind == :param
       bare_identity_type?(operand.type)
     end
 

@@ -34,7 +34,7 @@ module JedNative
       elsif node[:kind] == :call && node[:name] == 'width_bucket' && node[:args].length == 4
         arguments = node[:args].map { |arg| compile(arg, columns) }
         if arguments.first(3).any? { |arg| %w[f32 f64].include?(arg.type) }
-          arguments[0, 3] = arguments.first(3).map { |arg| widen_float(arg) }
+          arguments[0, 3] = arguments.first(3).map { |arg| arg.type == 'f32' ? arg : widen_float(arg) }
           arguments.first(3).each do |arg|
             raise Error.new('42883', 'width_bucket arguments have incompatible types') unless %w[f32 f64 null unknown].include?(arg.type)
           end

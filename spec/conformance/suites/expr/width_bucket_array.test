@@ -8,7 +8,7 @@
 # incomparable pair is 42883). Each binary-search step charges one operator_eval plus the comparison's
 # size-scaled work (decimal_work / varlen_compare / collate), like GREATEST/LEAST (cost.md §3).
 # PostgreSQL-oracle-verified (postgres:18).
-# requires: query.constant_folding, ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.select_no_from, query.order_by, types.array, types.array_multidim, types.i32, types.i64, types.decimal, types.f64, types.text, types.date, types.timestamp, types.interval, types.boolean, types.range, types.jsonb, types.jsonb_compare, func.array, func.array_quantified, cast.explicit, resource.cost_metering
+# requires: types.f32, query.constant_folding, ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.select_no_from, query.order_by, types.array, types.array_multidim, types.i32, types.i64, types.decimal, types.f64, types.text, types.date, types.timestamp, types.interval, types.boolean, types.range, types.jsonb, types.jsonb_compare, func.array, func.array_quantified, cast.explicit, resource.cost_metering
 
 # --- the PostgreSQL documentation example ----------------------------------------------------
 query I nosort
@@ -263,3 +263,17 @@ query I nosort
 SELECT width_bucket(5, '{}'::i32[])
 ----
 0
+
+# An integer beside float thresholds is cast, one operator_eval more. In the four-argument form an
+# f32 is a float already.
+# cost: 9
+query I nosort
+SELECT width_bucket(id, ARRAY[1.5, 2.5]::f64[]) FROM wb WHERE id = 1
+----
+0
+
+# cost: 6
+query I nosort
+SELECT width_bucket(id::f32, 1, 3, 4) FROM wb WHERE id = 1
+----
+1

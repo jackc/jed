@@ -27,6 +27,8 @@ module JedNative
       rescue Error => error
         raise Error.new('42883', error.message)
       end
+      # An integer or decimal beside float thresholds takes a charged cast, as any argument in a float slot.
+      left = float_cast(left, 'f64') if %w[f32 f64].include?(element) && %w[integer decimal].include?(Functions.family(left.type))
       label = CollationRules.combine([left, right].map { |arg| arg.instance_variable_get(:@native_collation) })
       raise CollationRules.indeterminate if label&.conflict || label&.none
       Expression.new(kind: :width_bucket_array, type: 'i32', args: [left, right], value: label)
@@ -69,7 +71,8 @@ module JedNative
       if node[:name] == 'width_bucket' && node[:args].length == 2
         left, right = node[:args]
         element = expression(right, scope).delete_suffix('[]')
-        expression(left, scope, element)
+        value = expression(left, scope, element)
+        expression(right, scope, value + '[]') if right[:kind] == :param && !known?(element) && known?(value) && value != 'null'
         return 'i32'
       end
       super
