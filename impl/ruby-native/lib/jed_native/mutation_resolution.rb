@@ -20,7 +20,7 @@ module JedNative
     end
 
     def insert(statement)
-      reject_row_functions([statement[:rows], statement[:on_conflict]]) unless kept_insert(statement)
+      reject_row_functions([statement[:rows], statement[:on_conflict]]) unless admitted_insert?(statement)
       query = statement[:query]
       return super unless query
       view = plain_view(statement[:table])

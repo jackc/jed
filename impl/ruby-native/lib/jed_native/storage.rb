@@ -591,7 +591,7 @@ module JedNative
         end
         entry.merge(pk_order: entry[:pk], indexes: indexes, rows: rows, storage_keys: rows.keys, tree_profile: rows.profile)
       end
-      catalog = PagedRows.new(LeafPool.new(reader, image, @page_size, FileFormat::CATALOG_POOL_LEAVES, private_cache: true), plan.root, FileFormat::CATALOG_COLS, nil).tree
+      catalog = published_tree(plan, LeafPool.new(reader, image, @page_size, FileFormat::CATALOG_POOL_LEAVES, private_cache: true), FileFormat::CATALOG_COLS, plan.catalog_tree, kept_leaves)
       snapshot.merge(tables: tables, meta: @meta, free_pages: @free_pages, live_pages: LivePages.new(tables, catalog), catalog_tree: catalog, catalog_entries: plan.catalog_entries, catalog_source: plan.catalog_source, foreign_commit: false,
                      table_sources: plan.table_catalog.to_h { |source| [source[:name], source] })
     end

@@ -10,7 +10,8 @@ module JedNative
       children = node[:children]
       return 1 if children.empty?
       return node[:nodes] if node[:nodes]
-      count = 1 + children.sum { |child| nodes(child) }
+      # Every leaf has the same depth.
+      count = 1 + (children.first[:children].empty? ? children.length : children.sum { |child| nodes(child) })
       node[:nodes] = count unless node.frozen?
       count
     end

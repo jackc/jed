@@ -55,7 +55,7 @@ module JedNative
       codec = statistics_codec
       capacity = storage_capacity(table)
       shape = table.slice(:name, :columns, :constraints)
-      primary = primary_ordinals(table)
+      primary = table_parts(table).primary
       rowid_of = existing_rowids(table) if primary.empty?
       next_id = primary.empty? && changes.any? { |before, _| before.nil? } ? next_written_rowid(table) : 0
       changes.map do |before, after|

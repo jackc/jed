@@ -23,8 +23,7 @@ module JedNative
       @native_table_parts ||= {}
       name, definition, context = table[:name], table_definition(table), read_plan_context
       known = @native_table_parts[name]
-      return known if known && known.context == context && known.definition.length == definition.length &&
-                      known.definition.each_with_index.all? { |object, index| object.equal?(definition[index]) }
+      return known if known && known.context == context && same_definition?(known.definition, definition)
       parts = TableParts.new(definition, context)
       parts.scope = table_columns(table)
       parts.primary = primary_ordinals(table)
@@ -40,7 +39,24 @@ module JedNative
       definition
     end
 
-    # The parts kept for an INSERT, or nil when it has to be admitted and resolved.
+    def same_definition?(left, right)
+      return false unless left.length == right.length
+      index = 0
+      while index < left.length
+        return false unless left[index].equal?(right[index])
+        index += 1
+      end
+      true
+    end
+
+    # Whether an INSERT was admitted in an earlier run, and everything that its admission read is unchanged.
+    # Asked once, before the statement starts.
+    def admitted_insert?(statement) = @admitted_insert.equal?(statement)
+
+    def note_admitted_insert(statement)
+      @admitted_insert = statement[:kind] == :insert && kept_insert(statement) ? statement : nil
+    end
+
     def kept_insert(statement)
       known = @native_insert_parts&.[](statement) or return
       table = @tables[statement[:table]]
