@@ -31,7 +31,7 @@ module JedNative
       statement = Statement.new(text)
       # EXPLAIN annotates relation nodes with execution-specific plan details.
       # Such trees must remain private to this invocation.
-      return statement if statement.ast[:kind] == :explain
+      return statement if statement.tree[:kind] == :explain
       @mutex.synchronize do
         return statement if @closed
         # Another session may have parsed the same SQL while this one parsed.

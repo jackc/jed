@@ -101,8 +101,8 @@ module JedNative
     # (plan-replay.md): the `plan_choices` of a captured read, or an edit of them.
     def prepare_with_plan(sql, request)
       statement = prepare(sql)
-      ast = statement.ast
-      if ast[:kind] != :select || ast[:with] || statement_writes?(ast)
+      ast = statement.tree
+      if ast[:kind] != :select || ast[:with] || statement.writes?
         raise Error.new('0A000', 'plan replay requires a supported base-table SELECT')
       end
 

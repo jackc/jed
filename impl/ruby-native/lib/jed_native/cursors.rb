@@ -196,7 +196,7 @@ module JedNative
       # The statement clock starts here: a clock read while typing the cursor
       # (a clock literal an arm adopts) is the statement's read, carried into the copy.
       session.engine.native_statement_clock
-      ast, binding, metadata = session.engine.cursor_metadata(statement.ast)
+      ast, binding, metadata = session.engine.cursor_metadata(statement.tree)
       bound = binding.admit(params)
       prebound_types = binding.types if binding.reusable_bound_values?
       params = bound if prebound_types && bound
@@ -457,8 +457,8 @@ module JedNative
 
     def query_prepared(statement, *params)
       settle_cursors
-      ast = statement.ast
-      return execute_prepared(statement, *params) if statement_writes?(ast) || !%i[select values setop set_operation with].include?(ast[:kind])
+      ast = statement.tree
+      return execute_prepared(statement, *params) if statement.writes? || !%i[select values setop set_operation with].include?(ast[:kind])
       raise Error.new('55000', 'session is closed') if @session_closed
       raise Error.new('25P02', 'transaction is aborted') if @engine.instance_variable_get(:@failed)
       @database.shared_open!
@@ -496,7 +496,7 @@ module JedNative
   module SessionCursors
     def execute_prepared(statement, *params)
       settle_cursors
-      ended = @engine.transaction_open? && %i[commit rollback].include?(statement.ast[:kind])
+      ended = @engine.transaction_open? && %i[commit rollback].include?(statement.tree[:kind])
       if (cursor = eager_cursor(statement, params))
         execution = cursor.instance_variable_get(:@engine)
         begin
@@ -520,7 +520,7 @@ module JedNative
     private
 
     def eager_cursor(statement, params)
-      ast = statement.ast
+      ast = statement.tree
       return unless ast[:kind] == :select && !@engine.transaction_open? && !@engine.max_query_memory_bytes.positive?
       return if ast[:plan_request]
       return if @session_closed || @engine.instance_variable_get(:@failed)

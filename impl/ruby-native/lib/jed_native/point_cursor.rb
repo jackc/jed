@@ -122,11 +122,11 @@ module JedNative
 
     def self.build(session, statement, params)
       engine = session.engine
-      plan = engine.point_cursor_plan(statement.ast)
+      plan = engine.point_cursor_plan(statement.tree)
       return unless plan
       binding = plan.binding
       bound = binding.admit(params)
-      engine.send(:authorize_node, statement.ast, {}, true, []) unless engine.unrestricted_capabilities?
+      engine.send(:authorize_node, statement.tree, {}, true, []) unless engine.unrestricted_capabilities?
       expression = plan.point.expression
       key = expression.kind == :param ? bound[expression.value] : expression.value
       new(session, plan, key)

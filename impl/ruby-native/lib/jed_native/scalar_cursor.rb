@@ -182,11 +182,11 @@ module JedNative
   class ScalarRows < Rows
     def self.build(session, statement, params)
       engine = session.engine
-      plan = engine.scalar_cursor_plan(statement.ast)
+      plan = engine.scalar_cursor_plan(statement.tree)
       return unless plan
       binding = plan.binding
       bound = binding.admit(params)
-      engine.send(:authorize_node, statement.ast, {}, true, []) unless engine.unrestricted_capabilities?
+      engine.send(:authorize_node, statement.tree, {}, true, []) unless engine.unrestricted_capabilities?
       new(session, plan, bound)
     end
 

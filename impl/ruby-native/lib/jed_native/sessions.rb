@@ -451,7 +451,7 @@ module JedNative
     def query_prepared(statement, *params)
       raise Error.new('55000', 'session is closed') if @session_closed
       @database.shared_open!
-      ast, was_open = statement.ast, @engine.transaction_open?
+      ast, was_open = statement.tree, @engine.transaction_open?
       kind = ast[:kind]
       if @transaction_closure && %i[commit rollback].include?(kind)
         @engine.instance_variable_set(:@failed, true)
@@ -462,7 +462,7 @@ module JedNative
         ast = ast.merge(mode: :read_only, read_only: true)
       end
       @engine.refuse_in_aborted_transaction(ast)
-      writing = statement_writes?(ast)
+      writing = statement.writes?
       if @session_read_only && writing && !@engine.temporary_statement?(ast)
         raise StatementTags.read_only_error(ast)
       end
@@ -500,12 +500,9 @@ module JedNative
     end
     def execute_prepared(statement, *params) = query_prepared(statement, *params)
 
-    def statement_writes?(node) = Session.statement_writes?(node)
-
     WRITING_KINDS = %i[insert update delete merge truncate create_table drop_table alter_table create_view alter_view drop_view create_matview refresh_matview drop_matview alter_matview create_type drop_type alter_type create_enum create_domain alter_domain drop_domain create_function alter_function drop_function create_cast drop_cast create_operator drop_operator create_aggregate drop_aggregate create_index drop_index reindex analyze create_sequence drop_sequence alter_sequence].to_h { |kind| [kind, true] }.freeze
 
-    # Whether running the statement can write. A host can change the tree of a prepared statement,
-    # so the answer is read from the tree each time.
+    # Whether running the statement can write.
     # A nested query is as deep as the parser allows, and a cursor's Fiber has a small stack.
     def self.statement_writes?(statement)
       pending = [statement]
@@ -529,7 +526,7 @@ module JedNative
       summary = ScriptSummary.new(statements_run: 0, rows_affected_total: 0, cost: 0)
       JedNative.split_statements(sql).each do |span|
         statement = prepare_span(sql, span)
-        if %i[begin commit rollback rollback_to savepoint release].include?(statement.ast[:kind])
+        if %i[begin commit rollback rollback_to savepoint release].include?(statement.tree[:kind])
           @engine.instance_variable_set(:@failed, true)
           raise Error.new('0A000', 'transaction control in execute_script')
         end

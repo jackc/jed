@@ -132,14 +132,29 @@ module JedNative
   VERSION = '0.0.0.experimental'
 
   class Statement
-    attr_reader :ast
+    # The parsed tree, for the library's own use.
+    attr_reader :tree
+
     def initialize(sql)
-      @ast = Parser.new(sql, places: :own).parse_statement
+      @tree = Parser.new(sql, places: :own).parse_statement
+    end
+
+    # The tree, for a host that may change it.
+    def ast
+      @lent = true
+      @tree
+    end
+
+    # Whether running the statement can write. The answer is kept only while no host has had the tree.
+    def writes?
+      return Session.statement_writes?(@tree) if @lent
+      @writes = Session.statement_writes?(@tree) if @writes.nil?
+      @writes
     end
 
     # The same statement held to a plan request (plan-replay.md).
     def requesting(choices)
-      dup.tap { |copy| copy.instance_variable_set(:@ast, @ast.merge(plan_request: choices)) }
+      dup.tap { |copy| copy.instance_variable_set(:@tree, @tree.merge(plan_request: choices)) }
     end
   end
 
@@ -160,7 +175,7 @@ module JedNative
     end
     def query_prepared(statement, *params)
       params.map! { |value| HostValues.copy(value) }
-      @engine.run(statement.ast, params).detach
+      @engine.run(statement.tree, params).detach
     end
     alias execute_prepared query_prepared
 

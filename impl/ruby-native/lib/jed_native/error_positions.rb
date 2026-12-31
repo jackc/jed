@@ -349,7 +349,7 @@ module JedNative
     def complete_errors(statement)
       yield
     rescue Error => error
-      @engine.complete_error(error, statement.ast)
+      @engine.complete_error(error, statement.tree)
       raise
     end
   end
