@@ -366,7 +366,7 @@ module JedNative
         untested = join.untested?
         touched = flagged_columns(plan.touched.flatten(1))
         width = plan.input_width
-        fits = JoinedRowSize.new(join.definitions, touched, work_mem) if @spilling && !footprint && !plan.distinct && !plan.aggregate
+        fits = JoinedRowSize.new(join.definitions, touched, work_mem) if @spilling && !footprint
         rows = @spilling && !fits && !footprint ? input_buffer(plan) : []
         frames.call do |frame|
           footprint&.leave(frame)
@@ -381,7 +381,10 @@ module JedNative
           rows.is_a?(Array) ? rows.concat(joined) : joined.each { |row| rows << row }
         end
         next accounted_rows(plan, rows, footprint) if footprint
-        rows.is_a?(SpooledRows) ? rows : RowBuffer.adopt(self, rows, nil, mask: block_facts(plan).mask)
+        next rows if rows.is_a?(SpooledRows)
+        # DISTINCT and grouping may move their own state to scratch, and take their input from there.
+        next input_buffer(plan).hold(rows, fits.taken) if fits && (plan.distinct || plan.aggregate)
+        RowBuffer.adopt(self, rows, nil, mask: block_facts(plan).mask)
       end
       rows && untested ? tested_input(plan, rows) : rows
     end
@@ -396,21 +399,23 @@ module JedNative
     end
 
     # The most that joined rows take up as scratch measures them. Rows within `limit` would not leave memory,
-    # so a sort or a window can have them without measuring each.
+    # so the next stage can have them without measuring each.
     class JoinedRowSize
       DECIMAL = MemorySchedule::DECIMAL_GROUP * (ColumnProgram::MAX_DIGITS / ColumnProgram::GROUP_DIGITS + 1)
 
+      attr_reader :taken
+
       def initialize(definitions, touched, limit)
-        @left = limit
+        @limit, @taken = limit, 0
         forms = touched.to_h { |slot| [slot, ColumnForms.of(definitions[slot])] }
         @texts = touched.select { |slot| forms[slot] == :text }
         @row = MemorySchedule::ROW + definitions.length * MemorySchedule::VALUE + DECIMAL * forms.count { |_, form| form == :decimal }
-        @left = -1 if forms.value?(nil)
+        @limit = -1 if forms.value?(nil)
       end
 
       def take(frame)
-        @left -= frame.length * (@row + @texts.sum { |slot| frame.column(slot).widest }) unless @left.negative?
-        !@left.negative?
+        @taken += frame.length * (@row + @texts.sum { |slot| frame.column(slot).widest }) unless @limit.negative?
+        @taken <= @limit
       end
     end
 
