@@ -212,7 +212,12 @@ module NativeCompiledJoinsTests
     'SELECT count(DISTINCT t.d), sum(DISTINCT t.b) FROM t JOIN u ON t.a = u.id',
     'SELECT t.a, max(t.d), max(t.free) FROM t JOIN u ON t.a = u.id GROUP BY t.a',
     'SELECT DISTINCT u.c, t.d FROM t JOIN u ON t.a = u.id ORDER BY t.d DESC, u.c',
-    'SELECT DISTINCT lower(t.c), t.a % 7 FROM t LEFT JOIN u ON t.a = u.id'
+    'SELECT DISTINCT lower(t.c), t.a % 7 FROM t LEFT JOIN u ON t.a = u.id',
+    # Aggregates that keep or sort their inputs.
+    "SELECT t.a, string_agg(t.c, ','), array_agg(u.d ORDER BY t.b DESC, t.id), count(*) FROM t JOIN u ON t.a = u.id GROUP BY t.a",
+    'SELECT u.flag, percentile_cont(0.3) WITHIN GROUP (ORDER BY t.d), percentile_disc(0.9) WITHIN GROUP (ORDER BY u.c DESC), mode() WITHIN GROUP (ORDER BY t.b) FROM t JOIN u ON t.a = u.id GROUP BY u.flag',
+    "SELECT t.flag, json_agg(t.free), jsonb_agg_strict(t.c ORDER BY u.c), array_agg(DISTINCT u.c) FROM t LEFT JOIN u ON t.a = u.id GROUP BY GROUPING SETS ((t.flag), ())",
+    'SELECT percentile_disc(0.5) WITHIN GROUP (ORDER BY t.c), sum(t.free ORDER BY t.b), jsonb_agg(DISTINCT t.d) FROM t JOIN u ON t.a = u.id'
   ].freeze
 
   # Sorts of one table and of a join, whose rows differ in size.

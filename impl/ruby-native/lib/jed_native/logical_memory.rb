@@ -25,7 +25,8 @@ module JedNative
       when JsonValue then value.binary ? JsonValue.payload(value.value) : value.to_s.bytesize
       when JsonPathValue then value.to_s.bytesize
       when ArrayValue
-        value.dimensions.length * MemorySchedule::ARRAY_DIM + value.sum { |item| value_bytes(item, value.element_type) }
+        bytes = value.dimensions.length * MemorySchedule::ARRAY_DIM + value.length * MemorySchedule::VALUE
+        JoinFootprint::SIZELESS.include?(value.element_type) ? bytes : bytes + value.sum { |item| payload(item, value.element_type) }
       when Array then value.sum { |item| value_bytes(item) }
       when HostValue
         # A value of a fixed-width class counts as a fixed scalar, another by its body (memory.md §3).

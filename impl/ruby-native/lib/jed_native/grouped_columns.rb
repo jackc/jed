@@ -14,8 +14,8 @@ module JedNative
 
     # What an aggregate reads of the rows that pass its FILTER. `rows` are their numbers, or nil for all.
     # `order` lists places in `rows` in the order of its ORDER BY, and `distinct` tells values apart. A set
-    # owes `units` for it whatever its groups.
-    Operands = Struct.new(:rows, :values, :order, :distinct, :units)
+    # owes `units` for it whatever its groups, and `held` is what the footprint knows of those rows.
+    Operands = Struct.new(:rows, :values, :order, :distinct, :units, :held)
 
     # The rows of the groups of every set, or nil. Where they take the place of the groups `together`, that
     # is what they are accounted for.
@@ -135,11 +135,12 @@ module JedNative
 
       def set_rows(set, first)
         numbers, firsts = numbers(set)
-        @footprint&.open(set.empty? ? [[]] : set.map { |slot| column(slot).values_at(*firsts) }.transpose)
+        kept = set.to_h { |slot| [slot, column(slot).values_at(*firsts)] }
+        @footprint&.open(kept.values, kept.keys.map { |slot| @engine.input_slot_type(@plan, slot) }, firsts.length)
         @owed += set.sum { |slot| hashed(slot) } + (set.empty? ? 0 : firsts.length * CostSchedule::STATE_ENTRY)
         results = @plan.aggregates.each_with_index.map { |call, index| results(call, @operands[index], numbers, firsts.length, first) }
         positions, masks = @engine.group_set_shape(@plan, set)
-        keys = @plan.group_keys.each_with_index.map { |slot, index| positions[index] ? column(slot).values_at(*firsts) : Array.new(firsts.length) }
+        keys = @plan.group_keys.each_with_index.map { |slot, index| positions[index] ? kept[slot] : Array.new(firsts.length) }
         rows = [*keys, *results, *masks.map { |mask| Array.new(firsts.length, mask) }].transpose
         @footprint&.close(rows, @together)
         rows
@@ -198,8 +199,9 @@ module JedNative
           values = keys if extra[:within_group]
         end
         distinct = RowNumbers.comparable(values.first, @engine) if extra[:distinct]
+        held = @footprint&.inputs(call, values, keys)
         values = values.map { |column| column && KeyOrder.gather(column, order) } if order && !distinct
-        Operands.new(rows, values, order, distinct, units)
+        Operands.new(rows, values, order, distinct, units, held)
       end
 
       # An expression's values over the rows `rows` numbers, which are `taken`.
@@ -224,17 +226,21 @@ module JedNative
       # The result of an aggregate in each of `count` groups. `numbers` are the groups of all rows.
       def results(call, operands, numbers, count, first)
         numbers = KeyOrder.gather(numbers, operands.rows) if operands.rows
-        values = operands.values
+        values, held, groups = operands.values, operands.held, numbers
         if operands.distinct
           order = fresh(call, operands, numbers)
           values = values.map { |column| KeyOrder.gather(column, order) }
-          @footprint&.distinct(values.first, KeyOrder.gather(numbers, order))
-        else order = operands.order
+          numbers = groups = KeyOrder.gather(numbers, order)
+          held = held&.at(order)
+          @footprint&.distinct(call, values.first, numbers)
+        elsif operands.order then numbers = KeyOrder.gather(numbers, operands.order)
         end
-        numbers = KeyOrder.gather(numbers, order) if order
         @owed += operands.units
         @totals = nil
-        fold(call, values, numbers, count).tap { |results| @footprint&.states(call, values.first, @totals, results) }
+        results = fold(call, values, numbers, count)
+        @footprint&.states(call, values.first, @totals, results)
+        @footprint&.keep(call, held, groups, values.first, results, numbers) if held
+        results
       end
 
       # The places of the values that are new to their group, in the order of the aggregate.
@@ -456,6 +462,18 @@ module JedNative
             list = lists[group]
             list ? list << value : lists[group] = [value]
           end
+          first += 1
+        end
+      end
+
+      # Adds the values, none of which is NULL, to the `totals` of their groups.
+      def add(values, numbers, totals)
+        each_run(numbers.length) { |first, last| add_run(values, numbers, totals, first, last) }
+      end
+
+      def add_run(values, numbers, totals, first, last)
+        while first < last
+          totals[numbers[first]] += values[first]
           first += 1
         end
       end

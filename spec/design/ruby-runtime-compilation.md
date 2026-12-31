@@ -385,8 +385,10 @@ block to the row operators, and so do volatile expressions, subqueries and host 
 DISTINCT over projections that no fold program has numbers its rows in the same way.
 Under a query-memory limit (`group_footprint.rb`) the entries of the groups, their DISTINCT values and their
 rows are added up set by set, in a statement that may spill with the running values as well, and the most that
-the row operators would have held is reserved at the end. Aggregates that keep or order their inputs stay with
-the row operators there, and so does what would not fit or would move to scratch.
+the row operators would have held is reserved at the end. What an aggregate keeps of its inputs is added to the
+group of each, and what it holds once more to finish a group, after a sort, counts when that group leaves. What
+would not fit or would move to scratch stays with the row operators, and in a statement that may spill so do
+`json_object_agg` and aggregates over arrays.
 In a statement that may spill, a fold over one table that no program has takes the rows its scan leaves in this way too,
 provided that all of them fit within work_mem and no ceiling or memory limit applies. Otherwise its groups go to scratch as they grow.
 
