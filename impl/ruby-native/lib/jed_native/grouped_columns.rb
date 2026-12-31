@@ -22,7 +22,7 @@ module JedNative
     def grouped_columns(plan, input, together: false, streamed: false)
       rows = input.resident
       return unless rows && by_column?(rows, @query_memory) && groups_by_column?(plan)
-      return if @query_memory && !GroupFootprint.measures?(self, plan, @spilling, streamed)
+      return if @query_memory && !GroupFootprint.measures?(self, plan, @spilling, values: true)
       footprint = GroupFootprint.new(self, plan, @spilling ? input.reserved : 0, (work_mem if @spilling), streamed) if @query_memory
       groups = paid_together do
         grouping = Grouping.new(self, plan, rows, footprint, together)
@@ -155,7 +155,7 @@ module JedNative
       def set_rows(set, first)
         numbers, firsts = numbers(set)
         kept = set.to_h { |slot| [slot, column(slot).values_at(*firsts)] }
-        @footprint&.open(kept.values, kept.keys.map { |slot| @engine.input_slot_type(@plan, slot) }, firsts.length)
+        @footprint&.open(kept.values, kept.keys.map { |slot| @engine.input_slot_type(@plan, slot) }, firsts.length, numbers)
         @owed += set.sum { |slot| hashed(slot) } + (set.empty? ? 0 : firsts.length * CostSchedule::STATE_ENTRY)
         results = @plan.aggregates.each_with_index.map { |call, index| results(call, @operands[index], numbers, firsts.length, first) }
         positions, masks = @engine.group_set_shape(@plan, set)
@@ -244,20 +244,22 @@ module JedNative
 
       # The result of an aggregate in each of `count` groups. `numbers` are the groups of all rows.
       def results(call, operands, numbers, count, first)
-        numbers = KeyOrder.gather(numbers, operands.rows) if operands.rows
+        rows = operands.rows
+        numbers = KeyOrder.gather(numbers, rows) if rows
         values, held, groups = operands.values, operands.held, numbers
         if operands.distinct
           order = fresh(call, operands, numbers)
           values = values.map { |column| KeyOrder.gather(column, order) }
           numbers = groups = KeyOrder.gather(numbers, order)
           held = held&.at(order)
+          rows = rows ? KeyOrder.gather(rows, order) : order
           @footprint&.distinct(call, values.first, numbers)
         elsif operands.order then numbers = KeyOrder.gather(numbers, operands.order)
         end
         @owed += operands.units
         @totals = @packed = nil
         results = fold(call, values, numbers, count)
-        @footprint&.states(call, values.first, @totals, results, numbers, @packed)
+        @footprint&.states(call, values.first, @totals, results, rows: rows, packed: @packed)
         @footprint&.keep(call, held, groups, values.first, results, numbers) if held
         results
       end

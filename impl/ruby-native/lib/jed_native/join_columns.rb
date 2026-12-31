@@ -188,7 +188,7 @@ module JedNative
       join_attempt(plan, plan.residual_filter && (measured || filter_waits?(plan)) ? :measured : :fold) do |join, frames, footprint|
         state = join.state
         groups = PlanColumns::ColumnGroups.new(join.keys.length) if join.grouped?
-        footprint.watched = shrinking_folds(plan).map { |call| call.args.first.value } if footprint && @spilling
+        join = join.variant(tracked: :rows) || JoinFrames.decline if footprint && @spilling && (footprint.lookups? || join.shrinks?)
         inputs = join.bulk? ? [] : column_inputs(join) || JoinFrames.decline
         run = JoinRun.new(self, join, JoinSource.new(frames, footprint), inputs, state: state, units: 0, width: plan.aggregates.length, groups: groups)
         case run.call(fits: groups && group_allowance(join, groups))
@@ -207,13 +207,7 @@ module JedNative
 
     # Whether the size of what a fold holds follows from its joined rows and its groups.
     def measured_fold?(plan)
-      plan.group_expressions.all? { |key| JoinFootprint::SIZELESS.include?(key.type) } &&
-        (!@spilling || shrinking_folds(plan).then { |calls| calls.empty? || calls.all? { |call| call.args.first.kind == :column } && grouped_probes(plan).nil? })
-    end
-
-    # In scratch the least or greatest text or decimal so far is measured, which may shrink.
-    def shrinking_folds(plan)
-      plan.aggregates.select { |call| %w[min max].include?(call.value) && !JoinFootprint::SIZELESS.include?(call.args.first.type) }
+      plan.group_expressions.all? { |key| JoinFootprint::SIZELESS.include?(key.type) }
     end
 
     # The rows of the groups, once the account has held what the row lanes would: the joined rows with their
@@ -223,7 +217,7 @@ module JedNative
              else [join.folds.map { |fold| fold_result(fold, run.state) }]
              end
       if @spilling
-        shrunk = footprint.widest * (groups ? groups.length : 1)
+        shrunk = run.shrunk
         states = MemorySchedule::ENTRY + group_state_bytes(join, run) unless groups
         states ||= groups.bytes(join.keys.map(&:type)) + Array.new(groups.length) { |group| group_state_bytes(join, run, group) }.sum
         keys = rows.sum { |row| LogicalMemory.row_bytes(row.first(join.keys.to_a.length)) }

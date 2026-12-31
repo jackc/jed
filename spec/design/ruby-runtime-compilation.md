@@ -398,12 +398,14 @@ rows are added up set by set, in a statement that may spill with the running val
 the row operators would have held is reserved at the end. What an aggregate keeps of its inputs is added to the
 group of each, and what it holds once more to finish a group, after a sort, counts when that group leaves. What
 would not fit or would move to scratch stays with the row operators, and in a statement that may spill so do
-`json_object_agg`, aggregates over arrays, and the least or greatest text.
+`json_object_agg` and aggregates over arrays.
 In a statement that may spill, or under a limit, a fold over one table that no program has takes the rows its
 scan leaves in this way too, provided that all of them fit within work_mem and what is left of the memory limit.
 The account then gives the rows back and holds only the groups, since the row lanes fold each row as they read
-it. Where a running value may have become shorter, a pass over the rows finds the most they held. Otherwise the
-groups go to scratch as they grow.
+it. Otherwise the groups go to scratch as they grow.
+A running text or decimal can become shorter: a sum by a value of the other sign, the least or greatest value by
+one with fewer digits or characters. A pass over the rows then finds the most that the groups held. Over a scan
+each fold settles its own change, over rows in memory the folds of a row do so together (memory.md §6.6).
 
 A filter over such rows without a program of its own block, as over the rows of a CTE or a join, tests them in
 a program of its own. The subqueries that its first row asks for run before it.
@@ -483,14 +485,14 @@ What the texts and decimals of a leaf or run hold is kept with its columns, at 8
 position like the values. The rows that one left row finds count for the peak only near the end of a stage: before that,
 rows that were joined later hold more. Only the last frame is therefore gone through row by row, from its end until
 no row before can have been at more. A sort with a small LIMIT measures the rows that stay once they are known.
-Computed sort keys count beside every joined row, by what the keys owe. A fold in a statement that may spill
-measures the least or greatest text or decimal of each group, which may have been larger before. The widest
-value seen bounds that, and the join starts over in the row lanes where the bound could have been the peak.
+Computed sort keys count beside every joined row, by what the keys owe. Where the running values of a fold in a
+statement that may spill can have shrunk by more than the row of a group takes up, the variant of the program that
+follows them runs.
 In a statement that may spill, the notes of the rows that a RIGHT
 or FULL join has matched count as well, and chains of lookups stay with the row lanes. Counts and sums over
 lookups by primary key have a join of their own there, which holds no joined rows (memory.md §6.6). The fold by
 column accounts for its tables, waiting keys and kept matches instead (`grouped_join_footprint.rb`), as long as
-all of them find room.
+all of them find room and no running value has shrunk, since how many matches were kept at that time is not known.
 
 **Subqueries by lookup** (`column_lookups.rb`). A program over one table can test subqueries by
 looking a value up, and adds up what the row lanes would charge:

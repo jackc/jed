@@ -270,6 +270,51 @@ module NativeCompiledColumnsTests
     end
   end
 
+  # Running values that shrink: each group folds wide values first and then takes them back, or meets shorter ones.
+  SHRINKING = ['sum(p.d)', 'sum(p.b), min(p.c)', 'min(p.c), sum(p.b), max(p.c)', 'max(p.n)', 'avg(p.e), max(p.d), count(*)', 'sum(DISTINCT p.b), sum(p.d) FILTER (WHERE p.id > 5)',
+               Array.new(9) { |factor| "sum(p.e + #{factor})" }.join(', ')].freeze
+  SHRINKING_INPUTS = {
+    'p' => :column_groups, '(SELECT * FROM p WHERE id >= 0) p' => :fused_groups, 'p WHERE sid IN (SELECT id FROM s)' => nil,
+    'p JOIN s ON s.id = p.sid' => nil, 'p JOIN s ON s.z = p.sid' => nil, '(SELECT * FROM p ORDER BY id LIMIT 280) p' => nil
+  }.freeze
+
+  def groups_that_shrink_held_more
+    Dir.mktmpdir('jed-shrinking') do |directory|
+      database = JedNative.create(File.join(directory, 'groups.jed'))
+      database.execute('CREATE TABLE s (id i32 PRIMARY KEY, z i32)')
+      database.execute('INSERT INTO s SELECT x, x % 3 FROM generate_series(0, 49) x')
+      database.execute('CREATE TABLE p (id i32 PRIMARY KEY, a i32, sid i32, d numeric(12,2), e numeric(38,0), b i64, n numeric, c text)')
+      wide = '9' * 36
+      rounds = [['9999999999.99', wide, 9_223_372_036_854_775_807, '9.99999999', "'m'"],
+                ['-9999999999.99', "-#{wide}", -9_223_372_036_854_775_807, '10', "'b#{'x' * 60}'"], ['0.01', '5', '1', '3', "'A'"]]
+      database.execute("INSERT INTO p VALUES #{Array.new(300) { |id| "(#{id}, #{id % 100}, #{id % 50}, #{rounds[id / 100].join(', ')})" }.join(', ')}")
+      SHRINKING_INPUTS.each do |input, lane|
+        SHRINKING.product(['p.a', nil]).each do |folds, key|
+          sql = "SELECT #{"#{key}, " if key}#{folds} FROM #{input}#{" GROUP BY #{key}" if key}"
+          Grouped::TALLY.clear
+          peaks = [Off, On].map do |options|
+            outcome(database, sql, :query, options.merge(max_query_memory_bytes: 10_000_000))
+            Accounts::LAST[0].peak
+          end
+          assert(peaks.uniq.length == 1, "a file held at most #{peaks} for #{sql}")
+          assert(Grouped::TALLY[lane] == 1, "ran #{sql} by #{Grouped::TALLY}") if lane && key && folds == SHRINKING[0]
+          [-1, 0].each { |change| same_answers(database, sql, :query, max_query_memory_bytes: peaks[0] + change) }
+          [peaks[0] / 2, 20_000].each { |bytes| same_answers(database, sql, :query, work_mem: bytes, max_query_memory_bytes: 10_000_000) }
+        end
+      end
+    end
+  end
+
+  # A cost ceiling that the scan of a derived table reaches comes before a limit without room for the one group.
+  def the_first_limit_is_reported
+    stores(300, false) do |database, store|
+      ['SELECT count(*) FROM (SELECT id, a FROM t WHERE id > 5) x', 'SELECT max(a) FROM (SELECT id, a FROM t) x WHERE a < 9'].each do |sql|
+        assert(outcome(database, sql, :query, On.merge(max_cost: 1, max_query_memory_bytes: 1))[0] == '54P01', "#{store} ran out of memory first for #{sql}")
+        [1, 2, 5, 60].product([1, 31, 32, 64]).each { |cost, bytes| same_answers(database, sql, :query, max_cost: cost, max_query_memory_bytes: bytes) }
+      end
+    end
+  end
+
   # A typed column belongs to one version of the rows.
   def writes_are_seen
     stores(300, true) do |database, store|
@@ -396,6 +441,8 @@ module NativeCompiledColumnsTests
     ceilings_stop_cursors_after_the_same_rows
     limits_fall_where_they_did
     groups_account_for_their_scan
+    groups_that_shrink_held_more
+    the_first_limit_is_reported
     puts 'ruby-native compiled columns: decoding, versions, limits, spilling, cursors and cache bounds passed'
   end
 end

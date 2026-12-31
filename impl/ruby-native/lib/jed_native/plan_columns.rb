@@ -75,7 +75,7 @@ module JedNative
       end
 
       # The same block, whose program does more: with `slots` it also tells which rows pass the filter, and a
-      # `tracked` one follows what its groups hold. nil where it has no program.
+      # `tracked` one follows what its groups hold, by :folds or by :rows. nil where it has no program.
       def variant(slots: false, tracked: false)
         @variants ||= {}
         plan = @variants[[slots, tracked]] ||= dup.tap { |copy| copy.vary(slots, tracked) }
@@ -85,6 +85,7 @@ module JedNative
       def vary(slots, tracked)
         @variants = nil
         @outputs, @tracked = (:slots if slots), tracked
+        @bulk = false if tracked
         @layouts, @kernels = {}, {}
       end
 
@@ -153,7 +154,7 @@ module JedNative
       def state_bytes(widest)
         values = MemorySchedule::VALUE
         @folds.sum do |fold|
-          number = fold.form == :decimal ? MemorySchedule::DECIMAL_GROUP * ((fold.digits + ColumnProgram::SUM_DIGITS) / ColumnProgram::GROUP_DIGITS + 1) : 0
+          number = number_bytes(fold)
           values + case fold.op
                    when :count_star, :count then values
                    when :sum, :average then (fold.form == :float ? 5 : 2) * values + number
@@ -162,11 +163,24 @@ module JedNative
         end
       end
 
+      # Whether a group may once have held so much more than when it is finished that its row, which is made
+      # beside it, does not take up as much.
+      def shrinks?
+        return true unless layout(false)
+        payloads = @folds.sum { |fold| %i[text varying].include?(fold.form) ? Float::INFINITY : number_bytes(fold) }
+        payloads > MemorySchedule::ROW + (@keys.to_a.length + @folds.length) * MemorySchedule::VALUE
+      end
+
       def text_folds
         @text_folds ||= @folds.select { |fold| fold.form == :text }.map { |fold| layout(false).ordinals.index(fold.argument.value) }
       end
 
       private
+
+      # The most that the digits of a running value hold.
+      def number_bytes(fold)
+        fold.form == :decimal ? MemorySchedule::DECIMAL_GROUP * ((fold.digits + ColumnProgram::SUM_DIGITS) / ColumnProgram::GROUP_DIGITS + 1) : 0
+      end
 
       # With `scales` the program takes a column without a typed form, as a decimal that may have several scales, as the
       # evaluator reads it.
@@ -270,6 +284,9 @@ module JedNative
       end
 
       def folded = @state[ColumnProgram::KEPT]
+
+      # How much more the groups held at some time than they do now, of a `tracked` program.
+      def shrunk = @state[ColumnProgram::MOST] - @state[ColumnProgram::HELD]
 
       # How many rows of the scan come before one of the batch at hand.
       def reached(row) = @visited + row - @first
@@ -569,7 +586,7 @@ module JedNative
     # The finished groups of a columnar fold, or nil.
     def column_groups(plan)
       columnar = column_plan(plan) or return
-      columnar = columnar.variant(tracked: true) || return if columnar.grouped? && @spilling && @query_memory
+      columnar = columnar.variant(tracked: :folds) || return if columnar.grouped? && @spilling && @query_memory
       attempt = meter_mark
       # The row lanes test a row before they pay for it, with the one group open where there are no keys.
       run, groups = column_run(plan, columnar, width: plan.aggregates.length, before: ->(_) { [0, columnar.grouped? ? 0 : MemorySchedule::ENTRY] })
@@ -581,6 +598,8 @@ module JedNative
     def fold_columns(plan, columnar, run, groups, attempt, input: nil)
       return unless run
       if !groups && @query_memory && input.nil?
+        # The row lanes tell whether a ceiling comes before a limit that has no room for the one group.
+        return discard_column_run(attempt) unless query_memory_room?(MemorySchedule::ENTRY)
         owner = query_memory_owner
         query_memory_add(owner, MemorySchedule::ENTRY)
       end
@@ -610,7 +629,7 @@ module JedNative
       return finish_column_groups(plan, columnar, run, groups, input) || discard_column_run(attempt) if groups
       row = columnar.folds.map { |fold| fold_result(fold, run.state) }
       query_memory_release(owner) if owner
-      return discard_column_run(attempt) if input && !scanned_groups_fit?(plan, input, run.folded, [row], totals: columnar.folds.map { |fold| decimal_totals(fold, run.state, nil) })
+      return discard_column_run(attempt) if input && !scanned_groups_fit?(plan, input, run.folded, [row], totals: columnar.folds.map { |fold| decimal_totals(fold, run.state, nil) }, shrunk: run.shrunk)
       RowBuffer.new(self).push(row)
     end
 
@@ -636,7 +655,7 @@ module JedNative
       rows = [*group_key_columns(columnar, groups), *columnar.folds.map { |fold| fold_results(fold, run.state) }].transpose
       if input
         totals = columnar.folds.map { |fold| decimal_totals(fold, run.state, groups) }
-        return unless scanned_groups_fit?(plan, input, run.folded, rows, totals: totals)
+        return unless scanned_groups_fit?(plan, input, run.folded, rows, totals: totals, shrunk: run.shrunk)
       elsif @spilling then held.release
       elsif held then query_memory_release(held)
       else return RowBuffer.adopt(self, rows, nil)

@@ -37,7 +37,8 @@ module JedNative
 
     # The state a kernel keeps between calls: what its filter and its folds owe beside the rows
     # themselves, the rows it kept, then the slots of the folds. In a grouped fold each slot is an array
-    # over the groups, and a `tracked` one keeps what its groups hold in scratch and the most they held.
+    # over the groups. A `tracked` one keeps what its groups hold in scratch and the most they held, after each
+    # of the :folds of a row or once for all of them at the end of the :rows (memory.md §6.6, §6.6.1).
     FILTERING, FOLDING, KEPT, HELD, MOST, SLOTS = 0, 1, 2, 3, 4, 5
 
     # What a sum of decimals starts from.
@@ -1329,16 +1330,27 @@ module JedNative
         # An entry with the keys, the number of the group, and the running values.
         sizes = values.filter_map { |read| payload_of(read.code, read.form) if %i[text decimal].include?(read.form) }
         line("held += #{[MemorySchedule::ENTRY + (keys.length + 1 + places) * MemorySchedule::VALUE, *sizes].join(' + ')}")
+        # Groups that are settled by row keep their keys in a spool as well.
+        line("held += #{[MemorySchedule::ROW + keys.length * MemorySchedule::VALUE, *sizes].join(' + ')}") if @tracked == :rows
       end
       @indent -= 1
       line('end')
+    end
+
+    # Changes what a group's running value holds. Where each fold settles its own, what the ones before it
+    # hold counts even if this one becomes shorter.
+    def resized(bytes)
+      line('most = held if held > most') if @tracked == :folds
+      line("held += #{bytes}")
     end
 
     # Adds what a decimal sum has come to hold. Most rows leave it as wide as it was.
     def grown(total, before)
       sizes = [total, before].map { |code| magnitude(code) }
       groups = sizes.map { |size| "(#{size} < 10000 ? #{size} == 0 ? 0 : 4 : #{size} < 100000000 ? 8 : ::JedNative::ColumnProgram.groups(#{size}) * #{MemorySchedule::DECIMAL_GROUP})" }
-      line("held += #{groups[0]} - #{groups[1]} unless #{sizes.map { |size| "#{size} >= 100000000 && #{size} < 1000000000000" }.join(' && ')}")
+      line("unless #{sizes.map { |size| "#{size} >= 100000000 && #{size} < 1000000000000" }.join(' && ')}")
+      branch { resized("#{groups[0]} - #{groups[1]}") }
+      line('end')
     end
 
     # What a value holds beside its slot.
@@ -1392,6 +1404,7 @@ module JedNative
             line("#{total} = ::JedNative::ColumnProgram::NOTHING if #{total}.nil?")
             line("#{@work} += ::JedNative::ScalarWork.decimal_units('+', #{total}, #{read.code}) - 1")
             line("#{first} = #{total}.accumulate(#{read.code})")
+            resized("::JedNative::ColumnProgram.payload(#{first}.coefficient) - ::JedNative::ColumnProgram.payload(#{total}.coefficient)") if @tracked
           else
             line("#{first} = #{total}.nil? ? #{fold.form == :float ? '0.0 + ' : ''}#{read.code} : #{total} + #{read.code}")
           end
@@ -1459,7 +1472,7 @@ module JedNative
         @indent += 1
         text_work(extreme, read.code)
         line("if (#{read.code} <=> #{extreme}) #{sign} 0")
-        line("  held += #{read.code}.bytesize - #{extreme}.bytesize") if @tracked
+        branch { resized("#{read.code}.bytesize - #{extreme}.bytesize") } if @tracked
         line("  #{slot} = #{read.code}")
         line('end')
         @indent -= 1
@@ -1467,7 +1480,7 @@ module JedNative
       else
         line("return if #{read.code} != #{read.code}") if fold.form == :float
         line("if #{extreme}.nil? || #{read.code} #{sign} #{extreme}")
-        line("  held += #{payload_of(read.code, :decimal)} - #{payload_of(extreme, :decimal)}") if @tracked && fold.form == :decimal
+        branch { resized("#{payload_of(read.code, :decimal)} - #{payload_of(extreme, :decimal)}") } if @tracked && fold.form == :decimal
         line("  #{slot} = #{read.code}")
         line('end')
       end

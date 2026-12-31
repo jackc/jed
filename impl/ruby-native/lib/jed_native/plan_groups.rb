@@ -156,7 +156,8 @@ module JedNative
       columnar = column_plan(plan) or return
       if @query_memory
         input = scanned_input(plan) or return
-        columnar = columnar.variant(slots: true) || return if input.slots
+        tracked = :rows if @spilling && columnar.shrinks?
+        columnar = columnar.variant(slots: !input.slots.nil?, tracked: tracked) || return if input.slots || tracked
       end
       attempt = meter_mark
       run, groups = column_run(plan, columnar, width: plan.aggregates.length, before: :scan, input: input)

@@ -51,13 +51,12 @@ module JedNative
     end
 
     def leave(_frame) = nil
-    def widest = 0
+    def lookups? = true
 
-    def fold_peak(rows, _keys, states, entries, _shrunk)
+    def fold_peak(rows, _keys, states, entries, shrunk)
       output = rows.sum { |row| LogicalMemory.row_bytes(row) }
       inputs = @order.drop(1).map { |index| @scanned[index] }
-      # Totals that shrink may have been larger before.
-      JoinFrames.decline if [*inputs, *@tables, states + rows.length * SLACK, entries, output].max > @budget
+      JoinFrames.decline if [*inputs, *@tables, states + shrunk, entries, output].max > @budget
       level = most = 0
       @tables.each_with_index do |table, step|
         most = [most, level + inputs[step] + table].max
@@ -65,7 +64,8 @@ module JedNative
       end
       level += @counted.positive? ? counted(level, states + entries) : lookups
       most = [most, level + states + entries, states + entries + output].max
-      JoinFrames.decline if most + SLACK > @room
+      # How many matches were kept when the groups held the most is not known.
+      JoinFrames.decline if most > @room || shrunk.positive? && level + states + entries + shrunk > most
       most
     end
 

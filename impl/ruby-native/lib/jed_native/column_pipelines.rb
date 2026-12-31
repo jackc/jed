@@ -127,6 +127,7 @@ module JedNative
       # Collated text takes its collation with it, which a typed column does not hold.
       return if (labeled_collations? || @native_text_compilation_disabled) && columnar.text?
       return unless columnar.bulk? || first_subqueries_ran?(plan.residual_filter, columnar, input.rows)
+      columnar = columnar.variant(tracked: :rows) || return if @spilling && @query_memory && columnar.shrinks?
       inputs = columnar.bulk? ? [] : column_inputs(columnar) or return
       groups = PlanColumns::ColumnGroups.new(columnar.keys.length) if columnar.grouped?
       run = PlanColumns::ColumnRun.new(self, columnar, BufferSource.new(input.rows, columnar.definitions), inputs,
@@ -139,7 +140,7 @@ module JedNative
     # Whether what the row operators would hold to fold `input` follows from how many rows pass the filter.
     def measured_buffer?(plan, input)
       return false unless plan.group_expressions.empty? && GroupFootprint.measures?(self, plan, @spilling)
-      return false if @spilling && (input.reserved > work_mem || plan.aggregates.any? { |call| call.value == 'max' && call.args.first.type == 'decimal' })
+      return false if @spilling && input.reserved > work_mem
       plan.residual_filter.nil? || JoinFootprint::Payload.new(plan.relations.first.columns, touched_ordinals(plan, 0)).none?
     end
 
@@ -158,7 +159,7 @@ module JedNative
       footprint = GroupFootprint.new(self, plan, @spilling ? kept : 0, (work_mem if @spilling))
       footprint.open(keys, columnar.keys.to_a.map(&:type), count)
       columnar.folds.zip(results) { |fold, values| footprint.states(fold.call, [], decimal_totals(fold, run.state, groups), values) }
-      footprint.close(rows, false)
+      footprint.close(rows, false, shrunk: run.shrunk)
       dropped = input.reserved - kept
       return discard_column_run(attempt) unless footprint.fits?(dropped) && (!@spilling || query_memory_room?(kept))
       debit(owed)
@@ -195,7 +196,7 @@ module JedNative
     # The finished groups of a block that folds the output of the blocks below it, or nil.
     def fused_groups(plan)
       with_fused_plan(plan) do |columnar, base|
-        columnar = columnar.variant(tracked: true) || next if columnar.grouped? && @spilling && @query_memory
+        columnar = columnar.variant(tracked: :folds) || next if columnar.grouped? && @spilling && @query_memory
         attempt = meter_mark
         run, groups = column_run(base, columnar, width: plan.aggregates.length)
         # The row pipeline folds everything itself where the groups may not fit.

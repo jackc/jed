@@ -91,14 +91,15 @@ module JedNative
 
     # What the row operators hold of the input of a block that groups by column, or nil where that is not known.
     def scanned_input(plan)
-      return if !GroupFootprint.measures?(self, plan, @spilling) || @spilling && plan.aggregates.any? { |call| call.value == 'max' && call.type == 'decimal' }
+      return unless GroupFootprint.measures?(self, plan, @spilling)
       InputFootprint.of(self, plan, @spilling, plan.group_expressions)
     end
 
     # Accounts for the `count` rows of the input and for the groups they made, whose rows are `rows`, or
     # answers false where they do not fit. `sets` are a DISTINCT aggregate, the values its groups have seen
-    # and the group of each, and `totals` the decimal sums of the aggregates.
-    def scanned_groups_fit?(plan, input, count, rows, sets: nil, totals: nil)
+    # and the group of each, `totals` the decimal sums of the aggregates, and `shrunk` how much more the
+    # groups held at some time.
+    def scanned_groups_fit?(plan, input, count, rows, sets: nil, totals: nil, shrunk: 0)
       owner = input.hold(input.kept(count)) or return false
       footprint = GroupFootprint.new(self, plan, @spilling ? owner.bytes : 0, (work_mem if @spilling))
       footprint.appended(input.values(count, plan.group_expressions))
@@ -111,7 +112,7 @@ module JedNative
         footprint.distinct(call, values.values_at(*seen), numbers.values_at(*seen))
       end
       plan.aggregates.each_with_index { |call, index| footprint.states(call, EMPTY, totals&.at(index), columns[width + index] || EMPTY) }
-      footprint.close(rows, false)
+      footprint.close(rows, false, shrunk: shrunk)
       footprint.fits?.tap do |fits|
         footprint.account if fits
         query_memory_release(owner)
