@@ -413,3 +413,27 @@ Result
 -
 1
 1
+
+# A grouped hash join does not count the columns nothing reads in its hash table (memory.md §3, §6.6).
+statement ok
+CREATE TABLE unread_f (id i32 PRIMARY KEY, a i32, flag i32, amt i32)
+
+statement ok
+INSERT INTO unread_f SELECT n, n % 20 + 1, n % 3, n FROM generate_series(1, 200) g(n)
+
+statement ok
+CREATE TABLE unread_d (id i32 PRIMARY KEY, note text)
+
+statement ok
+INSERT INTO unread_d SELECT n, repeat('x', 500) FROM generate_series(1, 20) g(n)
+
+# max_query_memory_bytes: 25000
+query II
+SELECT f.a, sum(CASE WHEN f.flag = 0 THEN f.amt ELSE 0 END) FROM unread_f f JOIN unread_d d ON d.id = f.a GROUP BY f.a ORDER BY 1 LIMIT 3
+----
+1
+360
+2
+243
+3
+306

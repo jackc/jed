@@ -176,8 +176,7 @@ module JedNative
       probes.each { |probe| discard(probe.table) }
       output = stage_rows
       groups = state.groups
-      charge_state_entry(groups.keys.length)
-      finish_spilled_groups(plan, plan.group_sets.first, groups, output)
+      finish_spilled_groups(plan, plan.group_sets.first, groups, output, unpaid: true)
     end
 
     GroupedJoinRun = Struct.new(:groups, :probes, :sums, :row, :joined, :lookups)
@@ -215,7 +214,13 @@ module JedNative
         profile&.at(:scan, probe.index)
         input = relation_rows(plan, probe.index)
         profile&.at(:join, step)
-        probe.table = scratch(PlanRelations::SpilledJoinTable, [probe.key], plan.relations[probe.index].offset).build(input.rows)
+        rows = input.rows
+        unless @spilling
+          # A row in memory still has the columns nothing reads, which the table does not hold.
+          columns = touched_ordinals(plan, probe.index)
+          rows = rows.lazy.map { |row| place_row(Array.new(row.length), 0, row, columns) }
+        end
+        probe.table = scratch(PlanRelations::SpilledJoinTable, [probe.key], plan.relations[probe.index].offset).build(rows)
         input.close
       end
     end
@@ -292,8 +297,8 @@ module JedNative
       charge_hash_keys(key)
       state.groups.update(key) do |group, _|
         plan.aggregates.each_with_index { |call, index| fold_joined(state, call, index, group, weight, totals) }
+        debit((@cost - before) * (weight - 1))
       end
-      debit((@cost - before) * (weight - 1))
     end
 
     def fold_joined(state, call, index, group, weight, totals)

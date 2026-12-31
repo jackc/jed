@@ -75,9 +75,11 @@ module JedNative
       output
     end
 
-    def finish_spilled_groups(plan, set, groups, output)
+    # `unpaid` groups are paid for as each is finished.
+    def finish_spilled_groups(plan, set, groups, output, unpaid: false)
       positions, masks = group_set_shape(plan, set)
       groups.finish(output) do |key, state|
+        charge_state_entry if unpaid
         keys = positions.map { |position| position && key[position] }
         keys + with_group_row(keys) { groups.results(state) } + masks
       end
