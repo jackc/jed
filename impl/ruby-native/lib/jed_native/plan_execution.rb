@@ -495,7 +495,11 @@ module JedNative
 
     def check_row_counts(plan)
       statement = plan.statement
-      select_window_bounds(statement) if statement[:limit] || statement[:offset]
+      select_window_bounds(statement) unless [statement[:limit], statement[:offset]].all? { |count| count.nil? || plain_count?(count) }
+    end
+
+    def plain_count?(node)
+      node[:kind] == :literal && node[:value].is_a?(Integer) && !node[:value].negative?
     end
 
     def block_facts(plan)

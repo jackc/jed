@@ -360,18 +360,17 @@ module JedNative
       query_memory_release(visited) if visited
     end
 
+    # The pages a walk of the keys from `lower` to `upper` visits. All leaves lie at one depth, so those
+    # below one node are counted together.
     def tree_page_count(root, lower = nil, upper = nil)
       return 0 unless root
-      count = 0
-      visit = lambda do |node|
-        count += 1
-        return if node[:children].empty?
-        first = lower ? (node[:keys].bsearch_index { |key| key > lower } || node[:keys].length) : 0
-        last = upper ? (node[:keys].bsearch_index { |key| key >= upper } || node[:keys].length) : node[:children].length - 1
-        (first..last).each { |index| visit.call(node[:children][index]) } if first <= last
-      end
-      visit.call(root)
-      count
+      children = root[:children]
+      return 1 if children.empty?
+      first = lower ? (root[:keys].bsearch_index { |key| key > lower } || root[:keys].length) : 0
+      last = upper ? (root[:keys].bsearch_index { |key| key >= upper } || root[:keys].length) : children.length - 1
+      return 1 if first > last
+      return last - first + 2 if children[first][:children].empty?
+      (first..last).sum(1) { |index| tree_page_count(children[index], (lower if index == first), (upper if index == last)) }
     end
 
     private
