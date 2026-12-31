@@ -647,10 +647,7 @@ module JedNative
           name ? names << name : expressions << expression
         end
         names = names.uniq.sort
-        if conflict[:predicate]
-          schema_expression_structure(conflict[:predicate], :conflict)
-          premise = compile(conflict[:predicate], scope)
-        end
+        premise = compile_conflict_predicate(conflict[:predicate], scope) if conflict[:predicate]
         arbiters.select! do |arbiter|
           next false unless decorations_match && arbiter[:kind] != :exclude && arbiter[:columns]&.compact&.uniq&.sort == names
           keys = arbiter[:elements].each_with_index.filter_map do |element, position|
@@ -671,6 +668,19 @@ module JedNative
                       expressions: arbiter[:elements].map { |element| compile_bound(element[:expr], scope, arbiter[:host_deps]) },
                       predicate: compile_bound_predicate(arbiter, scope))
       end
+    end
+
+    # A conflict target's names resolve before a parameter is bound. Which index matches it is found later.
+    def check_conflict_target(t, conflict)
+      scope = table_columns(t)
+      conflict[:elements]&.each { |element| resolve_conflict_element(element, t[:columns], scope) }
+      compile_conflict_predicate(conflict[:predicate], scope) if conflict[:predicate]
+      conflict_arbiters(t, conflict) if conflict[:constraint]
+    end
+
+    def compile_conflict_predicate(node, scope)
+      schema_expression_structure(node, :conflict)
+      compile(node, scope)
     end
 
     # An inference element (upsert.md §2): a column, or an expression spelled like an index key.

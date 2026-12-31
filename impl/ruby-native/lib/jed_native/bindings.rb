@@ -365,15 +365,18 @@ module JedNative
         table = view ? { name: node[:table], columns: @engine.send(:view_schema, view) } : @engine.table(node[:table])
         scope = @engine.table_columns(table, node[:alias] || node[:table]).map { |column| column.merge(binding_scope: @scope_depth) } + outer
         if node[:kind] == :insert
-          columns = node[:columns] ? node[:columns].map { |name| table[:columns].find { |column| column[:name] == name } } : table[:columns]
+          columns = table[:columns]
+          columns = columns.values_at(*@engine.send(:mutation_target_indices, table, node[:columns], SourcePosition.part(node[:columns], :names))) if node[:columns]
           # A VALUES row sees no column, not even those of the table it goes to.
           named, @validate_names = @validate_names, true
           (node[:rows] || []).each do |row|
-            row.each_with_index { |value, i| assignment(value, columns[i], outer) if columns[i] }
+            raise Error.new('42601', 'INSERT column count mismatch') unless row.length == columns.length || node[:default_values]
+            row.each_with_index { |value, i| assignment(value, columns[i], outer) }
           end
           @validate_names = named
           statement(node[:query], outer, columns) if node[:query]
           if (conflict = node[:on_conflict])
+            @engine.send(:check_conflict_target, table, conflict) unless view
             conflict_scope = scope + @engine.table_columns(table, 'excluded')
             (conflict[:assignments] || []).each do |item|
               assignment(item[:expr], table[:columns].find { |column| column[:name] == item[:column] }, conflict_scope)
