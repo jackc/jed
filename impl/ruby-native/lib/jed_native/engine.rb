@@ -553,8 +553,6 @@ module JedNative
     def select_window_bounds(stmt)
       offset = stmt[:offset] ? evaluate(compile(stmt[:offset], []), []) || 0 : 0
       limit = stmt[:limit] ? evaluate(compile(stmt[:limit], []), []) : nil
-      raise Error.new('2201X', 'negative OFFSET') if offset.negative?
-      raise Error.new('2201W', 'negative LIMIT') if limit && limit.negative?
       [offset, limit]
     end
 

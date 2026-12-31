@@ -471,7 +471,6 @@ module JedNative
     # Blocks --------------------------------------------------------------
 
     def execute_select(plan, root)
-      check_row_counts(plan)
       block_facts(plan)
       run_block_sources(plan)
       output = SelectOutput.new(self, plan, root && !collects_output?(plan), block_code(plan))
@@ -496,15 +495,6 @@ module JedNative
       elsif distinct_scan?(plan) then column_distinct(plan, output)
       else stream_pipeline(plan, output)
       end
-    end
-
-    def check_row_counts(plan)
-      statement = plan.statement
-      select_window_bounds(statement) unless [statement[:limit], statement[:offset]].all? { |count| count.nil? || plain_count?(count) }
-    end
-
-    def plain_count?(node)
-      node[:kind] == :literal && node[:value].is_a?(Integer) && !node[:value].negative?
     end
 
     def block_facts(plan)

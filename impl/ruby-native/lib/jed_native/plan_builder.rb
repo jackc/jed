@@ -133,7 +133,10 @@ module JedNative
         next unless statement[clause]
 
         value = constant(compile(statement[clause], []))&.value
-        value if value.is_a?(Integer)
+        next unless value.is_a?(Integer)
+        raise Error.new(clause == :limit ? '2201W' : '2201X', "negative #{clause.upcase}") if value.negative?
+
+        value
       end
     end
 

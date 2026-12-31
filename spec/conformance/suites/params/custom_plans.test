@@ -898,6 +898,15 @@ Full scan; touched=1; ordered: pk ordered
 1000
 2004
 
+# A negative count is an error of planning (grammar.md §9), so EXPLAIN raises it too.
+# params: -1
+statement error 2201W
+EXPLAIN SELECT id FROM items ORDER BY id LIMIT $1
+
+# params: -1
+statement error 2201X
+EXPLAIN SELECT id FROM items ORDER BY id OFFSET $1
+
 # --- The same statement again with a value that needs another plan ---
 statement ok
 CREATE TABLE again (id i32 PRIMARY KEY, a i32, b i32, s text)

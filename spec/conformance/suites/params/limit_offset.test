@@ -118,6 +118,12 @@ SELECT id FROM t ORDER BY id LIMIT $1 OFFSET $2
 statement error 2201W
 SELECT id FROM t LIMIT $1
 
+# The error comes before the arms of a set operation are read, and so before a cost ceiling.
+# params: -1
+# max_cost: 1
+statement error 2201W
+SELECT id FROM t UNION SELECT 3 LIMIT $1
+
 # params: -1
 statement error 2201X
 SELECT id FROM t OFFSET $1
