@@ -1,7 +1,5 @@
 # frozen_string_literal: true
 
-autoload :Tempfile, 'tempfile'
-
 module JedNative
   # An object that scratch values name but do not copy, such as a host type or a
   # collation. The scratch file that holds the value holds the object.
@@ -48,6 +46,7 @@ module JedNative
     attr_reader :count
     # sealed: the handle's scratch stream when scratch encryption is on (encrypted.md §11).
     def initialize(sealed: nil)
+      require 'tempfile'
       @file = Tempfile.new(['jed-ruby-', '.scratch'])
       @file.binmode
       @file = SealedScratchIO.new(@file, sealed) if sealed
@@ -104,6 +103,7 @@ module JedNative
     PARTITIONS = 4096
     HEADER = 32
     def initialize(sealed: nil)
+      require 'tempfile'
       @file = Tempfile.new(['jed-ruby-', '.buckets'])
       @file.binmode
       @file = SealedScratchIO.new(@file, sealed) if sealed

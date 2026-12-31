@@ -1,9 +1,5 @@
 # frozen_string_literal: true
 
-# These two, Tempfile and the sockets take a tenth of the time that the library loads in, and few
-# databases need them.
-autoload :OpenSSL, 'openssl'
-autoload :SecureRandom, 'securerandom'
 require_relative 'error'
 
 module JedNative
@@ -32,15 +28,25 @@ module JedNative
 
     module_function
 
+    # OpenSSL, SecureRandom, Tempfile and the sockets take a tenth of the time that the library loads in, and
+    # few databases need them, so each is loaded where it is first used. It is not by autoload: OpenSSL loads
+    # the sockets too, and a thread that loads one while another autoloads the other waits for it forever.
+    def openssl
+      @openssl ||= begin
+        require 'openssl'
+        ::OpenSSL
+      end
+    end
+
     def aes_block(key, block)
-      cipher = OpenSSL::Cipher.new('aes-256-ecb').encrypt
+      cipher = openssl::Cipher.new('aes-256-ecb').encrypt
       cipher.key = key
       cipher.padding = 0
       cipher.update(block) + cipher.final
     end
 
     def gcm_seal(key, nonce, plaintext, aad)
-      cipher = OpenSSL::Cipher.new('aes-256-gcm').encrypt
+      cipher = openssl::Cipher.new('aes-256-gcm').encrypt
       cipher.key = key
       cipher.iv = nonce
       cipher.auth_data = aad
@@ -51,7 +57,7 @@ module JedNative
 
     # The plaintext, or nil when the tag does not authenticate it.
     def gcm_open(key, nonce, ciphertext, tag, aad)
-      cipher = OpenSSL::Cipher.new('aes-256-gcm').decrypt
+      cipher = openssl::Cipher.new('aes-256-gcm').decrypt
       cipher.key = key
       cipher.iv = nonce
       cipher.auth_tag = tag
@@ -64,7 +70,7 @@ module JedNative
     end
 
     def hkdf(ikm, salt, info)
-      OpenSSL::KDF.hkdf(ikm, salt: salt, info: info, length: 32, hash: 'SHA256')
+      openssl::KDF.hkdf(ikm, salt: salt, info: info, length: 32, hash: 'SHA256')
     end
 
     def ad_prefix(role, position)
@@ -101,7 +107,7 @@ module JedNative
       k1 = Array.new(16) { |i| ((l[i] << 1) & 0xff) | (i < 15 ? l[i + 1] >> 7 : 0) }
       k1[15] ^= 0x87 if (l[0] >> 7) == 1
       @k1 = k1
-      @ecb = OpenSSL::Cipher.new('aes-256-ecb').encrypt
+      @ecb = Crypto.openssl::Cipher.new('aes-256-ecb').encrypt
       @ecb.key = @key
       @ecb.padding = 0
     end
@@ -478,7 +484,10 @@ module JedNative
 
   # The production key-entropy source: the OS CSPRNG (never the seeded SQL random source).
   class OSKeyRandom
-    def bytes(length) = SecureRandom.random_bytes(length)
+    def bytes(length)
+      require 'securerandom'
+      SecureRandom.random_bytes(length)
+    end
   end
 
   # The file suite the CRC-valid meta slots declare (offset 6, the reserve byte at 7): 0 or 1.

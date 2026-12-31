@@ -1,7 +1,5 @@
 # frozen_string_literal: true
 
-autoload :UNIXServer, 'socket'
-autoload :UNIXSocket, 'socket'
 require_relative 'page_service_wire'
 
 module JedNative

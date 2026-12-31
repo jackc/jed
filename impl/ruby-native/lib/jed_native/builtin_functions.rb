@@ -372,7 +372,7 @@ module JedNative
 
     def builtin_digest(name, args, _context, _arg_types)
       a = args[0]
-      digest = OpenSSL::Digest.new(name.upcase)
+      digest = Crypto.openssl::Digest.new(name.upcase)
       name == 'md5' ? digest.hexdigest(a) : Bytea.new(digest.digest(a))
     end
 

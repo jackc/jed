@@ -57,6 +57,7 @@ module JedNative
       @storage.send(:write_owner_record, @incarnation, @endpoint || '')
       return unless @endpoint
       File.unlink(@endpoint) if File.exist?(@endpoint)
+      require 'socket'
       @listener = UNIXServer.new(@endpoint)
       @listener.close_on_exec = true
       @acceptor = Thread.new do

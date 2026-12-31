@@ -243,6 +243,7 @@ module JedNative
       bytes = File.binread(File.join(@bundle, 'owner'))
       record = PageServiceWire.decode_owner(bytes, @codec)
       return false unless record[:uid] == Process.euid && record[:flags] == 1 && record[:endpoint].start_with?('/')
+      require 'socket'
       @service_remote = PageServiceClient.new(self, UNIXSocket.new(record[:endpoint]))
       if @commit_watching
         # The commits missed while no connection watched fold into one unknown-tables event.
