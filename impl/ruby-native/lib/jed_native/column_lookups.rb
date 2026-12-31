@@ -130,14 +130,14 @@ module JedNative
     # Under a limit, runs the subqueries that the first row of a scan asks for where the row lanes
     # would, since what they may spend and hold depends on what the block has spent and holds by then.
     # That is `units` and `bytes`. Only what the subqueries spent stays paid.
-    def run_first_subqueries(plan, subqueries, row, units, bytes)
+    def run_first_subqueries(filter, subqueries, row, units, bytes)
       attempt, spent = meter_mark, @underway.hoisted_spent || 0
       if @query_memory && bytes.positive?
         owner = query_memory_owner
         query_memory_add(owner, bytes)
       end
       charge(units) if units.positive?
-      evaluate(plan.residual_filter, row)
+      evaluate(filter, row)
       own = @cost - attempt.cost - (@underway.hoisted_spent || 0) + spent
       @cost -= own
       @session_cost.total -= own
@@ -152,6 +152,10 @@ module JedNative
     # The subqueries in the filter of a plan over one table that have yet to run.
     def waiting_subqueries(plan, columnar)
       return [] unless plan.relations.length == 1 && plan.residual_filter && plan.physical.existence.empty?
+      subqueries_to_run(columnar)
+    end
+
+    def subqueries_to_run(columnar)
       columnar.layout(false).inputs.select do |input|
         %i[initplan query_membership].include?(input.kind) && !stateful_query?(input.value) && !subquery_ran?(input)
       end

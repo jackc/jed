@@ -159,7 +159,7 @@ module JedNative
       def prepare(engine, definitions, filter, existence: nil, scales: false)
         @types, @existence = engine.instance_variable_get(:@types), existence
         @stored, @filter = definitions, filter
-        @definitions = scales ? definitions.map { |column| ColumnForms.engine_values?(column) ? column.merge(plain: true) : column } : definitions
+        @definitions = scales ? definitions.map { |column| column && ColumnForms.engine_values?(column) ? column.merge(plain: true) : column } : definitions
         @uses = 0
         @layouts, @kernels = {}, {}
       end
@@ -513,7 +513,7 @@ module JedNative
       if before && (cost_limited? || @query_memory) && !columnar.bulk? && (subqueries = waiting_subqueries(plan, columnar)).any? && (row = source.rows(0).first)
         spent, held = before == :scan ? [units + source.length] : before.call(units)
         return unless held || !@query_memory
-        run_first_subqueries(plan, subqueries, row, spent, held.to_i) or return
+        run_first_subqueries(plan.residual_filter, subqueries, row, spent, held.to_i) or return
       end
       inputs = columnar.bulk? ? [] : column_inputs(columnar) or return
       state = columnar.state

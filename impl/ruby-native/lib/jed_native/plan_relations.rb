@@ -412,7 +412,7 @@ module JedNative
       end
       rows = computed_rows(plan, index, left)
       read = rows.length
-      keep_rows(rows, filter) if filter
+      keep_rows(plan, rows, filter) if filter
       @plan_run.profile&.scan(index, read, rows.length)
       # A computed relation is held in memory until its filter has run.
       @spilling ? stage_rows(plan.touched[index]).take(rows) : rows

@@ -26,9 +26,8 @@ module JedNative
 
       def layout(dense) = (super unless @refused)
 
-      # Conditions without a program are tested on the rows that pass the others.
       def ready?(_)
-        @calls = false
+        @calls ||= false
         super
       end
 
@@ -43,16 +42,19 @@ module JedNative
 
       private
 
-      # How many steps from the first have a program. The others may only be tested where a pass that is
-      # discarded leaves nothing behind.
+      # How many steps from the first have a program. The others are tested on the rows that pass these. A step may
+      # only call the evaluator where a pass that is discarded leaves nothing behind.
       def tested(steps, engine)
         return steps.length if program?(steps)
         count = steps.index { |step| step.is_a?(Expression) && !program?([step]) } || steps.length
-        steps.drop(count).all? { |step| step.is_a?(Integer) || engine.discard_safe?(step, program: true) } ? count : 0
+        return 0 unless steps.drop(count).all? { |step| step.is_a?(Integer) || engine.discard_safe?(step, program: true) }
+        return count unless steps.grep(Expression).any? { |step| step.kind == :regex_operator } && !engine.labeled_collations? && program?(steps, calls: true)
+        @calls = true
+        steps.length
       end
 
-      def program?(steps)
-        !ColumnProgram.prepare(@definitions, types: @types, dense: false, filter: steps, outputs: :slots, existence: @existence).nil?
+      def program?(steps, calls: false)
+        !ColumnProgram.prepare(@definitions, types: @types, dense: false, filter: steps, outputs: :slots, existence: @existence, calls: calls).nil?
       end
     end
 

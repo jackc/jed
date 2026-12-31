@@ -148,9 +148,10 @@ module JedNative
     end
 
     # The groups of such a scan for a later stage, a window or DISTINCT. The row operators read the whole
-    # input first, which only a memory limit can tell, and they report what stops them where it is.
+    # input first, which only a memory limit can tell, and they report what stops them where it is. So does a
+    # fold under a ceiling whose HAVING or order may not be given up half way (cost.md §6.1).
     def staged_groups(plan)
-      return if @query_memory || plan.contradiction? || !folds_one_scan?(plan) || fold_attempt?(plan) && !discardable_fold?(plan)
+      return if @query_memory || plan.contradiction? || !folds_one_scan?(plan)
       columnar = column_plan(plan) or return
       attempt = meter_mark
       run, groups = column_run(plan, columnar, width: plan.aggregates.length, before: :scan)

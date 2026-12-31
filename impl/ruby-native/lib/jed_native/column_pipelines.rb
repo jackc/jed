@@ -111,6 +111,7 @@ module JedNative
       end
       # Collated text takes its collation with it, which a typed column does not hold.
       return if (labeled_collations? || @native_text_compilation_disabled) && columnar.text?
+      return unless columnar.bulk? || first_subqueries_ran?(plan.residual_filter, columnar, input.rows)
       inputs = columnar.bulk? ? [] : column_inputs(columnar) or return
       groups = PlanColumns::ColumnGroups.new(columnar.keys.length) if columnar.grouped?
       run = PlanColumns::ColumnRun.new(self, columnar, BufferSource.new(input.rows, columnar.definitions), inputs,

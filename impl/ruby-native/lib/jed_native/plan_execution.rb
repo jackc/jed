@@ -626,16 +626,20 @@ module JedNative
       end
       profile = @plan_run.profile
       profile&.at(:filter)
-      keep_rows(rows, filter) unless plan.contradiction?
+      keep_rows(plan, rows, filter) unless plan.contradiction?
       profile&.output(:filter, rows.length)
       rows
     end
 
     # Narrows a stage's rows to those a predicate accepts.
-    def keep_rows(rows, filter)
+    def keep_rows(plan, rows, filter)
       @paths&.filter(rows.length)
-      kernel = native_compiled_relation_filter(filter, memory: !@query_memory.nil?) if rows.is_a?(RowBuffer)
-      return rows.arrange(kernel.call(self, rows.rows, @params, rows.owner, nil, rows.mask)) if kernel
+      if rows.is_a?(RowBuffer)
+        kernel = native_compiled_relation_filter(filter, memory: !@query_memory.nil?)
+        return rows.arrange(kernel.call(self, rows.rows, @params, rows.owner, nil, rows.mask)) if kernel
+        passed = passing_rows(row_places(plan), filter, rows.rows)
+        return rows.pick(passed) if passed
+      end
       test = row_test(filter, rows: rows.length)
       rows.keep { |row| test.call(self, row, @params) == true }
     end

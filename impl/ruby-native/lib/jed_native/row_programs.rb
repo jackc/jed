@@ -14,14 +14,7 @@ module JedNative
     class RowPlan < PlanColumns::ColumnPlan
       attr_reader :definitions, :scales
 
-      def initialize(engine, outputs, types, scales, priced:)
-        definitions = []
-        types.each do |ordinal, type|
-          definitions[ordinal] = if type == 'decimal' && scales[ordinal] != :several then { type: type, type_mod: [Taken::DIGITS, scales[ordinal]] }
-                                 elsif type == 'decimal' || ColumnForms.of({ type: type }).nil? then { type: type, plain: true }
-                                 else { type: type }
-                                 end
-        end
+      def initialize(engine, outputs, definitions, scales, priced:)
         prepare(engine, definitions, nil)
         @scales, @outputs, @openings, @priced = scales, outputs, [], priced
       end
@@ -31,6 +24,16 @@ module JedNative
         expressions.any? do |expression|
           !%i[column literal param].include?(expression.kind) && !ColumnProgram.prepare(@definitions, types: @types, dense: false, outputs: [expression]).nil?
         end
+      end
+    end
+
+    # The columns of rows, of these types by their place, as a program takes them.
+    def self.definitions(types, scales)
+      types.each_with_object([]) do |(ordinal, type), definitions|
+        definitions[ordinal] = if type == 'decimal' && scales[ordinal] != :several then { type: type, type_mod: [Taken::DIGITS, scales[ordinal]] }
+                               elsif type == 'decimal' || ColumnForms.of({ type: type }).nil? then { type: type, plain: true }
+                               else { type: type }
+                               end
       end
     end
 
@@ -46,7 +49,7 @@ module JedNative
         columns = ColumnProgram.nodes(outputs).select { |node| node.kind == :column }
         @types = columns.to_h { |node| [node.value, node.type] }
         @decimals = @types.filter_map { |ordinal, type| ordinal if type == 'decimal' }
-        @refused = @types.empty? || columns.any? { |node| node.type != @types[node.value] || !node.value.is_a?(Integer) } || ColumnProgram.uncalled?(outputs)
+        @refused = @types.empty? || columns.any? { |node| node.type != @types[node.value] || !node.value.is_a?(Integer) } || unfit?
         @made = 0
       end
 
@@ -58,7 +61,7 @@ module JedNative
         unless @plan&.scales == scales
           return refuse if @made > REMAKES
           @made += 1
-          @plan = RowPlan.new(engine, @outputs, @types, scales, priced: @priced)
+          @plan = plan(engine, scales)
           return refuse unless @plan.worthwhile?
         end
         return @plan if @plan.ready?(engine) { count >= PlanColumns::FIRST_RUN_ROWS }
@@ -75,6 +78,8 @@ module JedNative
 
       private
 
+      def unfit? = ColumnProgram.uncalled?(@outputs)
+      def plan(engine, scales) = RowPlan.new(engine, @outputs, RowPrograms.definitions(@types, scales), scales, priced: @priced)
       def refuse = (@refused = true) && nil
 
       # The one scale of a column's decimals, nil where all are NULL.
@@ -87,6 +92,26 @@ module JedNative
         end
         scale
       end
+    end
+
+    # What tests rows, as a scan of a table does.
+    class FilterPlan < ColumnScans::ScanPlan
+      attr_reader :definitions, :scales
+
+      def initialize(engine, filter, definitions, scales)
+        super(engine, definitions, filter)
+        @scales = scales
+      end
+
+      def worthwhile? = !@refused
+    end
+
+    # The conditions of a filter, whose subqueries a program can look up.
+    class TakenFilter < Taken
+      private
+
+      def unfit? = false
+      def plan(engine, scales) = FilterPlan.new(engine, @outputs, RowPrograms.definitions(@types, scales), scales)
     end
 
     # Projects rows, pays for each as it leaves, and hands them on.
@@ -127,15 +152,47 @@ module JedNative
       columns
     end
 
+    # The places of the rows that pass a filter, paid for, or nil where the evaluator has to test them. The rows are
+    # the whole input of the filter, held by the block.
+    def passing_rows(places, filter, rows)
+      return unless taken_from_rows(places, filter, filter, rows, priced: false, kind: TakenFilter)
+      program = places[filter].program(self, rows, rows.length) or return
+      return if (cost_limited? || @query_memory) && program.rest.any? { |step| step.is_a?(Expression) && ColumnProgram.uncalled?(step) }
+      return unless first_subqueries_ran?(filter, program, rows)
+      attempt = meter_mark
+      inputs = column_inputs(program) or return discard_column_run(attempt)
+      passed, slots = [], []
+      run = PlanColumns::ColumnRun.new(self, program, ColumnPipelines::BufferSource.new(rows, program.definitions), inputs, state: program.state, units: 0, read: 0)
+      outcome = run.call(output: slots) do |_, first, count|
+        base = run.visited - count - first
+        slots.each { |slot| passed << base + slot }
+        slots.clear
+      end
+      return discard_column_run(attempt) unless outcome == :done
+      passed.select! { |slot| passes?(program.rest, rows[slot]) } unless program.rest.empty?
+      passed
+    rescue Error => error
+      raise if FoldLane::ENDING_STATES.include?(error.sqlstate) || attempt.nil?
+      discard_column_run(attempt)
+    end
+
+    # Under a limit, whether the subqueries of a program have run, if need be for the first of these rows as in
+    # the row lanes.
+    def first_subqueries_ran?(filter, program, rows)
+      return true unless cost_limited? || @query_memory
+      waiting = subqueries_to_run(program)
+      waiting.empty? || !filter.nil? && run_first_subqueries(filter, waiting, rows.first, 0, 0)
+    end
+
     # Where a plan keeps what its parts compute from rows.
     def row_places(plan) = block_facts(plan).programs ||= {}.compare_by_identity
 
     private
 
     # What a place of the plan computes, or nil where no program may run.
-    def taken_from_rows(places, place, outputs, rows, priced:)
+    def taken_from_rows(places, place, outputs, rows, priced:, kind: Taken)
       return if !typed_operators? || rows.length < ColumnScans::MIN_ROWS || @plan_run.profile || @host_batch_source_charges || labeled_collations? || @native_text_compilation_disabled
-      taken = places[place] ||= Taken.new(outputs, priced: priced)
+      taken = places[place] ||= kind.new(outputs, priced: priced)
       taken unless taken.refused?
     end
 

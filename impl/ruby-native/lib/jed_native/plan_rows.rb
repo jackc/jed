@@ -42,6 +42,18 @@ module JedNative
       self
     end
 
+    # The same for the rows at these places, which are in their order.
+    def pick(places)
+      return self if places.length == @rows.length
+      kept = @rows.values_at(*places)
+      if @owner
+        following = 0
+        @rows.each_with_index { |row, index| places[following] == index ? following += 1 : drop(row) }
+      end
+      @rows = kept
+      self
+    end
+
     # Appends each row's values to it, on the row's reservation.
     def extend_rows
       @rows = @rows.map do |row|
