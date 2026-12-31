@@ -70,6 +70,17 @@ module JedNative
     # What the `count` rows that pass hold.
     def kept(count) = count * @row + @payloads.each_value.sum
 
+    # Whether the columns `slots` have all the values that hold something beside their own slot.
+    def shown?(slots) = (@ordinals - slots).empty?
+
+    # What those values hold in rows of these columns.
+    def shown(rows, slots)
+      @ordinals.sum do |ordinal|
+        place = slots.index(ordinal)
+        LogicalMemory.payloads(rows.map { |row| row[place] })
+      end
+    end
+
     # What the values of expressions over those rows hold.
     def values(count, expressions)
       expressions.sum { |expression| count * MemorySchedule::VALUE + (JoinFootprint::SIZELESS.include?(expression.type) ? 0 : @payloads.fetch(expression.value)) }

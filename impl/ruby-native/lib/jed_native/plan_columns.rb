@@ -820,6 +820,28 @@ module JedNative
       true
     end
 
+    # The same under a ceiling for a filter that makes the row operators hold all rows of the scan first. nil where
+    # they have to run.
+    def project_scan(plan, output)
+      return if @paths
+      columnar = column_plan(plan) or return
+      slots = plan.projections.map { |expression| uncollated(expression).value }
+      input = InputFootprint.new(self, plan, @spilling) if @query_memory
+      return unless input.nil? || input.shown?(slots)
+      attempt = meter_mark
+      run, = column_run(plan, columnar, before: :scan, input: input)
+      return unless run
+      rows = []
+      outcome = run.call(output: rows) {}
+      owed = run.units + run.visited
+      return discard_column_run(attempt) if outcome != :done || owed >= cost_headroom
+      owner = input.hold(input.kept(rows.length) + input.shown(rows, slots)) || (return discard_column_run(attempt)) if input
+      debit(owed)
+      output.pass_all(rows)
+      query_memory_release(owner) if owner
+      true
+    end
+
     # Reports a finished pass as the lane it stands for does (execution_paths.rb).
     def trace_columns(plan, run)
       return unless @paths && plan.relations.first.base?

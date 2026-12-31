@@ -531,6 +531,9 @@ beside the rows that are left when the first of them asks for it, or the groups 
 statement that may spill these are copies beside the others. A filter that hides the EXISTS in an OR runs by row there.
 What stops such a fold is left to the row lanes, since they do the work in another order.
 
+The same holds for a projection of bare columns with such a filter. Under a memory limit it runs here if the texts and
+decimals that it reads are all projected, so that the finished rows show what those that pass hold.
+
 **Correlated subqueries** (`correlated_bodies.rb`). The body of a scalar subquery, EXISTS, `IN`, ARRAY or
 LATERAL that reads the row around it runs once for each of those rows. A body over one base table that
 filters, projects or folds without groups does so without the setup of a block. Its rows are found by the

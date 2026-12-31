@@ -173,10 +173,13 @@ module JedNative
     # Whether the block only narrows the rows of one scan, whose read columns
     # are then gathered instead of whole rows (memory.md §6.5).
     def projects_columns?(plan)
+      projects_scan?(plan) && (!cost_limited? || plan.filter.nil? || discard_safe?(plan.filter))
+    end
+
+    def projects_scan?(plan)
       return false if plan.aggregate || plan.sorted? || plan.distinct || plan.limit || plan.offset || !plan.windows.empty?
       return false unless plan.relations.length == 1 && plan.relations.first.base? && plan.projections.all? { |expression| uncollated(expression).kind == :column }
-      return false unless %i[full primary].include?((plan.physical.accesses.first || PlanAccess::FULL).kind)
-      !cost_limited? || plan.filter.nil? || discard_safe?(plan.filter)
+      %i[full primary].include?((plan.physical.accesses.first || PlanAccess::FULL).kind)
     end
 
     # COLLATE names the comparison of a value it leaves alone.
