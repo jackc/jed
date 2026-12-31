@@ -180,7 +180,7 @@ module JedNative
         label = column[:collation_label] || (collation_label(column[:collation]) if column[:collation])
       elsif %i[initplan query_value].include?(expression.kind) && collatable_type?(expression.type) && @environment && !@environment.collations.empty?
         # A subquery's value carries its column's collation.
-        label = view_query_columns(expression.value, nil, @outer.flat_map(&:first) + columns).first&.dig(:collation_label)
+        label = view_query_columns(expression.value, nil, outer_columns(columns)).first&.dig(:collation_label)
       else
         children = if expression.kind == :case
           expression.args[1].map(&:last) + [expression.args[2]]

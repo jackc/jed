@@ -119,15 +119,15 @@ module JedNative
 
     # The caller supplies only the enclosing scope's metadata. Marking these
     # columns lets a scalar-subquery planner distinguish genuine outer reads
-    # from references to the subquery's own relations and nested subqueries. A level below zero, which
-    # the planner gives, tells the enclosing scopes apart.
+    # from references to the subquery's own relations and nested subqueries. Their levels, which may be
+    # known already, tell the enclosing scopes apart.
     def query_columns(node = @statement, outer = [], parameter_types: nil)
       @types = parameter_types.dup if parameter_types
       @types = Array.new(@count, UNKNOWN) if @types.empty? && @count.positive?
       @correlated = false
       @validate_names = true
       @expression_types = {}.compare_by_identity
-      statement(node, outer.map { |column| column.merge(binding_external: true, binding_scope: [column[:binding_scope] || -1, -1].min) })
+      statement(node, QueryColumns.enclosing(outer).map { |column| column.merge(binding_external: true) })
     end
 
     # The scope of a query's expressions, the type of one in a scope, and a query's output.

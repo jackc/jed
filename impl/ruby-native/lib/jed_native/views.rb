@@ -600,26 +600,6 @@ module JedNative
       end
     end
 
-    def view_query_columns(query, ctes = {}, outer = [])
-      analyzer = ParameterBindings.new(self, query)
-      analyzer.instance_variable_set(:@ctes, ctes)
-      columns = analyzer.query_columns(query, outer)
-      if query[:kind] == :select && !query[:with]
-        sources = (query[:from] || []) + (query[:joins] || []).map { |join| join[:relation] }
-        scope = sources.flat_map { |source| analyzer.relation_columns(source, outer) }
-        (query[:columns] || []).each_with_index do |item, index|
-          expression = item[:expr]
-          modifier = case expression[:kind]
-                     when :cast then expression[:type_mod]
-                     when :column
-                       scope.find { |column| column[:name] == expression[:name] && (!expression[:table] || column[:table] == expression[:table]) }&.dig(:type_mod)
-                     end
-          columns[index] = columns[index].merge(type_mod: modifier) if columns[index]
-        end
-      end
-      columns
-    end
-
     def view_dependencies(view)
       return view[:dependencies] if view[:dependencies]
       dependencies = {}
@@ -662,6 +642,7 @@ module JedNative
     def freeze_view_query(query, ctes, outer, dependencies)
       query = query.dup
       ctes = ctes.dup
+      outer = QueryColumns.enclosing(outer)
       if query[:with]
         frozen = {}.compare_by_identity
         cte_planning_order(query).each do |cte|
@@ -705,7 +686,8 @@ module JedNative
           item = item.merge(expr: { kind: :star, table: relation, span: item[:expr][:span] }) if relation
           if item[:expr][:kind] == :star
             # A star may name a relation of an enclosing query.
-            columns = item[:expr][:table] && scope.none? { |column| column[:table] == item[:expr][:table] } ? outer : scope
+            columns = scope
+            columns = QueryColumns.nearest(outer.select { |column| column[:table] == item[:expr][:table] }) if item[:expr][:table] && scope.none? { |column| column[:table] == item[:expr][:table] }
             visible = columns.select { |column| item[:expr][:table] ? column[:table] == item[:expr][:table] : !column[:qualified_only] }
             query[:ambiguous_star] = true if visible.group_by { |column| [column[:table], column[:name]] }.any? { |_, fields| fields.length > 1 }
             expanded_items = expand_stars([item], columns).map do |expanded|
@@ -776,7 +758,7 @@ module JedNative
         relation = RelationFields.label(value, scope) if value[:kind] == :field
         value = RelationFields.column(value, relation) if relation
         if value[:kind] == :column
-          matches = scope.select { |column| column[:name] == value[:name] && (value[:table] ? column[:table] == value[:table] : !column[:qualified_only]) }
+          matches = QueryColumns.nearest(scope.select { |column| column[:name] == value[:name] && (value[:table] ? column[:table] == value[:table] : !column[:qualified_only]) })
           value = value.merge(view_binding: matches.map { |column| [column[:view_relation], column[:view_column], column[:table]] })
           matches.each { |column| record_view_dependency(column, dependencies) }
         elsif value[:kind] == :call && names_sequence?(value)

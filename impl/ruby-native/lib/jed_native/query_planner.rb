@@ -219,6 +219,16 @@ module JedNative
     def planning_ctes = @ctes
     def planning_outer = @outer
 
+    # The columns around a query, the nearest first: those of the one it stands in, if that is not in
+    # @outer yet, and of the ones around that. Each comes with its level, since a nearer column hides a
+    # farther one of its name. The relations before a parenthesized join share the level of its own.
+    def outer_columns(*inner, level: -1)
+      (@outer.map(&:first) + inner).reverse.each_with_index.flat_map do |columns, index|
+        level -= 1 unless index.zero? || columns.first&.dig(:lateral_only)
+        columns.map { |column| column.merge(binding_scope: level) }
+      end
+    end
+
     # `nested` names the bindings of a WITH that is not the statement's own.
     def planning_scope(ctes: @ctes, outer: @outer, nested: [], &block)
       saved_ctes, saved_outer, saved_nested = @ctes, @outer, @underway.nested_with

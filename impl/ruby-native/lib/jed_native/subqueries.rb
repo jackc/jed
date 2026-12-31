@@ -167,7 +167,7 @@ module JedNative
 
     def compile_query_expression(node, columns, row_fields: nil)
       query = node[:query]
-      metadata = query_metadata(query, @outer.flat_map(&:first) + columns)
+      metadata = query_metadata(query, outer_columns(columns))
       kind = node[:kind]
       expected = row_fields ? row_fields.length : 1
       if kind != :exists && metadata[:columns].length != expected
@@ -258,7 +258,7 @@ module JedNative
       left_node = quantified ? node[:left] : node[:expr] || node[:left]
       left = compile(left_node, columns)
       query = quantified ? node[:right][:query] : node[:query]
-      metadata = query_metadata(query, @outer.flat_map(&:first) + columns)
+      metadata = query_metadata(query, outer_columns(columns))
       row_value = left_node[:kind] == :row
       fields = row_value ? left.args : [left]
       unless fields.length == metadata[:columns].length

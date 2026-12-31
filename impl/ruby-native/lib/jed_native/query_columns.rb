@@ -9,6 +9,15 @@ module JedNative
       columns.each_with_index.sort_by { |column, index| [column[:source_ordinal] || 0, index] }.map(&:first)
     end
 
+    # The columns around a query, one level farther than in the query they belong to.
+    def self.enclosing(outer) = outer.map { |column| column.merge(binding_scope: (column[:binding_scope] || 0) - 1) }
+
+    # Of the columns a name matches, those of the nearest query around it, which hide the others.
+    def self.nearest(columns)
+      level = columns.map { |column| column[:binding_scope] || 0 }.max
+      columns.select { |column| (column[:binding_scope] || 0) == level }
+    end
+
     def view_query_columns(query, ctes = nil, outer = [])
       ctes ||= @ctes.transform_values(&:columns)
       ctes = ctes.dup
@@ -88,6 +97,8 @@ module JedNative
     end
 
     def query_input_columns(query, ctes, outer, analyzer)
+      # What a parenthesized join reads around it is at its own level.
+      outer = QueryColumns.enclosing(outer) unless query[:kind] == :join_group
       if %i[insert update delete].include?(query[:kind])
         target = plain_view(query[:table])
         columns = target ? view_schema(target) : table_columns(table(query[:table]))
@@ -97,7 +108,7 @@ module JedNative
           label = query[:returning_aliases]&.[](version.to_sym) || version
           result.concat(columns.map { |column| column.merge(table: label, qualified_only: true) })
         end
-        return result + outer
+        return result.map { |column| column.merge(binding_scope: 0) } + outer
       end
       scope = []
       (query[:from] || []).each_with_index do |source, index|
@@ -110,7 +121,7 @@ module JedNative
         end
         scope.concat(component)
       end
-      scope + outer
+      scope.map { |column| column.merge(binding_scope: 0) } + outer
     end
 
     # What an item of FROM sees: the enclosing queries, and the relations before it if it is LATERAL

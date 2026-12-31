@@ -70,18 +70,7 @@ module JedNative
       @engine.send(:expression_nodes, expression).any? { |node| node.extra.is_a?(Hash) && node.extra[:native_subplan] && node.extra[:correlated] }
     end
 
-    # The columns of the enclosing queries, the nearest first. Each comes with its level, since a
-    # nearer column hides a farther one of its name. The relations before a parenthesized join share the
-    # level of its own.
-    def outer_columns(levels = @engine.planning_outer.map(&:first))
-      depth = 0
-      levels.reverse.flat_map do |columns|
-        depth -= 1 unless depth.negative? && columns.first&.dig(:lateral_only)
-        columns.map { |column| column.merge(binding_scope: depth) }
-      end
-    end
-
-    def query_columns(statement) = @engine.send(:query_metadata, statement, outer_columns)[:columns]
+    def query_columns(statement) = @engine.send(:query_metadata, statement, @engine.outer_columns)[:columns]
 
     def plan_values(statement)
       reject_default_slots(statement)
@@ -320,7 +309,7 @@ module JedNative
     def relation_columns(source, scope)
       analyzer = ParameterBindings.new(@engine, nil)
       ctes = @engine.planning_ctes.transform_values(&:columns)
-      visible = outer_columns(@engine.planning_outer.map(&:first) + [scope])
+      visible = @engine.outer_columns(scope, level: 0)
       visible = @engine.send(:from_item_scope, source, visible.take(scope.length), visible.drop(scope.length))
       @engine.send(:query_source_columns, source, ctes, visible, analyzer)
     end
@@ -468,7 +457,7 @@ module JedNative
 
     # A body planned where it is defined and again where it is read resolves its columns once.
     def body_metadata(query)
-      ctes, outer = @engine.planning_ctes.transform_values(&:columns), outer_columns
+      ctes, outer = @engine.planning_ctes.transform_values(&:columns), @engine.outer_columns
       known = (@body_metadata ||= {}.compare_by_identity)[query]
       return known[2] if known && known[0] == ctes && known[1] == outer
 

@@ -1,0 +1,106 @@
+# A column name that several enclosing queries have is the nearest one's (spec/design/grammar.md §26),
+# in a query, a LATERAL item, a view and CREATE TABLE AS. A view depends only on the column it reads,
+# not on the ones that column hides (spec/design/views.md §6). Format: ../../../design/conformance.md.
+# requires: ddl.create_table, ddl.create_table_as, ddl.primary_key, ddl.view, ddl.alter_table, dml.insert, dml.insert_multi_row, query.select, query.order_by, query.where_eq, query.lateral, query.subquery_scalar, query.subquery_correlated, query.aggregates, expr.nullif, types.i32, types.text
+
+statement ok
+CREATE TABLE a (id i32 PRIMARY KEY, g i32, c text)
+
+statement ok
+CREATE TABLE b (id i32 PRIMARY KEY, g i32, c text)
+
+statement ok
+CREATE TABLE d (id i32 PRIMARY KEY, k i32)
+
+statement ok
+INSERT INTO a VALUES (1, 10, 'a1'), (2, 20, 'a2')
+
+statement ok
+INSERT INTO b VALUES (1, 30, 'b1'), (2, 40, 'b2')
+
+statement ok
+INSERT INTO d VALUES (1, 7), (2, 8)
+
+query T nosort
+SELECT (SELECT (SELECT c FROM d WHERE d.id = 1) FROM a WHERE a.id = 2) FROM b ORDER BY b.id
+----
+a2
+a2
+
+query T nosort
+SELECT nullif((SELECT (SELECT c FROM d WHERE d.id = 1) FROM a WHERE a.id = b.id), 'a1') FROM b ORDER BY b.id
+----
+NULL
+a2
+
+query I nosort
+SELECT (SELECT max((SELECT g FROM d WHERE d.id = a.id)) FROM a) FROM b ORDER BY b.id
+----
+20
+20
+
+query II nosort
+SELECT b.id, l.q FROM b, LATERAL (SELECT nullif((SELECT max(id) FROM d), 1) AS q FROM a WHERE a.id = b.id) l ORDER BY b.id
+----
+1
+2
+2
+2
+
+query T nosort
+SELECT (SELECT l.q FROM a, LATERAL (SELECT c AS q FROM d WHERE d.id = 1) l WHERE a.id = 1) FROM b ORDER BY b.id
+----
+a1
+a1
+
+statement ok
+CREATE TABLE n AS SELECT b.id, (SELECT l.q FROM a, LATERAL (SELECT c AS q FROM d WHERE d.id = 1) l WHERE a.id = 1) AS q FROM b
+
+query T nosort
+SELECT q FROM n ORDER BY id
+----
+a1
+a1
+
+statement ok
+CREATE VIEW v AS SELECT b.id, (SELECT (SELECT c FROM d WHERE d.id = 1) FROM a WHERE a.id = b.id) AS q FROM b
+
+statement ok
+CREATE VIEW w AS SELECT b.id, (SELECT l.q FROM a, LATERAL (SELECT g AS q FROM d WHERE d.id = 1) l WHERE a.id = b.id) AS q FROM b
+
+query IT nosort
+SELECT id, q FROM v ORDER BY id
+----
+1
+a1
+2
+a2
+
+query II nosort
+SELECT id, q FROM w ORDER BY id
+----
+1
+10
+2
+20
+
+# The views read a.c and a.g, which hide b.c and b.g.
+statement ok
+ALTER TABLE b DROP COLUMN c
+
+statement ok
+ALTER TABLE b DROP COLUMN g
+
+statement error 2BP01
+ALTER TABLE a DROP COLUMN c
+
+statement error 2BP01
+ALTER TABLE a DROP COLUMN g
+
+query II nosort
+SELECT id, q FROM w ORDER BY id
+----
+1
+10
+2
+20

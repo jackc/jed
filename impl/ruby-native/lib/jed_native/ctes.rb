@@ -291,7 +291,7 @@ module JedNative
     # the recursive term. The CTE's name reads as an empty working table after.
     def resolve_recursive_cte(cte, anchor_columns)
       body = cte[:query]
-      metadata = view_query_columns(body[:left], nil, @outer.flat_map(&:first))
+      metadata = view_query_columns(body[:left], nil, outer_columns)
       if cte[:columns] && cte[:columns].length > anchor_columns.length
         raise Error.new('42P10', 'too many CTE column names')
       end
@@ -299,7 +299,7 @@ module JedNative
       added = cte_search_cycle_columns(cte, columns)
       recursive_scope = columns + added.map { |column| column.merge(star_hidden: true) }
       @ctes[cte[:name]] = Relation.new(columns: recursive_scope, rows: [])
-      recursive_columns = view_query_columns(body[:right], nil, @outer.flat_map(&:first))
+      recursive_columns = view_query_columns(body[:right], nil, outer_columns)
       raise Error.new('42601', 'recursive query column count differs') unless columns.length == recursive_columns.length
       literal_columns = {}
       columns.zip(recursive_columns).each_with_index do |(anchor, recursive), index|

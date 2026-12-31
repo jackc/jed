@@ -354,7 +354,7 @@ module JedNative
       end
       written = set.statement[side]
       return relation if written.equal?(statement[side]) || !written[:columns]
-      types = query_metadata(statement[side], @outer.flat_map(&:first))[:columns].map { |column| column[:type] }
+      types = query_metadata(statement[side], outer_columns)[:columns].map { |column| column[:type] }
       adopted = types.each_index.reject { |index| types[index] == relation.columns[index][:type] }
       adopted.each { |index| relation.columns[index] = relation.columns[index].merge(type: types[index]) }
       relation.rows.each { |row| adopted.each { |index| row[index] = cast_value(row[index], types[index], source_type: 'text') } }

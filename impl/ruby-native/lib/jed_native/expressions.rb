@@ -5,7 +5,7 @@ module JedNative
     def compile(node, columns)
       case node[:kind]
       when :subquery, :exists, :array_query
-        outer = @outer.flat_map(&:first) + columns
+        outer = outer_columns(columns)
         metadata = query_metadata(node[:query], outer)
         kind = node[:kind]
         if kind != :exists && metadata[:columns].length != 1

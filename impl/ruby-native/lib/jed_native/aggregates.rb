@@ -181,7 +181,7 @@ module JedNative
         elsif value.is_a?(Hash)
           next if keys.include?(value)
           if value[:query]
-            metadata = query_metadata(value[:query], @outer.flat_map(&:first) + columns)
+            metadata = query_metadata(value[:query], outer_columns(columns))
             metadata[:external_columns].each do |column|
               slot = columns.index { |candidate| candidate[:table] == column[:table] && candidate[:name] == column[:name] }
               raise Error.new('42803', 'subquery uses an ungrouped outer column') unless slot.nil? || allowed.include?(slot)

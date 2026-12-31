@@ -161,7 +161,7 @@ module JedNative
 
     def star_width(query, item)
       return 1 unless query[:kind] == :select
-      uncharged { query_metadata(query.merge(columns: [item], order_by: [], group_by: []), @outer.flat_map(&:first))[:columns].length }
+      uncharged { query_metadata(query.merge(columns: [item], order_by: [], group_by: []), outer_columns)[:columns].length }
     rescue Error
       1
     end

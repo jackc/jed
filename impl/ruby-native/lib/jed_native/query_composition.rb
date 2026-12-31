@@ -221,7 +221,7 @@ module JedNative
     def check_set_operation(stmt)
       stmt = bpchar_set_literals(adopt_set_literals(stmt))
       left, right = [stmt[:left], stmt[:right]].map do |arm|
-        columns = query_metadata(arm, @outer.flat_map(&:first))[:columns]
+        columns = query_metadata(arm, outer_columns)[:columns]
         # A VALUES column no row types is text.
         next columns unless arm[:kind] == :values
         columns.map { |column| column[:type] == 'unknown' ? column.merge(type: 'text') : column }

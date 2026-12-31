@@ -211,7 +211,7 @@ module JedNative
       relation = super
       if source[:kind] == :function && source.dig(:expr, :name) == 'unnest' && @environment && !@environment.collations.empty?
         analyzer = ParameterBindings.new(self, source)
-        columns = query_source_columns(source, @ctes.transform_values(&:columns), @outer.flat_map(&:first), analyzer)
+        columns = query_source_columns(source, @ctes.transform_values(&:columns), outer_columns, analyzer)
         return decorate_collation_relation(relation, columns)
       end
       return relation unless @environment && !@environment.collations.empty? && (source[:kind] == :subquery || @ctes.key?(source[:name]) || plain_view?(source[:name]))
@@ -227,7 +227,7 @@ module JedNative
 
     def apply_query_tail(statement, relation)
       if @environment && !@environment.collations.empty?
-        columns = view_query_columns(statement, nil, @outer.flat_map(&:first))
+        columns = view_query_columns(statement, nil, outer_columns)
         relation = decorate_collation_relation(relation, columns)
       end
       super

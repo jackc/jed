@@ -1511,7 +1511,7 @@ module JedNative
     def plain_select?(arm) =arm.is_a?(Hash) && arm[:kind] == :select && arm[:columns].is_a?(Array)
 
     def static_arm_types(arm)
-      view_query_columns(arm, nil, @outer.flat_map(&:first)).map { |column| column[:type] }
+      view_query_columns(arm, nil, outer_columns).map { |column| column[:type] }
     rescue Error, StandardError
       nil
     end
