@@ -366,10 +366,12 @@ are not read by column, such as derived tables, come from the row lanes as rows.
 The row lanes keep joins with a query-memory limit, a LATERAL relation, or a hash key that is a decimal or
 float. The peak of a query-memory account is specified, and only they reserve and release in its order. In a
 file database a right side past work_mem goes to them as well, which hold it in scratch, and so do groups
-that would not fit. Joined rows for a window, or for a sort without a LIMIT, stay in memory while the most they could measure is
-within work_mem, and move to scratch from there. Under a ceiling a join runs here if none of its conditions
-or grouping keys can raise an error and all its inputs are base tables: only then does the order in which
-joined rows are made stay hidden. After two runs in a row that came to nothing a join stays with the row lanes.
+that would not fit. A WHERE that no program can test, such as one with a correlated subquery, is evaluated
+over the finished joined rows. Joined rows for a window, or for a sort without a LIMIT, stay in memory while
+the most they could measure is within work_mem, and move to scratch from there. Under a ceiling a join runs
+here if none of its conditions or grouping keys can raise an error and all its inputs are base tables: only
+then does the order in which joined rows are made stay hidden. After two runs in a row that came to nothing
+a join stays with the row lanes.
 
 **Subqueries by lookup** (`column_lookups.rb`). A program over one table can test subqueries by
 looking a value up, and adds up what the row lanes would charge:
@@ -393,7 +395,10 @@ primary key, by the index reader above or by reading the table, and one column p
 `ORDER BY` with or without `LIMIT` sorts them as a block would. What a run owes is added up and paid at once. A
 run that would reach a ceiling, or meets an error, pays nothing, and the block runs instead. So do all bodies
 under a query-memory limit, and those that read an index in its order. The program is made once eight rows
-have asked for it.
+have asked for it. Within a statement up to 1024 small answers are kept by the values that the body read from
+the rows around it. An equal row pays what the first one did. This ends when too few rows find an answer.
+
+A recursive term that reads only its working table runs in the same way over the rows added last.
 
 **Cursors.** Rows that a run finishes together wait in the cursor while the host takes them one at a time,
 so the executor's Fiber resumes once per run. A projection of bare columns settles its scan before the

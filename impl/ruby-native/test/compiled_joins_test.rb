@@ -120,6 +120,8 @@ module NativeCompiledJoinsTests
     'SELECT t.id, t.b FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.a = t.a) ORDER BY t.b, t.id LIMIT 9',
     'SELECT DISTINCT t.flag, t.a FROM t WHERE t.a IN (SELECT a FROM u) ORDER BY 1, 2',
     'SELECT DISTINCT t.flag FROM t WHERE NOT EXISTS (SELECT 1 FROM u WHERE u.a = t.a)',
+    # A condition over joined rows that no program tests.
+    'SELECT count(*), sum(t.b) FROM t JOIN u ON t.a = u.id WHERE t.b > (SELECT min(p.v) FROM pairs p WHERE p.k = u.a)',
     # A subquery that fails when a row reaches it, and one that no row reaches.
     'SELECT count(*) FROM t WHERE t.a IN (SELECT 100 / (id - 7) FROM u)',
     'SELECT count(*) FROM t WHERE t.id < 0 AND t.a IN (SELECT 100 / (id - 7) FROM u)',
@@ -142,7 +144,10 @@ module NativeCompiledJoinsTests
     # LATERAL bodies: rows, a fold, and the first few in an order.
     'SELECT t.id, l.c FROM t CROSS JOIN LATERAL (SELECT u.c FROM u WHERE u.a = t.a AND u.d < 60) l WHERE t.id < 90',
     'SELECT count(*), sum(l.n) FROM t CROSS JOIN LATERAL (SELECT count(*) AS n FROM u WHERE u.a = t.a) l',
-    'SELECT t.id, l.id FROM t LEFT JOIN LATERAL (SELECT u.id FROM u WHERE u.a = t.a ORDER BY u.d DESC, u.id LIMIT 1) l ON true WHERE t.id < 90'
+    'SELECT t.id, l.id FROM t LEFT JOIN LATERAL (SELECT u.id FROM u WHERE u.a = t.a ORDER BY u.d DESC, u.id LIMIT 1) l ON true WHERE t.id < 90',
+    # Recursive terms that read only the rows added last.
+    'WITH RECURSIVE n(i, s) AS (SELECT id, c FROM t WHERE id < 4 UNION ALL SELECT i + 4, s FROM n WHERE i < 60) SELECT i, s FROM n',
+    'WITH RECURSIVE n(i) AS (SELECT 1 UNION SELECT (i * 3 + 1) % 50 FROM n) SELECT count(*), sum(i) FROM n'
   ].freeze
 
   # Bodies that fail for some row: with two rows for one value, and with a value that raises.
@@ -196,7 +201,7 @@ module NativeCompiledJoinsTests
   # Which joins leave by which way, on the second run and with a ceiling.
   def joins_run_by_column
     stores do |database, store|
-      [[:fold, QUERIES[0]], [:fold, QUERIES[7]], [:fold, QUERIES[13]], [:project, QUERIES[4]], [:sort, QUERIES[16]], [:rows, QUERIES[17]], [:project, QUERIES[20]], [:sort, QUERIES[21]]].each do |role, sql|
+      [[:fold, QUERIES[0]], [:fold, QUERIES[7]], [:fold, QUERIES[13]], [:project, QUERIES[4]], [:sort, QUERIES[16]], [:rows, QUERIES[17]], [:project, QUERIES[20]], [:sort, QUERIES[21]], [:rows, SEMI_JOINS[12]]].each do |role, sql|
         [{}, { max_cost: 10_000_000 }].each do |options|
           Observed::TALLY.clear
           outcome(database, sql, options, runs: 2)

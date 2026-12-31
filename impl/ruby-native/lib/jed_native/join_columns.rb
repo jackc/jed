@@ -66,6 +66,9 @@ module JedNative
 
       def unsupported? = @complete == false
 
+      # Whether the joined rows leave before the WHERE that is left, for which there is no program.
+      def untested? = @untested
+
       # The rows of a projection are paid for one by one as they leave.
       def priced? = @priced
 
@@ -87,6 +90,9 @@ module JedNative
       # Every condition of a join runs in a program: a row lane tests them in between its charges.
       def complete?
         return @complete unless @complete.nil?
+        if @role == :rows && @filter_test && !(@filter_test.layout(false) && @filter_test.rest.empty?)
+          @untested, @filter_test = true, nil
+        end
         conditions = [*@scans, *@tests, @filter_test].compact
         @complete = conditions.length <= MAX_CONDITIONS && conditions.all? { |scan| !scan.layout(false).nil? } &&
                     [*@tests, @filter_test].compact.all? { |test| test.rest.empty? } && (@role == :rows || !layout(false).nil?)
@@ -320,7 +326,9 @@ module JedNative
     # The joined rows of a block for a stage that needs them as rows, or nil. They hold only the values
     # the block reads.
     def column_joined_rows(plan)
-      join_attempt(plan, :rows) do |join, frames|
+      untested = nil
+      rows = join_attempt(plan, :rows) do |join, frames|
+        untested = join.untested?
         touched = flagged_columns(plan.touched.flatten(1))
         width = plan.input_width
         fits = JoinedRowSize.new(join.definitions, touched, work_mem) if @spilling && !plan.distinct && !plan.aggregate
@@ -338,6 +346,7 @@ module JedNative
         end
         rows.is_a?(SpooledRows) ? rows : RowBuffer.adopt(self, rows, nil, mask: block_facts(plan).mask)
       end
+      rows && untested ? tested_input(plan, rows) : rows
     end
 
     # The most that joined rows take up as scratch measures them. Rows within `limit` would not leave memory,
@@ -372,16 +381,16 @@ module JedNative
 
     # Whether a ceiling stops a join alike in whichever order its rows are made. What the statement of an
     # input accrues depends on when it runs, and so does whether a condition fails before the ceiling.
-    def join_order_hidden?(plan)
+    def join_order_hidden?(plan, untested = false)
       plan.relations.each_index.all? { |index| read_per_row?(plan, index) || reads_columns?(plan, index) } &&
-        [*block_facts(plan).filters, *plan.joins.each_index.map { |index| plan.join_on(index) }, plan.residual_filter].compact.all? { |condition| trap_free?(condition) }
+        [*block_facts(plan).filters, *plan.joins.each_index.map { |index| plan.join_on(index) }, (plan.residual_filter unless untested)].compact.all? { |condition| trap_free?(condition) }
     end
 
     # Runs a block over the frames of a join, or answers nil with nothing charged.
     def join_attempt(plan, role)
       return if @held_inputs&.key?(plan)
       join = join_plan(plan, role) or return
-      return if join.declined >= MAX_DECLINES || cost_limited? && !join_order_hidden?(plan)
+      return if join.declined >= MAX_DECLINES || cost_limited? && !join_order_hidden?(plan, join.untested?)
       inputs = computed_inputs(plan)
       attempt = meter_mark
       purse = JoinSteps::Purse.new(self)

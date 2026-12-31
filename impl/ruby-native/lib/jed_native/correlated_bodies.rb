@@ -11,7 +11,7 @@ module JedNative
 
     # A block this can run, or nil.
     def self.open(engine, plan)
-      return unless plan.is_a?(QueryPlan::SelectPlan) && plan.relations.length == 1 && plan.relations.first.base? && !plan.contradiction?
+      return unless plan.is_a?(QueryPlan::SelectPlan) && plan.relations.length == 1 && !plan.contradiction?
       return if plan.physical.ordered? || plan.distinct || plan.distinct_on || plan.having
       if plan.sorted?
         # A sort carries finished rows.
@@ -38,9 +38,13 @@ module JedNative
       @outputs = plan.sorted? ? plan.projections + engine.sort_key_expressions(plan) : plan.projections
       @slots = @outputs.map(&:value) if @outputs.all? { |expression| expression.kind == :column }
       @asked = @failures = 0
+      @reads = Recall.reads(engine, plan)
       # Bare columns need no program.
       @bare = !plan.aggregate && @filter.nil? && !@slots.nil?
     end
+
+    # The nodes whose values a run depends on (Recall).
+    attr_reader :reads
 
     # An index range that is counted or folded widens at an end that no key equals.
     def runs?
@@ -172,7 +176,8 @@ module JedNative
     # The filter, projections and folds of a body as a column program.
     class BodyProgram < PlanColumns::ColumnPlan
       def initialize(engine, plan, filter, outputs)
-        prepare(engine, plan.relations.first.stored[:columns], filter)
+        relation = plan.relations.first
+        prepare(engine, relation.base? ? relation.stored[:columns] : relation.columns, filter)
         @reads_outer = true
         plan.aggregate ? describe_folds(engine, plan) : (@outputs, @openings = outputs, [])
       end
@@ -182,7 +187,9 @@ module JedNative
     # rows of it, and what reading them owes.
     module Lookup
       def self.open(engine, plan)
-        stored, access = plan.relations.first.stored, plan.physical.accesses.first || PlanAccess::FULL
+        relation = plan.relations.first
+        return (WorkingLookup.new(relation) if relation.kind == :cte && plan.relation_filter(0).nil?) unless relation.base?
+        stored, access = relation.stored, plan.physical.accesses.first || PlanAccess::FULL
         touched = plan.touched.first
         return unless stored[:rows].is_a?(ResidentRows) || stored[:rows].is_a?(PagedRows)
         if access.kind == :secondary
@@ -236,6 +243,18 @@ module JedNative
       end
     end
 
+    # The rows of a common table that is held, such as those a recursive term added last.
+    class WorkingLookup
+      def initialize(relation)
+        @relation = relation
+      end
+
+      def each(engine)
+        rows = engine.common_rows(@relation) or JoinFrames.decline
+        yield RowBatch.new(@relation.columns, rows), 0, rows.length, rows.length * CostSchedule::CTE_SCAN_ROW
+      end
+    end
+
     # A range of the primary key, or the whole table.
     class RangeLookup
       def initialize(engine, stored, access, touched)
@@ -250,7 +269,57 @@ module JedNative
     end
   end
 
+  # What a body answered in one statement for the last values it read from the rows around it. Its table
+  # stays as it is till the statement ends, so equal values find the same rows and owe the same.
+  class Recall
+    MAX_ENTRIES, MAX_ROWS, MAX_BYTES = 1024, 4, 256
+    # Runs without an answer at hand, for each that had one, after which it is not asked again.
+    MISSES = 8
+    KEY_TYPES = %w[i16 i32 i64 boolean text date].freeze
+
+    # What tells two runs of a body apart. nil when its table can change, or the values make no key.
+    def self.reads(engine, plan)
+      return if !plan.relations.first.base? || plan.filter && !engine.discard_safe?(plan.filter, outer: true)
+      nodes = [plan.filter, *plan.projections, *plan.order_expressions, *plan.aggregates].compact.flat_map { |expression| ColumnProgram.nodes(expression) }
+      reads = nodes.select { |node| node.kind == :outer }.uniq(&:value)
+      reads if !reads.empty? && reads.all? { |read| KEY_TYPES.include?(read.type) }
+    end
+
+    def initialize(reads)
+      @reads, @held = reads, {}
+      @hits = @misses = 0
+    end
+
+    def useful? = !@reads.nil? && @misses <= (@hits + MISSES) * MISSES
+
+    # nil for a lone NULL, which finds nothing.
+    def key(engine)
+      return engine.evaluate(@reads[0], IndexReader::EMPTY) if @reads.length == 1
+      @reads.map { |read| engine.evaluate(read, IndexReader::EMPTY) }
+    end
+
+    # The rows for a key, paid for as if they had been read again. nil where they are not known, or would
+    # reach a ceiling.
+    def rows(engine, key)
+      rows, owed = @held[key]
+      @misses += 1 unless rows
+      return unless rows
+      return if engine.cost_limited? && owed >= engine.cost_headroom
+      @hits += 1
+      engine.debit(owed)
+      rows
+    end
+
+    def keep(key, rows, owed)
+      return if rows.length > MAX_ROWS || rows.sum { |row| row.length * 8 + row.sum { |value| LogicalMemory.payload(value) } } > MAX_BYTES
+      @held.shift if @held.length >= MAX_ENTRIES
+      @held[key] = [rows, owed]
+    end
+  end
+
   module CorrelatedBodies
+    def common_rows(relation) = @plan_run.common[relation.cte]&.rows
+
     # The rows of a correlated body for the row on top of the enclosing ones, or nil when its block has to run.
     def correlated_rows(plan)
       return if @native_compilation_disabled || @native_columns_disabled || @native_text_compilation_disabled || @query_memory || @paths || @host_batch_source_charges ||
@@ -262,11 +331,17 @@ module JedNative
         body = plan.instance_variable_set(:@native_correlated_body, CorrelatedBody.open(self, plan) || false)
       end
       return if !body || body.hopeless? || !body.ready?(self)
+      recall = (@plan_run.recalls ||= {}.compare_by_identity)[body] ||= Recall.new(body.reads)
+      key = recall.key(self) if recall.useful?
+      if key && (rows = recall.rows(self, key))
+        return rows
+      end
       spent, lifetime, allocated = @cost, @session_cost.total, @scalar_bytes
       rows = catch(JoinFrames::DECLINED) { body.rows(self) }
       # What bounds cost to evaluate is charged as they are.
       @cost, @session_cost.total, @scalar_bytes = spent, lifetime, allocated unless rows
       body.ran(!rows.nil?)
+      recall.keep(key, rows, @cost - spent) if key && rows && @scalar_bytes == allocated
       rows
     end
   end

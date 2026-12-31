@@ -11,7 +11,7 @@ module JedNative
     # EXPLAIN ANALYZE reads. `pending` is the plan of the statement about to be
     # dispatched, `write` that of the write being run.
     # `statement` is the plan the run is of.
-    PlanRun = Struct.new(:common, :frames, :existence, :profile, :statement, :pending, :write, :source_calls)
+    PlanRun = Struct.new(:common, :frames, :existence, :profile, :statement, :pending, :write, :source_calls, :recalls)
 
     # What execution derives from a SelectPlan once.
     BlockFacts = Struct.new(:filters, :orders, :labels, :mask, :windows, :deferrable, keyword_init: true)
@@ -354,7 +354,8 @@ module JedNative
       shared = earlier.sum { |rows| rows.sum { |row| query_memory_row_bytes(row) } }
       grow_recursive_table(table.query[:all], table.recursion, anchor, shared) do |working|
         @plan_run.common[table] = working
-        nested_execution { execute_plan(term) }
+        rows = correlated_rows(term)
+        rows ? Relation.new(columns: term.columns, rows: rows) : nested_execution { execute_plan(term) }
       end
     end
 
