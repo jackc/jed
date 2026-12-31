@@ -17,9 +17,11 @@ module JedNative
       end
 
       def pay(units)
-        stop if @limited && units >= @engine.cost_headroom
+        test(units)
         @engine.debit(units)
       end
+
+      def test(units) = (stop if @limited && units >= @engine.cost_headroom)
 
       # What the evaluator and the row lanes did for the join was charged past the purse.
       def settle = (stop if @limited && @engine.cost_headroom <= 0)

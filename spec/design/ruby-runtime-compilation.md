@@ -464,11 +464,9 @@ for. The WHERE is evaluated for the first joined row, with all of them held, and
 frames are tested and handed on by column. If the first row does not ask for the subqueries, or a condition of the
 WHERE can fail, or a relation is not read from a table, the joined rows are tested as rows. Joined rows for a
 window, or for a sort without a LIMIT, stay in memory while the most they could measure is within work_mem, and
-move to scratch from there. Under a ceiling a join runs here if none of its conditions or grouping keys can raise
-an error: only then does the order in which joined rows are made stay hidden. Parts of a condition that read no
-row, such as `$1 + 20`, are evaluated beforehand to see that they have a value. A join that meets the ceiling
-starts over in the row lanes. They do the work in another order, and a statement whose last charge reaches the
-ceiling still answers. After two runs in a row that came to nothing for another reason a join stays with the row
+move to scratch from there. A join that meets a ceiling, like one with a row that fails, starts over in the row
+lanes. They do the work in another order, so either may come first there, and a statement whose last charge reaches
+the ceiling still answers. After two runs in a row that came to nothing for another reason a join stays with the row
 lanes.
 
 Under a query-memory limit (`join_footprint.rb`) the peak of the account is specified, although no joined row
@@ -478,9 +476,9 @@ of these only grow within a stage, so the peak of the join follows from the tota
 stages release their input. It is reserved once the join is complete. A join that would not fit, or reaches a
 cost ceiling, starts over in the row lanes, which find the limit that is reached first. Inputs that are not
 base tables are read first, beside the rows of the scans that come before them, and their rows count with what
-is reserved for them. Only joins whose conditions cannot fail run this way. They fold where the block would hold its joined rows
+is reserved for them. The joins fold where the block would hold its joined rows
 anyway, after a WHERE that is left has picked the rows of a frame, sort by columns of the joined rows with what `sort_rows` or `sort_spooled` would
-hold, project columns beside which the joined rows are held till the block ends, and hand rows to the next stage otherwise.
+hold, project rows beside which the joined rows are held till the block ends, and hand rows to the next stage otherwise.
 What the texts and decimals of a leaf or run hold is kept with its columns, at 8 bytes for a value, and gathered by
 position like the values. The rows that one left row finds count for the peak only near the end of a stage: before that,
 rows that were joined later hold more. Only the last frame is therefore gone through row by row, from its end until

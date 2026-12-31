@@ -20,8 +20,7 @@ module JedNative
       attr_reader :role, :scans, :tests, :loops, :filter_test, :definitions
       # How many runs in a row left the join to the row lanes.
       attr_accessor :declined
-      # What was found out for the last plan and its parameters, and for a statement that may spill or not.
-      attr_accessor :order_hidden
+      # The accounts to begin from (join_footprint.rb), in a statement that may spill and in another.
       attr_reader :footprints
 
       # `role` is :fold, :project, :sort, :rows, :untested for rows that leave before the WHERE, or :measured
@@ -186,8 +185,6 @@ module JedNative
       # Conditional sums over one probe for equal keys have a price of their own.
       probes = grouped_probes(plan)
       return if probes && conditional_sums(plan, probes)
-      # The row lanes compute the keys of every row before the first is folded.
-      return if cost_limited? && !plan.group_expressions.all? { |key| trap_free?(key) }
       join_attempt(plan, plan.residual_filter && (measured || filter_waits?(plan)) ? :measured : :fold) do |join, frames, footprint|
         state = join.state
         groups = PlanColumns::ColumnGroups.new(join.keys.length) if join.grouped?
@@ -242,22 +239,21 @@ module JedNative
     def project_join(plan, output)
       return unless plan.relations.length > 1 && !plan.aggregate && plan.windows.empty? && !plan.distinct && !plan.distinct_on
       return sort_join(plan, output) if plan.sorted?
-      # Only the rows of a finished join can stop between two that are computed, and what computed values take
-      # up beside the joined rows no account would tell.
-      return if (cost_limited? || @query_memory) && JoinPlan.priced?(self, plan)
       skip = plan.offset || 0
       stop = skip + plan.limit if plan.limit
-      projected = join_attempt(plan, :project) do |join, frames, footprint|
+      projected = join_attempt(plan, :project) do |join, frames, footprint, purse|
         inputs = column_inputs(join) or JoinFrames.decline
         absent = inputs.include?(nil)
         rows = @spilling && !footprint ? scratch(HeldProjection) : ResidentProjection.new
-        seen = 0
+        seen = owed = 0
         JoinSource.new(frames, footprint).each do |frame|
           # The whole join runs, but only the rows that LIMIT and OFFSET leave are projected.
           first, last = [skip - seen, 0].max, [stop ? stop - seen : frame.length, frame.length].min
           seen += frame.length
-          project_frame(join, frame, first, last, inputs, absent, rows) if first < last
+          owed += project_frame(join, frame, first, last, inputs, absent, rows) if first < last
         end
+        # The rows pay as they leave. A ceiling between two of them is left to the row lanes.
+        purse.test(owed)
         # The joined rows stay beside those that leave.
         account_joined(footprint) if footprint
         rows
@@ -585,15 +581,12 @@ module JedNative
 
     private
 
-    # Whether a ceiling stops a join alike in whichever order its rows are made. A condition that can fail
-    # may do so before the ceiling or after it. The body of a subquery asks again with the same parameters.
+    # Whether a ceiling stops a join alike in whichever order its rows are made. A condition that can fail may
+    # do so before the ceiling or after it. So may a key, since the row lanes compute those of every row before
+    # they fold the first.
     def join_order_hidden?(plan, join)
-      hidden, asked, params = join.order_hidden
-      return hidden if asked.equal?(plan) && params.equal?(@params)
-      conditions = [*block_facts(plan).filters, *join.on_steps(plan), (plan.residual_filter unless join.untested?)].compact
-      hidden = conditions.all? { |condition| trap_free?(condition, subqueries: true) }
-      join.order_hidden = [hidden, plan, @params]
-      hidden
+      [*block_facts(plan).filters, *join.on_steps(plan), (plan.residual_filter unless join.untested?), *plan.group_expressions].compact
+        .all? { |expression| trap_free?(expression, subqueries: true) }
     end
 
     # Runs a block over the frames of a join, or answers nil with nothing charged.
@@ -601,8 +594,7 @@ module JedNative
       return if @underway.held_inputs&.key?(plan)
       join = join_plan(plan, role) or return
       return if role != :untested && filter_waits?(plan) && !tests_whole_join?(plan)
-      return if join.declined >= MAX_DECLINES || cost_limited? && !join_order_hidden?(plan, join)
-      return if @query_memory && !(join_order_hidden?(plan, join) && measured_join?(plan))
+      return if join.declined >= MAX_DECLINES || @query_memory && !measured_join?(plan)
       footprint = join_footprint(plan, join) if @query_memory
       inputs = computed_inputs(plan, join, footprint)
       return hold_inputs(plan, inputs) if inputs.value?(nil)
@@ -613,15 +605,16 @@ module JedNative
       done = begin
         catch(JoinFrames::DECLINED) do
           steps = join_steps(run)
-          yield join, ->(&block) { each_frame(run, steps, &block) }, run.footprint
+          yield join, ->(&block) { each_frame(run, steps, &block) }, run.footprint, run.purse
         end
       rescue Error => error
-        # The row lanes tell which of the limits is reached first.
-        raise if FoldLane::ENDING_STATES.include?(error.sqlstate) && !@query_memory
+        stopped = FoldLane::ENDING_STATES.include?(error.sqlstate)
+        # The row lanes tell which limit or error comes first.
+        raise if stopped && !@query_memory && join_order_hidden?(plan, join)
       end
       # A ceiling says nothing about the next run.
       if done then join.declined = 0
-      elsif !run.purse.short? then join.declined += 1
+      elsif !stopped && !run.purse.short? then join.declined += 1
       end
       if done
         inputs.each_value(&:close)
@@ -1096,10 +1089,12 @@ module JedNative
 
     # Projections ---------------------------------------------------------------------
 
+    # Answers what the computed values of the rows owe beside the one unit of each.
     def project_frame(join, frame, from, to, inputs, absent, projected)
       columns = join.layout(false).ordinals.map { |slot| frame.column(slot) }
       dense = !absent && columns.all?(&:dense)
       values = join.layout(dense).ordinals.map { |slot| frame.column(slot).values }
+      total = 0
       from.step(to - 1, JoinSteps::FRAME_ROWS) do |first|
         last = [first + JoinSteps::FRAME_ROWS, to].min
         rows, spent = [], ([] if join.priced?)
@@ -1111,8 +1106,10 @@ module JedNative
           before = owed
           price
         end
+        total += before + rows.length
         projected.add(rows, prices)
       end
+      total
     end
   end
   Engine.include(JoinColumns)

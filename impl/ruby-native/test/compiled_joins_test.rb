@@ -352,6 +352,23 @@ module NativeCompiledJoinsTests
     [:fold, 'SELECT min(t.c), max(t.c) FROM t LEFT JOIN u ON t.a = u.id']
   ].freeze
 
+  # Joins with conditions, keys and projections that may fail for some row, though none here does.
+  FALLIBLE_JOINS = [
+    [:project, "SELECT t.id, u.c FROM t JOIN u ON t.a = u.id WHERE t.b % 3 = 0 AND u.c LIKE '%x%'"],
+    [:fold, 'SELECT count(*), sum(t.a) FROM t CROSS JOIN u WHERE t.a + u.a = 20 AND t.id < 100'],
+    [:project, 'SELECT t.id, u.id FROM t JOIN u ON t.a BETWEEN u.a AND u.a + 2 AND 100 / u.id > 1 WHERE t.id < 100'],
+    [:fold, 'SELECT 100 / t.id, count(*) FROM t JOIN u ON t.a = u.id GROUP BY 100 / t.id'],
+    [:project, "SELECT t.id * 2 + u.a, coalesce(u.c, 'none') FROM t LEFT JOIN u ON t.a = u.id LIMIT 200 OFFSET 5"]
+  ].freeze
+
+  # The same with a row that does fail, before and after a ceiling would stop the join.
+  FAILING_JOINS = [
+    'SELECT t.id, u.c FROM t JOIN u ON t.a = u.id WHERE 100 / (t.id - 200) < 5',
+    'SELECT count(*) FROM u JOIN t ON t.a = u.id AND 100 / (t.id - 40) < 5',
+    'SELECT 100 / (t.id - 200), count(*) FROM t JOIN u ON t.a = u.id GROUP BY 1',
+    'SELECT t.id, 100 / (t.id - 200) FROM t JOIN u ON t.a = u.id ORDER BY t.id LIMIT 100'
+  ].freeze
+
   # Subqueries among the projections, the last of which some rows do not ask for.
   PROJECTED = [
     'SELECT t.id, t.a IN (SELECT a FROM u) FROM t',
@@ -410,7 +427,7 @@ module NativeCompiledJoinsTests
     random = Random.new(7)
     stores do |database, store|
       next unless store == only
-      (QUERIES + KEYED_LOOPS + COMPUTED_INPUTS + SORTS + MEASURED_JOINS.map(&:last) + PROJECTED + PROBED_GROUPS + PICKED_GROUPS + JOINED_GROUPS + FREE_DECIMALS.map(&:last) + SEMI_JOINS + CORRELATED + CORRELATED_JOINS + FILTERED + FILTERED_JOINS + SETS + FAILING).each_with_index do |sql, index|
+      (QUERIES + KEYED_LOOPS + COMPUTED_INPUTS + SORTS + MEASURED_JOINS.map(&:last) + FALLIBLE_JOINS.map(&:last) + FAILING_JOINS + PROJECTED + PROBED_GROUPS + PICKED_GROUPS + JOINED_GROUPS + FREE_DECIMALS.map(&:last) + SEMI_JOINS + CORRELATED + CORRELATED_JOINS + FILTERED + FILTERED_JOINS + SETS + FAILING).each_with_index do |sql, index|
         next unless index % parts == part
         cost = same_answers(database, sql, {})[-2]
         [cost, cost + 1, 1 + random.rand(cost), 1 + random.rand(cost)].each { |ceiling| same_answers(database, sql, max_cost: ceiling) }
@@ -520,6 +537,13 @@ module NativeCompiledJoinsTests
           Observed::TALLY.clear
           outcome(database, sql, On.merge(options))
           assert(Observed::TALLY.except(:skipped) == { role => 1 }, "#{store} ran #{sql} with #{options} as #{Observed::TALLY}")
+        end
+      end
+      FALLIBLE_JOINS.each do |role, sql|
+        [{ max_cost: 10_000_000 }, { max_query_memory_bytes: 10_000_000 }].each do |options|
+          Observed::TALLY.clear
+          outcome(database, sql, On.merge(options))
+          assert([{ role => 1 }, { measured: 1 }].include?(Observed::TALLY.except(:skipped)), "#{store} ran #{sql} with #{options} as #{Observed::TALLY}")
         end
       end
       PROJECTED.each do |sql|
