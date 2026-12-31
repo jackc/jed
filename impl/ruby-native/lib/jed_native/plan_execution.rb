@@ -29,9 +29,11 @@ module JedNative
         counts = {}
         custom = plans.find { |known| known.planner.same_reads?(params, counts) }
         return unless custom
-        page = custom.planner.paged(custom.plan, params)
-        # EXPLAIN lines name the blocks of the plan they were made of.
-        custom.plan, custom.renderings = page, [] unless page.equal?(custom.plan)
+        if custom.planner.pages?
+          page = custom.planner.paged(custom.plan, params)
+          # EXPLAIN lines name the blocks of the plan they were made of.
+          custom.plan, custom.renderings = page, [] unless page.equal?(custom.plan)
+        end
         custom
       end
     end

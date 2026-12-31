@@ -8,7 +8,7 @@ module JedNative
   module KeyedReads
     # One table read by key. `source` is a parameter's or a slot's number or the key itself, as `kind`
     # says. A key of another type or of several columns is a `:tuple` and that of an index `:unique`, both
-    # encoded from the access, which is the `source`.
+    # encoded from the access, which is the `source`; only a lone integer has an `index` of its own.
     # `filter` is what the read tests, over the table's own columns, and `tests` the conditions of
     # its join, over the joined row. A test that only repeats the key is `true`: it holds, at the price of
     # its one operator. `sized` are the columns whose values may hold bytes beside their slots.
@@ -131,7 +131,7 @@ module JedNative
 
     # The key that a lookup looks for, or nil when the table can have no such row.
     def keyed_key(lookup, left, params)
-      return primary_ranges(lookup.stored, lookup.source, left).first&.low if lookup.kind == :tuple
+      return primary_ranges(lookup.stored, lookup.source, left).first&.low unless lookup.index
       key = case lookup.kind
             when :param then params[lookup.source]
             when :slot then left[lookup.source]
@@ -140,7 +140,7 @@ module JedNative
       key unless key.nil? || !key.between?(lookup.minimum, lookup.maximum)
     end
 
-    def keyed_point(lookup, key) = lookup.kind == :tuple ? stored_point(lookup.stored, key) : lookup.index[key]
+    def keyed_point(lookup, key) = (index = lookup.index) ? index[key] : stored_point(lookup.stored, key)
 
     # The row a lookup finds and its filter accepts, or nil.
     def keyed_row(lookup, left, params)
@@ -228,7 +228,7 @@ module JedNative
       kind, value = :unique, access if access && keyed_index?(plan, index, access)
       return unless kind
       columns = touched_ordinals(plan, index)
-      Lookup.new(stored: stored, index: stored[:native_primary_index], kind: kind, source: value, minimum: bits && -(1 << (bits - 1)), maximum: bits && (1 << (bits - 1)) - 1,
+      Lookup.new(stored: stored, index: (stored[:native_primary_index] if bits), kind: kind, source: value, minimum: bits && -(1 << (bits - 1)), maximum: bits && (1 << (bits - 1)) - 1,
                  pages: stored[:rows].empty? ? 0 : (stored[:native_primary_metadata][:height] || 1) + primary_point_fetch(stored),
                  columns: columns, sized: columns.reject { |column| JoinFootprint::SIZELESS.include?(plan.relations[index].columns[column][:type]) },
                  offset: plan.relations[index].offset)

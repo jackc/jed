@@ -169,6 +169,7 @@ module JedNative
     # temporal and container conversions keep the ordinary execution-time path because they can charge
     # work, consult the statement clock, or recursively perform either action.
     def reusable_bound_values?(values)
+      return true if @types.all? { |type| UNMETERED_SCALARS.include?(type) }
       @types.each_with_index.all? do |type, index|
         value = values[index]
         next true if value.nil? || UNMETERED_SCALARS.include?(type)

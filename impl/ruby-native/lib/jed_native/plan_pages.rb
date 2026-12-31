@@ -22,6 +22,9 @@ module JedNative
       @counts = nil
     end
 
+    # Whether the plan may serve other pages than the one it was made for.
+    def pages? = !@counts.nil?
+
     # Makes what is planned depend on the values of LIMIT and OFFSET.
     def fix_page
       @counts&.each { |index| reads_value(index) if index }
@@ -37,9 +40,8 @@ module JedNative
       @page_answers[counts_of(@params)] = send(question, plan, *given)
     end
 
-    # Whether the plan would also be chosen for the page that `params` ask for.
+    # Whether the plan would also be chosen for the page that `params` ask for, where it may serve several.
     def same_page?(params)
-      return true unless @counts
       return false unless page?(params)
       return true unless @page_choice
 
@@ -53,8 +55,6 @@ module JedNative
 
     # The plan for that page. It shares what execution has derived from `plan`.
     def paged(plan, params)
-      return plan unless @counts
-
       limit, offset = counts_of(params)
       return plan if plan.limit == limit && plan.offset == offset
 

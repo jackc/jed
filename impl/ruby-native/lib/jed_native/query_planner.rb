@@ -56,11 +56,12 @@ module JedNative
     # own (estimator.md §6.1). `counts` keeps what statistics said of `params` for the other plans of a
     # statement, which ask the same.
     def same_reads?(params, counts = {})
-      @values_read.all? { |index, value| params[index].eql?(value) } && @nulls_read.all? { |index, null| params[index].nil? == null } &&
-        (@bound_pairs.empty? || same_pairs?(params)) && same_counts?(params, counts) &&
+      (@values_read.empty? || @values_read.all? { |index, value| params[index].eql?(value) }) &&
+        (@nulls_read.empty? || @nulls_read.all? { |index, null| params[index].nil? == null }) &&
+        (@bound_pairs.empty? || same_pairs?(params)) && (@rows_between.empty? || same_counts?(params, counts)) &&
         (@answers.empty? || @engine.with_bound(params) { dup.same_answers?(params) }) &&
         (@engine_answers.empty? || @engine.with_bound(params) { @engine_answers.each_value.all? { |question, given, answer| @engine.send(question, *given) == answer } }) &&
-        same_page?(params)
+        (@counts.nil? || same_page?(params))
     end
 
     # Asks this planner a question about an operand, a filter or an access. Where the answer rests on the
