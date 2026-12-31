@@ -156,6 +156,7 @@ module JedNative
       # The values are unknown here: only what the statement says counts.
       @engine.instance_variable_set(:@params, Array.new(@count))
       QueryPlanner.new(@engine, @engine.instance_variable_get(:@params)).plan(@statement)
+      match_conflict_targets
       nil
     rescue Error => error
       error if error.sqlstate.start_with?('42') || %w[22P02 22007].include?(error.sqlstate)
@@ -163,6 +164,20 @@ module JedNative
       state&.each { |name, value| @engine.instance_variable_set(name, value) }
     end
     private :statement_error
+
+    # A plan leaves it to the write which index an ON CONFLICT goes by.
+    def match_conflict_targets
+      pending = [@statement]
+      until pending.empty?
+        node = pending.pop
+        next pending.concat(node) if node.is_a?(Array)
+        next unless node.is_a?(Hash)
+        pending.concat(node.values)
+        next unless node[:kind] == :insert && node[:on_conflict] && !@engine.send(:plain_view, node[:table])
+        @engine.send(:conflict_arbiters, @engine.table(node[:table]), node[:on_conflict])
+      end
+    end
+    private :match_conflict_targets
 
     # Cursor construction validates bindings immediately. Primitive host coercions, arrays of them and
     # temporal values that do not read the session's zone can be retained for its later pull. Other

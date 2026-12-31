@@ -22,6 +22,16 @@ module NativeApiTests
   end
 
   # A value that a statement returns can be given back, whatever the engine attached to it.
+  # Which index an ON CONFLICT goes by is a matter of the statement, so it comes before a value of the wrong type.
+  def statement_errors_come_before_values(db)
+    db.execute('CREATE TABLE unkeyed (id i32, v i32)')
+    ['INSERT INTO unkeyed (id, v) VALUES ($1, 1) ON CONFLICT (id) DO NOTHING',
+     'WITH q AS (INSERT INTO unkeyed (id, v) VALUES ($1, 1) ON CONFLICT (id) DO NOTHING RETURNING id) SELECT id FROM q'].each do |sql|
+      error('42P10') { db.query(sql, 'x').to_a }
+    end
+    error('42804') { db.query('INSERT INTO unkeyed (id, v) VALUES ($1, 1)', 'x').to_a }
+  end
+
   def returned_values_are_parameters(db)
     db.execute('CREATE TABLE texts (id i32 PRIMARY KEY, t text, c char(4), a text[], b char(4)[])')
     db.execute("INSERT INTO texts VALUES (1, 'x' COLLATE \"C\", 'x', '{x}', '{x}')")
@@ -95,6 +105,7 @@ module NativeApiTests
       assert(db.query_prepared(filtered, true).rows == [[nil]], 'a parameter in the FILTER of an ordered-set aggregate')
       no_nulls = db.prepare('UPDATE empty_bindings SET id = $1')
       error('22003') { db.query_prepared(no_nulls, 32768) }
+      statement_errors_come_before_values(db)
       returned_values_are_parameters(db)
     end
     puts 'ruby-native API: prepared reuse, binding, schema replacement, transaction and script rollback passed'
