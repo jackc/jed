@@ -615,8 +615,12 @@ module JedNative
       when :in
         # A list is one comparison for each element (grammar.md §20), so an element says nothing about the type of another.
         operand = node[:expr] || node[:left]
-        compare_each(operand, '=', node[:values] || node[:list] || [], scope)
-        statement(node[:query], scope) if node[:query]
+        if node[:query]
+          expression(operand, scope)
+          statement(node[:query], scope)
+        else
+          compare_each(operand, '=', node[:values] || node[:list], scope)
+        end
         'boolean'
       when :between
         # Two comparisons: one bound says nothing about the type of the other.

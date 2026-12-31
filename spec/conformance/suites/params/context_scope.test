@@ -3,7 +3,7 @@
 # function's slot, and the assignments whose column types only the parameter itself. Each
 # `# params:` record binds host values (conformance.md §1.2).
 # Format + the `requires` directive: ../../../design/conformance.md.
-# requires: harness.params, ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, dml.insert_column_list, dml.insert_select, dml.insert_on_conflict, dml.update, query.select, query.select_no_from, query.where_eq, query.order_by, expr.in_list, expr.coalesce, expr.unary_minus, expr.date_trunc, expr.numeric_transcendental, types.i16, types.i32, types.i64, types.f64, types.decimal, types.text, types.boolean, types.bytea, types.uuid, types.timestamp, types.interval, types.array, types.jsonb, func.unknown_args, func.array_containment, func.jsonb_access, func.bool_and, func.corr, func.string_agg
+# requires: harness.params, ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, dml.insert_column_list, dml.insert_select, dml.insert_on_conflict, dml.update, query.select, query.select_no_from, query.where_eq, query.order_by, expr.in_list, expr.coalesce, expr.unary_minus, expr.date_trunc, expr.numeric_transcendental, query.subquery_in, query.subquery_row_valued, types.i16, types.i32, types.i64, types.f64, types.decimal, types.text, types.boolean, types.bytea, types.uuid, types.timestamp, types.interval, types.array, types.jsonb, func.unknown_args, func.array_containment, func.jsonb_access, func.bool_and, func.corr, func.string_agg
 
 statement ok
 CREATE TABLE t (id i32 PRIMARY KEY, w i16, n numeric, s text, b bytea, a i32[], g text[], j jsonb)
@@ -108,6 +108,26 @@ SELECT $1 + NULL, $1::i32
 # params: 5
 statement error 42725
 INSERT INTO t (id) SELECT -$1
+
+# --- The operand of IN over a subquery types its own parameters ---
+
+# params: 1
+query I
+SELECT id FROM t WHERE w + $1::i32 IN (SELECT w FROM t) ORDER BY id
+----
+1
+
+# params: 1, 2
+query I
+SELECT id FROM t WHERE coalesce(w, $1) NOT IN (SELECT w FROM t WHERE id < $2) ORDER BY id
+----
+2
+
+# params: 1
+query I
+SELECT id FROM t WHERE (id, $1::i16) IN (SELECT id, w FROM t) ORDER BY id
+----
+1
 
 # --- A column types only the parameter assigned to it ---
 
