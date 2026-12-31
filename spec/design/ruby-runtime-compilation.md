@@ -606,8 +606,8 @@ need for about 100 to 200 rows, and it spares a JIT the compilation of the row l
 A LIMIT below that number keeps a streaming block with the row lanes. The generated classes share the
 process-wide cache.
 A statement planned again for other parameters keeps its programs while its expression trees stay the same.
-A plan keeps at most two column programs of 32 KiB source each beside its other kernels, and a join two for
-each of at most 16 conditions. The internal columns-disable switch leaves every other tier active.
+A plan keeps at most two column programs of 32 KiB source each beside its other kernels, two more for each of the
+at most five variants that memory limits ask for, and a join two for each of at most 16 conditions. The internal columns-disable switch leaves every other tier active.
 
 ## Lifetime and bounds
 

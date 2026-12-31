@@ -42,6 +42,14 @@ module JedNative
       end
     end
 
+    # What each of the rows `slots` takes up with its `fixed` bytes. A large value that is not at hand leaves the
+    # block to the row sort.
+    def self.row_sizes(payload, fixed, batch, slots)
+      sizes = catch(JoinFrames::DECLINED) { payload.each(JoinFrames::ScanFrame.new(batch, 0, slots.length, slots, 0), fixed) }
+      throw(:wide, :full) if sizes.nil?
+      sizes.is_a?(Array) ? sizes : Array.new(slots.length, sizes)
+    end
+
     # What the row sort would hold of the rows that HeldRows is given, under a query-memory limit. A row that
     # takes the place of another is held beside it for a moment (memory.md §6.4).
     class SortFootprint
@@ -63,10 +71,7 @@ module JedNative
       def ranks? = true
 
       def take(batch, slots)
-        # A large value that is not at hand leaves the block to the row sort.
-        sizes = catch(JoinFrames::DECLINED) { @payload.each(JoinFrames::ScanFrame.new(batch, 0, slots.length, slots, 0), @fixed) }
-        throw(:wide, :full) if sizes.nil?
-        sizes = Array.new(slots.length, sizes) unless sizes.is_a?(Array)
+        sizes = ColumnSort.row_sizes(@payload, @fixed, batch, slots)
         @sizes.concat(sizes)
         return if @keep
         hold(@level + sizes.sum)
@@ -144,9 +149,7 @@ module JedNative
 
       def take(batch, slots, keys)
         return if even?
-        sizes = catch(JoinFrames::DECLINED) { @payload.each(JoinFrames::ScanFrame.new(batch, 0, slots.length, slots, 0), @row) }
-        throw(:wide, :full) if sizes.nil?
-        sizes = Array.new(slots.length, sizes) unless sizes.is_a?(Array)
+        sizes = ColumnSort.row_sizes(@payload, @row, batch, slots)
         @passed += sizes.sum
         @forms.each do |place, form|
           index = -1
