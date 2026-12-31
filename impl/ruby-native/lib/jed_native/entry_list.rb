@@ -80,7 +80,8 @@ module JedNative
 
     # The row stored under a key, or nil.
     def point(key)
-      run = @runs.bsearch { |stored| stored.keys.last >= key } or return
+      return if @runs.empty? || key > @runs.last.keys.last
+      run = @runs.bsearch { |stored| stored.keys.last >= key }
       slot = run.keys.bsearch_index { |stored| stored >= key }
       run.rows[slot] if run.keys[slot] == key
     end

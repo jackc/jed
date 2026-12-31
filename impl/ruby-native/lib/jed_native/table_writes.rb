@@ -37,9 +37,11 @@ module JedNative
       @staged_tables = {}
       # New row => column => the stored record it carries that column's value from, and its place there.
       @carried_values = {}.compare_by_identity
+      # New row, made for one table with a primary key => its storage key.
+      @written_keys = {}.compare_by_identity
       super
     ensure
-      @staged_tables = @carried_values = nil
+      @staged_tables = @carried_values = @written_keys = nil
     end
 
     def restore(state)
@@ -66,7 +68,8 @@ module JedNative
         end
         old_key = before && written_key(table, codec, primary, before, rowid)
         next WrittenRow.new(before, nil, rowid, old_key, nil, nil, 0, 0) unless after
-        new_key = written_key(table, codec, primary, after, rowid)
+        new_key = @written_keys[after] || written_key(table, codec, primary, after, rowid)
+        @written_keys[after] = new_key.freeze unless primary.empty?
         values, forms, comps, size, units = storage_record_plan(table, new_key, after, codec, capacity)
         record = LeafRecord.new(new_key, values, shape, forms, comps, size, codec.cap_tag(capacity))
         record.carried = carried_chains(after, forms)

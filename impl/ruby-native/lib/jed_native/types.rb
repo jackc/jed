@@ -51,6 +51,8 @@ module JedNative
       return value if value.is_a?(self)
       return new(value) if value.is_a?(Integer)
       return from_float(value) if value.is_a?(Float)
+      plain = parse_plain(value)
+      return plain if plain
       text = value.to_s.strip
       return new(Types.parse_integer_text(text)) if /\A[+-]?0[xXoObB]/.match?(text)
       text = text.gsub(/(?<=\d)_(?=\d)/, '')
@@ -63,6 +65,12 @@ module JedNative
       coefficient = digits.to_i
       coefficient = -coefficient if match[1] == '-'
       new(coefficient, fraction.length - exponent)
+    end
+
+    # The value of digits with a decimal point between them and perhaps a minus sign, nil for other text.
+    def self.parse_plain(text)
+      return unless text.instance_of?(String) && text.match?(/\A-?\d+\.\d+\z/)
+      new(text.delete('.').to_i, text.length - text.index('.') - 1)
     end
 
     def to_s

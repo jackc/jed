@@ -31,6 +31,8 @@ module JedNative
 
     # The storage key a row takes: its primary key, or its rowid in a table without one.
     def written_storage_key(table, row, rowid)
+      known = @written_keys&.[](row)
+      return known if known
       primary = table.dig(:native_primary_metadata, :columns) || primary_ordinals(table)
       codec = table[:native_primary_codec] || statistics_codec
       primary.empty? ? codec.encode_int(8, rowid) : resident_storage_key(table, codec, row, 0, primary)

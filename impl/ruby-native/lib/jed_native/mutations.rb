@@ -236,6 +236,7 @@ module JedNative
     def insert_slots(t, stmt, parts)
       return parts.slots if parts.slots
       inputs, indices, refused = stmt[:rows], parts.indices, {}
+      defaulted = indices.map { |ordinal| stmt[:default_values] || overridden_identity?(stmt, t[:columns][ordinal]) }
       # The names of every row resolve before any slot is held to its column's type.
       literals = {}
       compiled = inputs.map do |input|
@@ -243,9 +244,7 @@ module JedNative
           raise Error.new('42601', 'INSERT column count mismatch')
         end
         input.each_with_index.map do |node, position|
-          column = t[:columns][indices[position]]
-          next if stmt[:default_values] || node[:kind] == :default || overridden_identity?(stmt, column)
-          compile_slot(node, literals)
+          compile_slot(node, literals) unless defaulted[position] || node[:kind] == :default
         end
       end
       slots = inputs.each_with_index.map do |input, row|
@@ -291,23 +290,25 @@ module JedNative
                 detail: "Column \"#{column[:name]}\" is an identity column defined as GENERATED ALWAYS.")
     end
 
-    # A VALUES slot's expression. `literals` holds the first bare text, i32 and i64 that the statement
-    # compiled: another one differs from it only in its value.
+    # A VALUES slot's expression. `literals` holds the first bare text, i32, i64 and decimal that the
+    # statement compiled: another one differs from it only in its value.
     def compile_slot(node, literals)
       return fold_constants(compile(node, [])) unless node[:kind] == :literal && node[:untyped]
       model = literals[node[:type]]
-      if model
+      if model && (value = node[:type] == 'decimal' ? Decimal.parse_plain(node[:value]) : node[:value])
         expression = model.dup
-        expression.value, expression.extra = node[:value], node
+        expression.value, expression.extra = value, node
         return expression
       end
       expression = fold_constants(compile(node, []))
-      plain = expression.kind == :literal && expression.value.equal?(node[:value]) && expression.extra.equal?(node)
-      literals[node[:type]] = expression if plain && (node[:type] == 'text' || INTEGER_LITERALS.include?(node[:type]))
+      plain = expression.kind == :literal && expression.extra.equal?(node) &&
+              (expression.value.equal?(node[:value]) || node[:type] == 'decimal' && node[:value].instance_of?(String))
+      literals[node[:type]] = expression if plain && MODEL_LITERALS.include?(node[:type])
       expression
     end
 
     INTEGER_LITERALS = %w[i32 i64].freeze
+    MODEL_LITERALS = %w[text i32 i64 decimal].freeze
 
     # Whether the column keeps an expression's value as it is, with nothing to convert or to check: an
     # integer or a text of the column's own type, a decimal of its precision and scale, or an integer

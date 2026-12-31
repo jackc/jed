@@ -221,6 +221,15 @@ prepared UPDATE or DELETE keeps its resolved expressions for as long, when they 
 but the row and the parameters, and chooses its access path on each run. A VALUES list
 compiles one literal of each kind.
 
+An INSERT keeps what it resolves from its table's definition for as long as the definition
+lasts: the target columns, checks, generated columns and unique keys, and, when a VALUES
+list holds nothing but literals and parameters, its slots (`WriteParts`). Both caches are bounded.
+After a statement only the tables that it wrote have their row runs and statistics
+derived again, and a commit exports and compares only the tables whose version changed. The catalog edits
+follow from that comparison, and the catalog tree stays resident between commits. The
+storage key that the unique probe computes for a new row is the key it is stored under.
+A result row copies only the cells of columns whose values a caller could change.
+
 In-memory domains list the pages each commit orphans and reuse them from the next
 commit ([incremental-reclaim.md §10](incremental-reclaim.md)). Files report a
 [durable floor](validated-cow.md): a session of `commit_durability: :local` commits as

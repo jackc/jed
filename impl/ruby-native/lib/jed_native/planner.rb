@@ -110,9 +110,12 @@ module JedNative
 
     def storage_record_plan(table, key, row, codec, capacity)
       columns, types, stored = table[:columns], storage_type_registry, row.respond_to?(:storage_reference)
+      kept = kept_classes(columns, types)
       values = Array.new(columns.length) do |index|
         reference = row.storage_reference(index) if stored
-        reference.is_a?(StoredValue) ? reference : Types.storage_value(columns[index][:type], row[index], types)
+        next reference if reference.is_a?(StoredValue)
+        value = row[index]
+        value.nil? || value.instance_of?(kept[index]) ? value : Types.storage_value(columns[index][:type], value, types)
       end
       units = 0
       forms, compressed, size = codec.plan_record(table, key, values, capacity, compression_units: ->(count) { units += count })
@@ -126,6 +129,19 @@ module JedNative
       end
       forms, compressed, size = codec.plan_record(table, key, values, capacity) if changed
       [values, forms, compressed, size, units]
+    end
+
+    # By column, the class of the values that are their own storage form.
+    def kept_classes(columns, types)
+      known, against, classes = @kept_classes
+      return classes if known.equal?(columns) && against.equal?(types)
+      classes = columns.map do |column|
+        type = column[:type]
+        next NilClass if types.key?(type)
+        Types::INTEGER_BITS.key?(type) ? Integer : type == 'text' ? String : NilClass
+      end
+      @kept_classes = [columns, types, classes] if columns.frozen?
+      classes
     end
 
     # The columns of a row's record that keep the overflow chain of a resident record, each with that
