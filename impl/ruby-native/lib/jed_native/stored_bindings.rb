@@ -6,7 +6,7 @@ module JedNative
   # to the same function (extensibility.md §8.1).
   module StoredBindings
     def with_stored_bindings(deps)
-      previous = @stored_binding_scope
+      previous = @underway.stored_binding_scope
       return yield if deps.nil?
       registry = host_registry
       return yield if registry.empty? && (!@stored_definitions || @stored_definitions.empty?)
@@ -25,23 +25,23 @@ module JedNative
         prefixes: registry.prefixes.to_h { |symbol, list| [symbol, list.select { |entry| allow.call(entry.function, symbol) }] },
         casts: registry.casts.select { |_, cast| allow.call(cast.function, '::') }
       )
-      @stored_binding_scope = [restricted, allow]
+      @underway.stored_binding_scope = [restricted, allow]
       HostRegistry.with_current(restricted, self) { yield }
     ensure
-      @stored_binding_scope = previous
+      @underway.stored_binding_scope = previous
     end
 
     # Read for every name and value, so the usual case answers without the definitions' own readers.
     def host_registry
-      return @stored_binding_scope.first if @stored_binding_scope
+      return @underway.stored_binding_scope.first if @underway.stored_binding_scope
       return super if @stored_definitions && !@stored_definitions.empty?
       @environment ? @environment.host : HostRegistry::EMPTY
     end
 
     def host_functions_named(name)
       functions = super
-      return functions unless @stored_binding_scope
-      functions.select { |fn| @stored_binding_scope.last.call(fn, '') }
+      return functions unless @underway.stored_binding_scope
+      functions.select { |fn| @underway.stored_binding_scope.last.call(fn, '') }
     end
 
     def gist_bindings(index, types)

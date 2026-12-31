@@ -15,7 +15,7 @@ module JedNative
     def publish_paged_rows(table)
       pending = table[:rows]
       base = pending.base_table
-      staged = @staged_tables&.delete(table[:name])
+      staged = @underway.staged_tables&.delete(table[:name])
       unless staged
         raise Error.new('XX001', 'pending rows have no staged tree') unless pending.edits.empty?
         return table.merge(rows: base[:rows], rowids: base[:rowids])

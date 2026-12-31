@@ -39,11 +39,11 @@ module JedNative
       super
     end
 
-    def snapshot = super + [{ native_changes_snapshot: true, domains: [@changed_domains, @redefined_domains] }]
+    def snapshot = super + [{ native_changes_snapshot: true, domains: [@underway.changed_domains, @underway.redefined_domains] }]
 
     def restore(state)
       if state.last.is_a?(Hash) && state.last[:native_changes_snapshot]
-        @changed_domains, @redefined_domains = state.last[:domains]
+        @underway.changed_domains, @underway.redefined_domains = state.last[:domains]
         super(state[0...-1])
       else
         super
@@ -73,13 +73,13 @@ module JedNative
       if @storage
         state = export_storage
         signature = storage_signature(state)
-        publications << [nil, @storage, state, signature] unless signature == @persisted_snapshot && !@changed_domains.include?(nil)
+        publications << [nil, @storage, state, signature] unless signature == @persisted_snapshot && !@underway.changed_domains.include?(nil)
       end
       (@attachments || {}).each do |domain, attachment|
         next unless attachment[:storage]
         state = export_attachment_storage(domain)
         signature = storage_signature(state)
-        next if signature == attachment[:storage_signature] && !@changed_domains.include?(domain)
+        next if signature == attachment[:storage_signature] && !@underway.changed_domains.include?(domain)
         raise Error.new('25006', 'attachment is read-only') if attachment[:read_only]
         publications << [domain, attachment[:storage], state, signature]
       end
@@ -100,7 +100,7 @@ module JedNative
       # Each published domain has already refreshed its adopted page roots in
       # adopt_storage_pages. The memory-domain caller refreshes before staging.
       @dirty = false
-      @changed_domains, @redefined_domains = [], []
+      @underway.changed_domains, @underway.redefined_domains = [], []
       @exported_tables.retain(@tables.keys)
     end
 
@@ -116,7 +116,7 @@ module JedNative
         old, new = before[name], after[name]
         old.nil? || new.nil? || old[:row_store] != new[:row_store]
       end
-      [@redefined_domains.include?(domain) ? 1 : 0, names.sort_by(&:b)]
+      [@underway.redefined_domains.include?(domain) ? 1 : 0, names.sort_by(&:b)]
     end
 
     def to_image

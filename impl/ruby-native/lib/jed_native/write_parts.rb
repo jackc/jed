@@ -51,10 +51,10 @@ module JedNative
 
     # Whether an INSERT was admitted in an earlier run, and everything that its admission read is unchanged.
     # Asked once, before the statement starts.
-    def admitted_insert?(statement) = @admitted_insert.equal?(statement)
+    def admitted_insert?(statement) = @underway.admitted_insert.equal?(statement)
 
     def note_admitted_insert(statement)
-      @admitted_insert = statement[:kind] == :insert && kept_insert(statement) ? statement : nil
+      @underway.admitted_insert = statement[:kind] == :insert && kept_insert(statement) ? statement : nil
     end
 
     def kept_insert(statement)

@@ -28,8 +28,8 @@ module JedNative
       return if transaction_open? || @max_query_memory_bytes.positive?
       return unless @outer.empty? && @ctes.empty?
       ast, binding, metadata = cursor_metadata(statement)
-      @native_scalar_cursor_plans ||= {}.compare_by_identity
-      cached = @native_scalar_cursor_plans[ast]
+      @kept.scalar_cursor_plans ||= {}.compare_by_identity
+      cached = @kept.scalar_cursor_plans[ast]
       return cached[1] if cached && cached[0].equal?(metadata)
 
       plan = nil
@@ -48,8 +48,8 @@ module JedNative
           @native_select_plans ||= {}.compare_by_identity
         end
       end
-      StatementMemory.make_room(@native_scalar_cursor_plans, ast)
-      @native_scalar_cursor_plans[ast] = [metadata, plan]
+      StatementMemory.make_room(@kept.scalar_cursor_plans, ast)
+      @kept.scalar_cursor_plans[ast] = [metadata, plan]
       plan
     end
 
@@ -61,13 +61,12 @@ module JedNative
       @cost = @scalar_bytes = 0
       @transaction, @dirty, @closed = nil, false, false
       @outer, @ctes = EMPTY_ARRAY, EMPTY_HASH
-      @query_memory = @query_memory_contexts = @query_memory_retained = @query_memory_aggregate_owner = nil
-      @native_compile_depth = @native_evaluation_depth = @native_literal_container = nil
-      @native_deep_compilation = false
+      @query_memory = @query_memory_contexts = @underway.query_memory_retained = @query_memory_aggregate_owner = nil
+      @underway.compile_depth = @native_evaluation_depth = @native_literal_container = nil
+      @underway.deep_compilation = false
       @host_batch_source_charges = @host_batch_stack = nil
-      @aggregate_group_states = @aggregate_cached_results = nil
-      @regex_dispatch_active = false
-      @regex_charged = @regex_programs = nil
+      @underway.regex_dispatch_active = false
+      @underway.regex_charged = @underway.regex_programs = nil
       @statement_clock, @uuid_counter = nil, 0
       self
     end

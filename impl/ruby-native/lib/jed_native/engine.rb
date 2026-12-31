@@ -58,6 +58,7 @@ module JedNative
 
     def initialize(environment: nil, max_cost: 0, lifetime_max_cost: 0, max_scalar_bytes: 64 * 1024 * 1024, **options)
       raise Error.new('0A000', "unsupported settings: #{options.keys.join(', ')}") unless options.empty?
+      @kept, @underway = EngineState::Kept.new, EngineState::Underway.new
       @environment = environment
       @tables, @views, @types, @sequences = {}, {}, {}, {}
       @cost, @max_cost, @max_scalar_bytes = 0, max_cost, max_scalar_bytes
@@ -66,8 +67,13 @@ module JedNative
       @params, @ctes, @outer = [], {}, []
       @transaction, @failed, @dirty = nil, false, false
       @savepoints = []
-      @changed_domains, @redefined_domains = [], []
+      @underway.changed_domains, @underway.redefined_domains = [], []
       @closed = false
+    end
+
+    def initialize_copy(source)
+      super
+      @kept, @underway = @kept.dup, @underway.dup
     end
 
     def refuse_in_aborted_transaction(statement)
@@ -81,8 +87,8 @@ module JedNative
       session_start = @session_cost.total
       @cost, @scalar_bytes, @params = 0, 0, params
       @statement_clock, @uuid_counter = nil, 0
-      @running_statement = statement
-      @queued_references = []
+      @underway.running_statement = statement
+      @underway.queued_references = []
       refuse_in_aborted_transaction(statement)
       raise Error.new('25001', 'already in transaction') if statement[:kind] == :begin && @transaction
       before = snapshot
@@ -101,8 +107,8 @@ module JedNative
         # catalog and immutable host-function environment. Changed catalogs,
         # transactions and statements that dirty them retain the write path.
         skip_refresh = @native_cursor && !@dirty
-        if !skip_refresh && !@dirty && !@transaction && @native_refreshed_tables.equal?(@tables) &&
-           @native_refreshed_types.equal?(@types) && @native_refreshed_environment.equal?(@environment)
+        if !skip_refresh && !@dirty && !@transaction && @kept.refreshed_tables.equal?(@tables) &&
+           @kept.refreshed_types.equal?(@types) && @kept.refreshed_environment.equal?(@environment)
           skip_refresh = case statement[:kind]
                          when :select, :values, :set_operation, :setop, :with then true
                          else false
@@ -111,7 +117,7 @@ module JedNative
         refresh_primary_indexes unless skip_refresh
         persist if @dirty && !@transaction
         unless skip_refresh
-          @native_refreshed_tables, @native_refreshed_types, @native_refreshed_environment = @tables, @types, @environment
+          @kept.refreshed_tables, @kept.refreshed_types, @kept.refreshed_environment = @tables, @types, @environment
         end
         Result.new(columns: result.columns, column_types: result.column_types.map { |type| Types.result_name(type) },
                    rows: result.rows, rows_affected: result.rows_affected, cost: @cost)
@@ -261,7 +267,7 @@ module JedNative
     end
     def persist
       @dirty = false
-      @changed_domains, @redefined_domains = [], []
+      @underway.changed_domains, @underway.redefined_domains = [], []
     end
 
     # A catalog, sequence or statistics mutation of `relation`, or of an object of main when nil. It
@@ -271,8 +277,8 @@ module JedNative
       @dirty = true
       return if relation && relation[:temporary]
 
-      @changed_domains |= [relation && relation[:database]]
-      @redefined_domains |= [relation && relation[:database]] if schema
+      @underway.changed_domains |= [relation && relation[:database]]
+      @underway.redefined_domains |= [relation && relation[:database]] if schema
     end
 
     # A statement changed at least one row of `relation`. The commit happens also when later statements
@@ -491,7 +497,6 @@ module JedNative
         charge_checked
         sequence[:value] += sequence[:increment] if sequence[:called]
         sequence[:called] = true
-        @last_sequence = name
         @dirty = true
       when 'currval'
         raise Error.new('55000', 'sequence has not been used') unless sequence[:called]
@@ -539,9 +544,9 @@ module JedNative
     def with_body(stmt)
       return stmt[:query] if stmt[:kind] == :with
       return nil if (stmt[:with] || stmt[:ctes] || []).empty?
-      @native_with_bodies ||= {}.compare_by_identity
-      StatementMemory.make_room(@native_with_bodies, stmt)
-      @native_with_bodies[stmt] ||= stmt.reject { |key, _| %i[with ctes recursive].include?(key) }
+      @kept.with_bodies ||= {}.compare_by_identity
+      StatementMemory.make_room(@kept.with_bodies, stmt)
+      @kept.with_bodies[stmt] ||= stmt.reject { |key, _| %i[with ctes recursive].include?(key) }
     end
 
     def select_window_bounds(stmt)

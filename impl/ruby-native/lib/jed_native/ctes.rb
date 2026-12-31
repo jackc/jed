@@ -7,28 +7,28 @@ module JedNative
     CTEBinding = Struct.new(:columns, :rows, :query, :ctes, :outer, :side_effect, :native_body_pushable, :table, keyword_init: true)
 
     def dispatch(statement)
-      owns_structure = !@cte_structure_active
+      owns_structure = !@underway.cte_structure_active
       if owns_structure
         validate_cte_structure(statement, true)
-        @cte_structure_active = true
+        @underway.cte_structure_active = true
       end
-      owns_pin = !@cte_read_tables && writable_with?(statement)
+      owns_pin = !@underway.cte_read_tables && writable_with?(statement)
       if owns_pin
-        @cte_read_tables = @tables.dup
-        @cte_working_tables = @tables
+        @underway.cte_read_tables = @tables.dup
+        @underway.cte_working_tables = @tables
       end
       super
     ensure
       if owns_pin
-        @tables = @cte_working_tables
-        @cte_read_tables = @cte_working_tables = nil
+        @tables = @underway.cte_working_tables
+        @underway.cte_read_tables = @underway.cte_working_tables = nil
       end
-      @cte_structure_active = false if owns_structure
+      @underway.cte_structure_active = false if owns_structure
     end
 
     def table(name)
-      if @cte_mutation && !@cte_mutation[:merged] && @cte_read_tables.key?(name)
-        @cte_read_tables[name]
+      if @underway.cte_mutation && !@underway.cte_mutation[:merged] && @underway.cte_read_tables.key?(name)
+        @underway.cte_read_tables[name]
       else
         super
       end
@@ -78,17 +78,17 @@ module JedNative
     end
 
     def insert(statement)
-      return super unless @cte_read_tables && !@cte_mutation
+      return super unless @underway.cte_read_tables && !@underway.cte_mutation
       with_cte_mutation(statement) { super }
     end
 
     def update(statement)
-      return super unless @cte_read_tables && !@cte_mutation
+      return super unless @underway.cte_read_tables && !@underway.cte_mutation
       with_cte_mutation(statement) { super }
     end
 
     def delete(statement)
-      return super unless @cte_read_tables && !@cte_mutation
+      return super unless @underway.cte_read_tables && !@underway.cte_mutation
       with_cte_mutation(statement) { super }
     end
 
@@ -479,33 +479,33 @@ module JedNative
     end
 
     def project_mutation(statement, table, operation, changes, scope, expressions, columns, **options)
-      if @cte_mutation && !@cte_mutation[:merged]
-        @cte_mutation[:changes] = changes
-        @cte_mutation[:name] = table[:name]
-        @cte_mutation[:before] = table
+      if @underway.cte_mutation && !@underway.cte_mutation[:merged]
+        @underway.cte_mutation[:changes] = changes
+        @underway.cte_mutation[:name] = table[:name]
+        @underway.cte_mutation[:before] = table
       end
       super
     end
 
     def with_cte_mutation(statement)
       previous_tables = @tables
-      @tables = @cte_working_tables.dup
+      @tables = @underway.cte_working_tables.dup
       name = statement[:table]
       # Views delegate to their underlying table while this wrapper remains in
       # scope; their target is found when project_mutation captures the changes.
-      @tables[name] = @cte_read_tables[name] if @cte_read_tables.key?(name)
-      @cte_mutation = { working: @cte_working_tables }
+      @tables[name] = @underway.cte_read_tables[name] if @underway.cte_read_tables.key?(name)
+      @underway.cte_mutation = { working: @underway.cte_working_tables }
       result = yield
-      merge_cte_write unless @cte_mutation[:merged]
-      @cte_working_tables = @tables
+      merge_cte_write unless @underway.cte_mutation[:merged]
+      @underway.cte_working_tables = @tables
       result
     ensure
-      @cte_mutation = nil
-      @tables = previous_tables.equal?(@cte_read_tables) ? @cte_read_tables : @cte_working_tables
+      @underway.cte_mutation = nil
+      @tables = previous_tables.equal?(@underway.cte_read_tables) ? @underway.cte_read_tables : @underway.cte_working_tables
     end
 
     def merge_cte_write
-      context = @cte_mutation
+      context = @underway.cte_mutation
       context[:merged] = true
       return unless context[:name]
       before = context[:before]
@@ -536,7 +536,7 @@ module JedNative
         raise
       end
       @tables[name] = result
-      @cte_working_tables = @tables
+      @underway.cte_working_tables = @tables
     end
 
     def writable_with?(statement)

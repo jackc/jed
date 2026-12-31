@@ -88,7 +88,7 @@ module JedNative
     # A plan of an older version of the tables would keep its rows alive.
     def forget_stale_plans
       @native_execution_plans&.delete_if { |_, cached| !same_tables?(cached) }
-      @native_point_cursor_plans&.delete_if { |statement, plan| !plan.table.equal?(@tables[statement[:from].first[:name]]) }
+      @kept.point_cursor_plans&.delete_if { |statement, plan| !plan.table.equal?(@tables[statement[:from].first[:name]]) }
     end
 
     # The row that an entry of an ordered index refers to. Like PagedRows#converted, these two are written

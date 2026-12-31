@@ -430,18 +430,18 @@ module JedNative
           item.merge(expr: rewrite_view_value(item[:expr], plan[:columns], qualifiers, label, versions: versions))
         end
       end
-      previous_checks, previous_visibility = @view_write_checks, @view_conflict_visibility
-      @view_write_checks =
+      previous_checks, previous_visibility = @underway.view_write_checks, @underway.view_conflict_visibility
+      @underway.view_write_checks =
         if operation != :delete
           plan[:checks].map { |name, node| [name, compile_source_order_filter(relabel_view_targets(node, label), table_columns(table(plan[:table]), label))] }
         end
-      @view_conflict_visibility =
+      @underway.view_conflict_visibility =
         if operation == :insert && statement.dig(:on_conflict, :action) == :update
           plan[:visibility].map { |name, node| [name, compile_source_order_filter(relabel_view_targets(node, label), table_columns(table(plan[:table]), label))] }
         end
-      yield rewritten, @view_write_checks, @view_conflict_visibility
+      yield rewritten, @underway.view_write_checks, @underway.view_conflict_visibility
     ensure
-      @view_write_checks, @view_conflict_visibility = previous_checks, previous_visibility
+      @underway.view_write_checks, @underway.view_conflict_visibility = previous_checks, previous_visibility
     end
 
     # Whether a view of the chain that a write through `name` goes through has a subquery in its WHERE.
@@ -458,14 +458,14 @@ module JedNative
     # views.md §15.7: the existing row a DO UPDATE through a view would update must be visible
     # through every view of the chain, nearest the table first.
     def validate_view_conflict_visibility(row)
-      (@plan_run&.write&.view_visibility || @view_conflict_visibility || []).each do |name, predicate|
+      (@plan_run&.write&.view_visibility || @underway.view_conflict_visibility || []).each do |name, predicate|
         next if evaluate(predicate, row) == true
         raise Error.new('55000', %(conflicting row is not visible through view "#{name}"))
       end
     end
 
     def validate_view_candidate(_table, row)
-      (@plan_run&.write&.view_checks || @view_write_checks || []).each do |name, predicate|
+      (@plan_run&.write&.view_checks || @underway.view_write_checks || []).each do |name, predicate|
         next if evaluate(predicate, row) == true
         raise Error.new('44000', %(new row violates check option for view "#{name}"))
       end
@@ -598,7 +598,7 @@ module JedNative
     # routine it may call changes, and so do the bodies that read it.
     def retype_views
       loop do
-        @native_query_shape_cache&.clear
+        @kept.query_shape_cache&.clear
         changed = @views.select do |_, view|
           next if view[:materialized] || view[:schema].nil? || opaque_definition?(view[:query])
           types = view_query_columns(view[:query]).map { |column| column[:type] == 'unknown' ? 'text' : Types.normalize(column[:type]) }
@@ -720,7 +720,7 @@ module JedNative
             expanded_items = expand_stars([item], columns).map do |expanded|
               expanded.merge(expr: expanded[:expr].except(:native_ordinal))
             end
-            @view_stars[item[:expr][:span]] = expanded_items.map { |expanded| expanded[:expr] } if @view_stars && item[:expr][:span]
+            @underway.view_stars[item[:expr][:span]] = expanded_items.map { |expanded| expanded[:expr] } if @underway.view_stars && item[:expr][:span]
             expanded_items
           else
             [item]
@@ -912,12 +912,12 @@ module JedNative
     # The bound query of a new view, its text with each `*` written out, and the
     # relations it reads.
     def freeze_view_definition(text, places = nil)
-      @view_stars = {}
+      @underway.view_stars = {}
       dependencies = {}
       query = freeze_view_query(parse_definition(text, positions: true, places: places), {}, [], dependencies)
-      [query, DefinitionText.expand_stars(text, @view_stars), dependencies]
+      [query, DefinitionText.expand_stars(text, @underway.view_stars), dependencies]
     ensure
-      @view_stars = nil
+      @underway.view_stars = nil
     end
 
     # A view that no query could read is refused as it is created.
@@ -943,10 +943,10 @@ module JedNative
     def bound_view(name)
       view = @views[name]
       return view unless view && view[:unbound] && RelationFields.candidate?(view[:query])
-      @bound_views ||= {}.compare_by_identity
-      return @bound_views[view] if @bound_views.key?(view)
-      @bound_views.shift if @bound_views.length >= 64
-      @bound_views[view] = view.merge(query: freeze_view_query(view[:query], {}, [], {}), unbound: false)
+      @kept.bound_views ||= {}.compare_by_identity
+      return @kept.bound_views[view] if @kept.bound_views.key?(view)
+      @kept.bound_views.shift if @kept.bound_views.length >= 64
+      @kept.bound_views[view] = view.merge(query: freeze_view_query(view[:query], {}, [], {}), unbound: false)
     end
 
     # Binding is also needed when a DDL edit must distinguish catalog relations

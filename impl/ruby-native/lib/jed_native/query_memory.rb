@@ -63,13 +63,13 @@ module JedNative
 
     def run(statement, params = [])
       @query_memory = QueryMemoryAccount.new(@max_query_memory_bytes, @query_memory_pending) if @max_query_memory_bytes.positive?
-      @query_memory_contexts, @query_memory_retained = [], [] if @query_memory
+      @query_memory_contexts, @underway.query_memory_retained = [], [] if @query_memory
       @query_memory_aggregate_owner = nil
       super
     ensure
       @query_memory_peak = @query_memory&.peak || 0
       @query_memory = nil
-      @query_memory_contexts = @query_memory_retained = nil
+      @query_memory_contexts = @underway.query_memory_retained = nil
       unless @transaction
         @query_memory_pending = 0
         @query_memory_versions = {}
@@ -106,20 +106,20 @@ module JedNative
     end
 
     def insert(statement)
-      previous = @query_memory_materialize
-      @query_memory_materialize = true if @query_memory && statement[:query]
+      previous = @underway.query_memory_materialize
+      @underway.query_memory_materialize = true if @query_memory && statement[:query]
       super
     ensure
-      @query_memory_materialize = previous
+      @underway.query_memory_materialize = previous
     end
 
     # A query whose rows a write stores is collected before the write begins.
     def collected_source(query)
-      previous = @query_memory_materialize
-      @query_memory_materialize = true if @query_memory
+      previous = @underway.query_memory_materialize
+      @underway.query_memory_materialize = true if @query_memory
       select_source(query)
     ensure
-      @query_memory_materialize = previous
+      @underway.query_memory_materialize = previous
     end
 
     # Every write pays row_write and its compression attempts at one point
@@ -161,9 +161,9 @@ module JedNative
 
     def alter_table(statement)
       original = @tables[statement[:name]]
-      @rewritten_rows = nil
+      @underway.rewritten_rows = nil
       result = super
-      written, @rewritten_rows = @rewritten_rows, nil
+      written, @underway.rewritten_rows = @underway.rewritten_rows, nil
       name = statement[:action] == :rename ? statement[:new_name] : statement[:name]
       stored = @tables[name]
       return result unless original && stored
@@ -267,7 +267,7 @@ module JedNative
     def source_relation(source)
       relation = super
       return relation unless @query_memory
-      mask = @relation_mask || query_memory_mask(relation.columns)
+      mask = @underway.relation_mask || query_memory_mask(relation.columns)
       binding = source[:kind] == :table && !source[:database] && @ctes[source[:name]]
       if binding && (!binding.respond_to?(:query) || !binding.query)
         # A materialized CTE owns its body and every reference owns a copy.
@@ -286,9 +286,9 @@ module JedNative
     # The rows of a folded subquery or of a write's source stay reserved until the statement ends (memory.md §5.3).
     def retain_for_statement(relation)
       owner = relation.instance_variable_get(:@native_memory_owner)
-      if owner && @query_memory_retained
+      if owner && @underway.query_memory_retained
         @query_memory_contexts.last&.dig(:owners)&.delete_if { |held| held.equal?(owner) }
-        @query_memory_retained << owner
+        @underway.query_memory_retained << owner
       end
       relation
     end
@@ -384,7 +384,7 @@ module JedNative
 
     def query_memory_collect_result?
       # A read that writes, through nextval, runs to its end before its first row leaves it.
-      @query_memory_contexts.length > 1 || @query_memory_materialize || !@native_root_read || @query_memory_contexts.last&.dig(:statement, :with)
+      @query_memory_contexts.length > 1 || @underway.query_memory_materialize || !@native_root_read || @query_memory_contexts.last&.dig(:statement, :with)
     end
 
     def query_memory_mask(columns)

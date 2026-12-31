@@ -90,13 +90,13 @@ module JedNative
     # No text names an implicit cast, so an expression or a query uses the casts
     # that resolving it applies. One that cannot resolve now keeps the dependency.
     def applies_cast?(defn)
-      enclosing, @applied_casts = @applied_casts, []
+      enclosing, @underway.applied_casts = @underway.applied_casts, []
       yield
-      @applied_casts.include?(defn[:args])
+      @underway.applied_casts.include?(defn[:args])
     rescue Error
       true
     ensure
-      @applied_casts = enclosing
+      @underway.applied_casts = enclosing
     end
 
     def names_definition?(node, defn)

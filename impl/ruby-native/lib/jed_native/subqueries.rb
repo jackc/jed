@@ -13,7 +13,7 @@ module JedNative
       @initplan_values = {}.compare_by_identity
       super
     ensure
-      @subquery_hoists = @initplan_values = @converted_members = @member_positions = nil
+      @subquery_hoists = @initplan_values = @underway.converted_members = @underway.member_positions = nil
     end
 
     def compile(node, columns)
@@ -100,7 +100,7 @@ module JedNative
         guard
         choices = data[:rows] || hoisted_query(expression.value, data[:native_subplan]).rows
         choices = hoisted_members(choices, data[:field_types], types)
-        choices = ((@cast_members ||= {}.compare_by_identity)[choices] ||= {})[data[:member_cast]] ||= cast_members(choices, data[:member_cast]) if data[:member_cast]
+        choices = ((@underway.cast_members ||= {}.compare_by_identity)[choices] ||= {})[data[:member_cast]] ||= cast_members(choices, data[:member_cast]) if data[:member_cast]
         charge_checked
         left = evaluate(operand, row, group)
       end
@@ -150,7 +150,7 @@ module JedNative
     def hoisted_members(rows, types, others)
       return rows unless types.zip(others).any? { |type, other| float_crossing?(type, other) }
       key = [types, others]
-      members = ((@converted_members ||= {}.compare_by_identity)[rows] ||= {})
+      members = ((@underway.converted_members ||= {}.compare_by_identity)[rows] ||= {})
       members[key] ||= float_members(rows, types, others)
     end
 
@@ -195,7 +195,7 @@ module JedNative
     # A local WITH binding can change on each invocation. Independent
     # subqueries still use the statement cache, including shadowing WITHs.
     def nested_with_subquery?(query)
-      @native_nested_with&.any? { |name| cte_reference_count(query, name).positive? }
+      @underway.nested_with&.any? { |name| cte_reference_count(query, name).positive? }
     end
 
     def initplan_value(expression)
@@ -206,7 +206,7 @@ module JedNative
       data = expression.extra
       before = @cost
       relation = hoisted_query(query, data[:native_subplan])
-      @native_initplan_spent = (@native_initplan_spent || 0) + (@cost - before)
+      @underway.initplan_spent = (@underway.initplan_spent || 0) + (@cost - before)
       value = query_expression_value(data[:query_kind], relation, expression.type, data[:row_value], data[:negated])
       # As in `hoisted`, this may be another table than the one read above.
       (@initplan_values[query] ||= {})[scope] = value if @initplan_values

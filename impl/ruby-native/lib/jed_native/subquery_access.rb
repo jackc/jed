@@ -22,7 +22,7 @@ module JedNative
 
     def expression_work(expression)
       work = super
-      if !@native_estimate_membership && expression.is_a?(Expression) && expression.kind == :query_membership && !expression.extra[:correlated] && expression.extra[:rows]
+      if !@underway.estimate_membership && expression.is_a?(Expression) && expression.kind == :query_membership && !expression.extra[:correlated] && expression.extra[:rows]
         work += expression.extra[:rows].length
       end
       work

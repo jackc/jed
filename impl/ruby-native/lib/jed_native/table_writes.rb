@@ -34,18 +34,18 @@ module JedNative
     IndexMove = Struct.new(:removals, :insertions)
 
     def run(statement, params = [])
-      @staged_tables = {}
+      @underway.staged_tables = {}
       # New row => column => the stored record it carries that column's value from, and its place there.
-      @carried_values = {}.compare_by_identity
+      @underway.carried_values = {}.compare_by_identity
       # New row, made for one table with a primary key => its storage key.
-      @written_keys = {}.compare_by_identity
+      @underway.written_keys = {}.compare_by_identity
       super
     ensure
-      @staged_tables = @carried_values = @written_keys = nil
+      @underway.staged_tables = @underway.carried_values = @underway.written_keys = nil
     end
 
     def restore(state)
-      @staged_tables&.clear
+      @underway.staged_tables&.clear
       super
     end
 
@@ -68,8 +68,8 @@ module JedNative
         end
         old_key = before && written_key(table, codec, primary, before, rowid)
         next WrittenRow.new(before, nil, rowid, old_key, nil, nil, 0, 0) unless after
-        new_key = @written_keys[after] || written_key(table, codec, primary, after, rowid)
-        @written_keys[after] = new_key.freeze unless primary.empty?
+        new_key = @underway.written_keys[after] || written_key(table, codec, primary, after, rowid)
+        @underway.written_keys[after] = new_key.freeze unless primary.empty?
         values, forms, comps, size, units = storage_record_plan(table, new_key, after, codec, capacity)
         record = LeafRecord.new(new_key, values, shape, forms, comps, size, codec.cap_tag(capacity))
         record.carried = carried_chains(after, forms)
@@ -86,7 +86,7 @@ module JedNative
     # Under a writable WITH a statement reads the pinned table but allocates row ids from the one its
     # predecessors wrote (writable-cte.md §7).
     def next_written_rowid(table)
-      working = @cte_mutation && @cte_mutation[:working][table[:name]] || table
+      working = @underway.cte_mutation && @underway.cte_mutation[:working][table[:name]] || table
       working[:next_rowid]
     end
 
@@ -117,7 +117,7 @@ module JedNative
     def stage_table_writes(table, writes, operation)
       return if writes.empty?
       if @tables.dig(table[:name], :native_primary_metadata) || table[:native_primary_metadata]
-        staged = @staged_tables[table[:name]] ||= StagedTable.new(table, trees_hold_rows?(table))
+        staged = @underway.staged_tables[table[:name]] ||= StagedTable.new(table, trees_hold_rows?(table))
         stage_table_rows(staged, table, writes, operation)
         staged_index_metadata(staged.base).each { |name, metadata| stage_index_writes(staged, table, name, metadata, writes, operation) }
       elsif !table[:temporary]

@@ -15,7 +15,7 @@ module JedNative
 
     def dispatch(stmt)
       if @read_only && !temporary_statement?(stmt) && !%i[select values set_operation setop with commit rollback rollback_to savepoint release].include?(stmt[:kind])
-        raise StatementTags.read_only_error(@running_statement || stmt)
+        raise StatementTags.read_only_error(@underway.running_statement || stmt)
       end
       case stmt[:kind]
       when :alter_sequence then alter_sequence(stmt)
@@ -150,7 +150,7 @@ module JedNative
       @sequence_session ||= {}
       case operation.to_s
       when 'nextval'
-        raise StatementTags.read_only_error(@running_statement) if @read_only
+        raise StatementTags.read_only_error(@underway.running_statement) if @read_only
         value = sequence[:called] ? sequence[:value] + sequence[:increment] : sequence[:value]
         unless value.between?(sequence[:min_value], sequence[:max_value])
           raise Error.new('2200H', 'sequence generator limit exceeded') unless sequence[:cycle]
@@ -165,7 +165,7 @@ module JedNative
         raise Error.new('55000', 'sequence has not been used in this session') unless @sequence_session.key?(name)
         @sequence_session[name]
       when 'setval'
-        raise StatementTags.read_only_error(@running_statement) if @read_only
+        raise StatementTags.read_only_error(@underway.running_statement) if @read_only
         raise Error.new('22003', 'sequence value is outside bounds') unless value.between?(sequence[:min_value], sequence[:max_value])
         @sequences[name] = sequence.merge(value: value, called: called)
         @sequence_session[name] = value if called

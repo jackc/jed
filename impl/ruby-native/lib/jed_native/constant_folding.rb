@@ -113,15 +113,15 @@ module JedNative
 
     # Long legal trees fold on fresh VM stacks, as compile does (DeepStack).
     def fold_node(expression)
-      depth = @native_fold_depth || 0
+      depth = @underway.fold_depth || 0
       if depth >= FOLD_STACK_SLICE
-        @native_fold_depth = 0
+        @underway.fold_depth = 0
         return Fiber.new { fold_node(expression) }.resume
       end
-      @native_fold_depth = depth + 1
+      @underway.fold_depth = depth + 1
       fold_tree(expression)
     ensure
-      @native_fold_depth = depth
+      @underway.fold_depth = depth
     end
 
     def fold_tree(expression)

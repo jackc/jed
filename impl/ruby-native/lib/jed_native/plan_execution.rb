@@ -70,8 +70,8 @@ module JedNative
 
     # The parts of a writing WITH all read the tables as they were before it.
     def with_read_tables
-      return yield unless @cte_read_tables
-      working, @tables = @tables, @cte_read_tables
+      return yield unless @underway.cte_read_tables
+      working, @tables = @tables, @underway.cte_read_tables
       begin
         yield
       ensure
@@ -313,24 +313,24 @@ module JedNative
     end
 
     def execute_set(plan)
-      enclosing, @executing_set = @executing_set, plan
+      enclosing, @underway.executing_set = @underway.executing_set, plan
       relation = select_set(plan.statement)
       labeled_collations? ? decorate_collation_relation(relation, plan.columns) : relation
     ensure
-      @executing_set = enclosing
+      @underway.executing_set = enclosing
     end
 
     # An arm of the set operation being run. Where a bare literal took the
     # other arm's type, its values are read as that type.
     def select_arm(statement, side)
-      return super unless @executing_set
-      set = @executing_set
+      return super unless @underway.executing_set
+      set = @underway.executing_set
       arm = set.public_send(side)
       begin
-        @executing_set = nil
+        @underway.executing_set = nil
         relation = execute_plan(arm)
       ensure
-        @executing_set = set
+        @underway.executing_set = set
       end
       written = set.statement[side]
       return relation if written.equal?(statement[side]) || !written[:columns]

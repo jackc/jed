@@ -197,7 +197,7 @@ module JedNative
     def host_registry
       registry = super
       return registry if !@stored_definitions || @stored_definitions.empty?
-      return @aggregate_registry if @aggregate_defs.equal?(@stored_definitions) && @aggregate_parent.equal?(registry)
+      return @kept.aggregate_registry if @kept.aggregate_defs.equal?(@stored_definitions) && @kept.aggregate_parent.equal?(registry)
       aggregates = registry.aggregates
       aggregate_definitions.each do |entry|
         begin
@@ -207,8 +207,8 @@ module JedNative
         end
         aggregates = aggregates.merge(entry[:name] => (aggregates.fetch(entry[:name], []) + [aggregate]).freeze)
       end
-      @aggregate_parent, @aggregate_defs = registry, @stored_definitions
-      @aggregate_registry = aggregates.equal?(registry.aggregates) ? registry : registry.with(aggregates: aggregates)
+      @kept.aggregate_parent, @kept.aggregate_defs = registry, @stored_definitions
+      @kept.aggregate_registry = aggregates.equal?(registry.aggregates) ? registry : registry.with(aggregates: aggregates)
     end
 
     def evaluate_aggregate_lane(expression, row, group = nil)

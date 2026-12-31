@@ -84,7 +84,7 @@ module JedNative
     # An unavailable implementation leaves the definition visible in the catalog.
     def host_registry
       return super if !@stored_definitions || @stored_definitions.empty?
-      unless @operator_defs.equal?(@stored_definitions) && @operator_env.equal?(@environment)
+      unless @kept.operator_defs.equal?(@stored_definitions) && @kept.operator_env.equal?(@environment)
         registry = bind_casts(super)
         operator_definitions.each do |defn|
           begin
@@ -93,9 +93,9 @@ module JedNative
             next
           end
         end
-        @operator_registry, @operator_defs, @operator_env = registry, @stored_definitions, @environment
+        @kept.operator_registry, @kept.operator_defs, @kept.operator_env = registry, @stored_definitions, @environment
       end
-      @operator_registry
+      @kept.operator_registry
     end
 
     def builtin_operator_signature?(name, args)

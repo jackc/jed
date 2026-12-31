@@ -523,11 +523,11 @@ module JedNative
     def function_rows(plan, index, left, mask)
       relation = plan.relations[index]
       scope = plan.relations.first(index).flat_map(&:columns)
-      enclosing, @relation_mask = @relation_mask, mask
+      enclosing, @underway.relation_mask = @underway.relation_mask, mask
       result = relation.lateral ? correlated(scope, left) { source_relation(relation.source) } : source_relation(relation.source)
       stage_result(result, mask)
     ensure
-      @relation_mask = enclosing
+      @underway.relation_mask = enclosing
     end
   end
   Engine.include(PlanRelations)

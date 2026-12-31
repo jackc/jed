@@ -108,7 +108,7 @@ module JedNative
              else raise Error.new('42601', 'unknown set operation')
              end
       end
-      if @executing_set && (profile = @plan_run.profile)
+      if @underway.executing_set && (profile = @plan_run.profile)
         profile.output(:combine, rows.length)
         unless (stmt[:order_by] || []).empty?
           profile.output(:sort, rows.length)
@@ -128,7 +128,7 @@ module JedNative
     # Array operations, whose first row of several equal ones is the one the rows below keep. nil when a
     # value may need a cast, or a limit would be reached.
     def typed_set(stmt, columns, left, right)
-      return if !typed_operators? || @query_memory || @executing_set && @plan_run.profile || columns.empty?
+      return if !typed_operators? || @query_memory || @underway.executing_set && @plan_run.profile || columns.empty?
       return unless columns.each_with_index.all? do |column, index|
         SET_TYPES.include?(column[:type]) && [left, right].all? { |relation| relation.columns[index][:type] == column[:type] }
       end
@@ -216,12 +216,12 @@ module JedNative
             end
             raise Error.new('0A000', 'set-operation ORDER BY accepts output columns or positions') unless output[:kind] == :column
           end
-          old_values_tail = @native_values_order_subquery
+          old_values_tail = @underway.values_order_subquery
           begin
-            @native_values_order_subquery = stmt[:kind] == :values
+            @underway.values_order_subquery = stmt[:kind] == :values
             compile(node, columns)
           ensure
-            @native_values_order_subquery = old_values_tail
+            @underway.values_order_subquery = old_values_tail
           end
         end
       end

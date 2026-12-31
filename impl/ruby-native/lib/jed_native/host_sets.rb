@@ -108,7 +108,7 @@ module JedNative
       return super unless source[:kind] == :function && (candidates = set_candidates(source[:expr]))
       sig, columns, args = bind_set(source, candidates)
       owner = query_memory_owner if @query_memory
-      mask, @relation_mask = @relation_mask, nil
+      mask, @underway.relation_mask = @underway.relation_mask, nil
       rows = []
       each_set_row(sig, columns, args, source[:expr]) do |row|
         query_memory_add_row(owner, row, columns, mask) if owner

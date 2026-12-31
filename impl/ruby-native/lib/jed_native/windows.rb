@@ -165,11 +165,11 @@ module JedNative
             exprs.each_with_index do |expr, i|
               # A COLLATE label on a slot reuses that slot's value.
               next if expr.kind == :column || expr.kind == :collate && expr.args.first.kind == :column
-              query_memory_add(@query_memory_window_partition_owner, LogicalMemory.value_bytes(values[i], expr.type))
+              query_memory_add(@underway.query_memory_window_partition_owner, LogicalMemory.value_bytes(values[i], expr.type))
             end
           end
-          query_memory_add(@query_memory_window_partition_owner, MemorySchedule::ENTRY + query_memory_key_bytes(key)) unless partitions.key?(same)
-          query_memory_add(@query_memory_window_partition_owner, query_memory_collation_bytes(order, order_labels))
+          query_memory_add(@underway.query_memory_window_partition_owner, MemorySchedule::ENTRY + query_memory_key_bytes(key)) unless partitions.key?(same)
+          query_memory_add(@underway.query_memory_window_partition_owner, query_memory_collation_bytes(order, order_labels))
         end
         (partitions[same] ||= []) << { row: row, group: group, order: order, ordinal: ordinal }
         entries << [key, order] if charge_keys

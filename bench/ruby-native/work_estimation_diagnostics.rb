@@ -225,7 +225,7 @@ module WorkEstimationDiagnostics
   ensure
     trace&.disable
     raise 'work estimation changed metered cost' unless before == engine.cost
-    raise 'estimator stack context escaped invocation' unless engine.instance_variable_get(:@native_expression_work_depth).to_i.zero?
+    raise 'estimator stack context escaped invocation' unless engine.instance_variable_get(:@underway).expression_work_depth.to_i.zero?
     @helper_trace = calls
   end
 
@@ -294,7 +294,7 @@ module WorkEstimationDiagnostics
     end
     memberships = 2.times.map { JedNative::Expression.new(kind: :query_membership, type: 'boolean', args: [leaf.call], extra: { correlated: false, rows: [[1], [2], [nil]] }) }
     [false, true, false].each_with_index do |context, index|
-      engines.each { |engine| engine.instance_variable_set(:@native_estimate_membership, context) }
+      engines.each { |engine| engine.instance_variable_get(:@underway).estimate_membership = context }
       memberships.each { |expression| expression.extra[:rows] << [4] } if index == 2
       run.call("membership_context_#{index}", memberships, value.call([4, 1, 5][index]), fallback: 'JedNative::SubqueryAccess')
     end

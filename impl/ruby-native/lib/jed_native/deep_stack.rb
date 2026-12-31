@@ -12,82 +12,82 @@ module JedNative
     SOURCE_STACK_SLICE = 4
 
     def compile(node, columns)
-      depth = @native_compile_depth || 0
+      depth = @underway.compile_depth || 0
       if depth >= STACK_SLICE
-        @native_compile_depth = 0
+        @underway.compile_depth = 0
         expression = HostRegistry.on_new_stack { compile(node, columns) }
         # The child stack's depth-zero ensure resets the flag. Propagate its
         # need for sliced evaluation back to the complete outer expression.
-        @native_deep_compilation = true
+        @underway.deep_compilation = true
         return expression
       end
-      @native_compile_depth = depth + 1
+      @underway.compile_depth = depth + 1
       expression = super
-      expression.deep_evaluation! if depth.zero? && @native_deep_compilation
+      expression.deep_evaluation! if depth.zero? && @underway.deep_compilation
       expression
     ensure
-      @native_compile_depth = depth
-      @native_deep_compilation = false if depth.zero?
+      @underway.compile_depth = depth
+      @underway.deep_compilation = false if depth.zero?
     end
 
     def constant_expression?(expression)
-      depth = @native_constant_depth || 0
+      depth = @underway.constant_depth || 0
       if depth >= STACK_SLICE
-        @native_constant_depth = 0
+        @underway.constant_depth = 0
         return HostRegistry.on_new_stack { constant_expression?(expression) }
       end
-      @native_constant_depth = depth + 1
+      @underway.constant_depth = depth + 1
       super
     ensure
-      @native_constant_depth = depth
+      @underway.constant_depth = depth
     end
 
     def expression_work(expression)
-      depth = @native_expression_work_depth || 0
+      depth = @underway.expression_work_depth || 0
       if depth >= STACK_SLICE
-        @native_expression_work_depth = 0
+        @underway.expression_work_depth = 0
         return HostRegistry.on_new_stack { expression_work(expression) }
       end
-      @native_expression_work_depth = depth + 1
+      @underway.expression_work_depth = depth + 1
       super
     ensure
-      @native_expression_work_depth = depth
+      @underway.expression_work_depth = depth
     end
 
     def pushdown_safe?(expression)
-      depth = @native_pushdown_depth || 0
+      depth = @underway.pushdown_depth || 0
       if depth >= STACK_SLICE
-        @native_pushdown_depth = 0
+        @underway.pushdown_depth = 0
         return HostRegistry.on_new_stack { pushdown_safe?(expression) }
       end
-      @native_pushdown_depth = depth + 1
+      @underway.pushdown_depth = depth + 1
       super
     ensure
-      @native_pushdown_depth = depth
+      @underway.pushdown_depth = depth
     end
 
     def non_trapping?(expression)
-      depth = @native_pushdown_depth || 0
+      depth = @underway.pushdown_depth || 0
       if depth >= STACK_SLICE
-        @native_pushdown_depth = 0
+        @underway.pushdown_depth = 0
         return HostRegistry.on_new_stack { non_trapping?(expression) }
       end
-      @native_pushdown_depth = depth + 1
+      @underway.pushdown_depth = depth + 1
       super
     ensure
-      @native_pushdown_depth = depth
+      @underway.pushdown_depth = depth
     end
 
     def reduce_intervals(expression, key, encoder)
-      depth = @native_interval_reduce_depth || 0
+      depth = @underway.interval_reduce_depth || 0
       if depth >= STACK_SLICE
-        @native_interval_reduce_depth = 0
+        @underway.interval_reduce_depth = 0
         return HostRegistry.on_new_stack { reduce_intervals(expression, key, encoder) }
       end
-      @native_interval_reduce_depth = depth + 1
+      @underway.interval_reduce_depth = depth + 1
       super
     ensure
-      @native_interval_reduce_depth = depth
+      @underway.interval_reduce_depth = depth
     end
   end
   Engine.prepend(DeepStack)

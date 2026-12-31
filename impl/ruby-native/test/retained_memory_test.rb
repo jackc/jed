@@ -85,7 +85,7 @@ module NativeRetainedMemoryTests
       assert(session.engine.instance_variable_get(:@native_binding_plans).each_key.any? { |tree| tree[:sql_bytes] }, 'no long statement was seen')
       # Short ones stay.
       20.times { |value| session.query("SELECT #{value} FROM t WHERE id = 1").to_a }
-      assert(session.engine.instance_variable_get(:@native_cursor_metadata).length >= 20, 'short statements were dropped')
+      assert(session.engine.instance_variable_get(:@kept).cursor_metadata.length >= 20, 'short statements were dropped')
     end
   end
 

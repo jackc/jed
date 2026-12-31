@@ -14,24 +14,24 @@ module JedNative
     # A WHERE, ON, or HAVING cost-orders its top-level AND chain (planner.md
     # §3.0); compile_source_order_filter keeps the written order instead.
     def compile_filter(node, columns)
-      source_order = @native_source_order_filter
-      @native_source_order_filter = false
+      source_order = @underway.source_order_filter
+      @underway.source_order_filter = false
       expression = super
       expression = order_filter_conjuncts(expression) unless source_order
       mark_filter_conjunction(expression)
       expression
     ensure
-      @native_source_order_filter = source_order
+      @underway.source_order_filter = source_order
     end
 
     # A partial index's WHERE, ON CONFLICT ... WHERE, a check option, and a
     # MERGE WHEN condition evaluate their conjuncts as written.
     def compile_source_order_filter(node, columns)
-      previous = @native_source_order_filter
-      @native_source_order_filter = true
+      previous = @underway.source_order_filter
+      @underway.source_order_filter = true
       compile_filter(node, columns)
     ensure
-      @native_source_order_filter = previous
+      @underway.source_order_filter = previous
     end
 
     def evaluate_filter_conjunction(expression, row, group = nil)
@@ -67,10 +67,10 @@ module JedNative
       # The order is fixed when the clause resolves, before any uncorrelated
       # `IN (SELECT …)` runs, so such a conjunct counts its own node and not
       # the values its run later folds in.
-      previous = @native_estimate_membership
-      @native_estimate_membership = true
+      previous = @underway.estimate_membership
+      @underway.estimate_membership = true
       keys = conjuncts.each_with_index.map { |conjunct, index| [correlated_subquery?(conjunct) ? 1 : 0, expression_work(conjunct), index] }
-      @native_estimate_membership = previous
+      @underway.estimate_membership = previous
       sorted = keys.sort
       return expression if sorted == keys
       sorted.map { |_, _, index| conjuncts[index] }.reduce do |left, right|

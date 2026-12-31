@@ -18,8 +18,8 @@ module JedNative
       return unless source && source[:kind] == :table && !source[:database]
       stored = @tables[source[:name]]
       return unless stored && !stored[:temporary] && !stored[:database]
-      @native_point_cursor_plans ||= {}.compare_by_identity
-      cached = @native_point_cursor_plans[statement]
+      @kept.point_cursor_plans ||= {}.compare_by_identity
+      cached = @kept.point_cursor_plans[statement]
       if cached && cached.table.equal?(stored) && cached.schema_types.equal?(@types) &&
          cached.environment.equal?(@environment) && cached.timezone == timezone && cached.collation == default_collation
         return cached if cached.point
@@ -58,8 +58,8 @@ module JedNative
           plan.labels = expressions.map { |expression| expression.instance_variable_get(:@native_collation) }.freeze
         end
       end
-      StatementMemory.make_room(@native_point_cursor_plans, statement)
-      @native_point_cursor_plans[statement] = plan
+      StatementMemory.make_room(@kept.point_cursor_plans, statement)
+      @kept.point_cursor_plans[statement] = plan
       plan if plan.point
     end
 

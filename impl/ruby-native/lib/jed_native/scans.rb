@@ -5,19 +5,19 @@ module JedNative
   # remains the residual filter, including expression keys and partial indexes.
   module IndexScans
     def update(statement)
-      previous = @native_scan_columns
-      @native_scan_columns = scan_column_inventory(statement, mutation: true)
+      previous = @underway.scan_columns
+      @underway.scan_columns = scan_column_inventory(statement, mutation: true)
       super
     ensure
-      @native_scan_columns = previous
+      @underway.scan_columns = previous
     end
 
     def delete(statement)
-      previous = @native_scan_columns
-      @native_scan_columns = scan_column_inventory(statement, mutation: true)
+      previous = @underway.scan_columns
+      @underway.scan_columns = scan_column_inventory(statement, mutation: true)
       super
     ensure
-      @native_scan_columns = previous
+      @underway.scan_columns = previous
     end
 
     def full_scan_pages(stored)
@@ -26,7 +26,7 @@ module JedNative
 
     def charge_scan_payload(stored, ordinals = nil, columns = nil)
       return unless stored[:native_primary_metadata]
-      columns ||= @native_scan_columns&.[](stored[:name])
+      columns ||= @underway.scan_columns&.[](stored[:name])
       debit(primary_scan_units(stored, ordinals, columns).sum)
     end
 

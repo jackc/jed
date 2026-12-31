@@ -124,7 +124,7 @@ module JedNative
           nil
         elsif imported
           codec.tree_from_profile(stored[:storage_tree_profile], records.map { |record| [record.key, record] })
-        elsif (staged = @staged_tables&.[](name))
+        elsif (staged = @underway.staged_tables&.[](name))
           staged.primary
         else
           # Page splits follow the order in which the rows were written, except by row id.
@@ -428,7 +428,7 @@ module JedNative
         entries = []
         if details[:kind] == 'gin'
           prior = table[:native_auxiliary_indexes]&.[](definition[:name]) unless fresh
-          staged = @staged_tables&.[](table[:name]) if prior
+          staged = @underway.staged_tables&.[](table[:name]) if prior
           prior ||= held_index_metadata(definition) unless fresh
           postings = staged ? {} : gin_table_postings(table, codec, definition[:name], details, rows)
           if staged || prior && gin_tree_holds?(codec, prior[:physical_tree], postings)
@@ -448,7 +448,7 @@ module JedNative
             entries << [bound, key] if bound
           end
           prior = table.dig(:native_auxiliary_indexes, definition[:name]) unless fresh
-          staged = @staged_tables&.[](table[:name]) if prior
+          staged = @underway.staged_tables&.[](table[:name]) if prior
           prior ||= definition[:storage_gist_profile]&.merge(definition: definition) unless fresh
           tree = if staged
             staged.index_root(definition[:name], prior)
@@ -558,7 +558,7 @@ module JedNative
 
     # The tree of an ordered index after a statement's edits, or nil when none were staged.
     def staged_index_tree(table, name)
-      staged = @staged_tables&.[](table[:name]) or return nil
+      staged = @underway.staged_tables&.[](table[:name]) or return nil
       staged.index_root(name, table[:native_secondary_metadata].fetch(name))
     end
 

@@ -18,7 +18,7 @@ module JedNative
     # The scratch stream: a key-entropy stream of the handle's own, so scratch keys never perturb a
     # database's stream (encrypted.md §11).
     def scratch_stream
-      @scratch_stream ||= (@environment ||= Environment.new).key_stream
+      @underway.scratch_stream ||= (@environment ||= Environment.new).key_stream
     end
   end
   Engine.prepend(ScratchEncryptionSetting)

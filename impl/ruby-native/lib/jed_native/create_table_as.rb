@@ -42,7 +42,7 @@ module JedNative
       raise Error.new('42P16', 'anonymous record columns cannot be stored') if columns.any? { |column| %w[record record[]].include?(column[:type]) }
       refuse_attached_columns(columns) if statement[:native_database]
       relation = collected_source(query) unless statement[:with_no_data]
-      @tables = @cte_working_tables if @cte_working_tables
+      @tables = @underway.cte_working_tables if @underway.cte_working_tables
       super(statement.merge(query: nil, columns: columns))
       if relation
         rows = relation.rows
@@ -54,7 +54,7 @@ module JedNative
         rows = store_created_rows(rows, columns)
         @tables[name] = @tables.fetch(name).merge(rows: rows, rowids: (0...rows.length).to_a, next_rowid: rows.length)
       end
-      @cte_working_tables = @tables if @cte_working_tables
+      @underway.cte_working_tables = @tables if @underway.cte_working_tables
       Result.new(rows_affected: relation&.rows&.length)
     end
 

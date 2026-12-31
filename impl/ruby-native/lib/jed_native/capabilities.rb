@@ -40,16 +40,16 @@ module JedNative
     end
 
     def dispatch(statement)
-      owns = !@capability_preflight
+      owns = !@underway.capability_preflight
       if owns
-        @capability_preflight = true
+        @underway.capability_preflight = true
         unless unrestricted_capabilities?
           authorize_node(statement, {}, true, [])
         end
       end
       super
     ensure
-      @capability_preflight = false if owns
+      @underway.capability_preflight = false if owns
     end
 
     private
@@ -143,7 +143,7 @@ module JedNative
             name = argument && argument[:kind] == :literal && argument[:value]
             sequence = name.is_a?(String) && @sequences[sequence_name(name)]
             temp = sequence && (sequence[:temporary] || @tables[sequence[:owned_by]&.first]&.dig(:temporary))
-            raise StatementTags.read_only_error(@running_statement || node) unless temp
+            raise StatementTags.read_only_error(@underway.running_statement || node) unless temp
           end
         end
         node.each do |key, child|

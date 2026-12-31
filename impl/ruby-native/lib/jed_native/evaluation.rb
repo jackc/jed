@@ -422,7 +422,7 @@ module JedNative
     # types and values of the nodes it evaluates.
     def resolve_form(expression)
       form = expression.deep_evaluation? ? :evaluate_deep : settled_form(expression)
-      expression.form = form unless (@native_compile_depth || 0).positive? || expression.frozen?
+      expression.form = form unless (@underway.compile_depth || 0).positive? || expression.frozen?
       form
     end
 

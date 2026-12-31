@@ -332,7 +332,7 @@ module JedNative
     def run(statement, params = [])
       registry = host_registry
       return super if registry.empty? && HostRegistry.current.equal?(registry)
-      @host_prepared = nil
+      @underway.host_prepared = nil
       HostRegistry.with_current(registry, self) { super }
     end
 
@@ -491,10 +491,10 @@ module JedNative
     def introspection_default(column) = deferring_host_typmod { super }
 
     def deferring_host_typmod
-      deferred, @host_typmod_deferred = @host_typmod_deferred, true
+      deferred, @underway.host_typmod_deferred = @underway.host_typmod_deferred, true
       yield
     ensure
-      @host_typmod_deferred = deferred
+      @underway.host_typmod_deferred = deferred
     end
 
     def introspection_type(column)
@@ -723,7 +723,7 @@ module JedNative
     end
 
     def host_cast_expression(cast, operand, target, array, node)
-      @applied_casts&.push([cast.source, cast.target])
+      @underway.applied_casts&.push([cast.source, cast.target])
       Expression.new(kind: :host_cast, type: target, value: cast.function, args: [operand],
                      extra: { array: array, node: node, cast: cast })
     end
@@ -1910,7 +1910,7 @@ module JedNative
         # An ARRAY[...] of bare literals stored to a host array reads each element by the type's input.
         result = host_array_from_text(result, element_host)
       end
-      if !result.nil? && !@host_typmod_deferred && !column[:type].to_s.end_with?('[]') &&
+      if !result.nil? && !@underway.host_typmod_deferred && !column[:type].to_s.end_with?('[]') &&
          (typmod = host_column_typmod(column)) && (host = host_type(column[:type].to_s))
         result = host_apply_typmod(result, host, typmod, false)
       end

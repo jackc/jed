@@ -300,7 +300,7 @@ module JedNative
       case value
       when Array then value.all? { |child| scan_constant_tree?(child) }
       when Expression
-        return @native_dml_scan if value.kind == :initplan
+        return @underway.dml_scan if value.kind == :initplan
         return true if value.kind == :outer
         if %i[host_cast host_call].include?(value.kind)
           return value.value.volatility != :volatile && scan_constant_tree?(value.args)
@@ -308,8 +308,8 @@ module JedNative
         # UPDATE / DELETE mark the WHERE uncorrelated subqueries before
         # choosing the target access path: one is a constant operand (cost.md
         # "Subqueries", estimator.md §9.3). A SELECT plans before that pass.
-        return true if @native_dml_scan && uncorrelated_subquery_operand?(value)
-        return constant_expression?(value) unless initplan_inside?(value.args) || expression_nodes(value).any? { |node| node.kind == :outer || @native_dml_scan && uncorrelated_subquery_operand?(node) }
+        return true if @underway.dml_scan && uncorrelated_subquery_operand?(value)
+        return constant_expression?(value) unless initplan_inside?(value.args) || expression_nodes(value).any? { |node| node.kind == :outer || @underway.dml_scan && uncorrelated_subquery_operand?(node) }
         case value.kind
         when :column, :subquery, :exists, :array_query, :query_compare, :query_value, :query_membership, :row_query_compare, :date_clock, :host_call then false
         when :call
@@ -343,12 +343,12 @@ module JedNative
         return nil
       end
       cost, lifetime, maximum, lifetime_maximum = @cost, @session_cost.total, @max_cost, @lifetime_max_cost
-      spent = @native_initplan_spent || 0
+      spent = @underway.initplan_spent || 0
       @max_cost, @lifetime_max_cost = 0, 0
       value = evaluate(expression, [])
       @cost, @session_cost.total, @max_cost, @lifetime_max_cost = cost, lifetime, maximum, lifetime_maximum
       cost = nil
-      ran = (@native_initplan_spent || 0) - spent
+      ran = (@underway.initplan_spent || 0) - spent
       debit(ran)
       value
     ensure

@@ -65,7 +65,7 @@ module JedNative
       states.each do |name, state|
         domain = @memory_domains[name] ||= MemoryStorage.new(new_codec, page_size: storage_page_size)
         signature, committed = storage_signature(state), storage_signature(domain.state)
-        next if signature == committed && !(name != 'temp' && @changed_domains.include?(name == 'main' ? nil : name))
+        next if signature == committed && !(name != 'temp' && @underway.changed_domains.include?(name == 'main' ? nil : name))
         limit = name == 'temp' ? 0 : @storage_limits.fetch(name, 0)
         plan = domain.prepare(state, merge: mergeable_version(name, oldest, cursors), limit: limit, name: name)
         set = commit_table_set(committed, signature, name == 'main' ? nil : name) if @commit_listener && name != 'temp'

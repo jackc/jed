@@ -357,8 +357,8 @@ module JedNative
 
     # The built-in expression over a call's arguments, compiled once.
     def kernel_expression(function)
-      @kernel_expressions ||= {}.compare_by_identity
-      @kernel_expressions[function] ||= begin
+      @kept.kernel_expressions ||= {}.compare_by_identity
+      @kept.kernel_expressions[function] ||= begin
         builtin = function.builtin
         operands = builtin.types.each_with_index.map do |type, i|
           { kind: :resolved_expression, expression: Expression.new(kind: :column, type: type, value: i) }
@@ -373,7 +373,7 @@ module JedNative
 
     def internal_functions
       return {} if !@stored_definitions || @stored_definitions.empty?
-      if !@bound_definitions.equal?(@stored_definitions) || !@bound_environment.equal?(@environment)
+      if !@kept.bound_definitions.equal?(@stored_definitions) || !@kept.bound_environment.equal?(@environment)
         bound = {}
         @stored_definitions.each do |definition|
           next unless definition[:group] == FileFormat::CAT_FUNCTION && definition[:returns].zero?
@@ -394,10 +394,10 @@ module JedNative
           end
           (bound[definition[:name]] ||= []) << function
         end
-        @bound_definitions, @bound_environment, @bound_functions = @stored_definitions, @environment, bound
-        @kernel_expressions = nil
+        @kept.bound_definitions, @kept.bound_environment, @kept.bound_functions = @stored_definitions, @environment, bound
+        @kept.kernel_expressions = nil
       end
-      @bound_functions
+      @kept.bound_functions
     end
 
     def definitions_for_type(name)
@@ -455,16 +455,16 @@ module JedNative
 
     # A DEFAULT's text, compiled where a call omits the parameter.
     def compile_parameter_default(param)
-      @definition_depth ||= 0
-      raise Error.new('54001', 'function expansion too deep') if @definition_depth >= 64
-      @definition_depth += 1
+      @underway.definition_depth ||= 0
+      raise Error.new('54001', 'function expansion too deep') if @underway.definition_depth >= 64
+      @underway.definition_depth += 1
       value = Parser.new(param[:default]).parse_expression
       # A default is a cast to its parameter's type, whatever type it already has.
       converted = compile({ kind: :cast, type: param[:type], expr: value }, [])
       converted.extra = converted.extra.merge(parameter_default: true) if domain_erase(param[:type])
       converted
     ensure
-      @definition_depth -= 1
+      @underway.definition_depth -= 1
     end
 
     def function_definition(target, skip: false)

@@ -390,8 +390,8 @@ module JedNative
     end
 
     # The inputs a declined attempt had computed, for the row lanes to read.
-    def held_inputs(plan) = @held_inputs&.[](plan)
-    def forget_inputs(plan) = @held_inputs&.delete(plan)
+    def held_inputs(plan) = @underway.held_inputs&.[](plan)
+    def forget_inputs(plan) = @underway.held_inputs&.delete(plan)
 
     private
 
@@ -404,7 +404,7 @@ module JedNative
 
     # Runs a block over the frames of a join, or answers nil with nothing charged.
     def join_attempt(plan, role)
-      return if @held_inputs&.key?(plan)
+      return if @underway.held_inputs&.key?(plan)
       join = join_plan(plan, role) or return
       return if join.declined >= MAX_DECLINES || cost_limited? && !join_order_hidden?(plan, join.untested?)
       inputs = computed_inputs(plan)
@@ -426,7 +426,7 @@ module JedNative
       end
       (@scratch.keys - opened).each { |owner| discard(owner) } if opened
       meter_rewind(attempt)
-      (@held_inputs ||= {}.compare_by_identity)[plan] = inputs
+      (@underway.held_inputs ||= {}.compare_by_identity)[plan] = inputs
       nil
     end
 

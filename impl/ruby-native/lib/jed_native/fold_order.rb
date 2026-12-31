@@ -285,11 +285,11 @@ module JedNative
       own_order = expression.extra[:within_group] && !expression.extra[:host_aggregate]
       take = own_order ? within_group_intake(expression, inputs.method(:<<)) : aggregate_intake(expression, inputs.method(:<<), charged: charged)
       finish = lambda do
-        @taken_aggregate_inputs = inputs
+        @underway.taken_aggregate_inputs = inputs
         begin
           compute_aggregate(expression, group)
         ensure
-          @taken_aggregate_inputs = nil
+          @underway.taken_aggregate_inputs = nil
         end
       end
       AggregateRun.new(take, finish)
@@ -299,7 +299,7 @@ module JedNative
 
     def meter_mark
       MeterMark.new(@cost, @session_cost.total, @scalar_bytes, @query_memory_contexts&.last&.dig(:owners)&.length,
-                    @query_memory_retained&.length, @query_memory&.peak,
+                    @underway.query_memory_retained&.length, @query_memory&.peak,
                     copy_query_results(@initplan_values), copy_query_results(@subquery_hoists), built_probes)
     end
 
@@ -315,7 +315,7 @@ module JedNative
       @initplan_values, @subquery_hoists = mark.initplans, mark.hoists
       (built_probes || []).each { |probe| probe.forget unless mark.probes&.include?(probe) }
       return unless mark.owners
-      [*@query_memory_contexts.last[:owners].slice!(mark.owners..), *@query_memory_retained.slice!(mark.retained..)].each { |owner| query_memory_release(owner) }
+      [*@query_memory_contexts.last[:owners].slice!(mark.owners..), *@underway.query_memory_retained.slice!(mark.retained..)].each { |owner| query_memory_release(owner) }
       @query_memory.peak = mark.peak
     end
   end

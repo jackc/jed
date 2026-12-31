@@ -322,7 +322,7 @@ module JedNative
     # The rows of a correlated body for the row on top of the enclosing ones, or nil when its block has to run.
     def correlated_rows(plan)
       return if @native_compilation_disabled || @native_columns_disabled || @native_text_compilation_disabled || @query_memory || @paths || @host_batch_source_charges ||
-                @direct_argument_meter || @plan_run.nil? || @plan_run.profile || labeled_collations?
+                @underway.direct_argument_meter || @plan_run.nil? || @plan_run.profile || labeled_collations?
       body = plan.instance_variable_get(:@native_correlated_body)
       if body.nil?
         # How a filter runs depends on what the facts of a block mark in it.

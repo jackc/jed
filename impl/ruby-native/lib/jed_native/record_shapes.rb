@@ -192,7 +192,7 @@ module JedNative
       raise Error.new('42883', 'unnest requires one argument') unless args.length == 1
       argument = source_expression(args.first)
       columns = record_unnest_columns(source, argument.type, argument.instance_variable_get(:@record_fields))
-      mask, @relation_mask = @relation_mask, nil
+      mask, @underway.relation_mask = @underway.relation_mask, nil
       values = evaluate(argument, [])
       values = values&.respond_to?(:elements) ? values.elements : values
       rows = []

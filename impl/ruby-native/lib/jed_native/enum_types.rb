@@ -111,22 +111,22 @@ module JedNative
     # fields, enums by label table.
     def storage_type_registry
       return @types if @enums.empty?
-      unless @native_registry_types.equal?(@types) && @native_registry_enums.equal?(@enums)
-        @native_registry_types, @native_registry_enums = @types, @enums
-        @native_registry = @types.merge(@enums)
+      unless @kept.registry_types.equal?(@types) && @kept.registry_enums.equal?(@enums)
+        @kept.registry_types, @kept.registry_enums = @types, @enums
+        @kept.registry = @types.merge(@enums)
       end
-      @native_registry
+      @kept.registry
     end
 
     # The catalog's user types as the codec's type list (composites, enums, domains).
     def codec_type_list
       domains = @domains || {}
-      unless @native_codec_types.equal?(@types) && @native_codec_enums.equal?(@enums) && @native_codec_domains.equal?(domains)
-        @native_codec_types, @native_codec_enums, @native_codec_domains = @types, @enums, domains
-        @native_codec_list = @types.map { |name, fields| { name: name, fields: fields } } +
+      unless @kept.codec_types.equal?(@types) && @kept.codec_enums.equal?(@enums) && @kept.codec_domains.equal?(domains)
+        @kept.codec_types, @kept.codec_enums, @kept.codec_domains = @types, @enums, domains
+        @kept.codec_list = @types.map { |name, fields| { name: name, fields: fields } } +
                              @enums.values.map(&:storage) + domain_storage_list
       end
-      @native_codec_list
+      @kept.codec_list
     end
 
     def domain_storage_list = []
@@ -140,9 +140,9 @@ module JedNative
     # The engine's codec, kept for as long as the user types stay, with the leaf shapes it learned.
     def statistics_codec
       types = codec_type_list
-      return @native_codec if @native_codec && @native_codec_list_used.equal?(types)
-      @native_codec_list_used = types
-      @native_codec = new_codec
+      return @kept.codec if @kept.codec && @kept.codec_list_used.equal?(types)
+      @kept.codec_list_used = types
+      @kept.codec = new_codec
     end
 
     def export_storage

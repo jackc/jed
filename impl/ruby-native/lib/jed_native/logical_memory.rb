@@ -52,18 +52,18 @@ module JedNative
         # An uncorrelated subquery is one value per statement: constant for the
         # growth rule (cost.md), never for planning, which sees it before it runs.
         if value.kind == :initplan || value.extra.is_a?(Hash) && value.extra[:subquery_origin]
-          return false unless @native_growth_mode
+          return false unless @underway.growth_mode
           return true if %i[literal initplan].include?(value.kind)
           return value.kind == :query_membership && !value.extra[:correlated] && constant_expression?(value.args)
         end
-        memo = @native_growth_mode ? :@native_growth_constant : :@native_constant
+        memo = @underway.growth_mode ? :@native_growth_constant : :@native_constant
         return value.instance_variable_get(memo) if value.instance_variable_defined?(memo)
         constant = case value.kind
         when :literal, :param then true
         when :column, :outer, :subquery, :exists, :array_query, :query_compare, :query_value, :query_membership, :row_query_compare then false
         when :call
           entries = FunctionCatalog::VOLATILITY[value.value]
-          fixed = @native_growth_mode ? %w[immutable stable] : %w[immutable]
+          fixed = @underway.growth_mode ? %w[immutable stable] : %w[immutable]
           (!entries || entries.all? { |_, volatility| fixed.include?(volatility) }) && constant_expression?(value.args)
         else constant_expression?(value.args)
         end
@@ -88,10 +88,10 @@ module JedNative
     end
 
     def growth_constant?(expression)
-      previous, @native_growth_mode = @native_growth_mode, true
+      previous, @underway.growth_mode = @underway.growth_mode, true
       constant_expression?(expression)
     ensure
-      @native_growth_mode = previous
+      @underway.growth_mode = previous
     end
 
     def assignment_value(expression)

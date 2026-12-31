@@ -36,7 +36,7 @@ module JedNative
     end
 
     def view_schema(view)
-      return @opaque_replacement_schema if @opaque_replacement_name == view[:name]
+      return @underway.opaque_replacement_schema if @underway.opaque_replacement_name == view[:name]
       require_parsed_view(view)
       super
     end
@@ -86,11 +86,11 @@ module JedNative
       unless schema.length >= old[:columns].length && old[:columns].each_with_index.all? { |name, index| schema[index][:name] == name }
         raise Error.new('42P16', 'cannot change existing view columns')
       end
-      @opaque_replacement_name = old[:name]
-      @opaque_replacement_schema = schema.first(old[:columns].length)
+      @underway.opaque_replacement_name = old[:name]
+      @underway.opaque_replacement_schema = schema.first(old[:columns].length)
       super
     ensure
-      @opaque_replacement_name = @opaque_replacement_schema = nil
+      @underway.opaque_replacement_name = @underway.opaque_replacement_schema = nil
     end
 
     def alter_view(statement)

@@ -170,7 +170,7 @@ module JedNative
     def matview?(name) = !!@views[name]&.dig(:materialized)
 
     def refuse_matview_write(name)
-      return if @native_matview_filling || !matview?(name)
+      return if @underway.matview_filling || !matview?(name)
       raise Error.new('42809', "cannot change materialized view \"#{name}\"")
     end
 
@@ -205,12 +205,12 @@ module JedNative
     # so it is metered and constraint-checked like that statement (§3).
     def matview_fill(name)
       view = @views.fetch(name)
-      previous = @native_matview_filling
-      @native_matview_filling = true
+      previous = @underway.matview_filling
+      @underway.matview_filling = true
       begin
         result = insert({ kind: :insert, table: name, query: view[:query] })
       ensure
-        @native_matview_filling = previous
+        @underway.matview_filling = previous
       end
       result.rows_affected.to_i
     end

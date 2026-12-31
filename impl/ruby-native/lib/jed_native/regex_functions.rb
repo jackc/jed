@@ -184,14 +184,14 @@ module JedNative
 
   module RegexExpressions
     def dispatch(statement)
-      return super if @regex_dispatch_active
+      return super if @underway.regex_dispatch_active
       owns_regex = true
-      @regex_dispatch_active = true
-      @regex_charged = {}.compare_by_identity
-      @regex_programs = {}.compare_by_identity
+      @underway.regex_dispatch_active = true
+      @underway.regex_charged = {}.compare_by_identity
+      @underway.regex_programs = {}.compare_by_identity
       super
     ensure
-      @regex_dispatch_active = false if owns_regex
+      @underway.regex_dispatch_active = false if owns_regex
     end
 
     MATCH_OPERATORS = ['~', '~*', '!~', '!~*', 'similar to', 'not similar to'].freeze
@@ -226,13 +226,13 @@ module JedNative
         end
         options = op.end_with?('*') ? 'i' : ''
         if args[1].kind == :literal && args[1].value
-          program = (@regex_programs ||= {}.compare_by_identity)[node] ||=
+          program = (@underway.regex_programs ||= {}.compare_by_identity)[node] ||=
             similar ? Similar.compile(args[1].value) : RegexProgram.new(args[1].value, insensitive: options == 'i')
         end
         return Expression.new(kind: :regex_operator, type: 'boolean', value: op, args: args, extra: { program: program, flags: options, charge_key: node, similar: similar })
       end
       return super unless node[:kind] == :call && (RegexFunctions::NAMES.include?(node[:name]) || node[:name] == 'substring')
-      if %w[regexp_matches regexp_split_to_table].include?(node[:name]) && !@regex_source_compile
+      if %w[regexp_matches regexp_split_to_table].include?(node[:name]) && !@underway.regex_source_compile
         raise Error.new('42883', 'set-returning regex functions require FROM')
       end
       expression = super
@@ -250,7 +250,7 @@ module JedNative
           subject, pattern, escape = expression.args
           unless subject.kind == :literal && subject.value.nil?
             if [pattern, escape].all? { |arg| arg.kind == :literal && arg.value.is_a?(String) }
-              matcher = (@regex_programs ||= {}.compare_by_identity)[node] ||= Similar::Matcher.new(pattern.value, escape.value)
+              matcher = (@underway.regex_programs ||= {}.compare_by_identity)[node] ||= Similar::Matcher.new(pattern.value, escape.value)
             end
           end
           expression.type = 'text'
@@ -269,7 +269,7 @@ module JedNative
       options = name == 'substring_regex' ? nil : expression.args[RegexFunctions::FLAGS_INDEX.fetch(name, 2)]
       if pattern&.kind == :literal && pattern.value && (!options || options.kind == :literal && options.value)
         begin
-          program = (@regex_programs ||= {}.compare_by_identity)[node] ||= RegexFunctions.compile(name, pattern.value, options&.value || '')
+          program = (@underway.regex_programs ||= {}.compare_by_identity)[node] ||= RegexFunctions.compile(name, pattern.value, options&.value || '')
         rescue Error
           # A strict call may never run. A bad pattern or option raises at first use.
           program = nil
@@ -303,7 +303,7 @@ module JedNative
 
     # A program with a constant pattern is paid for once in a statement.
     def charge_regex_program(key, program)
-      charged = @regex_charged ||= {}.compare_by_identity
+      charged = @underway.regex_charged ||= {}.compare_by_identity
       return if charged.key?(key)
       charge_checked(program.code.length)
       charged[key] = true
@@ -324,9 +324,9 @@ module JedNative
       matcher = expression.extra[:matcher]
       charge_key = expression.extra[:charge_key] || expression
       if matcher
-        unless (@regex_charged ||= {}.compare_by_identity).key?(charge_key)
+        unless (@underway.regex_charged ||= {}.compare_by_identity).key?(charge_key)
           charge_checked(matcher.instructions)
-          @regex_charged[charge_key] = true
+          @underway.regex_charged[charge_key] = true
         end
       else
         translated = Similar.translate(pattern, escape)
@@ -359,10 +359,10 @@ module JedNative
     end
 
     def regex_source_call(call)
-      @regex_source_compile = true
+      @underway.regex_source_compile = true
       source_expression(call)
     ensure
-      @regex_source_compile = false
+      @underway.regex_source_compile = false
     end
   end
   Engine.prepend(RegexExpressions)

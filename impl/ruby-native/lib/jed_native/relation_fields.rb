@@ -160,8 +160,8 @@ module JedNative
     # The statement with its relation fields as columns. A statement without any
     # is returned as it is, so caches keyed by its identity keep working.
     def bind_relation_fields(statement)
-      @relation_field_plans ||= {}.compare_by_identity
-      entry = @relation_field_plans[statement]
+      @kept.relation_field_plans ||= {}.compare_by_identity
+      entry = @kept.relation_field_plans[statement]
       return entry[1] if entry && (entry[0].nil? || parameter_binding_schema_current?(entry[0]))
       unless RelationFields.candidate?(statement)
         return remember_relation_fields(statement, nil, statement)
@@ -183,8 +183,8 @@ module JedNative
     private
 
     def remember_relation_fields(statement, schema, bound)
-      StatementMemory.make_room(@relation_field_plans, statement)
-      @relation_field_plans[statement] = [schema, bound]
+      StatementMemory.make_room(@kept.relation_field_plans, statement)
+      @kept.relation_field_plans[statement] = [schema, bound]
       bound
     end
 

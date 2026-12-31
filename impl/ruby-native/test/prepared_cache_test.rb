@@ -21,7 +21,7 @@ module NativePreparedCacheTests
   def plan(session, statement)
     routed = session.engine.instance_variable_get(:@native_domain_routes).fetch(statement.ast).first
     kept = session.engine.instance_variable_get(:@native_execution_plans)&.fetch(routed, nil)
-    kept ? kept.plans.last.plan : session.engine.instance_variable_get(:@native_point_cursor_plans).fetch(statement.ast)
+    kept ? kept.plans.last.plan : session.engine.instance_variable_get(:@kept).point_cursor_plans.fetch(statement.ast)
   end
 
   def publication(database)
@@ -153,7 +153,7 @@ module NativePreparedCacheTests
       assert(session.query_prepared(composite).rows == [[['5']]], 'replacement composite type retained old literal')
       80.times { |index| session.query_prepared(session.prepare("SELECT #{index}")).rows }
       assert(session.engine.instance_variable_get(:@native_domain_routes).length <= 64, 'routed syntax cache is unbounded')
-      assert(session.engine.instance_variable_get(:@native_cursor_metadata).length <= 64, 'cursor metadata cache is unbounded')
+      assert(session.engine.instance_variable_get(:@kept).cursor_metadata.length <= 64, 'cursor metadata cache is unbounded')
       assert(session.engine.instance_variable_get(:@native_select_plans).length <= 64, 'resolved scalar cache is unbounded')
       assert(session.engine.instance_variable_get(:@native_cte_validation).length <= 64, 'CTE validation cache is unbounded')
       session.close

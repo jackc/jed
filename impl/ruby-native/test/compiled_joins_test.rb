@@ -18,8 +18,8 @@ module NativeCompiledJoinsTests
   module Observed
     TALLY = Hash.new(0)
     def join_attempt(plan, role)
-      held = @held_inputs&.key?(plan)
-      super.tap { |done| TALLY[done ? role : !held && @held_inputs&.key?(plan) ? :declined : :skipped] += 1 }
+      held = @underway.held_inputs&.key?(plan)
+      super.tap { |done| TALLY[done ? role : !held && @underway.held_inputs&.key?(plan) ? :declined : :skipped] += 1 }
     end
   end
   JedNative::Engine.prepend(Observed)

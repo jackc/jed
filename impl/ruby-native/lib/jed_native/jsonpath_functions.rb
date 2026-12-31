@@ -51,7 +51,7 @@ module JedNative
         return expression
       end
       return super unless node[:kind] == :call && JsonPathFunctions.function?(node[:name])
-      if node[:name].delete_suffix('_tz') == 'jsonb_path_query' && !@jsonpath_source_compile
+      if node[:name].delete_suffix('_tz') == 'jsonb_path_query' && !@underway.jsonpath_source_compile
         raise Error.new('42883', 'JSON path set-returning functions require FROM')
       end
       compile_jsonpath_call(node, columns)
@@ -99,10 +99,10 @@ module JedNative
     end
 
     def jsonpath_source_call(call)
-      @jsonpath_source_compile = true
+      @underway.jsonpath_source_compile = true
       source_expression(call)
     ensure
-      @jsonpath_source_compile = false
+      @underway.jsonpath_source_compile = false
     end
   end
   Engine.prepend(JsonPathExpressions)

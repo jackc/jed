@@ -81,17 +81,17 @@ module JedNative
       check_service_roles
       cost_exhausted if @lifetime_max_cost.positive? && @session_cost.total >= @lifetime_max_cost
       @cost, @scalar_bytes, @params = 0, 0, params
-      @native_cursor_statement_clock, @native_cursor_tx_clock = @statement_clock, false
+      @underway.cursor_statement_clock, @native_cursor_tx_clock = @statement_clock, false
       @statement_clock, @uuid_counter = nil, 0
-      @running_statement = statement
+      @underway.running_statement = statement
       @subquery_hoists, @initplan_values = {}.compare_by_identity, {}.compare_by_identity
-      @regex_charged, @regex_programs, @regex_dispatch_active = {}.compare_by_identity, {}.compare_by_identity, true
+      @underway.regex_charged, @underway.regex_programs, @underway.regex_dispatch_active = {}.compare_by_identity, {}.compare_by_identity, true
       @native_root_read = true
       @captured_read = KeptRead.new(plan)
       select(statement)
     ensure
-      @subquery_hoists = @initplan_values = @converted_members = @member_positions = nil
-      @regex_dispatch_active = @native_root_read = false
+      @subquery_hoists = @initplan_values = @underway.converted_members = @underway.member_positions = nil
+      @underway.regex_dispatch_active = @native_root_read = false
     end
 
     # The body of a view a query reads may advance a sequence (views.md §4.1).
@@ -114,8 +114,8 @@ module JedNative
     def cursor_metadata(statement)
       ast = bind_relation_fields(route_domains(statement))
       validate_cte_structure(ast, true)
-      @native_cursor_metadata ||= {}.compare_by_identity
-      entry = @native_cursor_metadata[ast]
+      @kept.cursor_metadata ||= {}.compare_by_identity
+      entry = @kept.cursor_metadata[ast]
       unless entry && parameter_binding_schema_current?(entry[0]) &&
              entry[1][0] == @environment && entry[1][1] == timezone && entry[1][2] == default_collation
         binding = ParameterBindings.new(self, ast)
@@ -132,8 +132,8 @@ module JedNative
           @resolving_cursor_columns = resolving
           @native_binding_types = previous
         end
-        StatementMemory.make_room(@native_cursor_metadata, ast)
-        entry = @native_cursor_metadata[ast] = [parameter_binding_schema,
+        StatementMemory.make_room(@kept.cursor_metadata, ast)
+        entry = @kept.cursor_metadata[ast] = [parameter_binding_schema,
           [@environment, timezone, default_collation], [ast, binding, columns].freeze]
       end
       entry[2]
@@ -159,13 +159,13 @@ module JedNative
       root = @native_cursor && @cursor_select_depth == 1
       # The same root/WITH tracking without a cursor, so the statement's
       # projection schedule does not depend on the host API (root_output?).
-      @native_select_depth = (@native_select_depth || 0) + 1
-      previous_root_buffered = @native_root_buffered
-      @native_root_buffered = true if @native_select_depth == 1 && statement[:with]
-      previous_buffered = @cursor_buffered_output
+      @underway.select_depth = (@underway.select_depth || 0) + 1
+      previous_root_buffered = @underway.root_buffered
+      @underway.root_buffered = true if @underway.select_depth == 1 && statement[:with]
+      previous_buffered = @underway.cursor_buffered_output
       # WITH owns its final result until the body has completed. Preserve that
       # buffered drive, including its output reservations, before yielding it.
-      @cursor_buffered_output = true if root && statement[:with]
+      @underway.cursor_buffered_output = true if root && statement[:with]
       result = super
       if root && !result.rows.is_a?(CursorOutput)
         cursor_buffered_result(result)
@@ -173,13 +173,13 @@ module JedNative
         result
       end
     ensure
-      @cursor_buffered_output = previous_buffered
+      @underway.cursor_buffered_output = previous_buffered
       @cursor_select_depth -= 1 if @native_cursor
-      @native_root_buffered = previous_root_buffered
-      @native_select_depth -= 1
+      @underway.root_buffered = previous_root_buffered
+      @underway.select_depth -= 1
     end
-    def cursor_output? = @native_cursor && @cursor_select_depth == 1 && !@cursor_buffered_output
-    def root_output? = cursor_output? || !@native_cursor && @native_root_read && @native_select_depth == 1 && !@native_root_buffered
+    def cursor_output? = @native_cursor && @cursor_select_depth == 1 && !@underway.cursor_buffered_output
+    def root_output? = cursor_output? || !@native_cursor && @native_root_read && @underway.select_depth == 1 && !@underway.root_buffered
     def cursor_output(columns) = cursor_output? ? CursorOutput.new(self, columns) : []
     def cursor_yield(row, columns)
       @native_cursor_emitted = true

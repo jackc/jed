@@ -28,8 +28,8 @@ module JedNative
           changes.filter_map { |before, after| after if after && !(before && ordinals.all? { |ordinal| before[ordinal] == after[ordinal] }) }
         end
         next if written.empty?
-        if @cte_mutation
-          @queued_references << QueuedReference.new(table[:name], constraint, written)
+        if @underway.cte_mutation
+          @underway.queued_references << QueuedReference.new(table[:name], constraint, written)
         else
           validate_foreign(stored, written, constraint, columns)
         end
@@ -39,7 +39,7 @@ module JedNative
     def enforce_references(parent, changes, operation)
       return if changes.empty?
       # An action reads and writes the tables this statement's own rows are in.
-      merge_cte_write if @cte_mutation && !@cte_mutation[:merged]
+      merge_cte_write if @underway.cte_mutation && !@underway.cte_mutation[:merged]
       event = operation == :delete ? :on_delete : :on_update
       references = @tables.values.flat_map do |child|
         child[:constraints].filter_map { |foreign| [child[:name], foreign] if foreign[:kind] == :foreign_key && foreign[:table] == parent[:name] }
@@ -52,16 +52,16 @@ module JedNative
       end
       checked.each do |name, foreign|
         reference_transitions(parent, foreign, changes).each do |tuple, _|
-          @queued_references << QueuedReference.new(name, foreign, nil, parent[:name], referenced_columns(parent, foreign), tuple, operation == :update)
+          @underway.queued_references << QueuedReference.new(name, foreign, nil, parent[:name], referenced_columns(parent, foreign), tuple, operation == :update)
         end
       end
     end
 
     # The queue settles in the order it was filled, against the tables as the statement leaves them.
     def settle_queued_references
-      return if @queued_references.empty?
+      return if @underway.queued_references.empty?
       refresh_primary_indexes
-      @queued_references.each do |check|
+      @underway.queued_references.each do |check|
         child = @tables[check.child]
         next validate_foreign(child, check.rows, check.foreign, table_columns(child)) if check.rows
         parent = @tables[check.parent]
@@ -69,7 +69,7 @@ module JedNative
         next if check.update && holds_key?(parent, ordinals, check.tuple)
         fk_reverse_check(child, parent, check.foreign, check.columns, check.tuple)
       end
-      @queued_references = []
+      @underway.queued_references = []
     end
 
     private
@@ -92,11 +92,11 @@ module JedNative
 
     def run_reference_action(child, parent, foreign, action, operation, transitions)
       guard
-      depth = @reference_action_depth || 0
+      depth = @underway.reference_action_depth || 0
       if depth >= MAX_ACTION_DEPTH
         raise Error.new('54001', "referential action depth exceeds the maximum of #{MAX_ACTION_DEPTH}")
       end
-      @reference_action_depth = depth + 1
+      @underway.reference_action_depth = depth + 1
       refresh_primary_indexes
       child = @tables[child[:name]]
       locals = foreign[:columns].map { |name| child[:columns].index { |column| column[:name] == name } }
@@ -142,7 +142,7 @@ module JedNative
       enforce_references(child, changes, write == :delete ? :delete : :update)
       guard
     ensure
-      @reference_action_depth = depth if depth
+      @underway.reference_action_depth = depth if depth
     end
 
     def fk_tuple_equal?(left, right)

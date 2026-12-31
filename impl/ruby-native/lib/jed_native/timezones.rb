@@ -122,24 +122,24 @@ module JedNative
 
     # What the block returns, and whether a literal in it was read in the session's zone.
     def tracking_session_reads
-      saved, @session_reads = @session_reads, 0
+      saved, @underway.session_reads = @underway.session_reads, 0
       result = yield
-      [result, @session_reads.positive?]
+      [result, @underway.session_reads.positive?]
     ensure
-      @session_reads = saved
+      @underway.session_reads = saved
     end
 
     def note_session_read
-      @session_reads += 1 if @session_reads
+      @underway.session_reads += 1 if @underway.session_reads
     end
 
-    def reading_row_input? = !!@zone_metered
+    def reading_row_input? = !!@underway.zone_metered
 
     def with_zone_metered
-      saved, @zone_metered = @zone_metered, true
+      saved, @underway.zone_metered = @underway.zone_metered, true
       yield
     ensure
-      @zone_metered = saved
+      @underway.zone_metered = saved
     end
 
     def timezone = @timezone || 'UTC'
@@ -252,7 +252,7 @@ module JedNative
         parsed = TimestampValue.parse(text, zoned: true)
         return parsed if text.offset
         note_session_read
-        charge_checked if @zone_metered
+        charge_checked if @underway.zone_metered
         return TimestampValue.new(local_to_instant(parsed.micros), zoned: true)
       elsif type == 'timestamptz' && value.is_a?(DateValue)
         return TimestampValue.new(value.days, zoned: true) if value.days.is_a?(Float)

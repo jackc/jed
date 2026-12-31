@@ -5,28 +5,28 @@ module JedNative
   # pushdown passes, and execute long single-input chains with an explicit stack.
   module DeepQueries
     def run(statement, params = [])
-      @native_query_shape_cache = {}.compare_by_identity
+      @kept.query_shape_cache = {}.compare_by_identity
       super
     ensure
-      @native_query_shape_cache = nil
+      @kept.query_shape_cache = nil
     end
 
     def view_query_columns(query, ctes = nil, outer = [])
-      depth = @native_query_metadata_depth || 0
+      depth = @underway.query_metadata_depth || 0
       if depth >= 16
-        @native_query_metadata_depth = 0
+        @underway.query_metadata_depth = 0
         return Fiber.new { view_query_columns(query, ctes, outer) }.resume
       end
-      @native_query_metadata_depth = depth + 1
-      return super unless @native_query_shape_cache
+      @underway.query_metadata_depth = depth + 1
+      return super unless @kept.query_shape_cache
       scope = [ctes || @ctes.transform_values(&:columns), outer]
-      cached = (@native_query_shape_cache[query] ||= {})
+      cached = (@kept.query_shape_cache[query] ||= {})
       return cached[scope].map(&:dup) if cached.key?(scope)
       result = super
       cached[scope] = result.map(&:dup)
       result
     ensure
-      @native_query_metadata_depth = depth
+      @underway.query_metadata_depth = depth
     end
 
     # A view read from a file keeps no column types (views.md §3). Its body reads nothing around the
@@ -34,7 +34,7 @@ module JedNative
     def view_schema(view)
       return super if view[:schema]
       with_query_shapes do
-        cached = (@native_query_shape_cache[view] ||= {})
+        cached = (@kept.query_shape_cache[view] ||= {})
         (cached[:schema] ||= planning_scope(ctes: {}, outer: []) { super(view) }).map(&:dup)
       end
     end
@@ -44,12 +44,12 @@ module JedNative
     # A cursor plans outside +run+. Without shapes to reuse, each level of a nested body resolves the
     # one below it twice.
     def with_query_shapes
-      return yield if @native_query_shape_cache
+      return yield if @kept.query_shape_cache
       begin
-        @native_query_shape_cache = {}.compare_by_identity
+        @kept.query_shape_cache = {}.compare_by_identity
         yield
       ensure
-        @native_query_shape_cache = nil
+        @kept.query_shape_cache = nil
       end
     end
   end

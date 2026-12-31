@@ -7,15 +7,15 @@ module JedNative
     private
 
     def plan_compile(node, columns)
-      previous = @native_planning_expression
-      @native_planning_expression = true
+      previous = @underway.planning_expression
+      @underway.planning_expression = true
       compile(node, columns)
     ensure
-      @native_planning_expression = previous
+      @underway.planning_expression = previous
     end
 
     def compile_query_expression(node, columns, row_fields: nil)
-      return super unless @native_subquery_plan_frame
+      return super unless @underway.subquery_plan_frame
       query = node[:query]
       metadata = query_metadata(query, @outer.flat_map(&:first) + columns)
       kind = node[:kind]
@@ -38,7 +38,7 @@ module JedNative
     end
 
     def compile_query_membership(node, columns, quantified)
-      return super unless @native_subquery_plan_frame
+      return super unless @underway.subquery_plan_frame
       left_node = quantified ? node[:left] : node[:expr] || node[:left]
       left = compile(left_node, columns)
       query = quantified ? node[:right][:query] : node[:query]

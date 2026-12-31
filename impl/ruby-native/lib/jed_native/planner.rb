@@ -133,14 +133,14 @@ module JedNative
 
     # By column, the class of the values that are their own storage form.
     def kept_classes(columns, types)
-      known, against, classes = @kept_classes
+      known, against, classes = @kept.classes
       return classes if known.equal?(columns) && against.equal?(types)
       classes = columns.map do |column|
         type = column[:type]
         next NilClass if types.key?(type)
         Types::INTEGER_BITS.key?(type) ? Integer : type == 'text' ? String : NilClass
       end
-      @kept_classes = [columns, types, classes] if columns.frozen?
+      @kept.classes = [columns, types, classes] if columns.frozen?
       classes
     end
 
@@ -148,7 +148,7 @@ module JedNative
     # record and the column's place in it.
     def carried_chains(row, forms)
       return if forms.all?(:inline)
-      carried = row.is_a?(CarriedRow) ? row.storage_references : @carried_values&.[](row)
+      carried = row.is_a?(CarriedRow) ? row.storage_references : @underway.carried_values&.[](row)
       carried = carried&.select do |column, source|
         source.is_a?(Array) && %i[external external_comp].include?(forms[column]) && source[0].forms[source[1]] == forms[column]
       end

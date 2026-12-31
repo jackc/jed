@@ -458,16 +458,11 @@ module JedNative
     end
 
     def aggregate(expression, group)
-      if @aggregate_cached_results && expression.extra[:aggregate_cache_id]
-        key = [expression.extra[:aggregate_cache_id], group.object_id]
-        return @aggregate_cached_results[key] if @aggregate_cached_results.key?(key)
-        return @aggregate_cached_results[key] = compute_aggregate(expression, group)
-      end
       compute_aggregate(expression, group)
     end
 
     def compute_aggregate(expression, group)
-      kernel = native_compiled_aggregate(expression) unless @taken_aggregate_inputs
+      kernel = native_compiled_aggregate(expression) unless @underway.taken_aggregate_inputs
       return kernel.call(self, group, @params) if kernel
       return ordered_aggregate(expression, group) if expression.extra[:within_group] && !expression.extra[:host_aggregate]
       state = aggregate_state(expression, group)
@@ -502,8 +497,8 @@ module JedNative
 
     # Yields the argument values of an ordered aggregate in key order.
     def ordered_inputs(expression, group)
-      rows = @taken_aggregate_inputs
-      @taken_aggregate_inputs = nil
+      rows = @underway.taken_aggregate_inputs
+      @underway.taken_aggregate_inputs = nil
       unless rows
         rows = []
         take = aggregate_intake(expression, rows.method(:<<))
@@ -627,8 +622,8 @@ module JedNative
 
     def ordered_aggregate(expression, group)
       orders = expression.extra[:aggregate_order]
-      rows = @taken_aggregate_inputs
-      @taken_aggregate_inputs = nil
+      rows = @underway.taken_aggregate_inputs
+      @underway.taken_aggregate_inputs = nil
       unless rows
         rows = []
         take = within_group_intake(expression, rows.method(:<<))
@@ -680,32 +675,32 @@ module JedNative
 
     # Direct arguments read the grouped row, where a plan provides one.
     def direct_arguments(expression, arguments, group)
-      grouped = expression.extra[:native_group_arguments] if @native_group_row
-      return grouped.map { |argument| direct_argument(argument, @native_group_row) } if grouped
+      grouped = expression.extra[:native_group_arguments] if @underway.group_row
+      return grouped.map { |argument| direct_argument(argument, @underway.group_row) } if grouped
       arguments.map { |argument| direct_argument(argument, group.first || [], group) }
     end
 
     # An ordered-set aggregate's direct argument is evaluated once per group
     # without charge; a subquery inside it still adds its own cost.
     def direct_argument(expression, row, group = nil)
-      enclosing, @direct_argument_meter = @direct_argument_meter, meter_reading
+      enclosing, @underway.direct_argument_meter = @underway.direct_argument_meter, meter_reading
       @max_cost = @lifetime_max_cost = 0
       evaluate(expression, row, group)
     ensure
-      restore_meter(@direct_argument_meter)
-      @direct_argument_meter = enclosing
+      restore_meter(@underway.direct_argument_meter)
+      @underway.direct_argument_meter = enclosing
     end
 
     # Runs a subquery's body on the statement's meter, also inside a direct argument.
     def metered_body
-      return yield unless @direct_argument_meter
-      suspended, metered = meter_reading, @direct_argument_meter
+      return yield unless @underway.direct_argument_meter
+      suspended, metered = meter_reading, @underway.direct_argument_meter
       begin
-        @direct_argument_meter = nil
+        @underway.direct_argument_meter = nil
         restore_meter(metered)
         yield
       ensure
-        @direct_argument_meter = meter_reading
+        @underway.direct_argument_meter = meter_reading
         restore_meter(suspended)
       end
     end

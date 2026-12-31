@@ -44,7 +44,7 @@ module JedNative
       if @query_memory
         bytes = window_partition_bytes(partition, parts)
         return if bytes > @query_memory.limit - @query_memory.used
-        query_memory_add(@query_memory_window_partition_owner, bytes)
+        query_memory_add(@underway.query_memory_window_partition_owner, bytes)
       end
       debit(units)
       orders = window.order.each_with_index.map { |slot, index| KeyOrder::Key.new(order_codes[index], slot.descending, slot.nulls_first) }

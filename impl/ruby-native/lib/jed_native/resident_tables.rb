@@ -31,7 +31,7 @@ module JedNative
 
     # The storage key a row takes: its primary key, or its rowid in a table without one.
     def written_storage_key(table, row, rowid)
-      known = @written_keys&.[](row)
+      known = @underway.written_keys&.[](row)
       return known if known
       primary = table.dig(:native_primary_metadata, :columns) || primary_ordinals(table)
       codec = table[:native_primary_codec] || statistics_codec
@@ -68,7 +68,7 @@ module JedNative
     # The stored records that hold the out-of-line values of a resident row: column => [record, its
     # column there]. nil for a row that has none.
     def resident_references(table, row)
-      return @carried_values[row] if @carried_values.key?(row)
+      return @underway.carried_values[row] if @underway.carried_values.key?(row)
       return unless table.dig(:native_primary_metadata, :scan_units)&.key?(row)
       record = tree_record(statistics_codec, table[:native_primary_tree], stored_row_key(table, row))
       record.forms.each_index.filter_map do |column|
@@ -97,7 +97,7 @@ module JedNative
       base = pending.base_table
       edits = pending.edits
       return table.merge(rows: base[:rows], rowids: base[:rowids]) if edits.empty?
-      staged = @staged_tables&.[](table[:name])
+      staged = @underway.staged_tables&.[](table[:name])
       raise Error.new('XX001', 'pending rows have no staged tree') unless staged || !base[:native_primary_metadata]
       page_size = storage_page_size(table)
       signatures = resident_signatures(base, page_size)
@@ -117,7 +117,7 @@ module JedNative
       publish_resident_indexes(published, base, edits, staged) unless staged_index_metadata(base).empty?
       signatures = resident_signatures(published, page_size)
       signatures.each { |name, value| published[name] = value if base[name] }
-      @staged_tables.delete(table[:name])
+      @underway.staged_tables.delete(table[:name])
       published
     end
 

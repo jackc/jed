@@ -259,14 +259,14 @@ module JedNative
     # The identity check also keeps copied cursor engines tied to their captured
     # environment rather than a later engine's registry.
     def host_functions_named(name)
-      unless @native_host_functions && @native_host_environment.equal?(@environment)
+      unless @kept.host_functions && @kept.host_environment.equal?(@environment)
         functions = {}
         @environment&.functions&.each { |entry| (functions[entry.name] ||= []) << entry }
         functions.each_value(&:freeze)
-        @native_host_functions = functions.freeze
-        @native_host_environment = @environment
+        @kept.host_functions = functions.freeze
+        @kept.host_environment = @environment
       end
-      @native_host_functions.fetch(name, NO_HOST_FUNCTIONS)
+      @kept.host_functions.fetch(name, NO_HOST_FUNCTIONS)
     end
     def host_random(count)
       raise Error.new('22023', 'invalid random byte count') unless count.is_a?(Integer) && count.between?(0, 65_536)
@@ -301,8 +301,8 @@ module JedNative
     # The state of a call's prepare hook, made at its first evaluation in a statement
     # (extensibility.md §4.2.8). Its failure is the failure of every evaluation.
     def prepared_host_call(key, function = key, call = function.host_call)
-      @host_prepared ||= {}.compare_by_identity
-      state, error = @host_prepared[key] ||= begin
+      @underway.host_prepared ||= {}.compare_by_identity
+      state, error = @underway.host_prepared[key] ||= begin
         context = HostCallContext.new(self, function.name, function.volatility, call: call, mode: :prepare)
         [function.prepare.call(context), context.failure]
       rescue Error => failure
@@ -430,7 +430,7 @@ module JedNative
     end
     def constant_expression?(expression)
       return super unless expression.is_a?(Expression) && expression.kind == :host_call
-      @native_growth_mode && expression.value.volatility != :volatile && constant_expression?(expression.args)
+      @underway.growth_mode && expression.value.volatility != :volatile && constant_expression?(expression.args)
     end
     def validate_index_dependencies(expression)
       if expression.kind == :host_call
@@ -561,7 +561,7 @@ module JedNative
         @tables = @tables.empty? ? whole : whole.merge(@tables)
       end
       forget_stale_plans
-      @staged_tables&.clear
+      @underway.staged_tables&.clear
     end
 
     def derive_changed_tables(inputs, &derive)
@@ -585,26 +585,26 @@ module JedNative
       super(statement.merge(host_deps: dependencies))
     end
     def alter_table(statement)
-      previous = @host_alter_checks
+      previous = @underway.host_alter_checks
       original = @tables[statement[:name]]
-      @host_alter_checks = if original
+      @underway.host_alter_checks = if original
         { original: original[:constraints].select { |item| item[:kind] == :check }.map { |item| item[:name] },
           retype: (statement[:actions] || []).any? { |action| action[:kind] == :set_type } }
       end
       super
     ensure
-      @host_alter_checks = previous
+      @underway.host_alter_checks = previous
     end
     def validate_definition(table)
       original = table[:constraints]
       # Existing checks are resolved only by an operation which evaluates them.
       # Retyping validates every surviving row and therefore records new pins.
       selected = original.reject do |constraint|
-        @host_alter_checks && !@host_alter_checks[:retype] && constraint[:kind] == :check &&
+        @underway.host_alter_checks && !@underway.host_alter_checks[:retype] && constraint[:kind] == :check &&
           constraint[:host_deps] && !constraint[:host_deps].empty? &&
-          @host_alter_checks[:original].include?(constraint[:name])
+          @underway.host_alter_checks[:original].include?(constraint[:name])
       end
-      if @host_alter_checks
+      if @underway.host_alter_checks
         super(table.merge(constraints: selected))
       else
         super
@@ -623,7 +623,7 @@ module JedNative
         end
         next unless constraint[:kind] == :check
         dependencies = host_dependencies(compile_bound(constraint[:expr], scope, constraint[:host_deps]), check: true)
-        if constraint.key?(:host_deps) && !@host_alter_checks&.dig(:retype)
+        if constraint.key?(:host_deps) && !@underway.host_alter_checks&.dig(:retype)
           verify_host_dependencies(constraint[:host_deps], "check #{constraint[:name]}")
         else
           constraint[:host_deps] = dependencies

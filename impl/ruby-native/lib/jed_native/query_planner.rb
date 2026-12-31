@@ -133,12 +133,12 @@ module JedNative
 
     # `nested` names the bindings of a WITH that is not the statement's own.
     def planning_scope(ctes: @ctes, outer: @outer, nested: [], &block)
-      saved_ctes, saved_outer, saved_nested = @ctes, @outer, @native_nested_with
+      saved_ctes, saved_outer, saved_nested = @ctes, @outer, @underway.nested_with
       @ctes, @outer = ctes, outer
-      @native_nested_with = Array(saved_nested) | nested unless nested.empty?
+      @underway.nested_with = Array(saved_nested) | nested unless nested.empty?
       HostRegistry.nested_level(self, :@planning_depth, &block)
     ensure
-      @ctes, @outer, @native_nested_with = saved_ctes, saved_outer, saved_nested
+      @ctes, @outer, @underway.nested_with = saved_ctes, saved_outer, saved_nested
     end
 
     # The rows of a write's own query, whose WITH is a nested one (cte.md §7).
@@ -149,21 +149,21 @@ module JedNative
     # A write marks its WHERE's uncorrelated subqueries before it chooses the
     # access path of its target, so one is a constant operand there.
     def planning_target
-      previous, @native_dml_scan = @native_dml_scan, true
+      previous, @underway.dml_scan = @underway.dml_scan, true
       yield
     ensure
-      @native_dml_scan = previous
+      @underway.dml_scan = previous
     end
 
     # Expressions compile with their subqueries planned, not run, and charge
     # nothing.
     def with_planner(planner)
-      saved = [@query_planner, @native_subquery_plan_frame, @cost, @session_cost.total]
+      saved = [@query_planner, @underway.subquery_plan_frame, @cost, @session_cost.total]
       @query_planner = planner
-      @native_subquery_plan_frame = {}
+      @underway.subquery_plan_frame = {}
       yield
     ensure
-      @query_planner, @native_subquery_plan_frame, @cost, @session_cost.total = saved
+      @query_planner, @underway.subquery_plan_frame, @cost, @session_cost.total = saved
     end
 
     def plan_subquery_body(site, query, columns, correlated)

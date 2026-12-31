@@ -129,7 +129,7 @@ module JedNative
     # that no memory limit accounts for, so nothing is kept under one (memory.md §5.4).
     def member_positions(expression, rows, least: LEAST_MEMBERS)
       return if rows.length < least || rows.length > ColumnLookups::MEMBERS || @query_memory || !ColumnLookups.membership?(expression) || labeled_collations?
-      known = (@member_positions ||= {}.compare_by_identity)[rows]
+      known = (@underway.member_positions ||= {}.compare_by_identity)[rows]
       return known if known
       positions, absent = {}, false
       rows.each_with_index do |row, index|
@@ -137,7 +137,7 @@ module JedNative
         next absent = true if value.nil?
         positions[value] ||= index + 1
       end
-      @member_positions[rows] = ColumnLookups::Members.new(positions, rows.length, absent)
+      @underway.member_positions[rows] = ColumnLookups::Members.new(positions, rows.length, absent)
     end
 
     # The typed keys of the rows that pass an EXISTS body's own conditions, or nil with nothing charged

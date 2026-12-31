@@ -101,7 +101,7 @@ module JedNative
 
     def run(statement, params = [])
       committing = statement[:kind] == :commit && @transaction
-      @durable_writer = nil unless @transaction
+      @underway.durable_writer = nil unless @transaction
       refuse_in_aborted_transaction(statement)
       begin
         statement = bind_relation_fields(route_domains(statement))
@@ -121,14 +121,14 @@ module JedNative
       end
       raise
     ensure
-      @durable_writer = nil unless @transaction
+      @underway.durable_writer = nil unless @transaction
     end
 
-    def snapshot = super + [{ native_domain_snapshot: true, durable_writer: @durable_writer }]
+    def snapshot = super + [{ native_domain_snapshot: true, durable_writer: @underway.durable_writer }]
 
     def restore(state)
       if state.last.is_a?(Hash) && state.last[:native_domain_snapshot]
-        @durable_writer = state.last[:durable_writer]
+        @underway.durable_writer = state.last[:durable_writer]
         super(state[0...-1])
       else
         super
@@ -256,11 +256,11 @@ module JedNative
       columns, constraints = table[:columns], table[:constraints]
       # A published table's columns no longer change, and a write keeps them (SharedDatabase#shared_catalog).
       return super(table, name) unless columns.is_a?(Array) && columns.frozen?
-      @scope_columns ||= {}.compare_by_identity
-      held, scopes = @scope_columns[columns]
+      @kept.scope_columns ||= {}.compare_by_identity
+      held, scopes = @kept.scope_columns[columns]
       unless scopes && held.equal?(constraints)
-        @scope_columns.clear if @scope_columns.length >= SCOPE_COLUMNS
-        @scope_columns[columns] = [constraints, scopes = {}]
+        @kept.scope_columns.clear if @kept.scope_columns.length >= SCOPE_COLUMNS
+        @kept.scope_columns[columns] = [constraints, scopes = {}]
       end
       scopes.clear if scopes.length >= SCOPE_COLUMNS
       scopes[name] ||= super(table, name).each(&:freeze).freeze

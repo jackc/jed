@@ -26,7 +26,7 @@ module JedNative
         if resident
           references = row.storage_references
           row = row.to_a
-          @carried_values[row] = references
+          @underway.carried_values[row] = references
         end
         if seen
           values = keys.map { |key| row[key] }
@@ -34,8 +34,8 @@ module JedNative
         end
         row
       end
-      @rewritten_rows = written_rows(table.merge(rows: [], rowids: [], next_rowid: 0), rows.map { |row| [nil, row] })
-      debit(@rewritten_rows.sum(&:compress_units) * CostSchedule::VALUE_COMPRESS)
+      @underway.rewritten_rows = written_rows(table.merge(rows: [], rowids: [], next_rowid: 0), rows.map { |row| [nil, row] })
+      debit(@underway.rewritten_rows.sum(&:compress_units) * CostSchedule::VALUE_COMPRESS)
       guard
       rows
     ensure

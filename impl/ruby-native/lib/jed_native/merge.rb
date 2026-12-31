@@ -174,7 +174,7 @@ module JedNative
     end
 
     def merge(statement)
-      return with_cte_mutation(statement) { merge(statement) } if @cte_read_tables && !@cte_mutation
+      return with_cte_mutation(statement) { merge(statement) } if @underway.cte_read_tables && !@underway.cte_mutation
       before = statistics_row_snapshots
       result = plan_write(statement) { merge_rows(*merge_target_statement(statement)) }
       mark_changed_statistics(before) if result.rows_affected.positive?
@@ -472,7 +472,7 @@ module JedNative
     end
 
     def merge_rows(statement, view_context)
-      previous_columns, previous_statement = @native_scan_columns, @native_scan_statement
+      previous_columns, previous_statement = @underway.scan_columns, @underway.scan_statement
       plan = @plan_run.write
       profile = @plan_run.profile
       prepared, on, filter = plan.merge, plan.on, plan.unmatched&.filter
@@ -480,8 +480,8 @@ module JedNative
       t, clauses = prepared.values_at(:t, :clauses)
       source_scope = prepared[:source_scope]
       checks = mutation_checks(t)
-      @native_scan_columns = (@native_scan_columns || {}).merge(t[:name] => prepared[:touched])
-      @native_scan_statement = statement
+      @underway.scan_columns = (@underway.scan_columns || {}).merge(t[:name] => prepared[:touched])
+      @underway.scan_statement = statement
       target, unmatched = settled_target(plan.target), plan.unmatched && settled_target(plan.unmatched)
       start = @cost
       source_rows = retain_for_statement(collected_source(prepared[:query])).rows.to_a
@@ -582,7 +582,7 @@ module JedNative
       hash_join_release(table) if keys
       result
     ensure
-      @native_scan_columns, @native_scan_statement = previous_columns, previous_statement
+      @underway.scan_columns, @underway.scan_statement = previous_columns, previous_statement
     end
 
     def merge_touched(width, on, clauses, return_exprs, source_width, joined)

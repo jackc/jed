@@ -100,7 +100,7 @@ module JedNative
     end
 
     def assign(value, column, source = nil)
-      return super if @domain_checks_deferred
+      return super if @underway.domain_checks_deferred
 
       use = column[:domain]
       unless use
@@ -160,10 +160,10 @@ module JedNative
 
     # A composite's fields convert before the whole value is checked once.
     def deferring_domain_checks
-      previous, @domain_checks_deferred = @domain_checks_deferred, true
+      previous, @underway.domain_checks_deferred = @underway.domain_checks_deferred, true
       yield
     ensure
-      @domain_checks_deferred = previous
+      @underway.domain_checks_deferred = previous
     end
 
     def evaluate_checked_domain(expression, row, group = nil)
@@ -256,11 +256,11 @@ module JedNative
     end
 
     def composite_type_has_domains?(type)
-      unless @native_domain_types_key.equal?(@types)
-        @native_domain_types_key = @types
-        @native_domain_types_cache = {}
+      unless @kept.domain_types_key.equal?(@types)
+        @kept.domain_types_key = @types
+        @kept.domain_types_cache = {}
       end
-      cache = @native_domain_types_cache
+      cache = @kept.domain_types_cache
       cache.key?(type) ? cache[type] : (cache[type] = composite_has_domains?(type))
     end
 
@@ -278,11 +278,11 @@ module JedNative
     # nested compiles (cost.md §7b).
     def domain_plan(name)
       key = [@domains, @types, @enums]
-      unless @native_domain_plan_key&.zip(key)&.all? { |a, b| a.equal?(b) }
-        @native_domain_plan_key = key
-        @native_domain_plans = {}
+      unless @kept.domain_plan_key&.zip(key)&.all? { |a, b| a.equal?(b) }
+        @kept.domain_plan_key = key
+        @kept.domain_plans = {}
       end
-      @native_domain_plans[name] ||= build_domain_plan(name)
+      @kept.domain_plans[name] ||= build_domain_plan(name)
     end
 
     def build_domain_plan(name)
@@ -310,14 +310,14 @@ module JedNative
     end
 
     def compile_domain_check(domain, check)
-      @native_domain_plan_depth = (@native_domain_plan_depth || 0) + 1
+      @underway.domain_plan_depth = (@underway.domain_plan_depth || 0) + 1
       verify_host_dependencies(check[:host_deps], "domain #{domain[:name]}")
-      if @native_domain_plan_depth > MAX_PLAN_DEPTH
+      if @underway.domain_plan_depth > MAX_PLAN_DEPTH
         raise Error.new('54001', "domain check plans nest more than #{MAX_PLAN_DEPTH} levels deep")
       end
       without_outer_scope { compile_bound(check[:expr], domain_value_scope(domain), check[:host_deps]) }
     ensure
-      @native_domain_plan_depth -= 1
+      @underway.domain_plan_depth -= 1
     end
 
     def domain_value_scope(domain)
