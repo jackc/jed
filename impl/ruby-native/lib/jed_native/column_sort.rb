@@ -118,6 +118,59 @@ module JedNative
       end
     end
 
+    # What a sort holds that has read all of its input before it computes the keys: every row of the scan, then
+    # those that pass the filter with the values of the key expressions, and at the end the rows it returns.
+    class StagedFootprint
+      attr_reader :level, :most
+
+      # `row` are the fixed bytes of a row with its keys, and `payload` measures the row. `forms` are the forms
+      # of the key expressions by their place in the order. `thins` says that the sort drops rows.
+      def initialize(payload, row, forms, room, thins)
+        @payload, @row, @room, @thins = payload, row, room, thins
+        @forms = forms.select { |_, form| %i[text decimal].include?(form) }
+        @scanned = @total = 0
+        @sizes = []
+      end
+
+      def ranks? = false
+
+      # Whether a row holds as much as any other, so that a count of them is enough.
+      def even? = @payload.none? && @forms.empty?
+
+      def scan(bytes)
+        @scanned += bytes
+        throw(:wide, :full) if @scanned > @room
+      end
+
+      def take(batch, slots, keys)
+        return if even?
+        sizes = catch(JoinFrames::DECLINED) { @payload.each(JoinFrames::ScanFrame.new(batch, 0, slots.length, slots, 0), @row) }
+        throw(:wide, :full) if sizes.nil?
+        sizes = Array.new(slots.length, sizes) unless sizes.is_a?(Array)
+        @forms.each do |place, form|
+          index = -1
+          keys[place].last(slots.length).each do |value|
+            index += 1
+            sizes[index] += form == :text ? value.bytesize : ColumnProgram.groups(value.abs) * MemorySchedule::DECIMAL_GROUP unless value.nil? || value == 0
+          end
+        end
+        @total += sizes.sum
+        @sizes.concat(sizes) if @thins
+      end
+
+      def keep(numbers) = even? || @sizes = KeyOrder.gather(@sizes, numbers)
+
+      # The sort is over: `count` rows passed the filter, and those numbered in `order` are left.
+      def finish(count, order)
+        @total = count * @row if even?
+        @most = [@scanned, @total].max
+        throw(:wide, :full) if @most > @room
+        @level = if order.length == count then @total
+                 else even? ? order.length * @row : order.sum { |number| @sizes[number] }
+                 end
+      end
+    end
+
     # The rows a sort holds, and their keys: in the order they came until `sorted` answers.
     class HeldRows
       # `units` are what the keys owe that the program does not pay for.
@@ -142,7 +195,7 @@ module JedNative
           @units += KeyOrder.key_units(values)
           @keys[index].concat(values)
         end
-        @footprint&.take(batch, @slots)
+        @footprint.is_a?(StagedFootprint) ? @footprint.take(batch, @slots, @keys) : @footprint&.take(batch, @slots)
         @slots.clear
         narrow if @keep && @rows.length >= SLACK * @keep && @rows.length >= LEAST_HELD
       end
@@ -189,8 +242,9 @@ module JedNative
         order.sort!
         @footprint&.keep(order)
         [@rows, *@keys].each { |values| values.replace(KeyOrder.gather(values, order)) }
-        return @cutoff.replace([false, false, nil]) if @keep.zero?
-        return unless @columnar.cutoff?
+        return @cutoff.replace([false, false, nil]) if @keep.zero? && !(@footprint.is_a?(StagedFootprint) && !@footprint.even?)
+        # Rows that do not hold as much as each other are all measured.
+        return if !@columnar.cutoff? || @footprint.is_a?(StagedFootprint) && !@footprint.even?
         ties = @order.length > 1
         first = @order.first.nulls_first
         # No value comes after NaN, and nothing compares with it.
@@ -213,17 +267,20 @@ module JedNative
       held = sort_reservation(plan)
       return if held == :unknown
       attempt = meter_mark
-      run, = column_run(plan, columnar, width: order_units(keep) * CostSchedule::ORDER_WORK, before: ->(units) { [units + 1, 0] })
+      before = streaming_sort?(plan) ? ->(units) { [units + 1, 0] } : :scan
+      run, = column_run(plan, columnar, width: order_units(keep) * CostSchedule::ORDER_WORK, before: before)
       return unless run
       # A subquery of the filter keeps its rows beside those of the sort.
       held = sort_reservation(plan) if held
       return discard_column_run(attempt) if held == :unknown
-      footprint = held if held.is_a?(SortFootprint)
+      staged = held if held.is_a?(StagedFootprint)
+      footprint = staged || (held if held.is_a?(SortFootprint))
       taken = HeldRows.new(columnar, plan.order, keep, footprint)
       run.groups = taken.cutoff
       reader = SortedRowReader.new(self, plan)
       outcome = catch(:wide) do
-        run.call(output: taken.output) do |batch|
+        run.call(output: taken.output) do |batch, first, count|
+          staged&.scan(scanned_bytes(plan, 0, batch, first, count) || throw(:wide, :full))
           taken.take(batch) { |slots| reader.read(batch, slots) }
           throw(:wide, :full) if spill_available? && taken.rows.length * reader.widest > work_mem
         end
@@ -237,6 +294,7 @@ module JedNative
       order = catch(:wide) { taken.sorted } if outcome == :done
       return discard_column_run(attempt) if outcome != :done || order == :full || cost_limited? && run.owed + taken.units >= cost_headroom
       order = taken.leaders(order, plan.distinct_on) if plan.distinct_on
+      return discard_column_run(attempt) if staged && catch(:wide) { staged.finish(run.folded, order) } == :full
       if held
         owner = footprint ? footprint_owner(footprint) : sort_owner(held, run.folded, keep, taken.replaced?)
         return discard_column_run(attempt) unless owner
@@ -317,7 +375,7 @@ module JedNative
     # holds them.
     def sort_reservation(plan)
       return unless accounts_memory?
-      return :unknown unless streaming_sort?(plan)
+      return staged_footprint(plan) unless streaming_sort?(plan)
       definitions = plan.relations.first.stored[:columns]
       fixed = MemorySchedule::ROW + definitions.length * MemorySchedule::VALUE
       payload = JoinFootprint::Payload.new(definitions, touched_ordinals(plan, 0))
@@ -329,6 +387,18 @@ module JedNative
         widest = heap_width(plan)
         widest ? SortFootprint.new(payload, fixed, keep, room, widest: widest) : :unknown
       end
+    end
+
+    # For a block that reads its input before it sorts, or :unknown where that may go to scratch.
+    def staged_footprint(plan)
+      return :unknown if spills_block?(plan)
+      places = plan.order_expressions.each_index.map { |index| plan.order.index { |slot| slot.slot == plan.order_base + index } }
+      return :unknown if places.include?(nil)
+      definitions = plan.relations.first.stored[:columns]
+      forms = places.zip(plan.order_expressions).to_h { |place, expression| [place, ColumnForms.of_type(expression.type)] }
+      StagedFootprint.new(JoinFootprint::Payload.new(definitions, touched_ordinals(plan, 0)),
+                          MemorySchedule::ROW + (definitions.length + forms.length) * MemorySchedule::VALUE, forms,
+                          query_memory_room, !plan.physical.top_k.nil? || !plan.distinct_on.nil?)
     end
 
     def footprint_owner(footprint)

@@ -108,7 +108,7 @@ module JedNative
       slots, reserved = [], 0
       outcome = run.call(output: slots) do |batch, first, count|
         if whole
-          reserved += (bytes = scanned_bytes(plan, index, batch, first, count))
+          reserved += (bytes = scanned_bytes(plan, index, batch, first, count) || throw(:untyped))
           query_memory_add(kept.owner, bytes) unless @spilling
         end
         found = reader.read(batch, slots)
@@ -130,9 +130,9 @@ module JedNative
       true
     end
 
-    # What the rows of a run take up. One with a value that has no typed form is left to the row lanes.
+    # What the rows of a run take up, or nil where a value has no typed form.
     def scanned_bytes(plan, index, batch, first, count)
-      columns = touched_ordinals(plan, index).map { |ordinal| batch.column(ordinal) or throw(:untyped) }
+      columns = touched_ordinals(plan, index).map { |ordinal| batch.column(ordinal) or return }
       bytes = count * (MemorySchedule::ROW + plan.relations[index].stored[:columns].length * MemorySchedule::VALUE)
       bytes + columns.sum { |column| column.payload(first, count) }
     end
