@@ -48,7 +48,35 @@ module NativeRegexTests
     end
     similar = TomlRB.load_file(File.join(ROOT, 'spec/regex/similar_vectors.toml')).fetch('case')
     similar.each { |example| similar_vector(example) }
+    tests_agree_with_searches
     puts "ruby-native regex: #{programs.length} program vectors, #{matches.length} match/cost vectors and #{similar.length} SIMILAR vectors passed"
+  end
+
+  PIECES = ['a', 'b', '.', '\\d', '[a-c]', '[^b]', 'é', '(a|b)', '^', '$', '*', '+', '?', '{2}', '|', '*?', '(b|)*', '\\.'].freeze
+  CHARACTERS = ['a', 'b', 'c', 'é', '1', "\n", 'A'].freeze
+
+  # A test without captures remembers what the search does. It has the same answer and cost, also after
+  # it had to forget.
+  def tests_agree_with_searches
+    random = Random.new(1)
+    compared = 0
+    until compared >= 4000
+      options = { insensitive: random.rand(3).zero?, dotall: random.rand(3).zero?, multiline: random.rand(6).zero?, newline_sensitive: random.rand(4).zero? }
+      pattern = Array.new(1 + random.rand(6)) { PIECES.sample(random: random) }.join
+      next if sqlstate { JedNative::RegexProgram.new(pattern, **options) }
+      compiled = JedNative::RegexProgram.new(pattern, **options)
+      compared += 8
+      8.times { test_agrees(compiled, Array.new(random.rand(9)) { CHARACTERS.sample(random: random) }.join, pattern) }
+    end
+    many = JedNative::RegexProgram.new('(a|b)*a(a|b){10}')
+    100.times { test_agrees(many, Array.new(60) { %w[a b].sample(random: random) }.join, 'a program of many states') }
+  end
+
+  def test_agrees(compiled, text, pattern)
+    searched, tested = Meter.new(0), Meter.new(0)
+    found = !compiled.search(compiled.input(text), 0, context: searched).nil?
+    return if compiled.match?(text, context: tested) == found && tested == searched
+    raise "regex #{pattern.inspect} on #{text.inspect}: a test and a search differ"
   end
 
   def sqlstate

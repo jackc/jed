@@ -1,5 +1,6 @@
 # frozen_string_literal: true
 
+require_relative 'regex_automaton'
 require_relative 'regex'
 require_relative 'similar'
 
@@ -48,12 +49,10 @@ module JedNative
         program = compile(name, pattern, options)
         context&.charge_checked(program.code.length)
       end
+      return program.match?(source, context: context) if %w[regexp_like regex_match regex_imatch].include?(name)
       original = RegexText.new(source)
       group = 0 if group == 1 && program.groups.zero?
       input = program.input(original)
-      if %w[regexp_like regex_match regex_imatch].include?(name)
-        return !program.search(input, 0, context: context).nil?
-      end
       if %w[regexp_match substring_regex].include?(name)
         match = program.search(input, 0, context: context)
         return nil unless match
@@ -289,14 +288,8 @@ module JedNative
       return nil if args.any?(&:nil?)
       program = expression.extra[:program]
       charge_key = expression.extra[:charge_key] || expression
-      charge_program = lambda do
-        next if (@regex_charged ||= {}.compare_by_identity).key?(charge_key)
-        charge_checked(program.code.length)
-        @regex_charged[charge_key] = true
-      end
       if expression.kind == :regex_operator
-        if program
-          charge_program.call
+        if program then charge_regex_program(charge_key, program)
         else
           program = expression.extra[:similar] ? Similar.compile(args[1]) : RegexProgram.new(args[1], insensitive: expression.extra[:flags] == 'i')
           charge_checked(program.code.length)
@@ -304,8 +297,16 @@ module JedNative
         matched = program.match?(args[0], context: self)
         expression.value.start_with?('!') ? !matched : matched
       else
-        RegexFunctions.call(expression.value, args, context: self, program: program, &charge_program)
+        RegexFunctions.call(expression.value, args, context: self, program: program) { charge_regex_program(charge_key, program) }
       end
+    end
+
+    # A program with a constant pattern is paid for once in a statement.
+    def charge_regex_program(key, program)
+      charged = @regex_charged ||= {}.compare_by_identity
+      return if charged.key?(key)
+      charge_checked(program.code.length)
+      charged[key] = true
     end
 
     # STRICT, but a NULL subject value does not hide a bad escape: a NULL

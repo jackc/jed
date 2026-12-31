@@ -106,7 +106,26 @@ module JedNative
       (text.is_a?(RegexText) ? text : RegexText.new(text)).with_case(@insensitive)
     end
 
-    def match?(text, context: nil) = !search(input(text), 0, context: context).nil?
+    def match?(text, context: nil)
+      @automaton = RegexAutomaton.for(@code, @newline_sensitive) if @automaton.nil?
+      if @automaton && text.is_a?(String) && @automaton.usable?
+        return @automaton.match?(RegexAutomaton.codes(text, @insensitive), context)
+      end
+      !search(input(text), 0, context: context).nil?
+    end
+
+    # Whether an instruction that waits for a character takes this one.
+    def self.takes?(instruction, char, newline_sensitive: false)
+      case instruction[0]
+      when :char then char == instruction[1]
+      when :any then char != "\n"
+      when :any_char then true
+      when :class
+        code = char.ord
+        included = instruction[2].any? { |low, high| code >= low && code <= high }
+        instruction[1] ? !included && (!newline_sensitive || !instruction[3] || char != "\n") : included
+      end
+    end
 
     # gate: one flag per position for the gated wrappers; ends: an ends run
     # records every position a match ends at and does not stop (§8f.3).
@@ -125,16 +144,7 @@ module JedNative
           pc, saves = current[index]
           instruction = @code[pc]
           char = input[position]
-          accepts = case instruction[0]
-          when :char then char == instruction[1]
-          when :any then char && char != "\n"
-          when :any_char then !char.nil?
-          when :class
-            if char
-              included = instruction[2].any? { |low, high| char.ord.between?(low, high) }
-              instruction[1] ? !included && (!@newline_sensitive || !instruction[3] || char != "\n") : included
-            end
-          when :match
+          if instruction[0] == :match
             if ends
               ends[position] = true
               index += 1
@@ -143,6 +153,7 @@ module JedNative
             matched = saves
             break
           end
+          accepts = char && RegexProgram.takes?(instruction, char, newline_sensitive: @newline_sensitive)
           closure(following, pc + 1, saves, position + 1, input, generation, context, gate) if accepts
           index += 1
         end

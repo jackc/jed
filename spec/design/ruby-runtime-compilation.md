@@ -230,6 +230,12 @@ before grouping, aggregate reduction, or HAVING. These loops do not move
 profiling checkpoints or compile grouped projections/HAVING, where grouping-set
 substitutions can replace a whole expression with NULL.
 
+A regular expression is no compiled code either. The Pike VM runs it, except that a test without captures
+(`regex_automaton.rb`) remembers each list of threads the VM reaches as a state, and for each state and
+character the next state with the thread-steps it took. A test so pays the same `regex_step`s without running
+the threads. A program keeps at most 1024 such steps, starts over when they are used up, and goes back to the
+VM after 16 times. Patterns that look at lines stay with the VM.
+
 ## Column programs
 
 A filter with a projection, a whole-table fold or a grouped fold over one base table runs in a sixth
@@ -329,7 +335,8 @@ differences of running totals, and the pass charges for the rows that the engine
 operator computes what it owes and holds before it changes anything. If that would reach a limit, or a
 value has no typed form, the window entries do the work and report the error. An operand or FILTER that is
 an expression is evaluated once for each row, where the window has no frame clause. A running sum of
-floats adds in window order, and leaves infinity, NaN and an overflow to the entries.
+floats adds in window order, and leaves infinity, NaN and an overflow to the entries. Decimals of several
+scales are added in that order as well, at the largest scale so far, where the frame starts with the partition.
 
 **Groups by column** (`grouped_columns.rb`). The fold programs leave several grouping sets, and aggregates
 that filter, order or collect their inputs, to rows. When those rows are in memory, each key and argument is
@@ -341,7 +348,7 @@ their own; the rest feed the row operators' fold state one group after another. 
 added at the largest scale a group has met, as the row operators do. What is owed is computed beside the
 results and paid at the end. An error, or a sum that would reach a ceiling, puts the meter back and leaves the
 block to the row operators, and so do volatile expressions, regular expressions, subqueries, host code and a
-query-memory limit.
+query-memory limit. DISTINCT over projections that no fold program has numbers its rows in the same way.
 
 **Fused blocks** (`column_pipelines.rb`). A block over derived tables, views or CTEs that are read once,
 down to one base table, compiles with the blocks below it into one program: the filter and the projections
