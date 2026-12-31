@@ -332,9 +332,9 @@ module NativeCompiledJoinPredicateTests
   def traced
     kernels, counts, scratch = {}, Hash.new(0), []
     trace = TracePoint.new(:call, :return) do |event|
-      if event.event == :return && event.method_id == :native_compiled_join_predicate
+      if event.event == :return && %i[native_compiled_join_predicate plan_test].include?(event.method_id)
         kernel = event.return_value
-        kernels[kernel.object_id] = kernel if kernel
+        kernels[kernel.object_id] = kernel if kernel && !kernel.is_a?(JedNative::PlanKernels::RowValue)
       elsif event.event == :call
         counts[:kernel] += 1 if event.method_id == :call && kernels[event.self.object_id].equal?(event.self)
         counts[:probe] += 1 if event.method_id == :each_match && event.binding.local_variable_get(:input).nil?

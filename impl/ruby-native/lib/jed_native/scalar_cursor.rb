@@ -53,10 +53,11 @@ module JedNative
       plan
     end
 
-    def initialize_scalar_cursor(cursor, session, plan, params)
-      @types, @params = plan.catalog_types, params
-      @native_cursor = cursor
-      @native_binding_types, @native_binding_active = plan.binding.types, true
+    # Readies a copy of a session's engine to evaluate one statement's expressions, without a snapshot of
+    # its catalogs or a Fiber.
+    def prepare_light_cursor(cursor, types, params)
+      @params, @native_cursor, @plan_run = params, cursor, nil
+      @native_binding_types, @native_binding_active = types, true
       @cost = @scalar_bytes = 0
       @transaction, @dirty, @closed = nil, false, false
       @outer, @ctes = EMPTY_ARRAY, EMPTY_HASH
@@ -192,7 +193,8 @@ module JedNative
 
     def initialize(session, plan, params)
       @session, @database, @plan = session, session.database, plan
-      @engine = session.engine.dup.initialize_scalar_cursor(self, session, plan, params)
+      @engine = session.engine.dup.prepare_light_cursor(self, plan.binding.types, params)
+      @engine.instance_variable_set(:@types, plan.catalog_types)
       @columns, @column_types = plan.names.map(&:dup), plan.types.map { |type| Types.result_name(type) }
       @service_roles = session.engine.instance_variable_get(:@service_roles)&.dup
       @closed = @started = @block_bound = @collecting = false

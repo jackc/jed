@@ -14,7 +14,7 @@ module JedNative
     PlanRun = Struct.new(:common, :frames, :existence, :profile, :statement, :pending, :write, :source_calls, :recalls)
 
     # What execution derives from a SelectPlan once.
-    BlockFacts = Struct.new(:filters, :orders, :labels, :mask, :windows, :deferrable, keyword_init: true)
+    BlockFacts = Struct.new(:filters, :orders, :labels, :mask, :windows, :deferrable, :tests, keyword_init: true)
 
     # A statement's plans, good while everything they were resolved against is
     # unchanged. Each serves the parameters its planner would read alike. `programs`
@@ -514,7 +514,7 @@ module JedNative
       end
       map_grouped_subqueries(plan)
       plan.execution = BlockFacts.new(filters: filters, orders: plan.order.map { |slot| order_hash(slot) },
-                                     labels: plan.order.map { |slot| slot_label(slot) }, mask: plan.touched.flatten(1))
+                                     labels: plan.order.map { |slot| slot_label(slot) }, mask: plan.touched.flatten(1), tests: {}.compare_by_identity)
     end
 
     # An expression over the input row, as one over its relation's own columns.

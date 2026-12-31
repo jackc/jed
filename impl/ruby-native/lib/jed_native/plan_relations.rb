@@ -40,7 +40,7 @@ module JedNative
       output = input_buffer(plan)
       steps = order.drop(1)
       shapes = steps.each_with_index.map do |index, step|
-        join_shape(plan, step, index).tap { |shape| shape.tests = join_tests(shape, driver, nil) }
+        join_shape(plan, step, index).tap { |shape| shape.tests = join_tests(plan, shape, driver, nil) }
       end
       counts = Array.new(steps.length, 0)
       walk = lambda do |step, left|
@@ -124,7 +124,7 @@ module JedNative
       shape = join_shape(plan, step, index)
       output = input_buffer(plan)
       table = join_table(shape, relation, input)
-      shape.tests = join_tests(shape, left_rows, input)
+      shape.tests = join_tests(plan, shape, left_rows, input)
       emit_right = %i[right full].include?(shape.kind) && input
       matched = @spilling ? scratch(PlanSpill::SpilledPositions) : Set.new if emit_right
       # The table holds a spooled build side's rows by itself.
@@ -154,10 +154,10 @@ module JedNative
 
     # An indexed step tests a few rows for each left row, and any other may test
     # each pair of rows.
-    def join_tests(shape, left_rows, input)
+    def join_tests(plan, shape, left_rows, input)
       pairs = left_rows.length * (input ? input.length : 1) if left_rows.respond_to?(:length)
       return shape.predicates.map { |predicate| PlanKernels::RowValue.new(predicate) } if pairs && pairs < CompiledPlans::MIN_JOIN_PREDICATE_CANDIDATES && !@native_compilation_immediate
-      shape.predicates.map { |predicate| row_test(predicate, rows: pairs) }
+      shape.predicates.map { |predicate| plan_test(plan, predicate, rows: pairs) }
     end
 
     # The hash table of a step whose right side is read once.
@@ -325,7 +325,7 @@ module JedNative
         left_rows = placed_rows(plan, driver, inputs[driver])
         order[1...-1].each_with_index { |index, position| left_rows = join_step(plan, position, index, left_rows, inputs[index]) }
       end
-      shape.tests = join_tests(shape, left_rows, inputs[last])
+      shape.tests = join_tests(plan, shape, left_rows, inputs[last])
       none = plan.limit&.zero?
       profile&.at(:join, step)
       table = join_table(shape, plan.relations[last], inputs[last]) unless none && order.length == 2
@@ -415,7 +415,7 @@ module JedNative
     def base_rows(plan, index, left, filter)
       gathered = @spilling && !scan_spools?(plan, index)
       rows = gathered ? RowBuffer.new(self, mask: plan.touched[index]) : stage_rows(plan.touched[index])
-      test = left ? PlanKernels::RowValue.new(filter) : row_test(filter) if filter
+      test = left ? PlanKernels::RowValue.new(filter) : plan_test(plan, filter) if filter
       probe = plan.physical.probes[index]
       reverse = plan.relations.length == 1 && plan.physical.reverse? && plan.windows.empty?
       # A join reads a buffered row many times and copies it whole.

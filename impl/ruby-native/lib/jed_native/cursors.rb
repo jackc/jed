@@ -494,6 +494,7 @@ module JedNative
       params = params.map { |value| HostValues.copy(value) }
       captured = @engine.cursor_plan(ast, params) if @engine.capture_plan || ast[:plan_request]
       rows = ScalarRows.build(self, statement, params) || PointRows.build(self, statement, params) unless ast[:plan_request]
+      rows ||= KeyedRows.build(self, statement, params) unless captured || @engine.capture_paths
       rows ||= Rows.new(self, statement, params)
       paths = PathCapture.new if @engine.capture_paths
       rows.observe(captured, paths) if captured || paths
@@ -593,3 +594,4 @@ end
 
 require_relative 'point_cursor'
 require_relative 'scalar_cursor'
+require_relative 'keyed_rows'

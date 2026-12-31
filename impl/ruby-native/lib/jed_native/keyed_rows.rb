@@ -1,0 +1,219 @@
+# frozen_string_literal: true
+
+module JedNative
+  # A SELECT whose plan can find only one row: a table read by its whole integer key, and any others
+  # joined by theirs. Once such a statement has run (CachedPlans#admitted), a cursor runs its plan here,
+  # on a copy of the engine that shares the catalogs and has no Fiber. It pays what the general lanes pay,
+  # in their order.
+  module KeyedReads
+    # One table read by key. `source` is a parameter's or a slot's number or the key itself, as `kind`
+    # says. `filter` is what the read tests, over the table's own columns, and `tests` the conditions of
+    # its join, over the joined row. A test that only repeats the key is `true`: it holds, at the price of
+    # its one operator.
+    Lookup = Struct.new(:stored, :index, :kind, :source, :minimum, :maximum, :pages, :columns, :offset, :filter, :tests, :outer, keyword_init: true)
+    KeyedRead = Struct.new(:lookups, :width, :residual, :slots, :sort)
+
+    # The read a kept plan of this statement makes, with the statement's names, types and parameters.
+    def keyed_read(statement, params)
+      return if transaction_open? || @max_query_memory_bytes.positive? || !@outer.empty? || !@ctes.empty?
+      ast = @native_domain_routes&.[](statement)&.first
+      kept = ast && @native_execution_plans&.[](ast)
+      return unless kept&.admitted && kept.plans.any? { |custom| keyed_program(custom.plan, ast) }
+      ast, binding, metadata = cursor_metadata(statement)
+      return unless binding.reusable_bound_values?
+      bound = binding.admit(params)
+      kept = current_plans(ast, binding.types) if @native_execution_plans.key?(ast)
+      custom = kept&.plans&.find { |plan| plan.planner.same_reads?(bound) }
+      return unless custom && keyed_program(custom.plan, ast)
+      authorize_node(ast, {}, true, []) unless unrestricted_capabilities?
+      [custom.plan, metadata, binding.types, bound]
+    end
+
+    # How a plan is run here, or false when it may find more rows or needs more of the engine.
+    def keyed_program(plan, statement)
+      return false unless plan.is_a?(QueryPlan::SelectPlan)
+      plan.keyed = keyed_lookups(plan, statement) || false if plan.keyed.nil?
+      plan.keyed
+    end
+
+    def keyed_values(plan, params)
+      cost_exhausted if @lifetime_max_cost.positive? && @session_cost.total >= @lifetime_max_cost
+      read = plan.keyed
+      row = nil
+      read.lookups.each do |lookup|
+        found = keyed_row(lookup, row, params)
+        if row.nil?
+          return unless found
+          row = read.lookups.length == 1 ? found : place_row(Array.new(read.width), lookup.offset, found, lookup.columns)
+          next
+        end
+        joined = keyed_match(lookup, row, found) if found
+        return unless joined || lookup.outer
+        row = joined || row
+      end
+      return unless read.residual.nil? || keyed_test(read.residual, row)
+      if read.sort
+        charge_order_work(1, order_units(plan.physical.top_k))
+        facts = block_facts(plan)
+        charge_sort_keys(sort_keys(plan, facts, row), facts.labels)
+      end
+      charge_checked
+      return row.values_at(*read.slots) if read.slots && row.instance_of?(Array)
+      return read.slots.map { |slot| row[slot] } if read.slots
+      @plan_run = new_plan_run(plan, nil)
+      block_code(plan).projection.call(self, row, params)
+    end
+
+    private
+
+    # The row a lookup finds and its filter accepts, or nil.
+    def keyed_row(lookup, left, params)
+      key = case lookup.kind
+            when :param then params[lookup.source]
+            when :slot then left[lookup.source]
+            else lookup.source
+            end
+      return if key.nil? || !key.between?(lookup.minimum, lookup.maximum)
+      debit(lookup.pages)
+      row = lookup.index[key] or return
+      debit(primary_scan_units(lookup.stored, [row], lookup.columns).sum)
+      lookup.filter ? charge_checked : charge
+      row if lookup.filter.nil? || keyed_test(lookup.filter, row)
+    end
+
+    # The row joined with the one a lookup found, or nil when a condition of the join rejects it.
+    def keyed_match(lookup, left, found)
+      joined = place_row(left.dup, lookup.offset, found, lookup.columns)
+      guard
+      joined if lookup.tests.all? { |test| keyed_test(test, joined) }
+    end
+
+    def keyed_test(test, row)
+      return evaluate(test, row) == true unless test == true
+      charge_checked
+      true
+    end
+
+    def keyed_lookups(plan, statement)
+      return unless keyed_syntax?(statement) && keyed_shape?(plan)
+      order = plan.physical.relation_order || plan.relations.each_index.to_a
+      facts = block_facts(plan)
+      lookups = order.each_with_index.map do |index, position|
+        access = position.zero? ? plan.physical.accesses[index] : plan.physical.probes[index]
+        lookup = keyed_lookup(plan, index, access) or return
+        filter = facts.filters[index]
+        lookup.filter = filter && (keyed_repeat?(filter, lookup, 0) || filter)
+        next lookup if position.zero?
+        shape = join_shape(plan, position - 1, index)
+        return unless %i[inner cross left].include?(shape.kind) && shape.hash_keys.nil?
+        # A condition without an operator tests the meter as well (plan_relations.rb).
+        return if shape.predicates.any? { |predicate| %i[literal param column outer].include?(predicate.kind) }
+        lookup.tests = shape.predicates.map { |predicate| keyed_repeat?(predicate, lookup, lookup.offset) || predicate }
+        lookup.outer = shape.kind == :left
+        lookup
+      end
+      residual = plan.residual_filter
+      residual = keyed_repeat?(residual, lookups.first, 0) || residual if residual && lookups.length == 1
+      slots = plan.projections.map(&:value) if plan.projections.all? { |expression| expression.kind == :column && (expression.collation.nil? || expression.collation.lone) }
+      KeyedRead.new(lookups, plan.input_width, residual, slots, plan.sorted?)
+    end
+
+    # No subquery, host function or function with a state, and no part that shapes more than one row.
+    def keyed_syntax?(statement)
+      return false if statement[:kind] != :select || %i[with into having distinct distinct_on offset plan_request].any? { |clause| statement[clause] }
+      return false if statement[:limit] && !(statement[:limit][:kind] == :literal && statement[:limit][:value].is_a?(Integer) && statement[:limit][:value].positive?)
+      return false unless (statement[:group_by] || []).empty? && (statement[:windows] || {}).empty?
+      [*statement[:columns].map { |item| item[:expr] }, statement[:where], *(statement[:joins] || []).map { |join| join[:on] },
+       *(statement[:order_by] || []).map { |item| item[:expr] }].all? { |node| cacheable_expression?(node) }
+    end
+
+    def keyed_shape?(plan)
+      physical = plan.physical
+      plan.relations.length.between?(1, 8) && plan.relations.all? { |relation| relation.base? && !relation.lateral && relation.stored[:native_primary_metadata] } &&
+        !plan.contradiction? && !plan.aggregate && plan.windows.empty? && !plan.distinct && !plan.distinct_on && plan.having.nil? &&
+        plan.order_expressions.empty? && physical.nearest.nil? && physical.hash_keys.nil? && physical.index_order.nil? && physical.existence.empty?
+    end
+
+    def keyed_lookup(plan, index, access)
+      return unless access&.point? && access.key_count == 1
+      equality = access.equalities.first
+      source = equality.sources.first.expression
+      stored = plan.relations[index].stored
+      return unless equality.sources.length == 1 && equality.ranges.empty? && equality.column == stored[:native_primary_ordinal] && stored[:native_primary_index]
+      bits = Types::INTEGER_BITS[equality.type]
+      return unless bits && Types::INTEGER_BITS.key?(source.type)
+      kind, value = case source.kind
+                    when :param then [:param, source.value]
+                    when :literal then [:literal, source.value]
+                    when :outer then [:slot, source.value[1]] if source.extra.is_a?(Hash) && source.extra[:native_sibling]
+                    end
+      return unless kind && (kind != :literal || value.nil? || value.is_a?(Integer))
+      Lookup.new(stored: stored, index: stored[:native_primary_index], kind: kind, source: value, minimum: -(1 << (bits - 1)), maximum: (1 << (bits - 1)) - 1,
+                 pages: stored[:rows].empty? ? 0 : (stored[:native_primary_metadata][:height] || 1) + primary_point_fetch(stored),
+                 columns: touched_ordinals(plan, index), offset: plan.relations[index].offset)
+    end
+
+    # Whether a predicate only says that the key, at `offset` in its row, is the value it was found by.
+    def keyed_repeat?(predicate, lookup, offset)
+      return false unless predicate.kind == :binary && predicate.value == '=' && predicate.type == 'boolean'
+      key, other = predicate.args
+      ordinal = offset + lookup.stored[:native_primary_ordinal]
+      key, other = other, key unless key.kind == :column && key.value == ordinal
+      return false unless key.kind == :column && key.value == ordinal && key.extra.nil? && other.extra.nil?
+      return false unless [key, other].all? { |side| Types::INTEGER_BITS.key?(side.type) }
+      case lookup.kind
+      when :slot then other.kind == :column && other.value == lookup.source
+      else other.kind == lookup.kind && other.value == lookup.source
+      end
+    end
+  end
+  Engine.include(KeyedReads)
+
+  class KeyedRows < Rows
+    def self.build(session, statement, params)
+      plan, metadata, types, bound = session.engine.keyed_read(statement.tree, params)
+      new(session, plan, metadata, types, bound) if plan
+    end
+
+    def initialize(session, plan, metadata, types, params)
+      @session, @database, @plan, @params = session, session.database, plan, params
+      @engine = session.engine.dup.prepare_light_cursor(self, types, params)
+      %i[@types @enums @domains].each do |name|
+        catalog = @engine.instance_variable_get(name)
+        @engine.instance_variable_set(name, catalog.dup) unless catalog.nil? || catalog.empty?
+      end
+      @metadata = metadata
+      @columns = metadata.map { |column| column[:name].dup }
+      @column_types = metadata.map { |column| Types.result_name(column[:type]) }
+      @closed = @started = @block_bound = @collecting = false
+      @database.shared_cursor_pin(self, session)
+      session.register_cursor(self)
+    end
+
+    def close = finish
+
+    def finish
+      super
+      nil
+    ensure
+      @plan = @params = nil if @closed
+    end
+
+    private
+
+    def pull
+      return nil if @closed
+      return finish if @started
+      @started = true
+      @engine.check_service_roles
+      values = @engine.with_host_registry { @engine.keyed_values(@plan, @params) }
+      return finish unless values
+      describe(@metadata)
+      detach(values)
+    rescue Exception => error
+      @engine&.complete_error(error, @plan.statement) if error.is_a?(Error)
+      finish
+      raise
+    end
+  end
+end

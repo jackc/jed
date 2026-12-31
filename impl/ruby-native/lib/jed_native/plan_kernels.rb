@@ -53,6 +53,14 @@ module JedNative
       native_compiled_join_predicate(expression, input_size: rows) || RowValue.new(expression)
     end
 
+    # The same for a predicate of a plan, which keeps it once it is compiled: writing the source again at
+    # each execution costs more than testing a few rows.
+    def plan_test(plan, expression, rows: nil)
+      return row_test(expression, rows: rows) if @native_compilation_disabled || @native_join_compilation_disabled || @native_text_compilation_disabled
+      tests = block_facts(plan).tests
+      tests[expression] || row_test(expression, rows: rows).tap { |test| tests[expression] = test unless test.is_a?(RowValue) }
+    end
+
     # The rows of a scan in the plan's direction, each still to be paid for.
     # `read` counts them when the paths of the run are observed.
     class UnpaidRows

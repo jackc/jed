@@ -428,6 +428,12 @@ types are all immutable hands out the engine's values without copying them. The 
 column names, since Ruby keeps an instance variable of an Array outside the object at several times the cost
 of the row; at most 256 such classes are kept.
 
+**Reads by key.** A kept plan that can find only one row, a table read by its whole integer key and up to
+seven more joined by theirs, runs without the general cursor once the statement has run: no Fiber, and an
+engine copy that shares the catalogs (`keyed_rows.rb`). It evaluates its expressions with the evaluator, takes
+the steps of the general lanes in their order, and so pays the same under every ceiling. A
+query-memory limit, an open transaction, a captured plan and a subquery take the general cursor.
+
 The tier follows the second-use policy below, and its generated classes share the process-wide cache.
 A statement planned again for other parameters keeps its programs while its expression trees stay the same.
 A plan keeps at most two column programs of 32 KiB source each beside its other kernels, and a join two for
@@ -508,6 +514,8 @@ candidates. Larger or unknown inputs retain ordinary admission. Unknown
 containers and lateral sources gain no extra length reads; spill paths do not
 add an input-size observation. Immediate-compilation diagnostics bypass both
 size heuristics; global and JOIN-specific disable controls still win.
+A selected plan keeps the kernels its own join and scan predicates were given, whose trees no longer change,
+so a repeated plan does not emit their source again. A switch that disables a tier goes past them.
 Independent ON-program pairs allocate only after a kernel is returned; when
 all roots decline, the executor keeps its original ON-tree evaluator loop.
 Only immutable source, scalar pool data and kernels survive in this cache;

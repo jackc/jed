@@ -25,6 +25,14 @@ module NativePlanCacheTests
     'WITH w AS MATERIALIZED (SELECT id, k FROM pc_a WHERE id > $1) SELECT x.id, y.k FROM w x JOIN w y ON x.id = y.id ORDER BY 1',
     'SELECT k FROM pc_a WHERE id > $1 UNION SELECT k FROM pc_b ORDER BY 1'
   ].freeze
+  # These find at most one row, by integer keys.
+  KEYED = [
+    'SELECT b.v, a.id FROM pk_a a JOIN pk_b b ON b.id = a.k WHERE a.id = $1',
+    'SELECT a.id + 1, c.w FROM pk_a a JOIN pk_b b ON b.id = a.k LEFT JOIN pk_c c ON c.id = b.k AND b.v > 10 WHERE a.id = $1 ORDER BY c.w LIMIT 1',
+    'SELECT a.id, b.id FROM pk_a a LEFT JOIN pk_b b ON b.id = a.k AND b.v <> 30 WHERE a.id = $1 AND a.k < 4 ORDER BY b.v DESC, a.id',
+    'SELECT 10 / (k - 3), id FROM pk_a WHERE id = $1 AND k IS NOT NULL',
+    'SELECT upper(w) FROM pk_c WHERE $1 = id ORDER BY w'
+  ].freeze
 
   def assert(value, message) = (raise(message) unless value)
 
@@ -74,6 +82,56 @@ module NativePlanCacheTests
       end
       session.close
     end
+  end
+
+  # A read of one row by key skips the general cursor once its statement has run, for the same rows and
+  # price under any ceiling, and reads the snapshot it was opened on.
+  def keyed(database)
+    database.execute_script(<<~SQL)
+      CREATE TABLE pk_a(id i32 PRIMARY KEY, k i32);
+      CREATE TABLE pk_b(id i32 PRIMARY KEY, k i32, v i32);
+      CREATE TABLE pk_c(id i32 PRIMARY KEY, w text);
+      INSERT INTO pk_a SELECT g, CASE WHEN g = 7 THEN NULL ELSE g % 5 END FROM generate_series(1, 300) g;
+      INSERT INTO pk_b SELECT g, g % 4, g * 10 FROM generate_series(1, 300) g;
+      INSERT INTO pk_c SELECT g, 'w' || g::text FROM generate_series(2, 300) g;
+    SQL
+    session, writer = database.session, database.session
+    KEYED.each do |sql|
+      statement = session.prepare(sql)
+      assert(!session.query_prepared(statement, 1).tap(&:to_a).is_a?(JedNative::KeyedRows), "a statement that had not run was read by key: #{sql}")
+      [1, 2, 3, 4, 5, 7, 8, nil, 99, 2**31 - 1].each do |key|
+        expected = fresh(database, sql, [key])
+        assert(outcome(session, :query_prepared, statement, sql, [key]) == expected, "a read by key changed #{key.inspect}: #{sql}")
+        (1..(expected.last + 1)).each do |ceiling|
+          session.max_cost = ceiling
+          assert(outcome(session, :query_prepared, statement, sql, [key]) == fresh(database, sql, [key], max_cost: ceiling), "a read by key stopped elsewhere at #{ceiling}: #{sql}")
+          session.max_cost = 0
+        end
+      end
+      cursor = session.query_prepared(statement, 1)
+      assert(cursor.is_a?(JedNative::KeyedRows), "a read by key took the general cursor: #{sql}")
+      expected = fresh(database, sql, [1])
+      writer.execute('BEGIN')
+      %w[pk_a pk_b pk_c].each { |table| writer.execute("DELETE FROM #{table}") }
+      assert(cursor.map(&:to_a) == expected.first, "a write reached a read by key: #{sql}")
+      writer.execute('ROLLBACK')
+      session.query_prepared(statement, 1).close
+    end
+  ensure
+    session&.close
+    writer&.close
+  end
+
+  # A program made for a LIMIT that is NULL, which does not stream, is not that of one that does.
+  def absent_limit(database)
+    session = database.session
+    sql = 'SELECT k, id FROM pc_a WHERE id > 2 AND k <> 9 LIMIT $1'
+    statement = session.prepare(sql)
+    [nil, nil, nil, 2, 2, 2, nil].each do |limit|
+      assert(outcome(session, :query_prepared, statement, sql, [limit]) == fresh(database, sql, [limit]), "a kept program changed LIMIT #{limit.inspect}")
+    end
+  ensure
+    session&.close
   end
 
   # Every ceiling stops a kept plan where it stops a new one.
@@ -190,6 +248,8 @@ module NativePlanCacheTests
     reuse(database)
     ranges(database)
     unrelated(database)
+    keyed(database)
+    absent_limit(database)
     ceilings(database)
     bounds(database)
     changes(database)

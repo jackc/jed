@@ -72,7 +72,7 @@ module JedNative
       attr_accessor :statement, :relations, :joins, :filter, :aggregate, :group_keys, :group_expressions,
                     :group_sets, :groupings, :aggregates, :windows, :window_keys, :having, :order,
                     :order_expressions, :projections, :columns, :distinct, :distinct_on, :limit, :offset,
-                    :touched, :pushdown, :physical, :join_group, :group_columns, :group_before_join, :execution, :streams, :columnar, :pipelined, :sources, :programs
+                    :touched, :pushdown, :physical, :join_group, :group_columns, :group_before_join, :execution, :streams, :columnar, :pipelined, :sources, :programs, :keyed
 
       def input_width = relations.sum(&:width)
       def grouped_width = group_keys.length + aggregates.length + groupings.length
