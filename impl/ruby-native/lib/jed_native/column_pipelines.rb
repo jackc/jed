@@ -6,9 +6,11 @@ module JedNative
   # the rows that the outermost block goes on with. It pays what the pipeline of plan_pipelines.rb and
   # what one block after another pay for the same rows.
   module ColumnPipelines
-    # What the chain compiles to. `bodies` are the blocks below `plan`, from the base table outward.
+    # What the chain compiles to. `bodies` are the blocks below `plan`, from the base table outward. A
+    # `measured` one without folds tells what the rows of the first body hold.
     class FusedPlan < PlanColumns::ColumnPlan
-      def initialize(engine, plan, bodies)
+      def initialize(engine, plan, bodies, measured)
+        @measured = measured && !plan.aggregate
         prepare(engine, bodies.first.relations.first.stored[:columns], plan.residual_filter)
         @stages = bodies.map { |body| ColumnProgram::Stage.new(body.residual_filter, body.projections) }
         if plan.aggregate then describe_folds(engine, plan)
@@ -30,6 +32,7 @@ module JedNative
       end
 
       def layout(dense) = (super unless @refused)
+      def state = @measured ? [*super, 0, 0] : super
       def bulk? = false
       def text_keys = @text_keys ||= @keys.select { |key| key.type == 'text' }.map { |key| slot_of(key) }
 
@@ -152,16 +155,36 @@ module JedNative
 
     # The rows of a block's derived input that pass its filter, or nil.
     def fused_rows(plan)
-      return if @query_memory || @spilling || plan.aggregate
+      return if @spilling || plan.aggregate
       with_fused_plan(plan) do |columnar, base|
+        next if @query_memory && !measured_chain?(plan, base, columnar)
         attempt = meter_mark
         run, = column_run(base, columnar)
         next unless run
         rows = []
         outcome = run.call(output: rows) {}
         next discard_column_run(attempt) if outcome != :done || cost_limited? && run.owed >= cost_headroom
+        owner = fused_owner(run, base, rows, plan.touched.first) or next discard_column_run(attempt) if @query_memory
         debit(run.owed)
-        RowBuffer.adopt(self, rows, nil, mask: plan.touched.first)
+        RowBuffer.adopt(self, rows, owner, mask: plan.touched.first)
+      end
+    end
+
+    # Whether the block reads one that streams its table, and no subquery holds its rows beside theirs.
+    def measured_chain?(plan, base, columnar)
+      producer_body(plan.relations.first).equal?(base) && streaming_block?(base) &&
+        columnar.layout(false).inputs.none? { |input| %i[initplan query_membership].include?(input.kind) }
+    end
+
+    # Holds the rows that passed the filter of a block, after those of the one body below it, all of which would
+    # be in memory before the filter ran. nil when they do not fit.
+    def fused_owner(run, base, rows, mask)
+      count, payload = run.state.last(2)
+      most = count * (MemorySchedule::ROW + base.projections.length * MemorySchedule::VALUE) + payload
+      return unless query_memory_room?(most)
+      query_memory_owner.tap do |owner|
+        query_memory_add(owner, most)
+        query_memory_release(owner, most - rows.sum { |row| query_memory_row_bytes(row, nil, mask) })
       end
     end
 
@@ -171,20 +194,21 @@ module JedNative
     # for profiles or paths gets them from the blocks one by one.
     def with_fused_plan(plan)
       return if !typed_operators? || @plan_run.profile || @paths || @host_batch_source_charges || plan.contradiction?
-      columnar = plan.instance_variable_get(:@native_fused_plan)
+      name = @query_memory ? :@native_measured_fused_plan : :@native_fused_plan
+      columnar = plan.instance_variable_get(name)
       return if columnar == false
       stages = pipeline_stages(plan, consumer: plan.aggregate)
       # What a CTE's reader may do depends on the statement around it, so nothing is kept for a chain that ends here.
       return unless stages && fusable?(plan, stages)
       stages.each { |stage| block_facts(stage.plan) }
-      columnar ||= plan.instance_variable_set(:@native_fused_plan, FusedPlan.new(self, plan, stages.drop(1).reverse.map(&:plan)))
+      columnar ||= plan.instance_variable_set(name, FusedPlan.new(self, plan, stages.drop(1).reverse.map(&:plan), !@query_memory.nil?))
       if columnar.ready?(self) { long_scan?(stages.last.plan) }
         # Collated text takes its collation with it, which a typed column does not hold.
         return if (labeled_collations? || @native_text_compilation_disabled) && columnar.text?
         # The scan's bounds are those of its own block.
         return within(stages.last.outer) { yield(columnar, stages.last.plan) }
       end
-      plan.instance_variable_set(:@native_fused_plan, false) if columnar.unsupported?
+      plan.instance_variable_set(name, false) if columnar.unsupported?
       nil
     end
 

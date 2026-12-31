@@ -74,13 +74,14 @@ module JedNative
     # A `priced` projection also tells what was owed when each row left, and the slot it came from.
     # `sort` is for a scan that feeds a sort, whose output is an Array for the slots of the rows and one for
     # each key. `existence` holds the plan's hashed EXISTS nodes with their joins. `stages` are the blocks
-    # between the table and the one the other parts belong to. With `calls` a part that has no form is left
-    # to the evaluator.
-    def self.prepare(columns, types:, dense:, filter: nil, outputs: nil, keys: nil, folds: nil, priced: false, sort: nil, existence: nil, stages: [], calls: false)
-      new(types, columns, dense, existence).prepare(filter, outputs, keys, folds, priced, sort, stages)
+    # between the table and the one the other parts belong to. A `measured` program without folds counts the rows
+    # of the first of them, and what their values hold beside their slots. With `calls` a part that has no form
+    # is left to the evaluator.
+    def self.prepare(columns, types:, dense:, filter: nil, outputs: nil, keys: nil, folds: nil, priced: false, sort: nil, existence: nil, stages: [], measured: false, calls: false)
+      new(types, columns, dense, existence).prepare(filter, outputs, keys, folds, priced, sort, stages, measured)
     rescue Unsupported
       begin
-        new(types, columns, dense, existence, calls: true).prepare(filter, outputs, keys, folds, priced, sort, stages) if calls
+        new(types, columns, dense, existence, calls: true).prepare(filter, outputs, keys, folds, priced, sort, stages, measured) if calls
       rescue Unsupported
         nil
       end
@@ -111,7 +112,7 @@ module JedNative
       @work = 'work'
     end
 
-    def prepare(filter, outputs, keys, folds, priced = false, sort = nil, stages = [])
+    def prepare(filter, outputs, keys, folds, priced = false, sort = nil, stages = [], measured = false)
       @staged = !stages.empty?
       line("def call(columns, first, last, inputs, state, #{priced ? 'prices' : sort&.cutoff ? 'cutoff' : 'groups'}, output)")
       @indent += 1
@@ -119,6 +120,7 @@ module JedNative
       line('pool = @pool')
       line('work = 0')
       line('folding = 0') if folds
+      line('held = 0') if measured
       line('row = first - 1')
       line('final = last - 1')
       load_folds(keys, folds) if folds
@@ -128,7 +130,7 @@ module JedNative
       @indent += 1
       line('row += 1')
       open_segment('(last - first)')
-      stages.each { |stage| emit_stage(stage) }
+      stages.each_with_index { |stage, index| emit_stage(stage, measured && index.zero?) }
       filter.is_a?(Array) ? emit_steps(filter) : emit_filter(filter) if filter
       kept = @segment
       kept[:needed] = true
@@ -154,6 +156,8 @@ module JedNative
       line("state[#{FILTERING}] += #{['work', *charges(filtering)].join(' + ')}")
       line("state[#{FOLDING}] += #{['folding', *charges(folding)].join(' + ')}") if folds
       line("state[#{KEPT}] += #{kept[:count]}")
+      line("state[#{SLOTS}] += #{@measured[:count]}") if measured
+      line("state[#{SLOTS + 1}] += held") if measured
       line('true')
       @indent -= 1
       line('end')
@@ -932,20 +936,22 @@ module JedNative
     end
 
     # A stage pays for each row it hands on. What reads its output from here on reads its projections.
-    def emit_stage(stage)
+    def emit_stage(stage, measured)
       emit_filter(stage.filter) if stage.filter
       owe
+      (@measured = @segment)[:needed] = true if measured
       bound = {}
-      stage.projections.each_with_index { |expression, index| bound[index] = projected(expression) }
+      stage.projections.each_with_index { |expression, index| bound[index] = projected(expression, measured) }
       @scopes = [bound]
       @width = bound.length
     end
 
     # The value of a projection. A bare column that no program holds matters only to what reads it.
-    def projected(expression)
-      value(expression)
+    def projected(expression, measured)
+      return value(expression) if !measured || JoinFootprint::SIZELESS.include?(expression.type)
+      loaded(expression).tap { |read| payload_work(read, 'held') }
     rescue Unsupported
-      raise unless expression.kind == :column
+      raise if measured || expression.kind != :column
       nil
     end
 
@@ -1226,12 +1232,15 @@ module JedNative
     end
 
     # Text pays for its bytes and a decimal for its digit groups.
-    def key_work(read)
+    def key_work(read) = payload_work(read, @work)
+
+    # Adds the payload of a value (memory.md §3) to a local.
+    def payload_work(read, total)
       return unless %i[text decimal].include?(read.form)
       guarded(read) do
-        next line("#{@work} += #{read.code}.bytesize") if read.form == :text
+        next line("#{total} += #{read.code}.bytesize") if read.form == :text
         size, group = magnitude(read.code), MemorySchedule::DECIMAL_GROUP
-        line("#{@work} += #{size} < 10000 ? #{group} : ::JedNative::ColumnProgram.groups(#{size}) * #{group} if #{size} > 0")
+        line("#{total} += #{size} < 10000 ? #{group} : ::JedNative::ColumnProgram.groups(#{size}) * #{group} if #{size} > 0")
       end
     end
 

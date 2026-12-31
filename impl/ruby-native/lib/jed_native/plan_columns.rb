@@ -69,7 +69,7 @@ module JedNative
       def layout(dense)
         @layouts.fetch(dense) do
           @layouts[dense] = agreed(dense) do
-            ColumnProgram.prepare(@definitions, types: @types, dense: dense, filter: @filter, outputs: @outputs, keys: @keys, folds: @folds, priced: @priced, sort: @sort, existence: @existence, stages: @stages || [], calls: @calls)
+            ColumnProgram.prepare(@definitions, types: @types, dense: dense, filter: @filter, outputs: @outputs, keys: @keys, folds: @folds, priced: @priced, sort: @sort, existence: @existence, stages: @stages || [], measured: @measured || false, calls: @calls)
           end
         end
       end
