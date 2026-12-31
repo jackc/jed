@@ -13,11 +13,11 @@ module JedNative
       # The conditions left to the evaluator, in the form of `ColumnProgram#emit_steps`.
       attr_reader :rest
 
-      # `existence` holds the hashed EXISTS nodes of a filter over the whole input row.
-      def initialize(engine, definitions, filter, existence: nil)
+      # `existence` holds the hashed EXISTS nodes of a filter over the whole input row. `steps` are those of
+      # the filter that are left of one.
+      def initialize(engine, definitions, filter, existence: nil, steps: ScanPlan.steps(filter))
         prepare(engine, definitions, nil, existence: existence, scales: true)
         @openings, @outputs = [], :slots
-        steps = ScanPlan.steps(filter)
         count = tested(steps, engine)
         @filter, @rest = steps.first(count), steps.drop(count)
         @filter << @rest.shift while @rest.first.is_a?(Integer)

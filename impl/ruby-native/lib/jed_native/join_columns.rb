@@ -17,7 +17,7 @@ module JedNative
     class JoinPlan < PlanColumns::ColumnPlan
       include ColumnSort::SortKeys
 
-      attr_reader :role, :scans, :tests, :filter_test, :definitions
+      attr_reader :role, :scans, :tests, :loops, :filter_test, :definitions
       # How many runs in a row left the join to the row lanes.
       attr_accessor :declined
 
@@ -32,6 +32,7 @@ module JedNative
         end
         @probed = plan.relations.each_index.select { |index| plan.physical.probes[index] }
         @tests = plan.joins.each_index.map { |index| condition(engine, plan.join_on(index)) }
+        @loops = plan.joins.each_index.map { |step| describe_loop(engine, plan, step) }
         # A fold tests the WHERE in its own loop.
         filter = plan.residual_filter
         @filter_test = condition(engine, filter) if filter && role != :fold
@@ -41,6 +42,9 @@ module JedNative
 
       # The columns of the input row.
       def self.definitions(plan) = plan.relations.flat_map { |relation| relation.base? ? relation.stored[:columns] : relation.columns }
+
+      # The ON clauses that a step tests.
+      def self.clauses(plan, step) = plan.physical.relation_order && plan.relations.length > 2 ? plan.physical.steps[step].on : [step]
 
       # Everything of the plan that a program was made from.
       def self.block(engine, plan, role)
@@ -69,6 +73,11 @@ module JedNative
 
       # Whether the joined rows leave before the WHERE that is left, for which there is no program.
       def untested? = @untested
+
+      # The conditions that ON clauses test pair by pair. The keys of a loop are evaluated before all pairs.
+      def on_steps(plan)
+        plan.joins.each_index.flat_map { |step| JoinPlan.clauses(plan, step).each_with_index.flat_map { |clause, place| place.zero? && @loops[step] ? @loops[step].rest.grep(Expression) : [plan.join_on(clause)] } }
+      end
 
       # The rows of a projection are paid for one by one as they leave.
       def priced? = @priced
@@ -102,6 +111,16 @@ module JedNative
       end
 
       def condition(engine, expression) = expression && ColumnScans::ScanPlan.new(engine, @definitions, expression)
+
+      # The keys of a step that pairs all rows, whose first test then takes up after them.
+      def describe_loop(engine, plan, step)
+        index = engine.join_order(plan)[step + 1]
+        clause = JoinPlan.clauses(plan, step).first
+        return if clause.nil? || plan.join_on(clause).nil? || plan.physical.probes[index] || engine.join_shape(plan, step, index).hash_keys
+        keys = LoopKeys.open(engine, plan.join_on(clause), plan.relations[index].range) or return
+        @tests[clause] = keys.rest.empty? ? nil : ColumnScans::ScanPlan.new(engine, @definitions, nil, steps: keys.rest)
+        keys
+      end
     end
 
     # The fold of a join. A joined row owes no read of its own, and what a frame folds is paid at once.
@@ -189,6 +208,7 @@ module JedNative
       owner = query_memory_owner
       query_memory_add(owner, footprint.fold_peak(rows, plan.group_expressions.length, states, keys))
       query_memory_release(owner)
+      footprint.close
       rows.each_with_object(stage_rows) { |row, output| output << row }
     end
 
@@ -395,6 +415,7 @@ module JedNative
       owner = query_memory_owner
       query_memory_add(owner, most)
       query_memory_release(owner, @spilling ? most : most - footprint.kept)
+      footprint.close
       @spilling ? input_buffer(plan).hold(rows, footprint.kept) : RowBuffer.adopt(self, rows, owner, mask: block_facts(plan).mask)
     end
 
@@ -444,22 +465,24 @@ module JedNative
 
     private
 
-    # Whether a ceiling stops a join alike in whichever order its rows are made. What the statement of an
-    # input accrues depends on when it runs, and so does whether a condition fails before the ceiling.
-    def join_order_hidden?(plan, untested = false)
-      plan.relations.each_index.all? { |index| read_per_row?(plan, index) || scans_columns?(plan, index) } &&
-        [*block_facts(plan).filters, *plan.joins.each_index.map { |index| plan.join_on(index) }, (plan.residual_filter unless untested)].compact.all? { |condition| trap_free?(condition) }
+    # Whether a ceiling stops a join alike in whichever order its rows are made. A condition that can fail
+    # may do so before the ceiling or after it.
+    def join_order_hidden?(plan, join, untested = false)
+      [*block_facts(plan).filters, *join.on_steps(plan), (plan.residual_filter unless untested)].compact.all? { |condition| trap_free?(condition) }
     end
 
     # Runs a block over the frames of a join, or answers nil with nothing charged.
     def join_attempt(plan, role)
       return if @underway.held_inputs&.key?(plan)
       join = join_plan(plan, role) or return
-      return if join.declined >= MAX_DECLINES || cost_limited? && !join_order_hidden?(plan, join.untested?)
-      return if @query_memory && !(join_order_hidden?(plan) && !join.untested? && measured_join?(plan))
-      inputs = computed_inputs(plan)
+      return if join.declined >= MAX_DECLINES || cost_limited? && !join_order_hidden?(plan, join, join.untested?)
+      return if @query_memory && !(join_order_hidden?(plan, join, join.untested?) && !(@spilling && join.untested?) && measured_join?(plan))
+      footprint = join_footprint(plan, join) if @query_memory
+      inputs = computed_inputs(plan, join, footprint)
+      return hold_inputs(plan, inputs) if inputs.value?(nil)
+      footprint&.begin(inputs)
       attempt = meter_mark
-      run = JoinAttempt.new(plan, join, inputs, JoinSteps::Purse.new(self), kept_join(plan), (join_footprint(plan, join) if @query_memory))
+      run = JoinAttempt.new(plan, join, inputs, JoinSteps::Purse.new(self), kept_join(plan), footprint)
       opened = @scratch&.keys
       done = begin
         catch(JoinFrames::DECLINED) do
@@ -477,15 +500,19 @@ module JedNative
       end
       (@scratch.keys - opened).each { |owner| discard(owner) } if opened
       meter_rewind(attempt)
-      (@underway.held_inputs ||= {}.compare_by_identity)[plan] = inputs
+      hold_inputs(plan, inputs)
+    end
+
+    # Leaves a join to the row lanes, with the inputs that are read already.
+    def hold_inputs(plan, inputs)
+      (@underway.held_inputs ||= {}.compare_by_identity)[plan] = inputs.reject { |_, rows| rows.nil? || rows.is_a?(ReadInput) }
       nil
     end
 
     # Whether what a join holds is known from its frames alone. In a statement that may spill, a chain of
     # lookups keeps only complete rows, and the rows of the right side that matched are held as well.
     def measured_join?(plan)
-      plan.relations.each_index.all? { |index| plan.physical.probes[index] || indexed_input?(plan, index) || column_input(plan, index) } &&
-        !(@spilling && (indexed_chain?(plan, join_order(plan)) || plan.joins.any? { |join| %i[right full].include?(join.kind) }))
+      !(@spilling && (indexed_chain?(plan, join_order(plan)) || plan.joins.any? { |join| %i[right full].include?(join.kind) }))
     end
 
     def join_footprint(plan, join)
@@ -528,12 +555,20 @@ module JedNative
 
     # Inputs ------------------------------------------------------------------------
 
+    # Whether the rows of a relation come from the row lanes, before the join begins.
+    def computed_input?(plan, index)
+      !(read_per_row?(plan, index) || indexed_input?(plan, index) || reads_columns?(plan, index) && column_input(plan, index))
+    end
+
     # The rows of the relations that no scan of a table's columns reads. They are read once, also when the
-    # row lanes have to join them.
-    def computed_inputs(plan)
+    # row lanes have to join them. Under a limit the scans before the last of them are read in their turn too,
+    # since they are paid for and their rows are held while it runs. One that meets a limit answers nil, and
+    # the row lanes go on from there.
+    def computed_inputs(plan, join, footprint)
+      computed = plan.relations.each_index.select { |index| computed_input?(plan, index) }
+      return limited_inputs(plan, join, footprint, computed) if footprint || cost_limited?
       inputs = {}
-      plan.relations.each_index do |index|
-        next if read_per_row?(plan, index) || indexed_input?(plan, index) || reads_columns?(plan, index) && column_input(plan, index)
+      computed.each do |index|
         inputs[index] = begin
           relation_rows(plan, index)
         rescue Error => error
@@ -545,6 +580,51 @@ module JedNative
       inputs
     end
 
+    # The scan of a base table that is read before the join begins, and what it owes when the join gets to it.
+    ReadInput = Struct.new(:parts, :units, :closed, :tested) do
+      def pay(purse, stage)
+        purse.pay(units)
+        purse.close(stage, tested) if closed
+      end
+
+      def close = nil
+    end
+
+    def limited_inputs(plan, join, footprint, computed)
+      inputs, owners = {}, []
+      (0..computed.last.to_i).each do |index|
+        next if computed.empty? || read_per_row?(plan, index)
+        next inputs[index] = relation_rows(plan, index) if computed.include?(index)
+        owners << query_memory_owner if footprint
+        inputs[index] = read_input(plan, join, footprint, index, owners.last) or break
+      end
+      # What the join itself owes and holds begins with its first scan.
+      owners.each { |owner| query_memory_release(owner) }
+      debit(-inputs.each_value.grep(ReadInput).sum(&:units))
+      inputs
+    end
+
+    # Reads the scan of a relation, whose rows `owner` holds for the `footprint`, or answers nil with nothing
+    # charged.
+    def read_input(plan, join, footprint, index, owner)
+      attempt = meter_mark
+      run = JoinAttempt.new(plan, join, {}, JoinSteps::Purse.new(self))
+      tally, parts, offset = KeptJoin::Tally.new(run.purse), [], plan.relations[index].offset
+      catch(JoinFrames::DECLINED) do
+        each_input(run, index, tally) do |*part|
+          query_memory_add(owner, footprint.scanned_bytes(index, JoinFrames::ScanFrame.new(*part, offset), offset)) if owner
+          # The row lanes would hold no more of it than this.
+          JoinFrames.decline if owner && @spilling && owner.bytes > work_mem
+          parts << part
+        end
+        JoinFrames.decline if run.purse.short?
+        return ReadInput.new(parts, tally.units, tally.closed, tally.tested)
+      end
+      discard_column_run(attempt)
+    rescue Error
+      discard_column_run(attempt)
+    end
+
     def column_input(plan, index)
       stored = plan.relations[index].stored
       ColumnSource.open(stored, primary_ranges(stored, plan.physical.accesses[index] || PlanAccess::FULL))
@@ -554,8 +634,16 @@ module JedNative
     # that pass its conditions, or nil for all of them.
     def each_input(run, index, purse = run.purse, &block)
       plan, scan = run.plan, run.join.scans[index]
-      return each_computed_input(plan, index, run.inputs[index], &block) if run.inputs.key?(index)
       stage = input_stage(plan, index)
+      case (input = run.inputs[index])
+      when nil then nil
+      when ReadInput
+        input.pay(purse, stage)
+        return input.parts.each(&block)
+      else
+        purse.close(stage, :elsewhere)
+        return each_computed_input(plan, index, input, &block)
+      end
       return each_indexed_part(plan, index, scan, purse, stage, &block) if indexed_input?(plan, index)
       stored = plan.relations[index].stored
       ranges = primary_ranges(stored, plan.physical.accesses[index] || PlanAccess::FULL)
@@ -627,7 +715,7 @@ module JedNative
       kept = kept_input(run, index)
       unless kept
         side = gathered_input(run, index) { |&take| each_input(run, index, &take) }
-        run.footprint&.scan(index, side, 0)
+        run.footprint&.scan(index, side, 0) if side.length.positive?
         return side
       end
       kept.side ||= gathered_input(run, index) { |&take| kept.parts.each(&take) }
@@ -689,12 +777,11 @@ module JedNative
       plan, join, purse = run.plan, run.join, run.purse
       join_order(plan).drop(1).each_with_index.map do |index, step|
         shape = join_shape(plan, step, index)
-        clauses = plan.physical.relation_order && plan.relations.length > 2 ? plan.physical.steps[step].on : [step]
-        found = join_step_for(run, index, shape)
+        found = join_step_for(run, step, index, shape)
         found.stage = step
         found.footprint = run.footprint&.stages&.at(step)
         purse.close(step, false) if found.is_a?(JoinSteps::HashStep) && found.built?
-        found.tests = clauses.filter_map do |clause|
+        found.tests = JoinPlan.clauses(plan, step).filter_map do |clause|
           condition = join.tests[clause] or next
           units = found.proves? ? proved_units(plan.join_on(clause), join.definitions, step_pairs(plan, index, shape)) : nil
           units ? JoinSteps::ProvedTest.new(units, purse) : JoinSteps::FrameTest.new(self, condition, purse)
@@ -703,12 +790,18 @@ module JedNative
       end
     end
 
-    def join_step_for(run, index, shape)
+    def join_step_for(run, step, index, shape)
       relation = run.plan.relations[index]
       return probe_step(run.plan, run.join, index, shape, run.purse) if run.plan.physical.probes[index]
       keys = shape.hash_keys&.map { |key| JoinSteps::KeyColumn.of(key, run.join.definitions) || JoinFrames.decline }
       side = input_side(run, index)
-      return JoinSteps::LoopStep.new(shape.kind, relation.range, run.purse, side) unless keys
+      unless keys
+        loop_keys = run.join.loops[step]
+        # Its table is an extra that the account does not have (memory.md §5.4).
+        JoinFrames.decline if loop_keys && @query_memory && !query_memory_room?(side.length * LoopKeys::ENTRY)
+        return JoinSteps::KeyedLoopStep.new(self, shape.kind, relation.range, run.purse, side, loop_keys) if loop_keys
+        return JoinSteps::LoopStep.new(shape.kind, relation.range, run.purse, side)
+      end
       kept = run.kept&.known(index)
       table = kept&.table || JoinSteps::KeyTable.new(side, keys, keys.map { |key| key.right - relation.offset })
       kept.table = table if kept

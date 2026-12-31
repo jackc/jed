@@ -90,6 +90,9 @@ module JedNative
       @engine.query_memory_release(@owner, @engine.query_memory_row_bytes(row, @columns, @mask)) if @owner
     end
 
+    # The bytes that are held for its rows.
+    def reserved = @owner ? @owner.bytes : 0
+
     def close
       @engine.query_memory_release(@owner) if @owner
     end
@@ -145,6 +148,7 @@ module JedNative
       self
     end
 
+    def reserved = @spool.resident_bytes
     def close = @spool.close
 
     private

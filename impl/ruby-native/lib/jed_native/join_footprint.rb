@@ -110,7 +110,7 @@ module JedNative
     # what one owner may hold before it moves to scratch, or nil where none does.
     def initialize(engine, plan, definitions, hashed, account, budget)
       @plan, @definitions, @hashed, @budget = plan, definitions, hashed, budget
-      @room = account.limit - account.used
+      @account = account
       @order = plan.physical.relation_order || plan.relations.each_index.to_a
       @wide = !plan.physical.relation_order.nil? || !budget.nil?
       @touched = plan.relations.each_index.map { |index| engine.flagged_columns(plan.touched[index]) }
@@ -118,15 +118,28 @@ module JedNative
       @tables = Array.new(@order.length - 1, 0)
       @driver = 0
       @kept = @left = 0
-      @stages = hashed.each_with_index.map { |keys, step| stage(step + 1, keys) }
     end
 
     attr_reader :stages, :kept
 
-    # The rows of a relation that its scan leaves, by a frame of its own columns that starts at `offset`.
+    # Begins the account of the join beside the `inputs` that are held already.
+    def begin(inputs)
+      @room = @account.limit - @account.used
+      @computed = inputs.reject { |_, input| input.is_a?(JoinColumns::ReadInput) }
+      @computed.each { |index, input| @scanned[index] = input.reserved }
+      @stages = @hashed.each_with_index.map { |keys, step| stage(step + 1, keys) }
+    end
+
+    # Gives back the inputs once all that the join held has found room, before its rows are held.
+    def close = @computed.each_value(&:close)
+
+    # The bytes of a frame that a scan of relation `index` leaves, whose own columns start at `offset`.
+    def scanned_bytes(index, frame, offset) = frame.length * row(@plan.relations[index].width) + payload(index, offset).total(frame)
+
+    # The rows of a relation, by a frame of them.
     def scan(index, frame, offset)
       bytes = payload(index, offset).total(frame)
-      @scanned[index] += frame.length * row(@plan.relations[index].width) + bytes
+      @scanned[index] += frame.length * row(@plan.relations[index].width) + bytes unless @computed.key?(index)
       @driver += frame.length * row(width(index)) + bytes if index == @order[0]
       JoinFrames.decline if @scanned[index] > @room
     end
@@ -165,7 +178,7 @@ module JedNative
         most = level if level > most
       end
       held = @scanned.dup
-      @plan.relations.each_index { |index| reserve.call(held[index]) }
+      @plan.relations.each_index { |index| reserve.call(held[index]) unless @computed.key?(index) }
       left = @driver
       if @budget || @plan.relations.length > 2 && (@wide || !@plan.relations[@order[0]].offset.zero?) then reserve.call(@driver)
       else left, held[@order[0]] = held[@order[0]], 0
@@ -192,13 +205,14 @@ module JedNative
     # The most held at once where the joined rows, each with `keys` computed keys, are grouped to `rows`.
     # Within `budget` that takes the `states` of the groups and the rows of their `entries` as well.
     def fold_peak(rows, keys, states, entries)
-      most, level = peak, @kept
+      # The inputs that were held before are given back when the join has ended.
+      most, level = peak, @kept - @computed.each_key.sum { |index| @scanned[index] }
       output = rows.sum { |row| LogicalMemory.row_bytes(row) }
       computed = @left * keys * MemorySchedule::VALUE
       if @budget
         # Values that shrink may have been larger before.
         JoinFrames.decline if [@kept + computed, states + rows.length * SLACK, entries, output].max > @budget
-        most = [most, 2 * level + computed].max unless keys.zero?
+        most = [most, level + @kept + computed].max unless keys.zero?
         level += states + entries
       end
       most = [most, level + computed + output].max

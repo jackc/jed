@@ -13,25 +13,36 @@ module JedNative
       def initialize(engine)
         @engine, @limited = engine, engine.cost_limited?
         @closings = {}
+        @short = false
       end
 
       # Stops at a ceiling that is reached with more work to come.
       def test = (@engine.guard if @limited)
 
-      # A frame that owes more than is left ends the statement. One that owes just that may be the last.
+      # Once a frame has owed more than was left, the next one ends the statement.
       def pay(units)
         return if units.zero?
-        short = @limited && units > @engine.cost_headroom
+        @engine.guard if @short
+        @short = @limited && units > @engine.cost_headroom
         @engine.debit(units)
-        @engine.guard if short
       end
 
-      # Notes how the last charge of a stage was made: with a test of the ceilings after it, or without one.
-      # Stages are numbered in the order the row lanes run them.
+      # Whether the last frame owed more than was left. The row lanes tell whether anything followed.
+      def short? = @short
+
+      # Notes how the last charge of a stage was made: with a test of the ceilings after it, without one, or
+      # `:elsewhere`, by a statement that read the relation. Stages are numbered in the order the row lanes
+      # run them.
       def close(stage, tested) = (@closings[stage] = tested if @limited)
 
-      # A statement that spent just what it had may answer, unless its last charge was tested.
-      def settle = (@engine.guard if @limited && @closings[@closings.keys.max])
+      # A statement that spent just what it had may answer, unless its last charge was tested. Where that is
+      # not known, or the last frame owed more, the row lanes tell.
+      def settle
+        return unless @limited
+        last = @closings[@closings.keys.max]
+        JoinFrames.decline if @short || last == :elsewhere && @engine.cost_headroom <= 0
+        @engine.guard if last
+      end
     end
 
     # Conditions over a frame, compiled to the slots that pass them.
@@ -380,6 +391,42 @@ module JedNative
       private
 
       def all_rows = @all_rows ||= (0...@side.length).to_a
+    end
+
+    # The same where a Hash finds the pairs that an equality accepts (LoopKeys). The other conditions are
+    # tested on those.
+    class KeyedLoopStep < LoopStep
+      def initialize(engine, kind, range, purse, side, keys)
+        super(kind, range, purse, side)
+        @engine, @keys = engine, keys
+      end
+
+      def join(frame, &block)
+        count, width = frame.length, @side.length
+        @probes += count
+        return settle(frame, [], @side, [], 0, count, &block) if width.zero?
+        @table ||= @keys.table(@engine, @side)
+        left = @keys.keys(@engine, frame)
+        @purse.pay(count * width * CostSchedule::NESTED_PAIR + @table.units(left))
+        @purse.close(@stage, true)
+        rows, following = @table.rows, @table.following
+        picks, positions = [], []
+        row = from = 0
+        while row < count
+          key = left.keys[row]
+          position = key.nil? ? nil : rows[key]
+          until position.nil?
+            picks << row
+            positions << position
+            position = following[position]
+          end
+          row += 1
+          next if picks.length < FRAME_ROWS && row < count
+          settle(frame, picks, @side, positions, from, row, &block)
+          picks, positions = [], []
+          from = row
+        end
+      end
     end
 
     # Finds one row of a base table by its integer primary key.

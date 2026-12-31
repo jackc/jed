@@ -397,6 +397,10 @@ later step reads it. A step finds the rows of its relation for a whole frame:
   of each row it finds (`index_reader.rb`). A relation that an index finds as a whole is read in the same way. An index that holds all the columns that are read gives the rows
   itself. Other accesses read their rows as the row lanes do.
 - A nested loop pairs a few left rows at a time with the whole of its right side.
+- An ON clause that begins with an equality for which the plan has no hash join, such as `lower(a.x) = lower(b.x)`
+  or an integer beside a decimal, evaluates each side once for each row of its input (`loop_keys.rb`). A `Hash`
+  finds the pairs that agree, and the other conditions run over those. All pairs are paid for as the loop
+  pays for them. A side that raises an error leaves the join to the row lanes.
 
 The body of a correlated subquery joins the same tables for each row around it. From the second run on
 (`kept_joins.rb`) a scan that does not depend on that row is kept, with the key table of its hash step, and
@@ -417,8 +421,8 @@ file database a right side past work_mem goes to them as well, which hold it in 
 that would not fit. A WHERE that no program can test, such as one with a correlated subquery, is evaluated
 over the finished joined rows. Joined rows for a window, or for a sort without a LIMIT, stay in memory while
 the most they could measure is within work_mem, and move to scratch from there. Under a ceiling a join runs
-here if none of its conditions or grouping keys can raise an error and all its inputs are base tables, read by column or through an index: only
-then does the order in which joined rows are made stay hidden. After two runs in a row that came to nothing
+here if none of its conditions or grouping keys can raise an error: only then does the order in which joined
+rows are made stay hidden. After two runs in a row that came to nothing
 a join stays with the row lanes.
 
 Under a query-memory limit (`join_footprint.rb`) the peak of the account is specified, although no joined row
@@ -426,8 +430,9 @@ exists here until the end. So each step adds up what the row lanes would hold: t
 entries of a hash table, the joined rows, and the rows found for one row on the left till that is joined. All
 of these only grow within a stage, so the peak of the join follows from the totals and from the order in which
 stages release their input. It is reserved once the join is complete. A join that would not fit, or reaches a
-cost ceiling, starts over in the row lanes, which find the limit that is reached first. Only joins of base
-tables whose conditions cannot fail run this way. They fold where the block would hold its joined rows
+cost ceiling, starts over in the row lanes, which find the limit that is reached first. Inputs that are not
+base tables are read first, beside the rows of the scans that come before them, and their rows count with what
+is reserved for them. Only joins whose conditions cannot fail run this way. They fold where the block would hold its joined rows
 anyway and has no WHERE left, and hand rows to the next stage otherwise. In a statement that may spill, RIGHT
 and FULL joins and chains of lookups stay with the row lanes.
 
@@ -467,7 +472,8 @@ read an index in its order. Under a query-memory limit only bodies that fold pla
 here. The most that the block would hold follows from the number and size of the rows it would gather, and is
 reserved for a moment. Where only its bounds are known, the body runs if the peak covers them. The program is made once eight rows
 have asked for it. Within a statement up to 1024 small answers are kept by the values that the body read from
-the rows around it. An equal row pays what the first one did. This ends when too few rows find an answer.
+the rows around it. An equal row pays what the first one did. This ends when, past the first 1024
+misses, too few rows find an answer.
 
 A recursive term that reads only its working table runs in the same way over the rows added last.
 

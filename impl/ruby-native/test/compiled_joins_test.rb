@@ -144,6 +144,22 @@ module NativeCompiledJoinsTests
     'SELECT DISTINCT owner FROM things UNION SELECT other FROM things'
   ].freeze
 
+  # Joins without hash keys, whose ON clause begins with an equality.
+  KEYED_LOOPS = [
+    'SELECT count(*), sum(u.id) FROM t JOIN u ON lower(t.c) = lower(u.c)',
+    'SELECT t.id, u.id FROM t LEFT JOIN u ON t.a % 40 = u.a % 40',
+    'SELECT u.id, t.id FROM t RIGHT JOIN u ON t.d = u.a + 0.25',
+    'SELECT count(*), sum(t.a) FROM t FULL JOIN u ON t.free * 2 = u.id',
+    'SELECT t.id, u.id FROM t FULL JOIN u ON lower(t.c) = lower(u.c) AND t.a % 9 < (u.a + t.id) % 9',
+    'SELECT count(*) FROM t JOIN u ON 1000 / (t.a - 7) = u.id'
+  ].freeze
+
+  # Joins of what other statements answer, more than one of them or between tables.
+  COMPUTED_INPUTS = [
+    'WITH g AS MATERIALIZED (SELECT a, max(c) AS c FROM u GROUP BY a) SELECT t.id, x.c, y.c FROM t JOIN g x ON x.a = t.a LEFT JOIN g y ON y.a = t.a + 1',
+    'SELECT v.k, count(t.id), min(u.c) FROM t JOIN (VALUES (1, true), (2, false)) v(k, f) ON v.f = t.flag JOIN u ON u.id = t.a GROUP BY v.k'
+  ].freeze
+
   SEMI_JOINS = [
     'SELECT count(*), sum(t.b) FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.a = t.a)',
     'SELECT t.id FROM t WHERE NOT EXISTS (SELECT 1 FROM u WHERE u.c = t.c AND u.d > 30)',
@@ -261,7 +277,7 @@ module NativeCompiledJoinsTests
   def limits_fall_where_they_did
     random = Random.new(7)
     stores do |database, _|
-      (QUERIES + SEMI_JOINS + CORRELATED + CORRELATED_JOINS + SETS + FAILING).each do |sql|
+      (QUERIES + KEYED_LOOPS + COMPUTED_INPUTS + SEMI_JOINS + CORRELATED + CORRELATED_JOINS + SETS + FAILING).each do |sql|
         cost = same_answers(database, sql, {})[-2]
         [cost, cost + 1, 1 + random.rand(cost), 1 + random.rand(cost)].each { |ceiling| same_answers(database, sql, max_cost: ceiling) }
         peak = same_answers(database, sql, max_query_memory_bytes: 10_000_000)[-3]
@@ -315,6 +331,15 @@ module NativeCompiledJoinsTests
         Observed::TALLY.clear
         outcome(database, sql, On.merge(max_query_memory_bytes: 10_000_000))
         assert(Observed::TALLY[role] == 1, "#{store} ran #{sql} under a memory limit as #{Observed::TALLY}")
+      end
+      (KEYED_LOOPS.first(4) + COMPUTED_INPUTS).each do |sql|
+        # In a statement that may spill, RIGHT and FULL joins stay with the row lanes.
+        next if store == :file && sql.match?(/RIGHT|FULL/)
+        [{}, { max_cost: 10_000_000 }, { max_query_memory_bytes: 10_000_000 }].each do |options|
+          Observed::TALLY.clear
+          outcome(database, sql, On.merge(options))
+          assert(Observed::TALLY.except(:skipped, :declined).values.sum == 1, "#{store} ran #{sql} with #{options} as #{Observed::TALLY}")
+        end
       end
       CORRELATED[1, 7].each do |sql|
         Bodies::TALLY.clear

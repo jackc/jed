@@ -187,7 +187,10 @@ module JedNative
           side = gathered_side(touched_ordinals(join.body, 0), columns) do |&take|
             each_scanned_part(stored, [ScanBounds::KeyBound.new], touched_ordinals(join.body, 0), join.scan, purse, 0, &take)
           end
-          JoinSteps::KeyTable.new(side, keys, join.inner).tap { |built| purse.pay(built.blocks * CostSchedule::HASH_BUILD) }
+          JoinSteps::KeyTable.new(side, keys, join.inner).tap do |built|
+            purse.pay(built.blocks * CostSchedule::HASH_BUILD)
+            JoinFrames.decline if purse.short?
+          end
         end
       rescue Error => error
         # Under a memory limit the row lanes find out which limit comes first.
