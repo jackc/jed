@@ -678,7 +678,7 @@ module JedNative
         image = FileImage.new(@file, size)
         next unless [0, 1].any? do |slot|
           @codec.read_meta(image, size, slot, manifest: false) ||
-            size >= Crypto::MIN_PAGE_SIZE && @codec.reader(crypto: PageCodec::LAYOUT).read_meta(image, size, slot, manifest: false)
+            size >= Crypto::MIN_PAGE_SIZE && @codec.reader(crypto: PageCodec.layout).read_meta(image, size, slot, manifest: false)
         end
 
         return size

@@ -1,5 +1,6 @@
 # frozen_string_literal: true
 
+require 'tmpdir'
 require_relative 'compiled_text_test'
 
 # SQL LIKE semantics live in the corpus. These probes compare generated kernels

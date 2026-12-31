@@ -1,6 +1,6 @@
 # frozen_string_literal: true
 
-require 'tempfile'
+autoload :Tempfile, 'tempfile'
 
 module JedNative
   # An object that scratch values name but do not copy, such as a host type or a

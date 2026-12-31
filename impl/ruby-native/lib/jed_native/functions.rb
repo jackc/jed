@@ -6,7 +6,7 @@ require_relative 'json_parser'
 require_relative 'pg_keywords'
 require_relative 'decimal_math'
 require_relative 'function_catalog'
-require 'openssl'
+autoload :OpenSSL, 'openssl'
 
 module JedNative
   module Functions

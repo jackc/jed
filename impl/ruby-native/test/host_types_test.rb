@@ -1,5 +1,6 @@
 # frozen_string_literal: true
 
+require 'tmpdir'
 require_relative '../lib/jed_native'
 
 # The host-type registration surface (spec/design/host-types.md §2, §5, §6; extensibility.md

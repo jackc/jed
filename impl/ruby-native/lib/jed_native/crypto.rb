@@ -1,7 +1,9 @@
 # frozen_string_literal: true
 
-require 'openssl'
-require 'securerandom'
+# These two, Tempfile and the sockets take a tenth of the time that the library loads in, and few
+# databases need them.
+autoload :OpenSSL, 'openssl'
+autoload :SecureRandom, 'securerandom'
 require_relative 'error'
 
 module JedNative
@@ -388,7 +390,7 @@ module JedNative
   class PageCodec
     # A keyless stand-in that only selects the encrypted layout: a meta slot's fields can be read and
     # its manifest checked before the key block is unlocked (slot selection is keyless, §6).
-    LAYOUT = new("\0".b * 32, nil, ''.b)
+    def self.layout = @layout ||= new("\0".b * 32, nil, ''.b)
   end
 
   # A sealed scratch file (spec/fileformat/encrypted.md §11): a random key and file id from the
