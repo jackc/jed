@@ -1,5 +1,7 @@
 package jed
 
+import "unicode/utf8"
+
 // Rebuild from WHERE itself. Access predicates may include derived facts.
 // With distinct bare keys, a comparison can supply at most one bound term,
 // so matching the conjunct count proves that there is no residual.
@@ -109,8 +111,8 @@ func (ib *indexBoundPlan) packedRowKey(leaf *pnode, i, prefix, width int) []byte
 	return nil
 }
 
-// Reuse a previous leaf only after an exact key match, within a single
-// index walk on one snapshot. Every entry pays the logical descent.
+// Reuse a previous leaf only after an exact key match, within one
+// snapshot. Every entry pays the logical descent.
 func (m *pMap) indexSlots(src leafSource) func([]byte) (*pnode, int, error) {
 	var prev *pnode
 	var misses uint8
@@ -589,6 +591,7 @@ func (p *selectPlan) aggregateRange() *indexBoundPlan {
 }
 
 type indexColumns struct {
+	gather  indexGather
 	spool   *rowSpool
 	eager   *stateCharge
 	width   int64
@@ -615,24 +618,26 @@ func (dst *indexColumns) bind(p *selectPlan, ordinal int, env *evalEnv, types []
 }
 
 // Wait until the complete chain has bound before reserving probe blocks.
-func (dst *indexColumns) initColumns() bool {
+func (dst *indexColumns) initColumns(storage *columnBuffers) bool {
 	types := dst.spool.native.source.types
-	dst.first = make([]batchColumn, len(types))
-	if !initBlockColumns(dst.first, types, true, nil) {
-		return false
+	if dst.first == nil {
+		dst.first = make([]batchColumn, len(types))
+		if !initBlockColumns(dst.first, types, true, storage) {
+			return false
+		}
 	}
 	for j, col := range dst.first {
 		if col.class == layoutVarbytes || col.class == layoutDecimal {
-			dst.payload = append(dst.payload, indexPayload{column: j})
+			dst.payload = append(dst.payload, indexPayload{column: j, variable: col.class == layoutVarbytes})
 		}
-		if col.class == layoutVarbytes {
-			dst.first[j].resetText(0)
+		if col.class == layoutVarbytes && col.text == nil {
+			dst.first[j].text = storage.textHeaders()
 		}
 	}
 	if x := dst.filter; x != nil {
 		for j := range dst.payload {
 			p := &dst.payload[j]
-			x.staged[p.column] = &p.value
+			x.staged[p.column] = p
 		}
 		if test := x.on.bytes; test != nil && test.atom.col >= 0 && x.staged[test.atom.col] != nil {
 			x.literal = x.staged[test.atom.col]
@@ -642,7 +647,7 @@ func (dst *indexColumns) initColumns() bool {
 		x.input = typedBlock{rows: 1, columns: make([]batchColumn, len(types))}
 		for _, in := range x.inputs {
 			j := in.column
-			if !initTypedColumns(x.input.columns[j:j+1], types[j:j+1]) {
+			if !initBlockColumns(x.input.columns[j:j+1], types[j:j+1], false, storage) {
 				return false
 			}
 			x.mask[j] = true
@@ -656,26 +661,41 @@ func (dst *indexColumns) initColumns() bool {
 // hit are reused for accepted rows and for a possible spill.
 type indexSelection struct {
 	typedMatches
-	staged  [maxTypedSlots]*Value
-	literal *Value
+	staged  [maxTypedSlots]*indexPayload
+	literal *indexPayload
 	mask    []bool
 	env     *evalEnv
 	expr    *rExpr
 }
 
 func (dst *indexColumns) testHit(node *pnode, slot int, key []byte, parts []integerKeyPart, m *costMeter) (bool, error) {
-	x := dst.filter
+	keep, err := dst.filter.test(node, slot, key, parts, m)
+	// A filter borrows the page only during evaluation. The admitting
+	// path still needs the staged payload, including for a spill.
+	for j := range dst.payload {
+		p := &dst.payload[j]
+		if !keep {
+			p.value, p.span = Value{}, nil
+		}
+		if cols := dst.filter.input.columns; cols != nil && cols[p.column].text != nil {
+			cols[p.column].text[0] = nil
+		}
+	}
+	return keep, err
+}
+
+func (x *indexSelection) test(node *pnode, slot int, key []byte, parts []integerKeyPart, m *costMeter) (bool, error) {
 	if err := m.Guard(); err != nil {
 		return false, err
 	}
 	// The leaf test already accepts a span. Compare a single byte
 	// operand in place, avoiding a copy of every rejected body.
-	if v := x.literal; v != nil {
-		var data []byte
-		if !v.IsNull() {
-			data = []byte(v.str())
+	if p := x.literal; p != nil {
+		data := p.span
+		if data == nil && !p.value.IsNull() {
+			data = []byte(p.value.str())
 		}
-		result := x.on.bytes.compare(data, v.IsNull())
+		result := x.on.bytes.compare(data, data == nil)
 		m.Charge(x.on.charge + result.extra)
 		x.env.exec.paths.add("filter/typed", 1, 0, -1)
 		return result.yes, nil
@@ -691,8 +711,12 @@ func (dst *indexColumns) testHit(node *pnode, slot int, key []byte, parts []inte
 		for _, in := range x.inputs {
 			j := in.column
 			c := &x.input.columns[j]
-			if v := x.staged[j]; v != nil {
-				c.put(0, *v)
+			if p := x.staged[j]; p != nil {
+				if p.span != nil {
+					c.text[0] = p.span
+				} else {
+					c.put(0, p.value)
+				}
 			} else {
 				v, err := node.colAtResolved(slot, j)
 				if err != nil {
@@ -721,14 +745,47 @@ func (dst *indexColumns) testHit(node *pnode, slot int, key []byte, parts []inte
 // the hit. Stage only the variable columns. Fixed slots still go straight
 // from the leaf to the block and a covering probe has no payload.
 type indexPayload struct {
-	column int
-	value  Value
+	column   int
+	variable bool
+	span     []byte
+	value    Value
+}
+
+// Borrow just through the predicate and admission. A kept hit copies
+// the body once to its relation. A present empty body is non-nil.
+// Fixed typmods, deferred bodies and malformed spans use the decoder.
+func (n *pnode) inlineProbeBody(i, c int) []byte {
+	pk, at := n.stored(i)
+	if pk == nil || pk.dirs.regions[c].width != 0 {
+		return nil
+	}
+	if lazy := pk.dirs.regions[c].lazy; lazy != nil {
+		if _, _, raw := lazy.peek(at); raw {
+			return nil
+		}
+	}
+	span, present := pk.valueSpan(c, at, nil)
+	if !present {
+		return nil
+	}
+	body, ok := inlineStringPayload(span)
+	if !ok || pk.colTypes[c].Host == nil && !utf8.Valid(body) {
+		return nil
+	}
+	return body
 }
 
 func (dst *indexColumns) stagePayload(node *pnode, slot int) (int64, error) {
 	var size int64
 	for j := range dst.payload {
 		p := &dst.payload[j]
+		if p.variable {
+			p.span = node.inlineProbeBody(slot, p.column)
+			if p.span != nil {
+				size += int64(len(p.span))
+				continue
+			}
+		}
 		v, err := node.colAtResolved(slot, p.column)
 		if err != nil {
 			return 0, err
@@ -742,7 +799,13 @@ func (dst *indexColumns) stagePayload(node *pnode, slot int) (int64, error) {
 func (dst *indexColumns) storePayload(cols []batchColumn, at int) {
 	for j := range dst.payload {
 		p := &dst.payload[j]
-		dst.spool.native.source.put(&cols[p.column], at, p.value)
+		r := dst.spool.native.source
+		if p.span != nil {
+			r.text.store(&cols[p.column], at, p.span)
+			p.span = nil
+		} else {
+			r.put(&cols[p.column], at, p.value)
+		}
 		p.value = Value{}
 	}
 }
@@ -755,8 +818,19 @@ func (n *pnode) fetchedRow(slot int, touched []bool, row storedRow, payload []in
 			continue
 		}
 		if len(payload) != 0 && payload[0].column == c {
-			row[c] = payload[0].value
-			payload[0].value = Value{}
+			p := &payload[0]
+			if p.span != nil {
+				pk, _ := n.stored(slot)
+				v, err := valueFromPayload(pk.colTypes[c], p.span)
+				if err != nil {
+					return err
+				}
+				row[c] = v
+				p.span = nil
+			} else {
+				row[c] = p.value
+			}
+			p.value = Value{}
 			payload = payload[1:]
 			continue
 		}
@@ -866,6 +940,37 @@ func (l *indexTableLookup) hit(key []byte) (*pnode, int, int64, error) {
 	return n, i, cost, nil
 }
 
+// A dynamic edge probes one snapshot. Keep the cover decision, leaf
+// sources and exact-key lookup hint local to that edge. Only the bounds
+// and the logical descent charges are repeated for each sibling.
+type indexGather struct {
+	seek         seekBuffers
+	index, table *tableStore
+	source       leafSource
+	parts        []integerKeyPart
+	lookup       indexTableLookup
+	key          []byte
+}
+
+// The visitor decodes or looks up the key before returning. Unlike a
+// general range reader this needs just one transient reconstructed key.
+func (g *indexGather) scan(b keyBound, visit func([]byte) error) error {
+	if g.index.gist != nil {
+		return g.index.ScanRange(b, func(key []byte, _ storedRow) (bool, error) {
+			return true, visit(key)
+		})
+	}
+	_, _, err := g.index.rows.foldScan(b, g.source, func(n *pnode, i int) error {
+		if pk, at := n.stored(i); pk != nil && pk.dirs.keyPrefix != nil {
+			g.key = append(g.key[:0], pk.dirs.keyPrefix...)
+			g.key = append(g.key, pk.dirs.suffix(at)...)
+			return visit(g.key)
+		}
+		return visit(n.keyAt(i))
+	})
+	return err
+}
+
 // Consume borrowed entry keys while the leaf is pinned. Only the seek sees
 // the sibling row. The pushed predicate reads relation-local column offsets.
 func (db *engine) gatherIndexRows(plan *selectPlan, ri int, ib *indexBoundPlan, left storedRow, env *evalEnv, m *costMeter, buffer []bool, emit func(storedRow) error) error {
@@ -873,27 +978,36 @@ func (db *engine) gatherIndexRows(plan *selectPlan, ri int, ib *indexBoundPlan, 
 }
 
 func (db *engine) gatherIndex(plan *selectPlan, ri int, ib *indexBoundPlan, left storedRow, env *evalEnv, m *costMeter, buffer []bool, emit func(storedRow) error, dst *indexColumns) error {
-	b, prefix, empty := db.buildIndexBound(ib, env.params, env.outer, left)
+	touched := plan.relMasks[ri]
+	_, pushed := plan.pushedFilter(ri)
+	var once indexGather
+	g := &once
+	if dst != nil {
+		g = &dst.gather
+	}
+	b, prefix, empty := db.buildIndexBoundInto(ib, env.params, env.outer, left, &g.seek)
 	if empty {
 		return nil
 	}
-	rel, touched := plan.rels[ri], plan.relMasks[ri]
-	_, pushed := plan.pushedFilter(ri)
-	snap := db.relationSnap(rel.db, rel.tableName)
-	index, table := snap.indexStore(ib.nameKey), snap.store(rel.tableName)
-	def, _ := db.lkpTableScoped(rel.db, rel.tableName)
-	parts := integerCover(def, ib.nameKey, touched)
-	var lookup indexTableLookup
-	if parts == nil {
-		lookup = table.indexLookup(touched)
+	if g.index == nil {
+		rel := plan.rels[ri]
+		snap := db.relationSnap(rel.db, rel.tableName)
+		g.index, g.table = snap.indexStore(ib.nameKey), snap.store(rel.tableName)
+		g.source = g.index.leafSrc()
+		def, _ := db.lkpTableScoped(rel.db, rel.tableName)
+		g.parts = integerCover(def, ib.nameKey, touched)
+		if g.parts == nil {
+			g.lookup = g.table.indexLookup(touched)
+		}
 	}
-	m.Charge(int64(index.OverlapNodeCount(b)) * costs.PageRead)
+	table, parts := g.table, g.parts
+	m.Charge(int64(g.index.OverlapNodeCount(b)) * costs.PageRead)
 	var rejected, visited, materialized int64
 	var scratch storedRow
 	direct := len(plan.rels) > 1 && buffer == nil
-	err := index.ScanRange(b, func(key []byte, _ storedRow) (bool, error) {
+	err := g.scan(b, func(key []byte) error {
 		if err := m.Step(); err != nil {
-			return false, err
+			return err
 		}
 		read := costs.IndexCover
 		var node *pnode
@@ -901,9 +1015,9 @@ func (db *engine) gatherIndex(plan *selectPlan, ri int, ib *indexBoundPlan, left
 		if parts == nil {
 			rowKey := ib.gatherKey(key, prefix, table.shape.keyLen)
 			var err error
-			node, slot, read, err = lookup.hit(rowKey)
+			node, slot, read, err = g.lookup.hit(rowKey)
 			if err != nil {
-				return false, err
+				return err
 			}
 		}
 		var cols []batchColumn
@@ -918,23 +1032,23 @@ func (db *engine) gatherIndex(plan *selectPlan, ri int, ib *indexBoundPlan, left
 			var err error
 			extra, err = dst.stagePayload(node, slot)
 			if err != nil {
-				return false, err
+				return err
 			}
 			if dst.filter != nil {
 				m.Charge(read + costs.StorageRowRead)
 				tested = true
 				keep, err := dst.testHit(node, slot, key, parts, m)
 				if err != nil {
-					return false, err
+					return err
 				}
 				if !keep {
 					rejected++
-					return true, nil
+					return nil
 				}
 			}
 			ok, err := dst.spool.admitTyped(dst.width + extra)
 			if err != nil {
-				return false, err
+				return err
 			}
 			if ok {
 				cols, at = dst.appendSlot()
@@ -954,7 +1068,7 @@ func (db *engine) gatherIndex(plan *selectPlan, ri int, ib *indexBoundPlan, left
 		}
 		if parts != nil {
 			if !decodeCovered(key, parts, touched, row, cols, at) {
-				return false, newError(DataCorrupted, "invalid covering index entry")
+				return newError(DataCorrupted, "invalid covering index entry")
 			}
 		} else {
 			var err error
@@ -973,7 +1087,7 @@ func (db *engine) gatherIndex(plan *selectPlan, ri int, ib *indexBoundPlan, left
 					} else {
 						v, err := node.colAtResolved(slot, c)
 						if err != nil {
-							return false, err
+							return err
 						}
 						cols[c].put(at, v)
 					}
@@ -982,7 +1096,7 @@ func (db *engine) gatherIndex(plan *selectPlan, ri int, ib *indexBoundPlan, left
 				// Decode touched bodies straight into a private row. A rejected
 				// row donates its allocation to the next hit of this interval.
 				if err := node.fetchedRow(slot, touched, row, staged); err != nil {
-					return false, err
+					return err
 				}
 			} else {
 				if db.paths != nil {
@@ -992,11 +1106,11 @@ func (db *engine) gatherIndex(plan *selectPlan, ri int, ib *indexBoundPlan, left
 				}
 				row, err = node.maskedRowAt(slot, touched)
 				if err != nil {
-					return false, err
+					return err
 				}
 				row, err = table.resolveColumnsBuffering(row, touched, buffer)
 				if err != nil {
-					return false, err
+					return err
 				}
 			}
 		}
@@ -1005,25 +1119,24 @@ func (db *engine) gatherIndex(plan *selectPlan, ri int, ib *indexBoundPlan, left
 		}
 		if dst != nil {
 			if err := dst.eager.reserve(m, dst.width+extra); err != nil {
-				return false, err
+				return err
 			}
 			if cols != nil {
-				return true, nil
+				return nil
 			}
 		}
 		if pushed != nil && !tested {
 			keep, err := pushed.evalFilter(row, env, m)
 			if err != nil {
-				return false, err
+				return err
 			}
 			if !keep {
 				rejected++
-				return true, nil
+				return nil
 			}
 		}
 		scratch = nil
-		err := emit(row)
-		return err == nil, err
+		return emit(row)
 	})
 	if parts != nil {
 		db.paths.add("scan/covering", visited, materialized, -1)

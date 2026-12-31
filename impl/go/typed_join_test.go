@@ -393,6 +393,58 @@ func TestLeafTypedJoinBucket(t *testing.T) {
 	}
 }
 
+// Exercise the actual ownership boundary without relying on the global
+// idle cache returning a particular set or on when the GC runs.
+func TestJoinBuffers(t *testing.T) {
+	var storage columnBuffers
+	var matches typedMatches
+	matches.touched[0], matches.touched[1] = true, true
+	schema := []colType{{Scalar: scalarInt64}, {Scalar: scalarText}}
+	if !matches.initMatchBlock(schema, &storage) {
+		t.Fatal("failed to bind match window")
+	}
+	matches.input.columns[0].i64[0] = 42
+	headers := matches.input.columns[1].text
+	headers[0], headers[typedBatchRows-1] = []byte("kept"), []byte("tail")
+	var out rowSpool
+	out.startTyped(&typedReader{}, schema)
+	if err := matches.retain(&out, 0, nil, false); err != nil {
+		t.Fatal(err)
+	}
+	storage.reset()
+	if reused := storage.textHeaders(); reused != headers || reused[0] != nil || reused[typedBatchRows-1] != nil {
+		t.Fatal("recycled headers still hold byte bodies")
+	}
+	headers[0] = []byte("next")
+	numericColumn[int64](&storage)[0] = 99
+	kept := out.native.source.blocks[0].columns
+	if kept[0].i64[0] != 42 || string(kept[1].textAt(0)) != "kept" {
+		t.Fatal("retained result shares mutable join scratch")
+	}
+}
+
+func TestJoinBuffersSeek(t *testing.T) {
+	var db engine
+	var scratch seekBuffers
+	sources := []*rExpr{{kind: reColumn, index: 0}, {kind: reColumn, index: 1}}
+	bound := &indexBoundPlan{eqCols: []indexEqCol{
+		{colType: scalarInt32, srcs: sources},
+		{colType: scalarInt64, srcs: []*rExpr{{kind: reColumn, index: 2}}, order: keyOrder{Desc: true}},
+	}}
+	for _, row := range []storedRow{
+		{IntValue(1), IntValue(1), IntValue(-1)},
+		{IntValue(1), IntValue(2), IntValue(2)},
+		{NullValue(), IntValue(2), IntValue(2)},
+		{IntValue(-1), IntValue(-1), IntValue(0)},
+	} {
+		want, size, empty := db.buildIndexBound(bound, nil, nil, row)
+		got, width, miss := db.buildIndexBoundInto(bound, nil, nil, row, &scratch)
+		if miss != empty || size != width || !reflect.DeepEqual(want, got) {
+			t.Fatalf("reused seek changed bound for %v", row)
+		}
+	}
+}
+
 // Placement, dynamic probes and intermediate prefixes have distinct
 // lifetimes. Compare the resident peak and every serialized spill row
 // against the row drive on both sides of those handovers.
@@ -408,6 +460,11 @@ func TestLeafTypedJoinChain(t *testing.T) {
 		"CREATE TABLE f(id i32 PRIMARY KEY,k i32,x f64,flag boolean,amount numeric(12,2),body text)",
 		"INSERT INTO f SELECT g,CASE WHEN g<=32 THEN g%13 ELSE g END,nullif(g%5,2)::f64,CASE WHEN g%7<>0 THEN g%3=0 END,nullif(g%5,3)::numeric(12,2),CASE WHEN g%4<>0 THEN 'ξ'||g::text END FROM generate_series(1,2048) g",
 		"CREATE INDEX f_key ON f(k)", "ANALYZE f",
+		// A long first probe followed by singletons. Child keys mix
+		// misses, NULLs and hits while the parent still has unread rows.
+		"CREATE TABLE fan(id i32 PRIMARY KEY,k i32,child i32,note text)",
+		"INSERT INTO fan SELECT g,CASE WHEN g<=301 THEN 1 ELSE g-300 END,CASE WHEN g%11=0 THEN 9000 WHEN g%13<>0 THEN 1+g%31 END,CASE WHEN g%5=0 THEN '' WHEN g%7<>0 THEN 'λ'||g::text END FROM generate_series(1,4096) g",
+		"CREATE INDEX fan_key ON fan(k)", "ANALYZE fan",
 		"ANALYZE a", "ANALYZE b", "ANALYZE d",
 	})
 	tools := s.engine.session.lane
@@ -424,7 +481,36 @@ func TestLeafTypedJoinChain(t *testing.T) {
 		return out, queryMemoryPeakForTooling(), files
 	}
 	s.setMaxCostRaw(1 << 27)
+	const nested = "SELECT count(a.note),count(b.note),min(b.note),max(b.note),count(c.body),min(c.body),max(t.body),sum(b.id) FROM a JOIN fan b ON b.k=a.id JOIN f c ON c.id=b.child JOIN f t ON t.k=c.k WHERE a.id<=3"
+	// Ensure the resident run exercises three simultaneously live
+	// probes. A hash or row plan could otherwise hide a lifetime bug.
+	s.engine.session.capturePaths = true
+	s.setWorkMemRaw(1 << 20)
+	s.setMaxQueryMemoryBytesRaw(1 << 24)
+	rows, err := s.queryValues(nested, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = drainOutcome(rows); err != nil {
+		t.Fatal(err)
+	}
+	var indexed, typed int64
+	for _, path := range rows.Stats().Paths {
+		switch path.Path {
+		case "join/index":
+			indexed = path.Calls
+		case "join/typed":
+			typed = path.Calls
+		}
+	}
+	if indexed != 3 || typed != 3 {
+		t.Fatalf("expected three typed index probes: %+v", rows.Stats().Paths)
+	}
+	s.engine.session.capturePaths = false
 	for _, sql := range []string{
+		nested,
+		// Widen a primary-key match over a terminal secondary run.
+		"SELECT count(a.note),count(b.note),min(b.note),max(b.note),count(c.note),min(c.note),max(c.note),sum(c.id) FROM a JOIN fan b ON b.id=a.k JOIN fan c ON c.k=b.id WHERE a.id<=8",
 		"SELECT sum(a.v+b.v+c.v),count(c.v) FROM a JOIN b ON a.k=b.k JOIN b c ON c.k=b.k",
 		"SELECT sum(a.v+b.v+c.v),count(c.v) FROM a LEFT JOIN b ON a.k=b.k LEFT JOIN b c ON c.k=b.k AND a.id<>c.id",
 		"SELECT count(*),sum(a.v+b.v+c.v+d.v) FROM a JOIN b ON a.k=b.k LEFT JOIN b c ON c.k=b.k AND c.id<>a.id LEFT JOIN d ON d.id=c.id",

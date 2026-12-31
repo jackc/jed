@@ -116,11 +116,13 @@ check(!reason.call, "complete mixed equality key")
 nodes[1][5] = "inner; keys=1; on:conjuncts=2"
 check(reason.call, "accepted an incomplete mixed equality key")
 boundaries = inputs.select { |name, _| name.start_with?("join_boundary_") }
-check(boundaries.size == 42, "incomplete join boundary matrix")
+check(boundaries.size == 44, "incomplete join boundary matrix")
 boundaries.each_value { |entry| check(entry.checksum == inputs.fetch(entry.pair).checksum, "SQL/callback mismatch") }
 check(inputs.fetch("join_boundary_single_semi_sql").matches == 3024, "ignored rejected candidates")
 check(inputs.fetch("join_boundary_hash_semi_sql").matches == 3072, "lost the second candidate")
 check(inputs.fetch("join_boundary_index_left_reject_sql").matches == 128, "missing NULL extensions")
+prefix = inputs.fetch("join_boundary_index_prefix_sql")
+check(prefix.steps == [["index", 128, 192], ["index", 192, 162]], "lost a sibling or ignored a rejected point")
 check(inputs.fetch("join_boundary_input_materialized_sql").materialized_input == 4096, "lost the owned input")
 
 # A small first parameter can hide an expensive fallback on the last one.

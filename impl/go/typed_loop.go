@@ -15,6 +15,8 @@ type typedLoop struct {
 	out         *rowSpool
 	index       *indexBoundPlan
 	pk          *pkBoundPlan
+	pointTable  *tableStore
+	pointSource leafSource
 	slots       []int
 	key         storedRow
 	dst         indexColumns
@@ -82,6 +84,10 @@ func (db *engine) bindLoopStep(p *selectPlan, env *evalEnv, types []colType, bas
 			return nil
 		}
 		r := p.rels[inner]
+		if x.pk != nil {
+			x.pointTable = db.lkpStoreScoped(r.db, r.tableName)
+			x.pointSource = x.pointTable.leafSrc()
+		}
 		probe := newRowSpool(db)
 		if !x.dst.bind(p, inner, env, types[r.offset:r.offset+r.colCount], probe, &x.hits) {
 			return nil
@@ -158,13 +164,13 @@ func (x *typedLoop) bindSeek(sb *scanBound) bool {
 // into a bounded spool. A spill materializes only that fallback row.
 func (x *typedLoop) point(m *costMeter) error {
 	db, env := x.env.exec, x.env
-	rel := x.plan.rels[x.inner]
-	store := db.lkpStoreScoped(rel.db, rel.tableName)
-	key, _, empty := db.buildCompletePKPoint(x.pk, env.params, env.outer, x.key)
+	store := x.pointTable
+	// bindSeek already proved a complete key that cannot widen.
+	key, _, _, empty := db.buildPKEqualityPrefix(x.pk, env.params, env.outer, x.key, &x.dst.gather.seek)
 	if empty {
 		return m.Guard()
 	}
-	node, slot, pages, err := store.rows.pointSlot(key, store.leafSrc())
+	node, slot, pages, err := store.rows.pointSlot(key, x.pointSource)
 	if err != nil {
 		return err
 	}
@@ -267,12 +273,16 @@ func (x *typedLoop) seek(left *typedBlock, at int, m *costMeter) error {
 // Populate only the columns read by ON or by the downstream consumer.
 func (x *typedLoop) fillLeft(b *typedBlock, at, rows int) {
 	x.input.rows = rows
+	// A full-width prefix has placeholders for this edge. Its hit
+	// columns may already be in the window, including their NULLs.
+	r := &x.plan.rels[x.inner]
+	end := r.offset + r.colCount
 	// In a depth-first index chain the parent already placed the
 	// prefix at slot zero. Only the terminal edge can widen it.
 	if len(b.columns) > 0 && &b.columns[0] == &x.input.columns[0] {
 		if rows > 1 {
 			for j := range b.columns {
-				if x.touched[j] {
+				if x.touched[j] && (j < r.offset || j >= end) {
 					c := &b.columns[j]
 					c.nulls[0] &= 0x80
 					clear(c.nulls[1:])
@@ -286,7 +296,7 @@ func (x *typedLoop) fillLeft(b *typedBlock, at, rows int) {
 	}
 	for j := range b.columns {
 		dst := x.base + j
-		if x.touched[dst] {
+		if x.touched[dst] && (dst < r.offset || dst >= end) {
 			c := &x.input.columns[dst]
 			clear(c.nulls[:])
 			for i := range rows {
@@ -371,16 +381,19 @@ func (x *typedLoop) probe(left *typedBlock, at int, right *rowSpool, m *costMete
 	if right.native != nil {
 		for _, b := range right.native.source.blocks {
 			window := b.rows
+			placed := len(cols) != 0 && &cols[0] == &b.columns[0]
 			if x.child != nil {
 				window = 1 // the following seek precedes the next ON
 			}
 			for first := 0; first < b.rows; first += window {
 				x.fillLeft(left, at, window)
-				for j := range cols {
-					if x.touched[rel.offset+j] {
-						clear(cols[j].nulls[:])
-						for k := range window {
-							cols[j].copySlot(k, &b.columns[j], first+k)
+				if !placed {
+					for j := range cols {
+						if x.touched[rel.offset+j] {
+							clear(cols[j].nulls[:])
+							for k := range window {
+								cols[j].copySlot(k, &b.columns[j], first+k)
+							}
 						}
 					}
 				}

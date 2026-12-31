@@ -223,7 +223,11 @@ func (db *engine) scanBlockingRel(p *selectPlan, i int, env *evalEnv, m *costMet
 			store := db.lkpStoreScoped(r.db, r.tableName)
 			slots := make([]colType, r.colCount)
 			var dst indexColumns
-			if bindJoinSlots(slots, store.colTypes, p.relMasks[i]) && dst.bind(p, i, env, slots, out, &typedReader{}) && dst.initColumns() {
+			var storage *columnBuffers
+			if own.chain != nil {
+				storage = own.chain.storage
+			}
+			if bindJoinSlots(slots, store.colTypes, p.relMasks[i]) && dst.bind(p, i, env, slots, out, &typedReader{}) && dst.initColumns(storage) {
 				err := db.gatherIndex(p, i, sb.index, nil, env, m, nil, out.push, &dst)
 				db.explainActual.scan(i, out.count, out.count)
 				return out, err
@@ -515,6 +519,9 @@ func (db *engine) execBoundedBlockingLane(p *selectPlan, env *evalEnv, m *costMe
 	} else {
 		n := len(p.rels)
 		own.chain = db.bindJoinChain(p, env, m, projectJoin, false)
+		if own.chain != nil {
+			defer own.chain.storage.release()
+		}
 		inputs := make([]*rowSpool, n)
 		work := make([]int64, n)
 		for i := 0; i < n; i++ {

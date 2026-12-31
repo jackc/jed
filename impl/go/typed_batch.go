@@ -35,7 +35,7 @@ func initTypedColumns(cols []batchColumn, schema []colType) bool {
 	return initBlockColumns(cols, schema, false, nil)
 }
 
-func initBlockColumns(cols []batchColumn, schema []colType, retained bool, storage *ctePayloads) bool {
+func initBlockColumns(cols []batchColumn, schema []colType, retained bool, storage *columnBuffers) bool {
 	for j := range schema {
 		if retained && schema[j].Scalar == scalarNone && schema[j].Host == nil {
 			// Untouched slots keep their original ordinals but own no
@@ -112,23 +112,27 @@ func (c *batchColumn) init(class layoutClass) bool {
 	return c.initPayload(class, nil)
 }
 
-func (c *batchColumn) initPayload(class layoutClass, storage *ctePayloads) bool {
+func (c *batchColumn) initPayload(class layoutClass, storage *columnBuffers) bool {
 	c.class = class
 	switch class {
 	case layoutBool:
 		c.truth = new([typedBatchRows / 64]uint64)
 	case layoutVarbytes:
-		c.resetText(0)
+		if storage != nil {
+			c.text = storage.textHeaders()
+		} else {
+			c.resetText(0)
+		}
 	case layoutInt16:
-		c.i16 = cteColumn[int16](storage)
+		c.i16 = numericColumn[int16](storage)
 	case layoutInt32:
-		c.i32 = cteColumn[int32](storage)
+		c.i32 = numericColumn[int32](storage)
 	case layoutInt64:
-		c.i64 = cteColumn[int64](storage)
+		c.i64 = numericColumn[int64](storage)
 	case layoutFloat32:
-		c.f32 = cteColumn[float32](storage)
+		c.f32 = numericColumn[float32](storage)
 	case layoutFloat64:
-		c.f64 = cteColumn[float64](storage)
+		c.f64 = numericColumn[float64](storage)
 	default:
 		return false
 	}

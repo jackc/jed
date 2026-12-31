@@ -690,6 +690,10 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     distinct and ordinary counts, projected arithmetic, conditional sums,
     cyclic predicates and text extrema. Check every gathered prefix and
     aggregate handoff under both cost limits.
+  - [x] Separate [Go join scratch](spec/design/go-typed-execution.md#buffer-ownership-across-join-prefixes)
+    from retained results. Reuse probe buffers and lookup state, preserve
+    unread siblings and measure allocations alongside the paired joins.
+    Check nested fanout, cost limits, peak memory and spill contents.
   - [ ] _follow-on:_ remaining index-driven streaming scans, streaming joins and join conditions,
     filters evaluated inside tree walks, filtered operands without a ready selection,
     spilled aggregate operands, remaining

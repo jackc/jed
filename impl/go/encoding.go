@@ -12,13 +12,17 @@ import "bytes"
 // EncodeInt encodes a non-null integer value of the given type to its
 // order-preserving key bytes. value is assumed in range for t (callers range-check).
 func encodeInt(t scalarType, value int64) []byte {
-	width := t.WidthBytes()
+	return putIntKey(make([]byte, t.WidthBytes()), value)
+}
+
+// Supply the exact key width, including when writing a tuple in place.
+func putIntKey(out []byte, value int64) []byte {
+	width := len(out)
 	shift := uint(width * 8)
 	// value + 2^(bits-1), in uint64 arithmetic. For width 8 the add wraps mod 2^64,
 	// which is exactly the sign-flip; for narrower widths we keep the low `width`
 	// bytes. uint64(value) sign-extends a negative value to 64 bits first.
 	u := uint64(value) + (uint64(1) << (shift - 1))
-	out := make([]byte, width)
 	for i := 0; i < width; i++ {
 		out[width-1-i] = byte(u >> (8 * uint(i)))
 	}

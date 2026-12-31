@@ -4,9 +4,10 @@ package jed
 // subsequent join as it supplies to projection or aggregation. Only the
 // last step binds the downstream consumer.
 type typedJoinChain struct {
-	types  []colType
-	steps  []*typedLoop
-	reader *typedReader
+	types   []colType
+	steps   []*typedLoop
+	reader  *typedReader
+	storage *columnBuffers
 }
 
 // A projected input can borrow a sparse selection from a CTE. A loop
@@ -90,12 +91,24 @@ func (db *engine) bindJoinChain(p *selectPlan, env *evalEnv, m *costMeter, proje
 	// joins extend the same prefix in place, one row at a time. One
 	// match window suffices for either, once all steps are eligible.
 	last := chain.steps[len(chain.steps)-1]
-	if !last.initMatchBlock(types) {
+	chain.storage = takeColumnBuffers()
+	if !last.initMatchBlock(types, chain.storage) {
+		chain.storage.release()
 		return nil
 	}
 	for _, x := range chain.steps {
-		if x.dst.spool != nil && !x.dst.initColumns() {
-			return nil
+		if x.dst.spool != nil {
+			// A point has no pending siblings. A terminal or staged
+			// probe consumes whole blocks. Only a streaming parent
+			// with fanout must preserve a separate first block.
+			if x.pk != nil || x == last || !stream {
+				r := &p.rels[x.inner]
+				x.dst.first = last.input.columns[r.offset : r.offset+r.colCount]
+			}
+			if !x.dst.initColumns(chain.storage) {
+				chain.storage.release()
+				return nil
+			}
 		}
 		if x == last {
 			break
@@ -121,6 +134,10 @@ func (c *typedJoinChain) start(position int, out *rowSpool) {
 	x := c.steps[position]
 	x.out = out
 	out.startTyped(reader, c.types[:len(x.input.columns)])
+	// The final reader can escape into a projection or materialized CTE.
+	if reader != c.reader {
+		reader.source.storage = c.storage
+	}
 }
 
 func (c *typedJoinChain) runEager(inputs []*rowSpool, work []int64, m *costMeter) error {

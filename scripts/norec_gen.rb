@@ -9984,6 +9984,8 @@ def host_payload_join(out, packets, rng)
     [i, rng.rand(144), rng.rand(-30..30), [nil, "", "a", "aa", "漢"].sample(random: rng),
      [nil, "", "00", "0000", "00ff", "ff00"].sample(random: rng)]
   end
+  # A guaranteed fanout with distinct text states followed by a miss.
+  [nil, "", "漢"].each { |s| tags << [tags.size, 144, 1, s, nil] }
   tags.each_slice(100) do |chunk|
     tuples = chunk.map do |i, k, w, s, b|
       "(#{i},#{k},#{w},#{s ? "'#{s}'" : 'NULL'},#{b ? "'\\x#{b}'" : 'NULL'})"
@@ -10011,6 +10013,23 @@ def host_payload_join(out, packets, rng)
     out << "# max_cost: 200000" << "# max_query_memory_bytes: 4194304"
     out << "query IIIIIT rowsort" << sql << "----"
     out.concat(expected) << ""
+  end
+
+  # The secondary probe must preserve unread siblings during each PK
+  # lookup. Compare both payloads against a join with computed keys.
+  stmt(out, "CREATE INDEX tags_k ON tags(k)")
+  stmt(out, "ANALYZE tags")
+  expected = (136..145).flat_map do |id|
+    hits = by_key.fetch(id, [])
+    [id, [hits.size, 1].max, hits.count { |r| r[3] }, hits.count { |r| r[3] == "" },
+     hits.count { |r| packets[r.first][4] }]
+  end.map(&:to_s)
+  [["a.k", "b.id", ""], ["a.k+0+0", "b.id+0+0", ROW_FOLD_FILTER]].each do |secondary, pk, filter|
+    sql = "SELECT p.id,count(*)#{filter},count(a.s),count(*) FILTER (WHERE a.s=''),count(b.s) " \
+          "FROM packets p LEFT JOIN tags a ON #{secondary}=p.id LEFT JOIN packets b ON #{pk}=a.id " \
+          "WHERE p.id>=136 AND p.id<146 GROUP BY p.id ORDER BY p.id"
+    out << "# max_cost: 2000000" << "# max_query_memory_bytes: 4194304"
+    q(out, "IIIII", sql, expected)
   end
 end
 

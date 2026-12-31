@@ -80,6 +80,15 @@ module BenchJoinInputs
                strategy: "index", access: "scan/index", hits: inner.size)
     end
 
+    # A fetched parent has two siblings. Its first hit can fail the
+    # child's point test while the second still needs the parent's data.
+    edges = %i[key same]
+    chain, = multi_relation(edges)
+    kept = multi_expected(edges, 128, :both).select { |row| row.terms.last&.positive? }
+    boundary(result, "index_prefix", indexed, "#{chain} WHERE e.w>0", kept, method: "Nested Loop", strategy: "index",
+             steps: [["index", 128, inner.size], ["index", inner.size, kept.size]],
+             access: "scan/index", hits: inner.size, arg: "s.v+d.w+e.w", bodies: %w[s.t s.r d.l d.m e.l e.m])
+
     # With a duplicate the second candidate can rescue a rejected
     # first. With a singleton the comparison changes 48 decisions.
     single = fixture("large", 4096, true, type: "text", extra_columns: true, target_rows: 48)
@@ -101,10 +110,12 @@ module BenchJoinInputs
   end
 
   def boundary(result, name, setup, from, rows, probes: 4096, method: "Hash Join", strategy: "hash",
-               arg: "s.v+d.w", prefix: "", count: nil, projected: false, materialized: nil, access: nil, hits: nil)
+               arg: "s.v+d.w", prefix: "", count: nil, projected: false, materialized: nil, access: nil, hits: nil,
+               steps: nil, bodies: [])
     values = answer(rows, false, false, false).first
     values.insert(1, rows.size) if count
-    extra = count ? "count(s.#{count})," : ""
+    extra = count ? "count(s.#{count})," : bodies.map { |slot| "count(#{slot})," }.join
+    probes = steps.sum { |step| step[1] } if steps
     stem = "join_boundary_#{name}"
     {"sql" => "(#{arg})*3", "lane" => "lane_scale(#{arg},3)"}.each do |side, expr|
       id = "#{stem}_#{side}"
@@ -115,7 +126,7 @@ module BenchJoinInputs
       result[id] = Case.new(query: query, method: method, strategy: strategy, probes: probes,
                             matches: rows.size, fold: "aggregate", groups: 1, checksum: checksum([values]),
                             pair: "#{stem}_sql", projected: projected, materialized_input: materialized,
-                            access: access, hits: hits)
+                            access: access, hits: hits, steps: steps)
     end
   end
 end

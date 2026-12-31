@@ -35,7 +35,7 @@ func TestCTEPayloadConcurrentReaders(t *testing.T) {
 
 func TestCTEPayloadReuse(t *testing.T) {
 	// Use one local set so the test never depends on global cache hits.
-	p := new(ctePayloads)
+	p := new(columnBuffers)
 	schema := []colType{
 		{Scalar: scalarInt16},
 		{Scalar: scalarInt32},
@@ -70,14 +70,14 @@ func TestCTEPayloadReuse(t *testing.T) {
 	// A different projection replaces each slot, without accumulating
 	// storage for each width. The overflow column must remain independent.
 	for i := range len(p.lanes) + 1 {
-		v := cteColumn[int64](p)
+		v := numericColumn[int64](p)
 		v[0] = int64(i + 1)
 	}
 	if p.used != len(p.lanes) {
 		t.Fatalf("used %d slots for %d lanes", p.used, len(p.lanes))
 	}
 	for i, slot := range p.lanes {
-		if lane, ok := slot.(*cteLane[int64]); !ok || lane[0] != int64(i+1) {
+		if lane, ok := slot.(*numericLane[int64]); !ok || lane[0] != int64(i+1) {
 			t.Fatalf("slot %d was not replaced or overlapped another column", i)
 		}
 	}
@@ -87,11 +87,11 @@ func TestCTEPayloadOwnership(t *testing.T) {
 	// A nested WITH can hold both borrowed outer columns and private
 	// local columns. Only the local producer's arrays may be recycled.
 	typ := colType{Scalar: scalarInt32}
-	outer := &typedRelation{types: []colType{typ}, storage: takeCTEPayloads()}
+	outer := &typedRelation{types: []colType{typ}, storage: takeColumnBuffers()}
 	cols, _, _ := outer.appendRun(typedBatchRows)
 	cols[0].i32[0] = 19
 	for range 2 {
-		local := &typedRelation{types: []colType{typ, typ}, storage: takeCTEPayloads()}
+		local := &typedRelation{types: []colType{typ, typ}, storage: takeColumnBuffers()}
 		local.appendDense(outer, []int{0, 0})
 		aliases := local.blocks[0].columns
 		if &aliases[0].i32[0] != &cols[0].i32[0] || &aliases[1].i32[0] != &cols[0].i32[0] {

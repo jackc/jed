@@ -5836,3 +5836,33 @@ the enclosing WITH finishes consuming and accounting for all local
 buffers. An abandoned producer can leave its storage to the collector.
 Keep at most eight idle sets across the process. Reuse must have no
 effect on logical reservations, costs, cancellation or plan selection.
+
+## Buffer ownership across join prefixes
+
+Give each execution of a [join chain](layout-classes.md#common-aggregate-consumer)
+one owner for its temporary column buffers. Each live indexed probe
+needs its own unread hits. Its child can reuse the current candidate
+window, but cannot overwrite pending siblings. Point probes and edges
+consuming whole blocks can fill their portion of the match window
+directly. A hash probe can encode fixed-width components directly into
+its tuple. Consume windows with a cursor and keep the original hit buffer
+for the next probe.
+
+Bind lookup state once per edge and snapshot. Reuse of an exact
+leaf hint still pays the logical descent for every hit. Keep seek
+endpoints and a reconstructed entry key private to the edge. Borrow
+an inline body through its filter and admission, then copy surviving
+bytes to owned storage before the next lookup.
+
+The owner can lend buffers to filters, match windows and intermediate
+prefixes. Return them together on completion, failed binding, spill
+fallback or error, after their last use. A spool can close while a
+placed prefix still borrows its columns. Final output can itself be
+borrowed by projections or CTE readers. Keep escaping columns and
+immutable byte bodies independent of recycled scratch. Clear all
+references before caching a buffer and bound idle capacity across
+sessions. Share the eight sets above with materialized producers. In
+addition to the numeric arrays, each set may keep up to eight cleared
+arrays of 256 byte-slice headers. A cache miss changes only physical
+allocation. Keep [logical row admissions, peaks and spill boundaries](memory.md)
+and both cost ceilings identical with or without reuse.

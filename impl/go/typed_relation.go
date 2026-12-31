@@ -20,7 +20,7 @@ type typedRelation struct {
 	blocks  []typedBlock
 	text    retainedText
 	n       int
-	storage *ctePayloads // optional, private to one materialized producer
+	storage *columnBuffers // optional, borrowed from the producer or join chain
 }
 
 // Borrowed and owned results use the same resolved layouts.
@@ -359,7 +359,7 @@ func (db *engine) execRelation(q *queryPlan, outer []storedRow, params []Value, 
 	}
 	dest := &typedRelation{types: types}
 	if materialized {
-		dest.storage = takeCTEPayloads()
+		dest.storage = takeColumnBuffers()
 	}
 	return db.execTypedRelation(q, dest, outer, params, ctes, nil)
 }

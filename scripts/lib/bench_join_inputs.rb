@@ -288,7 +288,7 @@ module BenchJoinInputs
     add_sources(result, :payload)
     add_sources(result, :key)
     add_boundaries(result)
-    raise "incomplete join matrix" unless result.size == 2566
+    raise "incomplete join matrix" unless result.size == 2568
     result
   end
 

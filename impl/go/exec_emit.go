@@ -798,6 +798,7 @@ func (db *engine) execSelectEmit(plan *selectPlan, outer []storedRow, params []V
 	if dest != nil && len(plan.rels) >= 2 && joinProjection(plan) {
 		chain = db.bindJoinChain(plan, env, meter, true, true)
 		if chain != nil {
+			defer chain.storage.release()
 			inputs = make([]*rowSpool, len(plan.rels))
 		}
 	}

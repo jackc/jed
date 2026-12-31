@@ -1479,7 +1479,7 @@ func arrayPointKeys(keyType scalarType, hu *hostKeyUse, src *rExpr, params []Val
 	}
 	if src.kind == reArray {
 		for _, elem := range src.sargs {
-			if key, isNull, ok := encodeProbeKey(keyType, hu, elem, params, outer, coll, left); ok && !isNull {
+			if key, isNull, ok := encodeProbeKey(keyType, hu, elem, params, outer, coll, left, nil); ok && !isNull {
 				keys = append(keys, key)
 			}
 		}
@@ -2628,14 +2628,36 @@ func (db *engine) indexBoundEntries(scope *string, tableName string, ib *indexBo
 // range). prefixByteLen = len(P), the byte count the row-key suffix skip advances past the
 // equality-prefix slots before width-skipping the remaining components.
 func (db *engine) buildIndexBound(ib *indexBoundPlan, params []Value, outer []storedRow, left storedRow) (b keyBound, prefixByteLen int, empty bool) {
+	return db.buildIndexBoundInto(ib, params, outer, left, nil)
+}
+
+// A bound can borrow these buffers until the next probe of this edge.
+// Keep the current equality component separate from the assembled tuple.
+// A second source must never overwrite the first before comparison.
+type seekBuffers struct {
+	prefix, upper []byte
+	word          [8]byte
+}
+
+func (s *seekBuffers) component(agreed []byte) []byte {
+	if s == nil || agreed != nil {
+		return nil
+	}
+	return s.word[:]
+}
+
+func (db *engine) buildIndexBoundInto(ib *indexBoundPlan, params []Value, outer []storedRow, left storedRow, scratch *seekBuffers) (b keyBound, prefixByteLen int, empty bool) {
 	var p []byte
+	if scratch != nil {
+		p = scratch.prefix[:0]
+	}
 	for _, ec := range ib.eqCols {
 		// Every equality const-source on this column must encode to ONE agreed value: a NULL is
 		// 3VL-never-true, a disagreement (`a = 1 AND a = 2`) is a contradiction, and an out-of-range
 		// integer can equal no stored value — all provably empty.
 		var agreed []byte
 		for _, src := range ec.srcs {
-			key, isNull, ok := encodeProbeKey(ec.colType, ec.host, src, params, outer, ec.coll, left)
+			key, isNull, ok := encodeProbeKey(ec.colType, ec.host, src, params, outer, ec.coll, left, scratch.component(agreed))
 			if isNull || !ok {
 				return keyBound{}, 0, true
 			}
@@ -2652,7 +2674,14 @@ func (db *engine) buildIndexBound(ib *indexBoundPlan, params []Value, outer []st
 		return prefixedInterval(p, indexLogicalInterval(unboundedBound(), ib.suffix[0].order)), len(p), false
 	}
 	if ib.rangeTerms == nil {
-		b = keyBound{lo: p, loInc: true, hi: prefixSuccessor(p), hiInc: false}
+		var upper []byte
+		if scratch != nil {
+			upper = scratch.upper
+		}
+		b = keyBound{lo: p, loInc: true, hi: prefixSuccessorInto(upper, p)}
+		if scratch != nil {
+			scratch.prefix, scratch.upper = p, b.hi
+		}
 		return b, len(p), boundEmpty(b)
 	}
 	// Equality prefix P + a range on the next column: the present region of that column's slot
@@ -4043,7 +4072,11 @@ func unionPostings(postings [][][]byte) [][]byte {
 // than every string that extends p. Increment the last non-0xFF byte and truncate after
 // it; an all-0xFF prefix has no successor (nil ⇒ unbounded high end).
 func prefixSuccessor(p []byte) []byte {
-	s := append([]byte(nil), p...)
+	return prefixSuccessorInto(nil, p)
+}
+
+func prefixSuccessorInto(dst, p []byte) []byte {
+	s := append(dst[:0], p...)
 	for len(s) > 0 {
 		if s[len(s)-1] == 0xFF {
 			s = s[:len(s)-1]
@@ -4444,11 +4477,14 @@ func boundSource(e *rExpr) *rExpr {
 
 // buildPKEqualityPrefix encodes the PK equality prefix once, including duplicate-source and
 // same-column-range contradictions. didWiden preserves the deferred float-key fallback.
-func (db *engine) buildPKEqualityPrefix(bp *pkBoundPlan, params []Value, outer []storedRow, left storedRow) (p []byte, widened keyBound, didWiden, empty bool) {
+func (db *engine) buildPKEqualityPrefix(bp *pkBoundPlan, params []Value, outer []storedRow, left storedRow, scratch *seekBuffers) (p []byte, widened keyBound, didWiden, empty bool) {
+	if scratch != nil {
+		p = scratch.prefix[:0]
+	}
 	for _, ec := range bp.eqCols {
 		var agreed []byte
 		for _, src := range ec.srcs {
-			key, isNull, ok := encodeProbeKey(ec.colType, ec.host, src, params, outer, ec.coll, left)
+			key, isNull, ok := encodeProbeKey(ec.colType, ec.host, src, params, outer, ec.coll, left, scratch.component(agreed))
 			if isNull {
 				return nil, keyBound{}, false, true
 			}
@@ -4487,6 +4523,9 @@ func (db *engine) buildPKEqualityPrefix(bp *pkBoundPlan, params []Value, outer [
 		}
 		p = append(p, agreed...)
 	}
+	if scratch != nil {
+		scratch.prefix = p
+	}
 	return p, keyBound{}, false, false
 }
 
@@ -4496,7 +4535,7 @@ func (db *engine) buildPKEqualityPrefix(bp *pkBoundPlan, params []Value, outer [
 // outer carries the enclosing rows (innermost last) so a correlated reOuterColumn source resolves to
 // the current outer row's value; it is nil for a top-level statement.
 func (db *engine) buildKeyBound(bp *pkBoundPlan, params []Value, outer []storedRow, left storedRow) (keyBound, bool) {
-	p, widened, didWiden, empty := db.buildPKEqualityPrefix(bp, params, outer, left)
+	p, widened, didWiden, empty := db.buildPKEqualityPrefix(bp, params, outer, left, nil)
 	if empty {
 		return keyBound{}, true
 	}
@@ -4549,7 +4588,7 @@ func (db *engine) buildCompletePKPoint(bp *pkBoundPlan, params []Value, outer []
 	if len(bp.eqCols) != bp.memberCount || len(bp.rangeTerms) != 0 {
 		return nil, false, false
 	}
-	key, _, widened, empty := db.buildPKEqualityPrefix(bp, params, outer, left)
+	key, _, widened, empty := db.buildPKEqualityPrefix(bp, params, outer, left, nil)
 	if empty {
 		return nil, true, true
 	}
@@ -4565,7 +4604,7 @@ func (db *engine) buildCompletePKPoint(bp *pkBoundPlan, params []Value, outer []
 // type's range (no key can equal it), so the caller drops this bound. reParam/reOuterColumn resolve
 // to a runtime Value first (the param table / the enclosing outer row) and then encode through the
 // shared path.
-func encodeBoundKey(pkType scalarType, src *rExpr, params []Value, outer []storedRow, coll *compiledCollation, left storedRow) (key []byte, isNull bool, ok bool) {
+func encodeBoundKey(pkType scalarType, src *rExpr, params []Value, outer []storedRow, coll *compiledCollation, left storedRow, word []byte) (key []byte, isNull bool, ok bool) {
 	switch src.kind {
 	case reArith: // pkOffsetTerm
 		arg := params[src.lhs.index]
@@ -4619,7 +4658,7 @@ func encodeBoundKey(pkType scalarType, src *rExpr, params []Value, outer []store
 		if src.index >= len(left) {
 			return nil, false, false
 		}
-		return encodeValueKey(pkType, left[src.index], coll)
+		return encodeValueKeyInto(pkType, left[src.index], coll, word)
 	}
 	return nil, false, false
 }
@@ -4627,9 +4666,9 @@ func encodeBoundKey(pkType scalarType, src *rExpr, params []Value, outer []store
 // encodeProbeKey is encodeBoundKey for an equality source of a key column whose host key use is hu
 // (nil for every other column, which takes encodeBoundKey unchanged): isNull also reports a value
 // the use's class cannot hold, which equals no key (layout-classes.md §13.7 7i item 6).
-func encodeProbeKey(pkType scalarType, hu *hostKeyUse, src *rExpr, params []Value, outer []storedRow, coll *compiledCollation, left storedRow) (key []byte, isNull bool, ok bool) {
+func encodeProbeKey(pkType scalarType, hu *hostKeyUse, src *rExpr, params []Value, outer []storedRow, coll *compiledCollation, left storedRow, word []byte) (key []byte, isNull bool, ok bool) {
 	if hu == nil {
-		return encodeBoundKey(pkType, src, params, outer, coll, left)
+		return encodeBoundKey(pkType, src, params, outer, coll, left, word)
 	}
 	key, _, isNull, ok = termProbeKey(pkType, hu, opEq, src, params, outer, coll, left)
 	return key, isNull, ok
@@ -4674,7 +4713,7 @@ func integerRangeBeyond(pkType scalarType, op binaryOp, inc bool, src *rExpr, pa
 func termProbeKey(pkType scalarType, hu *hostKeyUse, op binaryOp, src *rExpr, params []Value, outer []storedRow, coll *compiledCollation, left storedRow) (key []byte, inc, isNull, ok bool) {
 	inc = op == opEq || op == opGe || op == opLe
 	if hu == nil {
-		key, isNull, ok = encodeBoundKey(pkType, src, params, outer, coll, left)
+		key, isNull, ok = encodeBoundKey(pkType, src, params, outer, coll, left, nil)
 		if !ok && !isNull && op != opEq && pkType.IsInteger() {
 			return integerRangeBeyond(pkType, op, inc, src, params, outer, left)
 		}
@@ -4738,6 +4777,10 @@ func encodeTextBound(s string, coll *compiledCollation) (key []byte, isNull bool
 // value with no key, whose half-bound the caller drops (a wider, still sound, scan). coll
 // selects a text value's key form (collated sort key vs raw bytes — encodeTextBound).
 func encodeValueKey(pkType scalarType, v Value, coll *compiledCollation) (key []byte, isNull bool, ok bool) {
+	return encodeValueKeyInto(pkType, v, coll, nil)
+}
+
+func encodeValueKeyInto(pkType scalarType, v Value, coll *compiledCollation, word []byte) (key []byte, isNull bool, ok bool) {
 	if v.IsNull() {
 		return nil, true, false
 	}
@@ -4792,10 +4835,12 @@ func encodeValueKey(pkType scalarType, v Value, coll *compiledCollation) (key []
 		if !pkType.InRange(v.num) {
 			return nil, false, false
 		}
-		return encodeInt(pkType, v.num), false, true
-	default: // timestamp / timestamptz / date
-		return encodeInt(pkType, v.num), false, true
 	}
+	// Integer and temporal keys use the same fixed-width encoding.
+	if width := pkType.WidthBytes(); word != nil && width <= len(word) {
+		return putIntKey(word[:width], v.num), false, true
+	}
+	return encodeInt(pkType, v.num), false, true
 }
 
 // intersectLo tightens b's lower bound to the more restrictive of (current, key); at an equal key an

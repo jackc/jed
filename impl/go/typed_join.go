@@ -366,7 +366,16 @@ func (r *typedRelation) joinKey(dst []byte, pos int, indices []int, types []data
 		case layoutFloat64:
 			part = encodeFloat64Key(math.Float64bits(c.f64[i]))
 		default:
-			part = encodeInt(types[j].ScalarTy(), c.integer(i))
+			// The tuple already owns space for this component. Encode
+			// into it directly, including on the probe side.
+			width := types[j].ScalarTy().WidthBytes()
+			dst = slices.Grow(dst, 4+width)
+			dst = binary.BigEndian.AppendUint32(dst, uint32(width))
+			at := len(dst)
+			dst = dst[:at+width]
+			putIntKey(dst[at:], c.integer(i))
+			m.Charge(unit * hashJoinWork(int64(width)))
+			continue
 		}
 		m.Charge(unit * hashJoinWork(int64(len(part))))
 		// Reserve the frame and payload together for a new build key.
@@ -390,7 +399,7 @@ type typedHashStep struct {
 
 // Keep the dedicated binary reductions and positional orderings. A
 // prefix consumed by another join instead needs its bound columns.
-func bindHashOutput(p *selectPlan, env *evalEnv, m *costMeter, own *blockingOwner, out *rowSpool, step typedHashStep) *typedMatches {
+func bindHashOutput(p *selectPlan, env *evalEnv, m *costMeter, own *blockingOwner, out *rowSpool, step typedHashStep, storage *columnBuffers) *typedMatches {
 	driver := physicalRelOrdinal(p, 0)
 	var inputs [2]*rowSpool
 	inputs[driver], inputs[1-driver] = step.left, step.right
@@ -414,7 +423,7 @@ func bindHashOutput(p *selectPlan, env *evalEnv, m *costMeter, own *blockingOwne
 	if (out.native != nil || out.pairs != nil) && on != nil && len(combinedTypes) <= maxTypedSlots &&
 		!slices.ContainsFunc(combinedTypes, func(t colType) bool { return retainedBinary(&t) && !typedHostSpan(&t) }) {
 		matches = bindMatchPredicate(p, env, combinedTypes, step.onIndices)
-		if matches != nil && !matches.initMatchBlock(combinedTypes) {
+		if matches != nil && !matches.initMatchBlock(combinedTypes, storage) {
 			return nil
 		}
 	}
@@ -520,12 +529,14 @@ func (db *engine) joinTyped(p *selectPlan, step typedHashStep, env *evalEnv, m *
 		own.chain.start(position, out)
 		matches = own.chain.steps[position].typedMatches
 	} else {
-		matches = bindHashOutput(p, env, m, own, out, step)
+		storage := takeColumnBuffers()
+		defer storage.release()
+		matches = bindHashOutput(p, env, m, own, out, step, storage)
 	}
 	// Only a fallback needs a row to evaluate ON.
 	var row storedRow
 	var spare storedRow
-	var hits []int
+	var hitBuf []int
 	var key []byte
 	columnsOnly := matches != nil
 	for i := range left.n {
@@ -539,9 +550,12 @@ func (db *engine) joinTyped(p *selectPlan, step typedHashStep, env *evalEnv, m *
 		if err != nil {
 			return nil, err
 		}
-		hits = hits[:0]
+		hits := hitBuf[:0]
 		if present {
 			hits, err = probeTypedBucket(table[hashJoinFNV1a(key)], key, hits, m)
+			// The cursor consumes successive windows. Keep the whole
+			// backing buffer for the next probe, even after a spill.
+			hitBuf = hits
 		}
 		matched := false
 		if candidates != nil && len(hits) > 0 {
@@ -808,7 +822,7 @@ func bindMatchPredicate(p *selectPlan, env *evalEnv, types []colType, onIndices 
 	return x
 }
 
-func (x *typedMatches) initMatchBlock(types []colType) bool {
+func (x *typedMatches) initMatchBlock(types []colType, storage *columnBuffers) bool {
 	x.input.columns = make([]batchColumn, len(types))
 	for i, t := range types {
 		// Unused slots are NULL in every input row. Keep that width
@@ -820,7 +834,7 @@ func (x *typedMatches) initMatchBlock(types []colType) bool {
 			}
 			continue
 		}
-		if !initTypedColumns(x.input.columns[i:i+1], types[i:i+1]) {
+		if !initBlockColumns(x.input.columns[i:i+1], types[i:i+1], false, storage) {
 			return false
 		}
 		if t.DecSlot != 0 || x.input.columns[i].class == layoutVarbytes {

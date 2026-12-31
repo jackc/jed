@@ -357,7 +357,11 @@ a right side with no passing hits. Exercise first-match hash and index
 probes with a second correlated comparison. Test both duplicate and
 singleton buckets so dropping a comparison or retaining only the first
 candidate changes an answer. Require the same plan, charge, cardinality,
-typed handoff and scan checks for these 42 cases.
+typed handoff and scan checks for these 42 cases. Add a pair with
+secondary-key fanout followed by primary-key probes and a pushed
+filter. Count variable-width values from both prefixes so a child
+overwriting a pending sibling changes the result. Measure Go allocation
+counts and bytes separately from elapsed time with `JED_BENCH_ALLOCS=1`.
 
 Finally generate the medium issue-tracker fixture locally and run the
 eight reads aggregating join output. Use unchanged workload SQL, seeds
@@ -381,7 +385,7 @@ Use a temporary database and retain only the ordinary benchmark
 manifests, timings and profiles. `mise run bench:join_pairs --tracker-only`
 runs just these eight reads. For queries with several sampled bindings
 the TSV lists estimates, costs, driver counts and final matches in
-execution order, separated by commas. The full matrix has **2,574
+execution order, separated by commas. The full matrix has **2,576
 cases per core**. Exercise long duplicate runs, resource errors, fresh
 executions and forced spill in the shared corpus.
 
