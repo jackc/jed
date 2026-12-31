@@ -325,7 +325,7 @@ module JedNative
       columns, added, scope, literals = resolved.values_at(:columns, :added, :scope, :literals)
       anchor_expressions, step_expressions, cycle_filter = resolved.values_at(:anchor, :step, :filter)
       memory = RecursionMemory.new(self, scope, all) if @query_memory
-      rows, seen = [], {}
+      rows, seen, casts = [], {}, nil
       keep = lambda do |candidates|
         candidates.select do |row|
           unless all
@@ -350,9 +350,10 @@ module JedNative
         produced = yield Relation.new(columns: scope, rows: working)
         guard_statement_total
         memory&.enter(produced)
-        working = resized(memory, produced.rows.map do |row|
-          own = row.first(columns.length).each_with_index.map { |value, index| cast_value(value, columns[index][:type], source_type: literals[index] ? 'text' : nil) }
-          own + row.drop(columns.length)
+        # A column of the term that has the type of the table's is not cast.
+        casts ||= columns.each_index.reject { |index| produced.columns[index][:type] == columns[index][:type] && DirectCasts::SCALARS.key?(columns[index][:type]) }
+        working = resized(memory, casts.empty? ? produced.rows : produced.rows.map do |row|
+          row.dup.tap { |own| casts.each { |index| own[index] = cast_value(row[index], columns[index][:type], source_type: literals[index] ? 'text' : nil) } }
         end)
         unless added.empty?
           working = resized(memory, working.filter_map do |row|
