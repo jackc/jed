@@ -11,7 +11,7 @@
 #
 # jed-SPECIFIC (PostgreSQL has no execution-cost ceiling — a documented divergence, CLAUDE.md §1/§13),
 # so the 54P01 records are NOT oracle-checked; the `# cost:` baselines are the cross-core contract.
-# requires: harness.params, ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.where_eq, query.comparison_order, query.point_lookup, query.cross_join, query.table_alias, query.qualified_column, query.subquery_scalar, query.subquery_correlated, query.aggregates, types.i32, types.text, types.decimal, expr.decimal_arithmetic, resource.cost_metering, resource.cost_limit
+# requires: harness.params, ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.where_eq, query.comparison_order, query.point_lookup, query.cross_join, query.table_alias, query.qualified_column, query.subquery_scalar, query.subquery_correlated, query.aggregates, types.i32, types.text, types.decimal, expr.decimal_arithmetic, resource.cost_metering, resource.cost_limit, dml.insert_select, query.join_inner, func.substring_regex
 
 statement ok
 CREATE TABLE s (id i32 PRIMARY KEY, v i32)
@@ -195,3 +195,57 @@ SELECT a.id FROM tx a CROSS JOIN tx b WHERE a.t = b.t
 1
 2
 2
+
+# === 5. Index lookups that find nothing — one descent per outer row, and no row to charge ===
+
+statement ok
+CREATE TABLE probes (id i32 PRIMARY KEY, k i32)
+
+statement ok
+INSERT INTO probes VALUES (1,1001),(2,1002),(3,1003),(4,1004),(5,1005),(6,1006),(7,1007),(8,1008),(9,1009),(10,1010),(11,1011),(12,1012),(13,1013),(14,1014),(15,1015),(16,1016),(17,1017),(18,1018),(19,1019),(20,1020)
+
+statement ok
+CREATE TABLE looked (id i32 PRIMARY KEY, v i32)
+
+statement ok
+INSERT INTO looked SELECT id, k FROM probes
+
+statement ok
+INSERT INTO looked SELECT id + 20, k FROM probes
+
+# A scan of probes (1 page + 20 rows) and one page for each of its rows.
+# cost: 41
+query II rowsort
+SELECT a.id, b.id FROM probes a JOIN looked b ON b.id = a.k
+----
+
+# The scan fits. The ceiling is tested before each lookup, although none of them finds a row.
+# max_cost: 24
+statement error 54P01
+SELECT a.id, b.id FROM probes a JOIN looked b ON b.id = a.k
+
+# max_cost: 42
+# cost: 41
+query II rowsort
+SELECT a.id, b.id FROM probes a JOIN looked b ON b.id = a.k
+----
+
+# === 6. A regular expression — its program is charged once in a statement, and at every step ===
+
+statement ok
+CREATE TABLE words (id i32 PRIMARY KEY, s text)
+
+statement ok
+INSERT INTO words SELECT a.id + 20 * b.id, 'w' || a.id + 20 * b.id FROM probes a CROSS JOIN probes b
+
+# cost: 12495
+query II nosort
+SELECT max(length(substring(s from 'w.+'))), min(id) FROM words
+----
+4
+21
+
+# The charge for the program counts toward the ceiling.
+# max_cost: 12494
+statement error 54P01
+SELECT max(length(substring(s from 'w.+'))), min(id) FROM words

@@ -16,6 +16,7 @@ module JedNative
       # Pays for the scan again.
       def pay(purse, stage)
         self.runs = runs.to_i + 1
+        purse.test
         purse.pay(units)
         purse.close(stage, tested) if closed
       end

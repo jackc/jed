@@ -403,7 +403,13 @@ module JedNative
     def relation_rows(plan, index, left: nil)
       relation = plan.relations[index]
       filter = block_facts(plan).filters[index]
-      return column_rows(plan, index, left, filter) || base_rows(plan, index, left, filter) if relation.base?
+      if relation.base?
+        # A join or a correlated body opens one read for each row on its left, and may find nothing in it. The
+        # ranges of a plain index only test the ceiling at the entries they find.
+        access = plan.physical.probes[index] || plan.physical.accesses[index] || PlanAccess::FULL
+        guard unless access.kind == :secondary && access.endpoint.nil?
+        return column_rows(plan, index, left, filter) || base_rows(plan, index, left, filter)
+      end
       rows = computed_rows(plan, index, left)
       read = rows.length
       keep_rows(rows, filter) if filter

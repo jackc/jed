@@ -736,6 +736,7 @@ module JedNative
     # The same for the ranges of a table, whose conditions `scan` has. `stage` numbers the scan for the purse.
     def each_scanned_part(stored, ranges, ordinals, scan, purse, stage)
       source = ColumnSource.open(stored, ranges) or JoinFrames.decline
+      purse.test
       purse.pay(ranges.sum { |range| primary_range_units(stored, range, ordinals) })
       purse.close(stage, false)
       test = ScanTest.new(self, scan, purse) if scan
