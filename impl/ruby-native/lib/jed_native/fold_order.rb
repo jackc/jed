@@ -10,6 +10,7 @@ module JedNative
     LIMIT_STATES = %w[54P01 54P02 54P05 54P04 57014].freeze
     CHECKPOINT_ROWS = 256
     TRAP_FREE_BINARY = ['and', 'or', '=', '<>', '!=', '<', '<=', '>', '>=', 'is distinct from', 'is not distinct from'].freeze
+    SETTLED_KINDS = %i[literal param binary unary].freeze
     TRAP_FREE_UNARY = ['not', 'is null', 'is not null'].freeze
 
     # One aggregate over one group. +take+ receives each row of the group.
@@ -23,14 +24,30 @@ module JedNative
         node = pending.pop
         case node.kind
         when :column, :literal, :param, :star, :outer then next
-        when :unary then return false unless TRAP_FREE_UNARY.include?(node.value)
+        when :unary then return false unless TRAP_FREE_UNARY.include?(node.value) || settled?(node)
         when :binary
+          next if !TRAP_FREE_BINARY.include?(node.value) && settled?(node)
           return false if !TRAP_FREE_BINARY.include?(node.value) || node.args.any? { |arg| host_involved?(arg.type.to_s) }
         else return false
         end
         pending.concat(node.args)
       end
       true
+    end
+
+    # Whether a computation over literals and parameters alone has a value: it then fails for no row.
+    def settled?(node)
+      return false unless expression_nodes(node).all? { |part| SETTLED_KINDS.include?(part.kind) && !host_involved?(part.type.to_s) }
+      spent = [@cost, @session_cost.total, values_mark]
+      evaluate(node, [])
+      true
+    rescue Error
+      false
+    ensure
+      if spent
+        @cost, @session_cost.total = spent
+        rewind_values(spent.last)
+      end
     end
 
     # Whether an aggregate can fail on a value it takes.
