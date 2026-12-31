@@ -46,6 +46,14 @@ module NativeCompiledJoinsTests
   end
   JedNative::Engine.prepend(Sorts)
 
+  # Counts the blocks whose joined rows were grouped or told apart by column.
+  module Groups
+    TALLY = Hash.new(0)
+    def grouped_columns(...) = super.tap { |groups| TALLY[!groups.nil?] += 1 }
+    def distinct_by_column(...) = super.tap { |rows| TALLY[!rows.nil?] += 1 }
+  end
+  JedNative::Engine.prepend(Groups)
+
   # Counts the scans that a run of a join takes from an earlier one.
   module Kept
     TALLY = Hash.new(0)
@@ -176,6 +184,16 @@ module NativeCompiledJoinsTests
     [:project, 'WITH x AS (SELECT a, sum(free) AS s FROM t GROUP BY a) SELECT p.a, p.s FROM x p JOIN x q ON p.a = q.a + 1 WHERE p.s > q.s']
   ].freeze
 
+  # Groups and distinct rows of a join that hold more than running totals.
+  JOINED_GROUPS = [
+    'SELECT u.c, count(DISTINCT t.c), count(DISTINCT t.d) FROM t JOIN u ON t.a = u.id GROUP BY u.c',
+    'SELECT u.flag, t.a % 5, count(*), sum(t.d), avg(t.b), max(t.id) FROM t LEFT JOIN u ON t.a = u.id GROUP BY ROLLUP (u.flag, t.a % 5)',
+    'SELECT u.c, count(*) FILTER (WHERE t.flag), sum(t.free), min(t.b) FROM t RIGHT JOIN u ON t.a = u.id GROUP BY u.c',
+    'SELECT count(DISTINCT t.d), sum(DISTINCT t.b) FROM t JOIN u ON t.a = u.id',
+    'SELECT DISTINCT u.c, t.d FROM t JOIN u ON t.a = u.id ORDER BY t.d DESC, u.c',
+    'SELECT DISTINCT lower(t.c), t.a % 7 FROM t LEFT JOIN u ON t.a = u.id'
+  ].freeze
+
   # Sorts of one table and of a join, whose rows differ in size.
   SORTS = [
     'SELECT * FROM t ORDER BY b LIMIT 7',
@@ -304,7 +322,7 @@ module NativeCompiledJoinsTests
   def limits_fall_where_they_did
     random = Random.new(7)
     stores do |database, _|
-      (QUERIES + KEYED_LOOPS + COMPUTED_INPUTS + SORTS + FREE_DECIMALS.map(&:last) + SEMI_JOINS + CORRELATED + CORRELATED_JOINS + SETS + FAILING).each do |sql|
+      (QUERIES + KEYED_LOOPS + COMPUTED_INPUTS + SORTS + JOINED_GROUPS + FREE_DECIMALS.map(&:last) + SEMI_JOINS + CORRELATED + CORRELATED_JOINS + SETS + FAILING).each do |sql|
         cost = same_answers(database, sql, {})[-2]
         [cost, cost + 1, 1 + random.rand(cost), 1 + random.rand(cost)].each { |ceiling| same_answers(database, sql, max_cost: ceiling) }
         peak = same_answers(database, sql, max_query_memory_bytes: 10_000_000)[-3]
@@ -365,6 +383,11 @@ module NativeCompiledJoinsTests
           outcome(database, sql, On.merge(options))
           assert(Observed::TALLY.except(:skipped, :declined).values.sum == 1, "#{store} ran #{sql} with #{options} as #{Observed::TALLY}")
         end
+      end
+      JOINED_GROUPS.each do |sql|
+        Groups::TALLY.clear
+        outcome(database, sql, On.merge(max_query_memory_bytes: 10_000_000))
+        assert(Groups::TALLY == { true => 1 }, "#{store} ran #{sql} under a memory limit as #{Groups::TALLY}")
       end
       SORTS.first(4).each do |sql|
         Sorts::TALLY.clear

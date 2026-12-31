@@ -259,7 +259,7 @@ module JedNative
     # The ORDER BY, OFFSET and LIMIT of a set operation.
     # The rows by their keys, or nil where a key has no Integer to sort by or a limit would be reached.
     def typed_tail(orders, keys, rows)
-      return if !typed_operators? || @query_memory || rows.empty? || keys.any? { |key| key.kind != :column } || expression_labels(keys).any? { |label| label&.table }
+      return if !typed_operators? || rows.empty? || keys.any? { |key| key.kind != :column } || expression_labels(keys).any? { |label| label&.table }
       sort_by_slots(rows, orders.map { |order| descending_order?(order) }, orders.map { |order| nulls_first_order?(order) }, keys.map(&:value))
     end
 

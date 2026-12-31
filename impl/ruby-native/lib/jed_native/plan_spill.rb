@@ -241,8 +241,15 @@ module JedNative
 
     def distinct_spooled(plan, rows)
       if (held = rows.resident) && (kept = distinct_by_column(plan, held))
+        output = stage_rows
+        if @query_memory
+          owner = query_memory_owner
+          query_memory_add(owner, distinct_entries(plan, kept))
+        end
+        kept.each { |row| output << row }
+        query_memory_release(owner) if owner
         discard(rows)
-        return kept.each_with_object(stage_rows) { |row, output| output << row }
+        return output
       end
       seen, kept = scratch(SpillStateMap), stage_rows
       rows.each do |row|

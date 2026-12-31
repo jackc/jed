@@ -17,30 +17,51 @@ module JedNative
     # owes `units` for it whatever its groups.
     Operands = Struct.new(:rows, :values, :order, :distinct, :units)
 
-    # The rows of the groups of every set, or nil.
-    def grouped_columns(plan, input)
+    # The rows of the groups of every set, or nil. Where they take the place of the groups `together`, that
+    # is what they are accounted for.
+    def grouped_columns(plan, input, together: false)
       rows = input.resident
-      return unless rows && by_column?(rows) && groups_by_column?(plan)
-      paid_together do
-        grouping = Grouping.new(self, plan, rows)
-        [grouping.rows, grouping.owed]
+      return unless rows && by_column?(rows, @query_memory) && groups_by_column?(plan)
+      return if @query_memory && !GroupFootprint.measures?(self, plan, @spilling)
+      footprint = GroupFootprint.new(self, plan, @spilling ? input.reserved : 0, (work_mem if @spilling)) if @query_memory
+      groups = paid_together do
+        grouping = Grouping.new(self, plan, rows, footprint, together)
+        found = grouping.rows
+        raise Declined unless footprint.nil? || footprint.fits?
+        [found, grouping.owed]
       end
+      footprint.account if groups && footprint
+      groups
     end
 
-    # The rows DISTINCT leaves of a block's projections, the first of equal ones, or nil.
+    # The rows DISTINCT leaves of a block's projections, the first of equal ones, or nil. Under a
+    # query-memory limit there has to be room for them and for an entry of each beside the input.
     def distinct_by_column(plan, rows)
-      return unless by_column?(rows) && plan.projections.all? { |expression| repeatable?(expression) }
+      return unless by_column?(rows, @query_memory) && plan.projections.all? { |expression| repeatable?(expression) }
       paid_together do
         columns = expression_columns(plan, plan.projections, rows)
         numbers = columns.map { |values| RowNumbers.of(RowNumbers.comparable(values, self)) }
         firsts = numbers.reduce { |left, right| RowNumbers.of(RowNumbers.pairs(left, right)) }.last
         kept = columns.map { |values| values.values_at(*firsts) }.transpose
+        raise Declined if @query_memory && !distinct_fits?(plan, kept)
         [kept, columns.sum { |values| RowNumbers.hash_units(values) } + kept.length * CostSchedule::STATE_ENTRY]
       end
     end
 
-    def by_column?(rows)
-      typed_operators? && !@query_memory && !@host_batch_source_charges && rows.length >= ColumnScans::MIN_ROWS && !labeled_collations?
+    # What the row operators note for each of the rows that DISTINCT has kept.
+    def distinct_entries(plan, kept)
+      types = plan.projections.map(&:type) unless @spilling
+      kept.sum { |row| MemorySchedule::ENTRY + query_memory_key_bytes(row, types) }
+    end
+
+    def distinct_fits?(plan, kept)
+      entries, rows = distinct_entries(plan, kept), kept.sum { |row| LogicalMemory.row_bytes(row) }
+      query_memory_room?(entries + rows) && !(@spilling && [entries, rows].max > work_mem)
+    end
+
+    # `measured` says that the caller accounts for what it would hold.
+    def by_column?(rows, measured = false)
+      typed_operators? && (measured || !@query_memory) && !@host_batch_source_charges && rows.length >= ColumnScans::MIN_ROWS && !labeled_collations?
     end
 
     # The result of a block that answers it with what it owes beside the charges of its expressions. After
@@ -98,14 +119,15 @@ module JedNative
       # What is owed beside the charges of the expressions, which were paid as they ran.
       attr_reader :owed
 
-      def initialize(engine, plan, rows)
-        @engine, @plan, @input = engine, plan, rows
+      def initialize(engine, plan, rows, footprint, together)
+        @engine, @plan, @input, @footprint, @together = engine, plan, rows, footprint, together
         @columns, @numbers, @hashed = {}, {}, {}
         @owed = 0
       end
 
       # The row of each group, set after set, each in the order its rows open them.
       def rows
+        @footprint&.computed(Array.new(@plan.group_expressions.length) { |index| column(@plan.input_width + index) })
         @operands = @plan.aggregates.map { |call| operands(call) }
         @plan.group_sets.each_with_index.flat_map { |set, index| set_rows(set, index.zero?) }
       end
@@ -114,11 +136,14 @@ module JedNative
 
       def set_rows(set, first)
         numbers, firsts = numbers(set)
+        @footprint&.open(set.empty? ? [[]] : set.map { |slot| column(slot).values_at(*firsts) }.transpose)
         @owed += set.sum { |slot| hashed(slot) } + (set.empty? ? 0 : firsts.length * CostSchedule::STATE_ENTRY)
         results = @plan.aggregates.each_with_index.map { |call, index| results(call, @operands[index], numbers, firsts.length, first) }
         positions, masks = @engine.group_set_shape(@plan, set)
         keys = @plan.group_keys.each_with_index.map { |slot, index| positions[index] ? column(slot).values_at(*firsts) : Array.new(firsts.length) }
-        [*keys, *results, *masks.map { |mask| Array.new(firsts.length, mask) }].transpose
+        rows = [*keys, *results, *masks.map { |mask| Array.new(firsts.length, mask) }].transpose
+        @footprint&.close(rows, @together)
+        rows
       end
 
       # Input columns ------------------------------------------------------
@@ -203,11 +228,13 @@ module JedNative
         if operands.distinct
           order = fresh(call, operands, numbers)
           values = values.map { |column| KeyOrder.gather(column, order) }
+          @footprint&.distinct(values.first, KeyOrder.gather(numbers, order))
         else order = operands.order
         end
         numbers = KeyOrder.gather(numbers, order) if order
         @owed += operands.units
-        fold(call, values, numbers, count)
+        @totals = nil
+        fold(call, values, numbers, count).tap { |results| @footprint&.states(call, @totals, results) }
       end
 
       # The places of the values that are new to their group, in the order of the aggregate.
@@ -284,9 +311,8 @@ module JedNative
         fixed = nil if scales && scales.any? { |scale| scale && scale != fixed }
         totals, held, counts, work = GroupFolds.decimal_sums(values, scales, fixed, numbers, count)
         @owed += work
-        totals.each_with_index.map do |total, group|
-          total && @engine.sum_result(call, Decimal.new(total, fixed || held[group], check: false), counts[group])
-        end
+        @totals = totals.each_with_index.map { |total, group| total && Decimal.new(total, fixed || held[group], check: false) }
+        @totals.each_with_index.map { |total, group| total && @engine.sum_result(call, total, counts[group]) }
       end
 
       def extremes(call, values, numbers, count)
