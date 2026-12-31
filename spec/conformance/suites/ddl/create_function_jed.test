@@ -163,7 +163,8 @@ SELECT len_at() > 10
 true
 
 # A parameter after a defaulted one needs a default (42P13); a default must convert to its
-# parameter's type (42804); it may not name a column (0A000) or call an aggregate (42803).
+# parameter's type (42804); it may not name a column (0A000) or call an aggregate (42803) or a window
+# function (42P20).
 statement error 42P13
 CREATE FUNCTION bad(a i64 DEFAULT 1, b i64) RETURNS i64 LANGUAGE internal AS 'int64_add'
 
@@ -175,6 +176,9 @@ CREATE FUNCTION bad(a i64, b i64 DEFAULT a) RETURNS i64 LANGUAGE internal AS 'in
 
 statement error 42803
 CREATE FUNCTION bad(a i64, b i64 DEFAULT count(*)) RETURNS i64 LANGUAGE internal AS 'int64_add'
+
+statement error 42P20
+CREATE FUNCTION bad(a i64, b i64 DEFAULT rank() OVER ()) RETURNS i64 LANGUAGE internal AS 'int64_add'
 
 # ---- untyped literal arguments --------------------------------------------------------------------
 

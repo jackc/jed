@@ -408,7 +408,7 @@ module JedNative
         when :param then raise Error.new('42P02', 'there is no parameter in a domain check')
         when :call
           raise Error.new('42P20', 'window functions are not allowed in check constraints') if child[:over]
-          raise Error.new('42803', 'aggregate functions are not allowed in check constraints') if Functions.aggregate_call?(child)
+          raise Error.new('42803', 'aggregate functions are not allowed in check constraints') if aggregate_or_grouping?(child)
         end
       end
       expression = without_outer_scope { compile(node, domain_value_scope(domain)) }
@@ -425,6 +425,7 @@ module JedNative
         when :in then raise Error.new('0A000', 'cannot use subquery in DEFAULT expression') if child[:query]
         end
       end
+      reject_row_functions(node)
       expression = compile(node, [])
       unless %w[unknown null].include?(expression.type) || context_assignable?(expression, domain[:type])
         position = expression_location(node, []) if expression_default_type?(domain[:type])

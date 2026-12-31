@@ -5,7 +5,7 @@ module JedNative
   # bare literal in a plain SELECT projection inherits the destination's type.
   module MutationResolution
     def reject_row_functions(expressions)
-      raise misplaced_aggregate(expressions, 'aggregate functions are not allowed here') if local_aggregate?(expressions)
+      raise misplaced_aggregate(expressions, 'aggregate functions are not allowed here') if local_aggregate?(expressions) || grouping_call?(expressions)
       raise Error.new('42P20', 'window functions are not allowed here') unless window_nodes(expressions).empty?
     end
 

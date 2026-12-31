@@ -769,10 +769,11 @@ module JedNative
         case child[:kind]
         when :column then raise Error.new('0A000', 'cannot use column reference in DEFAULT expression')
         when :subquery, :exists, :array_query then raise Error.new('0A000', 'cannot use subquery in DEFAULT expression')
+        when :in then raise Error.new('0A000', 'cannot use subquery in DEFAULT expression') if child[:query]
         when :param then raise Error.new('42P02', "there is no parameter $#{child[:index]}")
-        when :call then raise Error.new('42803', 'aggregate functions are not allowed in DEFAULT expressions') if Functions.aggregate_call?(child)
         end
       end
+      reject_row_functions(node)
       type = domain_param_type(param[:type])
       raise Error.new('0A000', "a default for a parameter of type #{type} is not supported (a call decides its type)") if PSEUDO_TYPES.include?(type)
       value = compile(node, [])

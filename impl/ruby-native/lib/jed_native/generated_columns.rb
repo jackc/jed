@@ -254,7 +254,7 @@ module JedNative
         when :call
           name = node[:name].to_s.downcase
           raise Error.new('42P20', 'window functions are not allowed in column generation expressions') if node[:over]
-          raise Error.new('42803', 'aggregate functions are not allowed in column generation expressions') if Functions.aggregate_call?(node)
+          raise Error.new('42803', 'aggregate functions are not allowed in column generation expressions') if aggregate_or_grouping?(node)
           raise Error.new('0A000', 'set-returning functions are not allowed in column generation expressions') if SET_RETURNING.include?(name)
         when :srf
           raise Error.new('0A000', 'set-returning functions are not allowed in column generation expressions')

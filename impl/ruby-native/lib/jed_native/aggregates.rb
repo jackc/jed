@@ -105,10 +105,10 @@ module JedNative
       Error.new('42809', "#{(node[:args] || []).empty? ? "window function #{name} requires OVER" : "WITHIN GROUP is required for ordered-set aggregate #{name}"}", position: place[:position])
     end
 
-    # Raises for an aggregate call where none may stand.
+    # Raises for an aggregate call or a GROUPING where none may stand.
     def refuse_aggregate(value, columns, message)
-      return unless local_aggregate?(value)
-      resolve_names_before(value, columns) { |node| Functions.aggregate_call?(node) && !node[:over] }
+      return unless local_aggregate?(value) || grouping_call?(value)
+      resolve_names_before(value, columns) { |node| aggregate_or_grouping?(node) && !node[:over] }
       raise misplaced_aggregate(value, message)
     end
 
@@ -152,12 +152,9 @@ module JedNative
         end
       end
       unless grouped
-        if grouping_call?([projections, statement[:order_by]])
-          resolve_names_before([projections.map { |item| item[:expr] }, statement[:order_by]], columns) { |node| node[:name] == 'grouping' }
-          raise Error.new('42803', 'GROUPING requires a grouped query')
-        end
-        refuse_aggregate(statement[:order_by], columns, 'an aggregate in ORDER BY requires a grouped query')
-        return
+        # An aggregate among the others would have made it one.
+        outputs = [projections.map { |item| item[:expr] }, statement[:distinct_on], statement[:order_by]]
+        return refuse_aggregate(outputs, columns, 'an aggregate in ORDER BY and GROUPING require a grouped query')
       end
       nodes = resolve_group_nodes(statement, columns)
       keys = expand_grouping_sets(nodes).flatten(1).uniq
@@ -283,6 +280,9 @@ module JedNative
       value.any? { |key, child| key != :query && local_aggregate?(child) }
     end
 
+    # Whether a call stands only in a query that groups its rows.
+    def aggregate_or_grouping?(call) = Functions.aggregate_call?(call) || call[:name] == 'grouping'
+
     def grouping_call?(value)
       pending = [value]
       while (node = pending.pop)
@@ -306,6 +306,10 @@ module JedNative
         return Expression.new(kind: :grouping, type: 'i32', args: arguments)
       end
       is_aggregate = Functions.aggregate_call?(node)
+      if node[:filter] && is_aggregate
+        refuse_aggregate(node[:filter], columns, 'aggregate FILTER cannot contain aggregate functions')
+        refuse_window(node[:filter], columns, 'aggregate FILTER cannot contain window functions')
+      end
       if node[:within_group]
         unless (ORDERED + HYPOTHETICAL).include?(name)
           lookup = node[:args] + node[:within_group].map { |order| order[:expr] }
@@ -319,7 +323,6 @@ module JedNative
       raise Error.new('42883', "#{name} requires WITHIN GROUP") if ORDERED.include?(name)
       return super unless is_aggregate && !HYPOTHETICAL.include?(name)
       args = node[:args] || []
-      refuse_aggregate(node[:filter], columns, 'aggregate FILTER cannot contain aggregate functions')
       if args.length == 1 && OVERLOADED_UNARY.include?(name) &&
          (args.first[:kind] == :param || args.first[:kind] == :literal && args.first[:value].nil?)
         raise Error.new('42725', "function #{name}(unknown) is not unique")

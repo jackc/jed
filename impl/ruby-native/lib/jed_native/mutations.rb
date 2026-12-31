@@ -602,7 +602,7 @@ module JedNative
       end
       projections = expand_stars(stmt[:returning], scope)
       expressions = projections.map { |projection| fold_constants(compile(projection[:expr], scope)) }
-      raise Error.new('42803', 'aggregate in RETURNING') if expressions.any? { |expr| aggregate_expr?(expr) }
+      reject_row_functions(projections.map { |projection| projection[:expr] })
       mark_nested_checkpoints(expressions)
       columns = projections.zip(expressions).map { |p, e| { name: p[:alias] || expression_name(p[:expr]), type: e.type } }
       [scope, expressions, columns]

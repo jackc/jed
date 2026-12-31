@@ -78,7 +78,7 @@ module JedNative
 
     def plan_values(statement)
       reject_default_slots(statement)
-      raise @engine.send(:misplaced_aggregate, statement[:rows], 'aggregate functions are not allowed in VALUES') if @engine.send(:local_aggregate?, statement[:rows])
+      @engine.reject_row_functions(statement[:rows])
 
       columns = query_columns(statement)
       rows = statement[:rows].map do |row|
