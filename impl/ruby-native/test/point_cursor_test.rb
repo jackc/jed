@@ -2,6 +2,7 @@
 
 require 'tmpdir'
 require_relative '../lib/jed_native'
+require_relative 'ordinary_cursor'
 
 # SQL/cost conformance lives in the shared corpus; these cover the lazy host
 # seam, ownership, guards, and equivalence to the ordinary cursor executor.
@@ -16,12 +17,9 @@ module NativePointCursorTests
   end
 
   def outcome(session, statement, *params, ordinary: false)
-    previous = session.max_cost
-    session.max_cost = 1_000_000 if ordinary
-    cursor = session.query_prepared(statement, *params)
+    cursor = NativeOrdinaryCursor.when(ordinary) { session.query_prepared(statement, *params) }
     [cursor.rows, cursor.cost, cursor.columns, cursor.column_types]
   ensure
-    session.max_cost = previous
     cursor&.close
   end
 
@@ -110,8 +108,7 @@ module NativePointCursorTests
     %i[max_cost lifetime_max_cost max_query_memory_bytes].each do |setting|
       session.public_send("#{setting}=", 1_000_000)
       cursor = session.query_prepared(statement, 1)
-      assert(!cursor.is_a?(JedNative::PointRows), "#{setting} bypassed the ordinary resource accounting")
-      cursor.close
+      assert(cursor.is_a?(JedNative::PointRows) && cursor.rows.length == 1, "#{setting} kept a point read from its cursor")
       session.public_send("#{setting}=", 0)
     end
     [
@@ -177,9 +174,8 @@ module NativePointCursorTests
   end
 
   def failed_pull(session, statement, key, ordinary: false)
-    session.max_cost = 1_000_000 if ordinary
     lifetime = session.lifetime_cost
-    cursor = session.query_prepared(statement, key)
+    cursor = NativeOrdinaryCursor.when(ordinary) { session.query_prepared(statement, key) }
     assert(cursor.is_a?(JedNative::PointRows) != ordinary, 'corruption check used the wrong cursor lane')
     assert(cursor.cost.zero?, 'corrupt selected value was read during cursor construction')
     error('XX001') { cursor.rows }
@@ -188,7 +184,6 @@ module NativePointCursorTests
     [cursor.cost, session.lifetime_cost - lifetime]
   ensure
     cursor&.close
-    session.max_cost = 0
   end
 
   def file_payloads(path)

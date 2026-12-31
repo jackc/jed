@@ -70,9 +70,9 @@ module JedNative
       run(statement, params)
     end
 
-    # Host functions, a memory limit and a captured plan take the whole way.
+    # Host functions and a captured plan take the whole way.
     def plain_read?
-      !@max_query_memory_bytes.positive? && @captured_read.nil? && host_registry.empty? && HostRegistry.current.empty?
+      @captured_read.nil? && host_registry.empty? && HostRegistry.current.empty?
     end
 
     KeptRead = Struct.new(:plan, :profile)
@@ -81,6 +81,7 @@ module JedNative
       check_service_roles
       cost_exhausted if @lifetime_max_cost.positive? && @session_cost.total >= @lifetime_max_cost
       @cost, @scalar_bytes, @params = 0, 0, params
+      open_statement_memory
       @underway.cursor_statement_clock, @native_cursor_tx_clock = @statement_clock, false
       @statement_clock, @uuid_counter = nil, 0
       @underway.running_statement = statement
@@ -90,6 +91,7 @@ module JedNative
       @captured_read = KeptRead.new(plan)
       select(statement)
     ensure
+      close_statement_memory
       @subquery_hoists = @initplan_values = @underway.converted_members = @underway.member_positions = @underway.listed_members = nil
       @underway.regex_dispatch_active = @native_root_read = false
     end
@@ -548,14 +550,13 @@ module JedNative
         begin
           # Fast cursors already detach values and metadata. Keep Result#rows
           # as ordinary arrays, matching the eager host API.
-          rows = cursor.rows.map(&:to_a)
+          rows = cursor.map(&:to_a)
           return Result.new(columns: cursor.columns, column_types: cursor.column_types,
             rows: rows, cost: cursor.cost)
         ensure
           cursor.close
           @engine.instance_variable_set(:@cost, cursor.cost)
           @engine.instance_variable_set(:@scalar_bytes, execution ? execution.instance_variable_get(:@scalar_bytes) : 0)
-          @engine.instance_variable_set(:@query_memory_peak, 0)
         end
       end
       EAGER_QUERY.bind_call(self, statement, *params)
@@ -567,7 +568,7 @@ module JedNative
 
     def eager_cursor(statement, params)
       ast = statement.tree
-      return unless ast[:kind] == :select && !@engine.transaction_open? && !@engine.max_query_memory_bytes.positive?
+      return unless ast[:kind] == :select && !@engine.transaction_open?
       return if ast[:plan_request]
       return if @session_closed || @engine.instance_variable_get(:@failed)
       # Fresh SQL already resolves once in the eager executor. Only repeat
@@ -613,4 +614,5 @@ end
 
 require_relative 'point_cursor'
 require_relative 'scalar_cursor'
+require_relative 'keyed_footprint'
 require_relative 'keyed_rows'

@@ -131,7 +131,7 @@ module NativeEagerCursorTests
       %i[max_cost lifetime_max_cost].each do |setting|
         (1..12).each { |limit| compare(database, sql, params, calls, setting: setting, limit: limit) }
       end
-      compare(database, sql, params, calls, setting: :max_query_memory_bytes, limit: 1_048_576)
+      [31, 32, 95, 96, 100, 1_048_576].each { |limit| compare(database, sql, params, calls, setting: :max_query_memory_bytes, limit: limit) }
     end
     [1, 7, 8, 100].each do |limit|
       compare(database, 'SELECT repeat($1::text, 4)', ['ab'], calls, setting: :max_scalar_bytes, limit: limit)

@@ -2,6 +2,7 @@
 
 require 'tmpdir'
 require_relative '../lib/jed_native'
+require_relative 'ordinary_cursor'
 
 # SQL semantics live in the shared corpus. These checks cover the scalar
 # cursor's host lifecycle, ownership, and accounting against ordinary Rows.
@@ -27,15 +28,8 @@ module NativeScalarCursorTests
     end
   end
 
-  # A finite, ample query-memory allowance selects ordinary Rows without
-  # changing SQL work or its cost. Restore the session after the cursor captures
-  # its settings, so both lanes exercise the public cursor-construction API.
   def cursor_for(session, statement, params, ordinary: false)
-    previous = session.max_query_memory_bytes
-    session.max_query_memory_bytes = 1_048_576 if ordinary
-    session.query_prepared(statement, *params)
-  ensure
-    session.max_query_memory_bytes = previous
+    NativeOrdinaryCursor.when(ordinary) { session.query_prepared(statement, *params) }
   end
 
   def outcome(session, statement, params = [], ordinary: false)
@@ -273,9 +267,13 @@ module NativeScalarCursorTests
   end
 
   def fallbacks(session)
-    session.max_query_memory_bytes = 1_048_576
+    # A SELECT without FROM holds one bare row, and one that is collected its result as well.
+    session.max_query_memory_bytes = 32
     cursor = session.query('SELECT 1 + 2')
-    assert(!cursor.is_a?(JedNative::ScalarRows) && cursor.rows == [[3]], 'finite query memory bypassed ordinary accounting')
+    assert(cursor.is_a?(JedNative::ScalarRows) && cursor.map(&:to_a) == [[3]], 'a memory limit kept a scalar query from its cursor')
+    error('54P05') { session.query('SELECT 1 + 2').rows }
+    session.max_query_memory_bytes = 31
+    error('54P05') { session.query('SELECT 1 + 2').to_a }
     session.max_query_memory_bytes = 0
     [
       'SELECT 1 + 2 ORDER BY 1', 'SELECT 1 + 2 LIMIT 1', 'SELECT DISTINCT 1 + 2',

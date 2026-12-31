@@ -523,8 +523,11 @@ of the row; at most 256 such classes are kept.
 **Reads by key.** A kept plan that can find only one row, a table read by its whole integer key and up to
 seven more joined by theirs, runs without the general cursor once the statement has run: no Fiber, and an
 engine copy that shares the catalogs (`keyed_rows.rb`). It evaluates its expressions with the evaluator, takes
-the steps of the general lanes in their order, and so pays the same under every ceiling. A
-query-memory limit, an open transaction, a captured plan and a subquery take the general cursor.
+the steps of the general lanes in their order, and so pays the same under every ceiling. Under a query-memory
+limit it reserves the bytes that those lanes would hold for its one row, stage by stage (`keyed_footprint.rb`).
+An open transaction, a captured plan and a subquery take the general cursor, and under a memory limit so does a
+join whose result is sorted from a spool or by its driver's key. New SQL that reads columns of one row by its
+integer key, or has no FROM, has cursors of its own that keep both limits as well.
 
 The tier compiles for the second run of a plan, as the policy below has it, and already for the first where the
 scan, the join or the rows in hand come to 128 rows or more. Making a program takes 0.15 to 0.3 ms, which row lanes

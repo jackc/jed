@@ -9,6 +9,8 @@ module JedNative
     # A discarded attempt gives its peak back (cost.md §6.1).
     attr_accessor :peak
 
+    def self.exceeded(limit) = Error.new('54P05', "query memory exceeded the limit of #{limit} bytes")
+
     def initialize(limit, pending = 0)
       @limit, @used, @peak, @pending = limit, pending, 0, pending
     end
@@ -52,7 +54,6 @@ module JedNative
   module QueryMemory
     TRANSACTION_CONTROL = %i[begin commit rollback savepoint rollback_to release].freeze
     attr_accessor :max_query_memory_bytes
-    attr_reader :query_memory_peak
 
     def initialize(max_query_memory_bytes: 0, **options)
       @max_query_memory_bytes = max_query_memory_bytes
@@ -62,18 +63,25 @@ module JedNative
     end
 
     def run(statement, params = [])
-      @query_memory = QueryMemoryAccount.new(@max_query_memory_bytes, @query_memory_pending) if @max_query_memory_bytes.positive?
-      @query_memory_contexts, @underway.query_memory_retained = [], [] if @query_memory
-      @query_memory_aggregate_owner = nil
+      open_statement_memory
       super
     ensure
-      @query_memory_peak = @query_memory&.peak || 0
-      @query_memory = nil
-      @query_memory_contexts = @underway.query_memory_retained = nil
+      close_statement_memory
       unless @transaction
         @query_memory_pending = 0
         @query_memory_versions = {}
       end
+    end
+
+    # The account of the statement that starts, if there is a limit.
+    def open_statement_memory
+      @query_memory = (QueryMemoryAccount.new(@max_query_memory_bytes, @query_memory_pending) if @max_query_memory_bytes.positive?)
+      @query_memory_contexts, @underway.query_memory_retained = @query_memory && [], @query_memory && []
+      @query_memory_aggregate_owner = nil
+    end
+
+    def close_statement_memory
+      @query_memory = @query_memory_contexts = @underway.query_memory_retained = nil
     end
 
     def snapshot
@@ -438,7 +446,7 @@ module JedNative
 
     def query_memory_guard
       guard
-      raise Error.new('54P05', "query memory exceeded the limit of #{@query_memory.limit} bytes")
+      raise QueryMemoryAccount.exceeded(@query_memory.limit)
     end
 
     # The check after a write phase of a DML step. The writes of DDL are checked once, with the statement

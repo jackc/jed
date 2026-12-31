@@ -25,8 +25,7 @@ module JedNative
 
     def scalar_cursor_plan(statement)
       return unless statement[:kind] == :select && (statement[:from] || []).empty?
-      return if transaction_open? || @max_query_memory_bytes.positive?
-      return unless @outer.empty? && @ctes.empty?
+      return if transaction_open? || !@outer.empty? || !@ctes.empty?
       ast, binding, metadata = cursor_metadata(statement)
       @kept.scalar_cursor_plans ||= {}.compare_by_identity
       cached = @kept.scalar_cursor_plans[ast]
@@ -61,7 +60,7 @@ module JedNative
       @cost = @scalar_bytes = 0
       @transaction, @dirty, @closed = nil, false, false
       @outer, @ctes = EMPTY_ARRAY, EMPTY_HASH
-      @query_memory = @query_memory_contexts = @underway.query_memory_retained = @query_memory_aggregate_owner = nil
+      open_statement_memory
       @underway.compile_depth = @native_evaluation_depth = @native_literal_container = nil
       @underway.deep_compilation = false
       @host_batch_source_charges = @host_batch_stack = nil
@@ -99,6 +98,8 @@ module JedNative
       end
       kernels = native_compiled_kernels(plan, plan.predicate, plan.projections) unless cursor_plan.general_projection
       return nil if where_contradiction?(plan.predicate)
+      # The one row that a SELECT without FROM reads (memory.md §5.1).
+      query_memory_add(query_memory_owner, MemorySchedule::ROW) if @query_memory
       if plan.predicate
         profile&.at(:filter)
         kept = (kernels&.predicate ? kernels.predicate.call(self, EMPTY_ARRAY, @params) : evaluate(plan.predicate, EMPTY_ARRAY)) == true
@@ -222,6 +223,7 @@ module JedNative
       end
       values = @engine.with_host_registry { @engine.scalar_cursor_values(@plan) }
       return finish unless values
+      collect(values, @plan.metadata) if @collecting
       @columns, @column_types = @plan.names.map(&:dup), @plan.types.map { |type| Types.result_name(type) }
       Row.of(@plan.names)[*values.map { |value| HostValues.copy(value) }]
     rescue Exception

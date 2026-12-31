@@ -9,13 +9,14 @@ module JedNative
     # One table read by key. `source` is a parameter's or a slot's number or the key itself, as `kind`
     # says. `filter` is what the read tests, over the table's own columns, and `tests` the conditions of
     # its join, over the joined row. A test that only repeats the key is `true`: it holds, at the price of
-    # its one operator.
-    Lookup = Struct.new(:stored, :index, :kind, :source, :minimum, :maximum, :pages, :columns, :offset, :filter, :tests, :outer, keyword_init: true)
-    KeyedRead = Struct.new(:lookups, :width, :residual, :slots, :sort)
+    # its one operator. `sized` are the columns whose values may hold bytes beside their slots.
+    Lookup = Struct.new(:stored, :index, :kind, :source, :minimum, :maximum, :pages, :columns, :sized, :offset, :filter, :tests, :outer, keyword_init: true)
+    # `stages` answers keyed_stage with a cost ceiling and without.
+    KeyedRead = Struct.new(:lookups, :width, :residual, :slots, :sort, :stages)
 
     # The read a kept plan of this statement makes, with the statement's names, types and parameters.
     def keyed_read(statement, params)
-      return if transaction_open? || @max_query_memory_bytes.positive? || !@outer.empty? || !@ctes.empty?
+      return if transaction_open? || !@outer.empty? || !@ctes.empty?
       ast = @native_domain_routes&.[](statement)&.first
       kept = ast && @native_execution_plans&.[](ast)
       return unless kept&.admitted && kept.plans.any? { |custom| keyed_program(custom.plan, ast) }
@@ -25,6 +26,7 @@ module JedNative
       kept = current_plans(ast, binding.types) if @native_execution_plans.key?(ast)
       custom = kept&.serving(bound)
       return unless custom && keyed_program(custom.plan, ast)
+      return if @max_query_memory_bytes.positive? && !KeyedFootprint.known?(self, custom.plan)
       authorize_node(ast, {}, true, []) unless unrestricted_capabilities?
       [custom.plan, metadata, binding.types, bound]
     end
@@ -40,23 +42,58 @@ module JedNative
       cost_exhausted if @lifetime_max_cost.positive? && @session_cost.total >= @lifetime_max_cost
       read = plan.keyed
       row = nil
+      held = KeyedFootprint.new(self, plan, @query_memory) if @query_memory
+      if cost_limited? && read.lookups.length == 1 && (held || read.residual != true) && keyed_stage(plan).is_a?(Array)
+        attempt = meter_mark
+        begin
+          return keyed_columns(plan, params, held)
+        rescue Error => error
+          raise if FoldLane::ENDING_STATES.include?(error.sqlstate)
+          meter_rewind(attempt)
+          held&.hold_row
+        end
+      end
       read.lookups.each do |lookup|
         found = keyed_row(lookup, row, params)
         if row.nil?
           return unless found
+          held&.driver(lookup, found)
           row = read.lookups.length == 1 ? found : place_row(Array.new(read.width), lookup.offset, found, lookup.columns)
           next
         end
+        held&.found(lookup, found) if found
         joined = keyed_match(lookup, row, found) if found
         return unless joined || lookup.outer
+        held&.joined(lookup, !joined.nil?)
         row = joined || row
       end
       return unless read.residual.nil? || keyed_test(read.residual, row)
+      held&.tested
+      keyed_output(plan, row, params, held)
+    end
+
+    # How the general lanes hold the row of a block over one table: not at all where they stream it, in a
+    # sort, as a row, or as the values of the columns they gather, which they name.
+    def keyed_stage(plan)
+      stages = plan.keyed.stages
+      stages.fetch(cost_limited?) do |limited|
+        stages[limited] = if streaming_block?(plan) then nil
+                          elsif plan.sorted? then :sort
+                          elsif projects_columns?(plan) then plan.projections.map { |expression| uncollated(expression).value }.uniq
+                          else :row
+                          end
+      end
+    end
+
+    # The result row of what the read found.
+    def keyed_output(plan, row, params, held)
+      read = plan.keyed
       if read.sort
         charge_order_work(1, order_units(plan.physical.top_k))
         facts = block_facts(plan)
         charge_sort_keys(sort_keys(plan, facts, row), facts.labels)
       end
+      held&.gathered(row)
       charge_checked
       return row.values_at(*read.slots) if read.slots && row.instance_of?(Array)
       return read.slots.map { |slot| row[slot] } if read.slots
@@ -66,14 +103,37 @@ module JedNative
 
     private
 
-    # The row a lookup finds and its filter accepts, or nil.
-    def keyed_row(lookup, left, params)
+    # A projection of columns under a ceiling, which settles its scan once the row is tested (cost.md §6.1).
+    # So a row that WHERE rejects may end the statement on the ceiling.
+    def keyed_columns(plan, params, held)
+      read = plan.keyed
+      lookup = read.lookups.first
+      key = keyed_key(lookup, nil, params) or return
+      row = lookup.index[key]
+      return debit(lookup.pages) && nil unless row
+      guard
+      kept = [lookup.filter, read.residual].all? { |test| test.nil? || keyed_test(test, row) }
+      debit(lookup.pages + primary_scan_units(lookup.stored, [row], lookup.columns).sum + CostSchedule::STORAGE_ROW_READ)
+      return unless kept
+      held&.driver(lookup, row)
+      keyed_output(plan, row, params, held)
+    end
+
+    # The key that a lookup looks for, or nil when the table can have no such row.
+    def keyed_key(lookup, left, params)
       key = case lookup.kind
             when :param then params[lookup.source]
             when :slot then left[lookup.source]
             else lookup.source
             end
-      return if key.nil? || !key.between?(lookup.minimum, lookup.maximum)
+      key unless key.nil? || !key.between?(lookup.minimum, lookup.maximum)
+    end
+
+    # The row a lookup finds and its filter accepts, or nil.
+    def keyed_row(lookup, left, params)
+      # A join opens a read for the row on its left even when it finds nothing in it (plan_relations.rb).
+      guard if left
+      key = keyed_key(lookup, left, params) or return
       debit(lookup.pages)
       row = lookup.index[key] or return
       debit(primary_scan_units(lookup.stored, [row], lookup.columns).sum)
@@ -115,7 +175,7 @@ module JedNative
       residual = plan.residual_filter
       residual = keyed_repeat?(residual, lookups.first, 0) || residual if residual && lookups.length == 1
       slots = plan.projections.map(&:value) if plan.projections.all? { |expression| expression.kind == :column && (expression.collation.nil? || expression.collation.lone) }
-      KeyedRead.new(lookups, plan.input_width, residual, slots, plan.sorted?)
+      KeyedRead.new(lookups, plan.input_width, residual, slots, plan.sorted?, {})
     end
 
     # No subquery, host function or function with a state, and no part that shapes more than one row.
@@ -148,9 +208,11 @@ module JedNative
                     when :outer then [:slot, source.value[1]] if source.extra.is_a?(Hash) && source.extra[:native_sibling]
                     end
       return unless kind && (kind != :literal || value.nil? || value.is_a?(Integer))
+      columns = touched_ordinals(plan, index)
       Lookup.new(stored: stored, index: stored[:native_primary_index], kind: kind, source: value, minimum: -(1 << (bits - 1)), maximum: (1 << (bits - 1)) - 1,
                  pages: stored[:rows].empty? ? 0 : (stored[:native_primary_metadata][:height] || 1) + primary_point_fetch(stored),
-                 columns: touched_ordinals(plan, index), offset: plan.relations[index].offset)
+                 columns: columns, sized: columns.reject { |column| JoinFootprint::SIZELESS.include?(plan.relations[index].columns[column][:type]) },
+                 offset: plan.relations[index].offset)
     end
 
     # Whether a predicate only says that the key, at `offset` in its row, is the value it was found by.
@@ -208,6 +270,7 @@ module JedNative
       @engine.check_service_roles
       values = @engine.with_host_registry { @engine.keyed_values(@plan, @params) }
       return finish unless values
+      collect(values, @metadata) if @collecting
       describe(@metadata)
       detach(values)
     rescue Exception => error

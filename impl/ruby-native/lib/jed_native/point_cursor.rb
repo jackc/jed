@@ -3,16 +3,14 @@
 module JedNative
   # A column-only integer-key read needs a retained table root and its ordinary
   # point operator, not a copy of every executor subsystem. The general Rows
-  # cursor still owns expressions, transactions, and resource-limited reads.
+  # cursor still owns expressions and transactions.
   module PointCursorPlanning
     PointRead = Struct.new(:expression, :index, :minimum, :maximum, :pages, keyword_init: true)
     PointCursorPlan = Struct.new(:table, :binding, :point, :scan_columns, :names, :types, :ordinals,
       :labels, :schema_types, :environment, :timezone, :collation, keyword_init: true)
 
     def point_cursor_plan(statement)
-      return if transaction_open? || @max_cost.positive? || @lifetime_max_cost.positive? ||
-                @max_query_memory_bytes.positive?
-      return unless @outer.empty? && @ctes.empty?
+      return if transaction_open? || !@outer.empty? || !@ctes.empty?
       return unless statement[:kind] == :select
       source = statement[:from]&.first
       return unless source && source[:kind] == :table && !source[:database]
@@ -135,9 +133,10 @@ module JedNative
     def initialize(session, plan, key)
       @session, @database, @plan, @key = session, session.database, plan, key
       @meter = session.engine
-      # Admission already required both ceilings to be off.
-      @max_cost = @lifetime_max_cost = 0
+      @max_cost, @lifetime_max_cost = @meter.max_cost, @meter.lifetime_max_cost
       @session_cost = @meter.instance_variable_get(:@session_cost)
+      limit = @meter.max_query_memory_bytes
+      @account = QueryMemoryAccount.new(limit) if limit.positive?
       @columns, @column_types = plan.names.map(&:dup), plan.types.map { |type| Types.result_name(type) }
       @service_roles = session.engine.instance_variable_get(:@service_roles)&.dup
       @cost = 0
@@ -178,6 +177,7 @@ module JedNative
         storage.send(:ensure_open)
         raise Error.new('08006', 'transaction belongs to an earlier page-service role') unless storage.service_generation == generation
       end
+      cost_exhausted if @lifetime_max_cost.positive? && @session_cost.total >= @lifetime_max_cost
       point = @plan.point
       return observed(0) || finish if @key.nil? || !@key.between?(point.minimum, point.maximum)
       debit(point.pages) unless point.pages.zero?
@@ -199,16 +199,35 @@ module JedNative
       charge_checked(1) # the original integer equality residual
       return observed(1) || finish unless row[stored[:native_primary_ordinal]] == @key
       profile&.at_root
+      gather(row) if @account
       charge_checked(1) # row_produced, before projection/decode
       observed(1, 1)
       values = Array.new(@plan.ordinals.length) do |index|
         column = @plan.ordinals[index]
         HostValues.copy(CollationRules.wrap(row[column], @plan.labels[index]))
       end
+      refuse_memory if @account && @collecting && !@account.reserve(LogicalMemory.row_bytes(values))
       Row.of(@plan.names)[*values]
     rescue Exception
       finish
       raise
+    end
+
+    # A projection of columns holds the values it reads (memory.md §6.5). Under a ceiling a refusal sends
+    # the general lanes to the row, which has no room either, before its key is compared (cost.md §6.1).
+    def gather(row)
+      return if @account.reserve(@plan.ordinals.uniq.sum { |ordinal| LogicalMemory.value_bytes(row[ordinal]) })
+      guard
+      if @max_cost.positive? || @lifetime_max_cost.positive?
+        @cost -= 1
+        @session_cost.total -= 1
+      end
+      refuse_memory
+    end
+
+    def refuse_memory
+      guard
+      raise QueryMemoryAccount.exceeded(@account.limit)
     end
 
     # Reports the read for `stats` to show: the rows it found and those it returns.

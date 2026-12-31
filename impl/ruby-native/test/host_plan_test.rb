@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require_relative '../lib/jed_native'
+require_relative 'ordinary_cursor'
 require_relative 'cached_plans'
 
 # Callback schedules, cursor ownership, and resolved-plan lifetime are host
@@ -19,12 +20,11 @@ module NativeHostPlanTests
 
   def outcome(database, sql, params, calls, ordinary:, setting: nil, limit: 0)
     session = database.session
-    session.max_query_memory_bytes = 1_048_576 if ordinary
     session.public_send("#{setting}=", limit) if setting
     statement = session.prepare(sql)
     calls.clear
     phase = :construction
-    cursor = session.query_prepared(statement, *params)
+    cursor = NativeOrdinaryCursor.when(ordinary) { session.query_prepared(statement, *params) }
     assert(cursor.is_a?(JedNative::ScalarRows) != ordinary, 'host plan comparison selected the wrong cursor')
     assert(calls.empty? && cursor.cost.zero?, 'host compilation called a kernel or charged SQL work')
     phase = :pull

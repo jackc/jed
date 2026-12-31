@@ -31,7 +31,10 @@ module NativePlanCacheTests
     'SELECT a.id + 1, c.w FROM pk_a a JOIN pk_b b ON b.id = a.k LEFT JOIN pk_c c ON c.id = b.k AND b.v > 10 WHERE a.id = $1 ORDER BY c.w LIMIT 1',
     'SELECT a.id, b.id FROM pk_a a LEFT JOIN pk_b b ON b.id = a.k AND b.v <> 30 WHERE a.id = $1 AND a.k < 4 ORDER BY b.v DESC, a.id',
     'SELECT 10 / (k - 3), id FROM pk_a WHERE id = $1 AND k IS NOT NULL',
-    'SELECT upper(w) FROM pk_c WHERE $1 = id ORDER BY w'
+    'SELECT upper(w) FROM pk_c WHERE $1 = id ORDER BY w',
+    # One that a filter rejects may end on the ceiling, since a projection of columns settles its scan last.
+    'SELECT w, id FROM pk_c WHERE id = $1 AND length(w) > 2',
+    'SELECT a.k, c.w, d.w FROM pk_a a LEFT JOIN pk_b b ON b.id = a.k AND b.v > 10 LEFT JOIN pk_c c ON c.id = b.k JOIN pk_c d ON d.id = a.id WHERE a.id = $1'
   ].freeze
 
   def assert(value, message) = (raise(message) unless value)
@@ -107,6 +110,15 @@ module NativePlanCacheTests
           assert(outcome(session, :query_prepared, statement, sql, [key]) == fresh(database, sql, [key], max_cost: ceiling), "a read by key stopped elsewhere at #{ceiling}: #{sql}")
           session.max_cost = 0
         end
+        # The least limit that lets a statement pass is the peak of its account.
+        [*key.to_i.step(1000, 113), 1 << 20].each do |bytes|
+          [0, expected.last].uniq.each do |ceiling|
+            limits = { max_query_memory_bytes: bytes, max_cost: ceiling }
+            limits.each { |name, value| session.public_send("#{name}=", value) }
+            assert(outcome(session, :query_prepared, statement, sql, [key]) == fresh(database, sql, [key], **limits), "a read by key held otherwise with #{key.inspect} under #{limits}: #{sql}")
+          end
+        end
+        session.max_query_memory_bytes = session.max_cost = 0
       end
       cursor = session.query_prepared(statement, 1)
       assert(cursor.is_a?(JedNative::KeyedRows), "a read by key took the general cursor: #{sql}")
