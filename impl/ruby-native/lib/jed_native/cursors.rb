@@ -344,17 +344,19 @@ module JedNative
     # Rows that are ready together wait here while the host takes them one by one, so the executor is not
     # resumed for each. What `prices` says is owed for a row once it is taken: under a ceiling it is paid
     # at once, and otherwise with the other rows taken since, of which the first `paid` have been.
-    ReadyRows = Struct.new(:rows, :columns, :prices, :spare, :position, :paid)
+    # `held`: a host that keeps the rows pays memory for them.
+    ReadyRows = Struct.new(:rows, :columns, :prices, :spare, :position, :paid, :held)
 
     def accept_rows(rows, columns, prices, spare)
-      if @captured_plan || @collecting && @engine.instance_variable_get(:@query_memory)
+      held = @engine.instance_variable_get(:@query_memory) ? true : false
+      if @captured_plan || @collecting && held
         return rows.each_with_index do |row, index|
           @engine.debit(prices[index]) if prices
           accept_row(row, columns)
         end
       end
       describe(columns) unless @row_type
-      Fiber.yield(ReadyRows.new(rows, columns, prices || nil, spare, 0, (0 if prices && !@engine.cost_limited?)))
+      Fiber.yield(ReadyRows.new(rows, columns, prices || nil, spare, 0, (0 if prices && !@engine.cost_limited?), held))
     end
 
     def describe(columns)
@@ -366,7 +368,8 @@ module JedNative
 
     # The host's own copy of a row.
     def detach(row)
-      HostValues.own_values!(@row_type[*row.to_a], @copied_columns)
+      own = @row_type[*row.to_a]
+      @copied_columns.empty? ? own : HostValues.own_values!(own, @copied_columns)
     end
 
     def take_ready
@@ -379,7 +382,7 @@ module JedNative
       end
       @engine.pay_delivered(ready.prices[position], ready.spare) if ready.prices && !ready.paid
       row = ready.rows[position]
-      collect(row, ready.columns) if @collecting
+      collect(row, ready.columns) if @collecting && ready.held
       detach(row)
     rescue Error
       close

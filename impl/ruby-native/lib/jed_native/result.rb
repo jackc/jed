@@ -27,8 +27,10 @@ module JedNative
       case value
       when String
         copy = value.dup
-        unless value.is_a?(Bytea) || value.encoding == Encoding::BINARY || !validate
-          copy.force_encoding(Encoding::UTF_8)
+        encoding = value.encoding
+        unless value.is_a?(Bytea) || encoding == Encoding::BINARY || !validate
+          # Naming an encoding makes Ruby forget that it has read the bytes, and it would read them again.
+          copy.force_encoding(Encoding::UTF_8) unless encoding == Encoding::UTF_8
           raise Error.new('22021', 'text must be valid UTF-8 without NUL') unless copy.valid_encoding? && !copy.include?("\0")
         end
         copy
