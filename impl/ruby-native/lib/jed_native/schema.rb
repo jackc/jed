@@ -189,6 +189,9 @@ module JedNative
               # What the file held of a host type is not of the new one.
               column.delete(:host_storage)
               column.delete(:host_default)
+              # A new type brings its own collation, or its domain's (collation.md §1).
+              column.delete(:collation)
+              column[:collation] = action[:collation] || default_collation if collatable_type?(column[:type])
               if action.key?(:domain)
                 action[:domain] ? column[:domain] = action[:domain] : column.delete(:domain)
               end

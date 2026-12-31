@@ -79,7 +79,7 @@ module JedNative
             when :add_column then action.merge(column: erase_domain_member(action[:column]))
             when :set_type
               erased = domain_erase(action[:type], action[:type_mod])
-              erased ? action.merge(type: erased[0], type_mod: erased[1], domain: erased[2]) : action.merge(domain: nil)
+              erased ? action.merge(type: erased[0], type_mod: erased[1], domain: erased[2], collation: erased[3]) : action.merge(domain: nil)
             else action
             end
           end
