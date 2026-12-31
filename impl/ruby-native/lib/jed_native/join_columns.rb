@@ -30,6 +30,7 @@ module JedNative
           filter = engine.block_facts(plan).filters[index]
           ColumnScans::ScanPlan.new(engine, plan.relations[index].stored[:columns], filter) if filter && (plan.physical.probes[index] || engine.reads_columns?(plan, index))
         end
+        @probed = plan.relations.each_index.select { |index| plan.physical.probes[index] }
         @tests = plan.joins.each_index.map { |index| condition(engine, plan.join_on(index)) }
         # A fold tests the WHERE in its own loop.
         filter = plan.residual_filter
@@ -94,8 +95,10 @@ module JedNative
           @untested, @filter_test = true, nil
         end
         conditions = [*@scans, *@tests, @filter_test].compact
+        # Only the scan of a whole relation has an evaluator for the conditions that no program tests.
+        framed = [*@scans.values_at(*@probed), *@tests, @filter_test].compact
         @complete = conditions.length <= MAX_CONDITIONS && conditions.all? { |scan| !scan.layout(false).nil? } &&
-                    [*@tests, @filter_test].compact.all? { |test| test.rest.empty? } && (@role == :rows || !layout(false).nil?)
+                    framed.all? { |test| test.rest.empty? } && (@role == :rows || !layout(false).nil?)
       end
 
       def condition(engine, expression) = expression && ColumnScans::ScanPlan.new(engine, @definitions, expression)

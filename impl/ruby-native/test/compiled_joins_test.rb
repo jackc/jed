@@ -104,7 +104,9 @@ module NativeCompiledJoinsTests
     'SELECT sum(1000 / (t.a - 7)) FROM t JOIN u ON t.a = u.id',
     'SELECT count(*) FROM t JOIN u ON t.a = u.id AND 1000 / (t.a - 7) > 1',
     'SELECT sum(t.free) FROM t JOIN u ON t.a = u.id',
-    'SELECT 1000 / (t.a - 7), count(*) FROM t JOIN u ON t.a = u.id GROUP BY 1'
+    'SELECT 1000 / (t.a - 7), count(*) FROM t JOIN u ON t.a = u.id GROUP BY 1',
+    # A relation looked up by key, one of whose own conditions has no program.
+    'SELECT t.id, u.id FROM u JOIN t ON t.id = u.id WHERE u.id < 25 AND t.a > 5 AND t.a::f32 > 60'
   ].freeze
 
   SEMI_JOINS = [
