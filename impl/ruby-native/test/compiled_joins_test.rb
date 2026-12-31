@@ -237,6 +237,20 @@ module NativeCompiledJoinsTests
     end
   end
 
+  # Half the rows of a leaf join twice, so that there are as many joined rows as the leaf has.
+  def as_many_joined_rows_as_a_leaf_has
+    stores do |database|
+      session = database.session
+      session.execute('CREATE TABLE half (id i32 PRIMARY KEY, k i32, v text)')
+      session.execute('CREATE TABLE twice (id i32 PRIMARY KEY, k i32)')
+      session.execute("INSERT INTO half SELECT g, g % 2, 'v' || g FROM generate_series(1, 100) AS x(g)")
+      session.execute('INSERT INTO twice VALUES (1, 1), (2, 1), (3, 5)')
+      session.close
+      same_answers(database, 'SELECT array_agg(h.v ORDER BY h.id) FROM half h JOIN twice t ON h.k = t.k', {})
+      same_answers(database, 'SELECT array_agg(h.v) FROM half h JOIN twice t ON h.k = t.k LEFT JOIN twice u ON u.id = t.id', {})
+    end
+  end
+
   # A fold that keeps failing by column takes the joined rows instead.
   def declined_joins_are_given_up
     JedNative.memory do |database|
@@ -250,6 +264,7 @@ module NativeCompiledJoinsTests
   def run
     joins_run_by_column
     columns_fold_whole
+    as_many_joined_rows_as_a_leaf_has
     declined_joins_are_given_up
     limits_fall_where_they_did
     puts 'ruby-native compiled joins: lanes, limits, spilling and fallback passed'

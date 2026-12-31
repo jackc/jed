@@ -52,7 +52,10 @@ module JedNative
         ordinal = slot - @offset
         JoinFrames.decline if @batch.column(ordinal)&.stored?
         slots = @slots || (@first...@first + @length).to_a
-        @batch.values(ordinal, at ? slots.values_at(*at) : slots)
+        return @batch.values(ordinal, slots) unless at
+        # A batch takes as many slots as it has rows for all of its rows in order, which positions need not be.
+        return @batch.values(ordinal, slots).values_at(*at) if at.length == @batch.length
+        @batch.values(ordinal, slots.values_at(*at))
       end
 
       private
