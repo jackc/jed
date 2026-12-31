@@ -27,11 +27,11 @@ module JedNative
         when 'and', 'or' then args.all? { |arg| pushdown_safe?(arg) }
         when 'is distinct from', 'is not distinct from' then args.all? { |arg| non_trapping?(arg) }
         when *COMPARISONS then !collated_ordering?(expression) && args.all? { |arg| non_trapping?(arg) }
-        when *LIKES then non_trapping?(args.first) && like_pattern_proven?(args.last)
+        when *LIKES then non_trapping?(args.first) && planning_answer(:like_pattern_proven?, args.last)
         else non_trapping?(expression)
         end
       when :regex_operator
-        non_trapping?(args.first) && pushdown_regex_pattern?(expression)
+        non_trapping?(args.first) && planning_answer(:pushdown_regex_pattern?, expression)
       else non_trapping?(expression)
       end
     end
@@ -48,9 +48,9 @@ module JedNative
         return false unless expression.value.traps == false && expression.value.volatility != :volatile
       when :call then return false unless non_trapping_call?(expression)
       when :binary
-        return false unless %w[/ %].include?(expression.value) && pushdown_integer_divisor?(expression)
+        return false unless %w[/ %].include?(expression.value) && planning_answer(:pushdown_integer_divisor?, expression)
       when :regex_function
-        return false unless expression.value == 'regexp_like' && pushdown_regex_pattern?(expression)
+        return false unless expression.value == 'regexp_like' && planning_answer(:pushdown_regex_pattern?, expression)
       else return false
       end
       args.all? { |arg| non_trapping?(arg) }
@@ -70,8 +70,7 @@ module JedNative
     def non_trapping_call?(expression)
       args = expression.args
       if %w[substr substring].include?(expression.value)
-        length = plan_constant(args.last) if args.size == 3
-        return length.nil? || length.is_a?(Integer) && length >= 0
+        return args.size < 3 || planning_answer(:substring_length_proven?, args.last)
       end
       FunctionCatalog::SAFE_FUNCTIONS.include?(expression.value) && args.none? { |arg| Types::RANGES.key?(arg.type) }
     end
@@ -93,6 +92,11 @@ module JedNative
     def collated_ordering?(expression)
       label = expression.instance_variable_get(:@native_collation)
       ORDERINGS.include?(expression.value) && label && label.name != 'C'
+    end
+
+    def substring_length_proven?(operand)
+      length = plan_constant(operand)
+      length.nil? || length.is_a?(Integer) && length >= 0
     end
 
     # A pattern that ends in an unpaired escape raises 22025.

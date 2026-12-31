@@ -387,7 +387,7 @@ module JedNative
 
     # Inventories ---------------------------------------------------------
 
-    def implied?(predicate, terms) = @engine.send(:partial_predicate_implied?, predicate, terms)
+    def implied?(predicate, terms) = @engine.planning_answer(:partial_predicate_implied?, predicate, terms)
 
     # Every access path a filter opens, in tie-break order.
     def access_paths(filter, table, partial_scans: false)

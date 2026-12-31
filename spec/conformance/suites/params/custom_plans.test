@@ -5,7 +5,7 @@
 # plan cache's memo and value-blind classification are per-core host-API tests (custom_plans). The
 # plans and estimates are jed-owned, so this file is cross-core checked, not oracle-checked.
 # Format + the `requires` directive: ../../../design/conformance.md.
-# requires: query.constant_folding, harness.params, query.limit_param, query.limit, query.offset, query.order_by, maintenance.analyze, maintenance.analyze_gin_terms, query.any_array_point_lookup, ddl.create_table, ddl.primary_key, ddl.secondary_index, ddl.gin_index, query.gin_scan, query.gin_any_eq, dml.insert, dml.insert_select, dml.insert_on_conflict, dml.update, dml.delete, dml.explain, dml.explain_analyze, query.select, query.where_eq, query.comparison_order, query.set_returning, query.aggregates, query.explain, query.explain_analyze, query.subquery_in, expr.text_concat, expr.arithmetic, expr.case, cast.explicit, func.array_quantified, types.i32, types.i64, types.text, types.array, null.three_valued, ddl.view, dml.view_write, dml.insert_multi_row, dml.returning, dml.with_clause, query.cte, query.cte_data_modifying, query.subquery_scalar, resource.cost_metering
+# requires: query.constant_folding, harness.params, query.limit_param, query.limit, query.offset, query.order_by, maintenance.analyze, maintenance.analyze_gin_terms, query.any_array_point_lookup, ddl.create_table, ddl.primary_key, ddl.secondary_index, ddl.gin_index, query.gin_scan, query.gin_any_eq, dml.insert, dml.insert_select, dml.insert_on_conflict, dml.update, dml.delete, dml.explain, dml.explain_analyze, query.select, query.where_eq, query.comparison_order, query.set_returning, query.aggregates, query.explain, query.explain_analyze, query.subquery_in, expr.text_concat, expr.arithmetic, expr.case, cast.explicit, func.array_quantified, types.i32, types.i64, types.text, types.array, null.three_valued, ddl.view, dml.view_write, dml.insert_multi_row, dml.returning, dml.with_clause, query.cte, query.cte_data_modifying, query.subquery_scalar, resource.cost_metering, ddl.index_partial, query.index_partial, query.index_partial_implication, query.join_inner, query.join_left, query.join_pushdown, query.hash_join, query.index_nested_loop, query.where_pushdown, query.safe_conjunct_gate, expr.like
 
 # cat is 1 for nine rows in ten (a most-common value) and unique otherwise; tags holds the common tag
 # 'a' on every row and a rare tag 'r<id>' on one.
@@ -897,3 +897,108 @@ Scan items
 Full scan; touched=1; ordered: pk ordered
 1000
 2004
+
+# --- The same statement again with a value that needs another plan ---
+statement ok
+CREATE TABLE again (id i32 PRIMARY KEY, a i32, b i32, s text)
+
+statement ok
+INSERT INTO again SELECT n, n % 9, n % 20, 'v' || n FROM generate_series(1, 300) g(n)
+
+statement ok
+CREATE INDEX again_late ON again (a) WHERE a > 5
+
+statement ok
+CREATE TABLE other (id i32 PRIMARY KEY, c i32)
+
+statement ok
+INSERT INTO other SELECT n, n FROM generate_series(1, 40) g(n)
+
+# The partial index holds the first value and not the second.
+# params: 7
+query I
+SELECT count(*) FROM again WHERE a = $1
+----
+33
+
+# params: 2
+query I
+SELECT count(*) FROM again WHERE a = $1
+----
+34
+
+# params: 7, 8
+query I
+SELECT count(*) FROM again WHERE a IN ($1, $2)
+----
+66
+
+# params: 7, 2
+query I
+SELECT count(*) FROM again WHERE a IN ($1, $2)
+----
+67
+
+# A conjunct that cannot fail moves below the join, where it reads rows that the join drops.
+# params: 2
+query I
+SELECT count(*) FROM again JOIN other ON again.a = other.c + 100 WHERE again.a % $1 = 1
+----
+0
+
+# params: 0
+query I
+SELECT count(*) FROM again JOIN other ON again.a = other.c + 100 WHERE again.a % $1 = 1
+----
+0
+
+# params: 'v%'
+query I
+SELECT count(*) FROM again JOIN other ON again.a = other.c + 100 WHERE again.s LIKE $1
+----
+0
+
+# params: 'v\'
+query I
+SELECT count(*) FROM again JOIN other ON again.a = other.c + 100 WHERE again.s LIKE $1
+----
+0
+
+# params: 'v'
+query I
+SELECT count(*) FROM again JOIN other ON again.a = other.c + 100 WHERE again.s ~ $1
+----
+0
+
+# params: '('
+query I
+SELECT count(*) FROM again JOIN other ON again.a = other.c + 100 WHERE again.s ~ $1
+----
+0
+
+# params: 1
+query I
+SELECT count(*) FROM again JOIN other ON again.a = other.c + 100 WHERE substr(again.s, 1, $1) = 'v'
+----
+0
+
+# params: -1
+query I
+SELECT count(*) FROM again JOIN other ON again.a = other.c + 100 WHERE substr(again.s, 1, $1) = 'v'
+----
+0
+
+# Another way to find the rows of a join charges for the condition it does not prove.
+# params: 7, NULL
+# cost: 1016
+query I
+SELECT count(*) FROM again LEFT JOIN other ON again.b = other.id AND other.c < $2 WHERE again.a + 1 = $1
+----
+33
+
+# params: 5, 9
+# cost: 1724
+query I
+SELECT count(*) FROM again LEFT JOIN other ON again.b = other.id AND other.c < $2 WHERE again.a + 1 = $1
+----
+33

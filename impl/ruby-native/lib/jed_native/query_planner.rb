@@ -30,6 +30,7 @@ module JedNative
       @engine = engine
       @params = params
       @values_read, @nulls_read, @answers, @bound_pairs, @rows_between = {}, {}, [], {}, {}
+      @engine_answers = {}
       @shapes = {}.compare_by_identity
       @bound_literals = {}.compare_by_identity
       @localized = {}
@@ -55,7 +56,22 @@ module JedNative
     def same_reads?(params, counts = {})
       @values_read.all? { |index, value| params[index].eql?(value) } && @nulls_read.all? { |index, null| params[index].nil? == null } &&
         (@bound_pairs.empty? || same_pairs?(params)) && same_counts?(params, counts) &&
-        (@answers.empty? || dup.same_answers?(params))
+        (@answers.empty? || dup.same_answers?(params)) &&
+        (@engine_answers.empty? || @engine.with_bound(params) { @engine_answers.each_value.all? { |question, given, answer| @engine.send(question, *given) == answer } })
+    end
+
+    # The engine read a bound value for this planner.
+    def reads_value(index) = @values_read[index] = @params[index]
+
+    # What the engine answers to a question about bound values. The plan depends on the answer and not on
+    # the values, so it serves all that give it.
+    def engine_answer(question, given)
+      read, @values_read = @values_read, {}
+      answer = @engine.send(question, *given)
+      @engine_answers[[question, *given.flatten.map(&:object_id)]] = [question, given, answer] unless @values_read.empty?
+      answer
+    ensure
+      @values_read = read
     end
 
     def explain(statement, verbose: false)
@@ -164,6 +180,18 @@ module JedNative
       yield
     ensure
       @query_planner, @underway.subquery_plan_frame, @cost, @session_cost.total = saved
+    end
+
+    # What the plan being made may depend on, asked through its planner.
+    def planning_answer(question, *given)
+      @query_planner ? @query_planner.engine_answer(question, given) : send(question, *given)
+    end
+
+    def with_bound(params)
+      saved, @params = @params, params
+      yield
+    ensure
+      @params = saved
     end
 
     def plan_subquery_body(site, query, columns, correlated)

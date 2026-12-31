@@ -84,7 +84,7 @@ module JedNative
       bounds = []
       indexes.keys.sort_by { |name| [indexes[name][:kind] == 'gist' ? 0 : 1, name.b] }.each do |name|
         metadata = indexes[name]
-        next unless partial_predicate_implied?(metadata[:predicate], terms)
+        next unless planning_answer(:partial_predicate_implied?, metadata[:predicate], terms)
         arms = metadata[:expressions].each_with_index.filter_map do |key, position|
           match = terms.filter_map do |term|
             op = metadata[:opclasses]&.[](position)
@@ -141,7 +141,7 @@ module JedNative
     def gin_multi_arm_bound(stored, terms)
       indexes = stored[:native_auxiliary_indexes] || {}
       serving = indexes.keys.select { |name| indexes[name][:kind] == 'gin' }.sort_by(&:b)
-      serving.select! { |name| partial_predicate_implied?(indexes[name][:predicate], terms) }
+      serving.select! { |name| planning_answer(:partial_predicate_implied?, indexes[name][:predicate], terms) }
       return nil if serving.empty?
       terms.each do |term|
         next unless term.kind == :binary && term.value == 'or'

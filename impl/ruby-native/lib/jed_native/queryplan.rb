@@ -86,6 +86,7 @@ module JedNative
       return :unknown unless expression
       return expression.value if expression.kind == :literal
       if expression.kind == :param && expression.value < @params.length
+        @query_planner&.reads_value(expression.value)
         value = @params[expression.value]
         return expression.extra&.dig(:explicit_cast) ? cast_value(value, expression.type) : value
       end
