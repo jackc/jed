@@ -447,7 +447,7 @@ module JedNative
       return_scope, return_exprs, return_columns = merge_returning(statement, t, label, source_label, source_scope)
       view_filter = view_context && view_context[:filter]
       filter = view_filter && @query_planner.compile_filter(view_filter, target_scope)
-      { t: t, label: label, condition: statement[:on], view_filter: view_filter, source_scope: source_scope, query: query, width: width,
+      { t: t, label: label, source_scope: source_scope, query: query, width: width,
         source_width: source_width, on: on, probe: probe, clauses: clauses, filter: filter,
         touched: merge_touched(width, on, clauses, return_exprs, source_width, statement[:origin]), origin: statement[:origin],
         return_scope: return_scope, return_exprs: return_exprs, return_columns: return_columns,
@@ -483,6 +483,8 @@ module JedNative
       @underway.scan_columns = (@underway.scan_columns || {}).merge(t[:name] => prepared[:touched])
       @underway.scan_statement = statement
       target, unmatched = settled_target(plan.target), plan.unmatched && settled_target(plan.unmatched)
+      # The filter of a view that is the target is set up by itself also where no clause reads it.
+      run_key_bound_sources(prepared[:filter]) if prepared[:filter] && !unmatched
       start = @cost
       source_rows = retain_for_statement(collected_source(prepared[:query])).rows.to_a
       loop_cost = @cost - start

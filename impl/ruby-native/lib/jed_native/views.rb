@@ -100,18 +100,6 @@ module JedNative
       rewrite_view_mutation(statement, :delete) { |rewritten| super(rewritten) }
     end
 
-    def compile(node, columns)
-      if node[:kind] == :view_filter
-        return Expression.new(kind: :view_filter, type: 'boolean', args: [compile_filter(node[:left], columns), compile_filter(node[:right], columns)])
-      end
-      super
-    end
-
-    def evaluate_view_filter(expression, row, group = nil)
-      return false unless evaluate(expression.args.first, row, group) == true
-      return evaluate(expression.args.last, row, group)
-    end
-
     def table_columns(table, name = table[:name])
       super.each_with_index.map { |column, index| column.merge(type_mod: table[:columns][index][:type_mod], domain: table[:columns][index][:domain]) }
     end
@@ -572,9 +560,10 @@ module JedNative
       end
     end
 
+    # The filter of a view and the condition written on it.
     def conjunction(left, right)
       return left || right unless left && right
-      { kind: :binary, op: 'and', left: left, right: right }
+      { kind: :binary, op: 'and', left: left, right: right, view_filter: true }
     end
 
     def relabel_view_targets(value, label)

@@ -39,7 +39,12 @@ module JedNative
     def resolve(node, scope) = @engine.send(:plan_compile, node, scope)
     def compile(node, scope) = fold(resolve(node, scope))
 
-    def compile_filter(node, scope) = order_conjuncts(compile_predicate(node, scope))
+    def compile_filter(node, scope)
+      # The condition of a write through a view runs only on the rows of the view (views.md §15.2).
+      return conjunction([compile_filter(node[:left], scope), compile_filter(node[:right], scope)]) if node[:view_filter]
+
+      order_conjuncts(compile_predicate(node, scope))
+    end
 
     def compile_predicate(node, scope)
       expression = compile(node, scope)

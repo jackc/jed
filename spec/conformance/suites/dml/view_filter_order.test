@@ -1,0 +1,66 @@
+# The condition of a write through a view runs only on the rows that the view shows, whatever it
+# costs (spec/design/views.md §15.2): each view's WHERE is ordered by itself (spec/design/planner.md
+# §3.0) and comes before the condition written on the view. The cost is jed's.
+# Format: ../../../design/conformance.md.
+# requires: ddl.create_table, ddl.primary_key, ddl.view, ddl.view_options, dml.insert, dml.insert_multi_row, dml.update, dml.delete, dml.merge, dml.view_write, query.select, query.order_by, query.where_eq, query.comparison_order, query.logical_connectives, query.filter_conjunct_order, query.subquery_quantified, expr.arithmetic, expr.regex_match, types.i32, types.text, resource.cost_metering
+
+statement ok
+CREATE TABLE t (id i32 PRIMARY KEY, g i32, s text)
+
+statement ok
+INSERT INTO t VALUES (1, 0, 'ab'), (2, 1, 'bb'), (3, 2, 'ab'), (4, 0, NULL)
+
+statement ok
+CREATE VIEW v WITH (security_barrier) AS SELECT id, g, s FROM t WHERE (g + 1) * 2 / 2 <> 1
+
+statement ok
+CREATE VIEW w WITH (security_barrier) AS SELECT id, g, s FROM v WHERE s ~ 'b+' AND id < 9
+
+# A row that the view does not show has g = 0. PostgreSQL promises this for a security_barrier view only.
+# cost: 61
+statement ok
+UPDATE v SET s = s WHERE 10 / g > 1
+
+# cost: 29
+statement ok
+DELETE FROM v WHERE 10 / g > 100
+
+# cost: 112
+statement ok
+UPDATE w SET s = s WHERE 10 / g > 1
+
+# cost: 47
+statement ok
+MERGE INTO v USING (SELECT 5 AS k) q ON 10 / v.g > q.k WHEN MATCHED THEN UPDATE SET s = v.s
+
+# The same conditions written together are in the order of their estimates.
+statement error 22012
+UPDATE t SET s = s WHERE (g + 1) * 2 / 2 <> 1 AND 10 / g > 1
+
+# cost: 103
+statement ok
+UPDATE w SET s = s WHERE id > 1
+
+# The filter of the view that is the target of a MERGE is set up by itself too.
+statement ok
+CREATE VIEW m AS SELECT id, g, s FROM t WHERE g = ANY (SELECT id FROM t)
+
+# cost: 42
+statement ok
+MERGE INTO m USING (SELECT 2 AS k) q ON m.id = q.k WHEN MATCHED THEN UPDATE SET s = 'm'
+
+query ITT nosort
+SELECT id, g, s FROM t ORDER BY id
+----
+1
+0
+ab
+2
+1
+m
+3
+2
+ab
+4
+0
+NULL

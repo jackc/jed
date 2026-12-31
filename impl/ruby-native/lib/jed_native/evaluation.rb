@@ -18,7 +18,7 @@ module JedNative
       text_builder: :evaluate_text_builder, array: :evaluate_array, initplan: :evaluate_initplan,
       query_value: :evaluate_query_value, row_query_compare: :evaluate_row_query_compare,
       quantified: :evaluate_quantified, query_membership: :evaluate_query_membership,
-      view_filter: :evaluate_view_filter, datetime_format: :evaluate_datetime_format,
+      datetime_format: :evaluate_datetime_format,
       number_format: :evaluate_number_format, json_image: :evaluate_json_image,
       json_constructor: :evaluate_json_constructor, is_json: :evaluate_is_json,
       json_operator: :evaluate_json_operator, json_mutator: :evaluate_json_mutator, json_sql: :evaluate_json_sql,
