@@ -429,21 +429,21 @@ module JedNative
     end
 
     # The rows for a key, paid for as if they had been read again. nil where they are not known, or would
-    # reach a ceiling. `held` is asked whether what the run held fits.
+    # reach a ceiling. What the run held has to fit, and where only its bounds are known must not matter.
     def rows(engine, key)
-      rows, owed, held = @held[key]
+      rows, owed, held, exact = @held[key]
       @misses += 1 unless rows
-      return if rows.nil? || held && !engine.query_memory_room?(held)
+      return if rows.nil? || held && held > (exact ? engine.query_memory_room : engine.query_memory_free)
       return if engine.cost_limited? && owed >= engine.cost_headroom
       @hits += 1
       engine.debit(owed)
       [rows, held]
     end
 
-    def keep(key, rows, owed, held)
+    def keep(key, rows, owed, held, exact)
       return if rows.length > MAX_ROWS || rows.sum { |row| row.length * 8 + row.sum { |value| LogicalMemory.payload(value) } } > MAX_BYTES
       @held.shift if @held.length >= MAX_ENTRIES
-      @held[key] = [rows, owed, held]
+      @held[key] = [rows, owed, held, exact]
     end
   end
 
@@ -486,7 +486,7 @@ module JedNative
       end
       body.ran(!rows.nil?)
       return unless rows
-      recall.keep(key, rows, @cost - spent, body.held) if key && @scalar_bytes == allocated && (@query_memory.nil? || body.exact?)
+      recall.keep(key, rows, @cost - spent, body.held, body.exact?) if key && @scalar_bytes == allocated
       body_result(plan, rows, body.held)
     end
 

@@ -538,13 +538,13 @@ module JedNative
       case outcome
       when :trap then return discard_column_run(attempt)
       when :ceiling then charge_checked(run.owed)
-      when :full then return yield
       end
       # A lookup that the run made has taken room from the groups.
       if groups && before != @query_memory&.used
         bytes = @spilling ? resident_group_bytes(columnar, run, groups) : groups.bytes(columnar.keys.map(&:type))
         return discard_column_run(attempt) unless query_memory_room?(bytes)
       end
+      return yield if outcome == :full
       debit(run.owed)
       charge_state_entry(groups.length) if groups
       trace_columns(plan, run)

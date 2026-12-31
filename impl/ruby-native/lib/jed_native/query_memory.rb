@@ -342,7 +342,8 @@ module JedNative
     end
 
     # Whether an owner could take that many bytes more.
-    def query_memory_room?(bytes) = bytes <= @query_memory.limit - @query_memory.used
+    def query_memory_room = @query_memory.limit - @query_memory.used
+    def query_memory_room?(bytes) = bytes <= query_memory_room
 
     # What could be held for a moment beside what is held now without raising the peak.
     def query_memory_free = @query_memory.peak - @query_memory.used
