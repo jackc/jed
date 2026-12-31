@@ -496,11 +496,36 @@ module JedNative
       statistics = column && table.statistics(column)
       return nil unless statistics
 
-      lower_probe = literal_probe(lower, table, column)
-      upper_probe = literal_probe(upper, table, column)
-      return nil unless lower_probe && upper_probe
+      rows = rows_between(table, column, lower_operator, lower, upper_operator, upper)
+      rows && Selectivity.measured(rows, statistics.rows)
+    end
 
-      Selectivity.measured(statistics.paired_rows(lower_probe, lower_operator, upper_probe, upper_operator), statistics.rows)
+    # The rows that statistics put between two bounds; nil when they cannot order one of them.
+    # The plan depends on this count and not on the values of parameters, so it serves all that give it.
+    def rows_between(table, column, lower_operator, lower, upper_operator, upper)
+      key = [table.stored.object_id, column, lower_operator, bound_identity(lower), upper_operator, bound_identity(upper)]
+      known = @rows_between[key]
+      return known.last if known
+
+      bounds = [table, column, lower_operator, lower, upper_operator, upper]
+      rows = measure_between(bounds, @params)
+      @rows_between[key] = [bounds, rows] if [lower, upper].any? { |source| shape(source).kind == :param }
+      rows
+    end
+
+    # A filter and a key bound hold the same parameter in expressions of their own.
+    def bound_identity(source) = shape(source).kind == :param ? [shape(source).value, shape(source).type] : source.object_id
+
+    def measure_between(bounds, params)
+      table, column, lower_operator, lower, upper_operator, upper = bounds
+      lower, upper = [lower, upper].map do |source|
+        source = shape(source)
+        case source.kind
+        when :const then value_probe(source.value, source.type, table, column)
+        when :param then value_probe(params[source.value], source.type, table, column) if params && source.value < params.length
+        end
+      end
+      table.statistics(column).paired_rows(lower, lower_operator, upper, upper_operator) if lower && upper
     end
 
     def negated_range_statistics(left, right, table)
@@ -583,11 +608,10 @@ module JedNative
         return source_selectivity(table, column, only.op, only.source, key: true)
       end
       statistics = table.statistics(column)
-      lower_probe = key_source_probe(lower.source, table, column)
-      upper_probe = key_source_probe(upper.source, table, column)
-      return nil unless statistics && lower_probe && upper_probe
+      return nil if [lower.source, upper.source].any? { |source| literal_operand?(source) && shape(source).type == 'bpchar' }
 
-      Selectivity.measured(statistics.paired_rows(lower_probe, lower.op, upper_probe, upper.op), statistics.rows)
+      rows = rows_between(table, column, lower.op, lower.source, upper.op, upper.source)
+      rows && Selectivity.measured(rows, statistics.rows)
     end
 
     def terms_structural(terms, type)

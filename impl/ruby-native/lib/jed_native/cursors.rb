@@ -65,7 +65,7 @@ module JedNative
     # Its parameters are bound and its privileges checked by the time a cursor calls this.
     def read(statement, params)
       kept = current_plans(statement) if @native_execution_plans[statement]&.admitted && plain_read?
-      custom = kept&.plans&.find { |plan| plan.planner.same_reads?(params) }
+      custom = kept&.serving(params)
       return read_kept(statement, params, custom.plan) if custom
       run(statement, params)
     end

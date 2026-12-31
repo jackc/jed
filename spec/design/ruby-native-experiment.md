@@ -196,10 +196,11 @@ renders that plan. A host session can capture it, along with the
 [physical paths](api.md#native-execution-paths) a read took, and prepare a SELECT
 with a [plan request](plan-replay.md). Every read, write and EXPLAIN ANALYZE runs the
 selected plan. A session keeps the plans of its last 64 statements, at most eight
-for each, under the custom-plan rule of [estimator.md §6.1](estimator.md). Two things that a
+for each, under the custom-plan rule of [estimator.md §6.1](estimator.md). Three things that a
 plan depends on are kept as answers, not as parameter values: whether two bounds or the whole WHERE
-contradict each other, and that a bound on the primary key is never dearer than reading the whole table when
-those are the only paths. One plan therefore serves every key range of a statement. A plan is
+contradict each other, that a bound on the primary key is never dearer than reading the whole table when
+those are the only paths, and how many rows the statistics put between two bounds. One plan therefore serves
+every key range of a statement, or every range of the same estimated size where statistics weigh. A plan is
 dropped when the tables it read change, or the definition of any table. A cursor whose kept plan
 has run before starts it directly. A query without parameters is planned
 when its cursor opens, which also names its columns; one that does not plan leaves its error to the first

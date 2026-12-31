@@ -21,7 +21,13 @@ module JedNative
     # is where they find the column programs of the last one (plan_columns.rb). `reads` names the tables the
     # statement reads, nil for one that may read any. `admitted` says that the statement has run, so that
     # every check of it that no parameter can change has passed.
-    CachedPlans = Struct.new(:types, :context, :tables, :reads, :views, :names, :outer, :plans, :programs, :admitted)
+    CachedPlans = Struct.new(:types, :context, :tables, :reads, :views, :names, :outer, :plans, :programs, :admitted) do
+      # The kept plan that serves the parameters.
+      def serving(params)
+        counts = {}
+        plans.find { |custom| custom.planner.same_reads?(params, counts) }
+      end
+    end
     # `renderings` are its EXPLAIN lines, each with the planner that estimated
     # them: an estimate can read more of a parameter than the choice did.
     CustomPlan = Struct.new(:planner, :plan, :renderings)
@@ -162,7 +168,7 @@ module JedNative
         cached = @native_execution_plans[statement] =
           CachedPlans.new(types, context, @tables.dup, tables_read(statement), @views.dup, @ctes.dup, @outer.map(&:first), [], [], false)
       end
-      known = cached.plans.find { |custom| custom.planner.same_reads?(@params) }
+      known = cached.serving(@params)
       return known if known
       # Deriving the output's collations finds the ones that conflict, and where.
       query_metadata(statement) if labeled_collations?

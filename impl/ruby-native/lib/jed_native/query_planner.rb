@@ -29,7 +29,7 @@ module JedNative
     def initialize(engine, params = [])
       @engine = engine
       @params = params
-      @values_read, @nulls_read, @answers, @bound_pairs = {}, {}, [], {}
+      @values_read, @nulls_read, @answers, @bound_pairs, @rows_between = {}, {}, [], {}, {}
       @shapes = {}.compare_by_identity
       @bound_literals = {}.compare_by_identity
       @localized = {}
@@ -50,10 +50,12 @@ module JedNative
     end
 
     # Whether planning with `params` would read what this planner read of its
-    # own (estimator.md §6.1).
-    def same_reads?(params)
+    # own (estimator.md §6.1). `counts` keeps what statistics said of `params` for the other plans of a
+    # statement, which ask the same.
+    def same_reads?(params, counts = {})
       @values_read.all? { |index, value| params[index].eql?(value) } && @nulls_read.all? { |index, null| params[index].nil? == null } &&
-        (@bound_pairs.empty? || same_pairs?(params)) && (@answers.empty? || dup.same_answers?(params))
+        (@bound_pairs.empty? || same_pairs?(params)) && same_counts?(params, counts) &&
+        (@answers.empty? || dup.same_answers?(params))
     end
 
     def explain(statement, verbose: false)
@@ -86,6 +88,13 @@ module JedNative
       @params, @values_read, @nulls_read, @bound_pairs = params, {}, {}, {}
       @bound_literals = {}.compare_by_identity
       @answers.all? { |parts, answer| contradictory?(parts) == answer } && pairs.each_value.all? { |pair| apart?(*pair.bounds) == pair.apart }
+    end
+
+    def same_counts?(params, counts)
+      @rows_between.all? do |key, (bounds, rows)|
+        counts[key] = measure_between(bounds, params) unless counts.key?(key)
+        counts[key] == rows
+      end
     end
 
     # Most bounds are integers, whose order needs no planner.

@@ -23,7 +23,7 @@ module JedNative
       return unless binding.reusable_bound_values?
       bound = binding.admit(params)
       kept = current_plans(ast, binding.types) if @native_execution_plans.key?(ast)
-      custom = kept&.plans&.find { |plan| plan.planner.same_reads?(bound) }
+      custom = kept&.serving(bound)
       return unless custom && keyed_program(custom.plan, ast)
       authorize_node(ast, {}, true, []) unless unrestricted_capabilities?
       [custom.plan, metadata, binding.types, bound]

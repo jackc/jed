@@ -206,6 +206,35 @@ module NativePlanCacheTests
   end
 
   # The rows of a table that a statement does not read are no reason to plan it again.
+  # On an analyzed table a plan serves every range that the histogram gives as many rows. Its rows, cost and
+  # estimates are those of a statement planned for the range.
+  def analyzed_ranges(database)
+    session, captured = database.session, database.session(capture_plan: true)
+    session.execute('CREATE TABLE pc_h (id i32 PRIMARY KEY, v i32)')
+    session.execute('INSERT INTO pc_h SELECT g, CASE WHEN g > 900 THEN 5000 + g * g ELSE g END FROM generate_series(1, 1000) g')
+    session.execute('ANALYZE pc_h')
+    ['SELECT h.id, i.v FROM pc_h h JOIN pc_h i ON i.id = h.v WHERE h.id >= $1 AND h.id < $2 ORDER BY h.id',
+     'SELECT count(*) FROM pc_h h JOIN pc_h i ON i.id = h.id WHERE h.v > $1 AND h.v <= $2'].each do |sql|
+      statement, watched = session.prepare(sql), captured.prepare(sql)
+      near = (100..140).map { |low| [low, low + 10] }
+      far = [[10, 800], [40, 30], [nil, 50], [880, 920], [6000, 900_000], [-5, 3], [990, 2_000_000]]
+      (near + far + near.first(3)).each do |params|
+        known = outcome(session, :query_prepared, statement, sql, params)
+        assert(known == fresh(database, sql, params), "#{sql} #{params}: a kept plan answers otherwise")
+        planned = estimates(captured, captured.prepare(sql), params)
+        assert(planned.first.any? && planned == estimates(captured, watched, params), "#{sql} #{params}: a kept plan is estimated otherwise")
+      end
+    end
+    statement = session.prepare('SELECT h.id FROM pc_h h JOIN pc_h i ON i.id = h.v WHERE h.id >= $1 AND h.id < $2')
+    8.times { |low| session.query_prepared(statement, 100 + low * 7, 110 + low * 7).rows }
+    plans = NativeCachedPlans.statements(session).last.plans.length
+    assert(plans < 4, "ranges of one size were planned #{plans} times")
+    session.execute('DROP TABLE pc_h')
+  ensure
+    session&.close
+    captured&.close
+  end
+
   def unrelated(database)
     session = database.session
     sql = 'SELECT a.id, b.v FROM pc_a a JOIN pc_b b ON b.id = a.k WHERE a.id > $1 ORDER BY a.id'
@@ -247,6 +276,7 @@ module NativePlanCacheTests
     setup(database)
     reuse(database)
     ranges(database)
+    analyzed_ranges(database)
     unrelated(database)
     keyed(database)
     absent_limit(database)
