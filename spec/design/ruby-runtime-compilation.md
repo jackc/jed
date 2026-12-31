@@ -359,7 +359,8 @@ ON clauses and the WHERE that is left run as filter programs over a frame. An ON
 the integer equalities of the lookup is charged without being run. LEFT, RIGHT and FULL joins add their
 unmatched rows beside NULLs. The joined rows then fold or group, are projected, are sorted, or become rows for
 a window or DISTINCT. A LIMIT without an order projects only the rows it leaves, and one with an order uses the
-sort program of a scan, so a joined row is made only while it may be among the first. Every charge is a product of counts, except for the bytes of text keys. Relations that
+sort program of a scan, which holds only the rows that may be among the first. Up to 64 of them are kept by their place in a frame and
+made at the end. Every charge is a product of counts, except for the bytes of text keys. Relations that
 are not read by column, such as derived tables, come from the row lanes as rows.
 
 The row lanes keep joins with a query-memory limit, a LATERAL relation, or a hash key that is a decimal or

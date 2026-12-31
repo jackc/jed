@@ -189,6 +189,7 @@ module JedNative
         taken = ColumnSort::HeldRows.new(join, plan.order, keep)
         order = catch(:wide) do
           seen = sort_frames(join, frames, taken, order_units(keep) * CostSchedule::ORDER_WORK) do |frame, slots|
+            next reader.point(frame, slots, taken.rows) if reader.late?
             reader.read(frame, slots).tap { throw(:wide, :full) if @spilling && (taken.rows.length + slots.length) * reader.widest > work_mem }
           end
           @paths&.sort(keep, seen)
@@ -196,7 +197,7 @@ module JedNative
         end
         JoinFrames.decline if order == :full
         projected = reader.projected?
-        rows = KeyOrder.gather(taken.rows, row_window(plan, order))
+        rows = reader.finished(KeyOrder.gather(taken.rows, row_window(plan, order)))
         true
       end
       return unless done
@@ -237,12 +238,39 @@ module JedNative
         @projected = plan.projections.map(&:value) if engine.bare_projections?(plan)
         @slots = @projected || engine.flagged_columns(plan.touched.flatten(1))
         @width = plan.input_width
+        keep = plan.physical.top_k
+        @frames, @taken = {}, 0 if keep && keep <= LATE_ROWS
         forms = @slots.uniq.to_h { |slot| [slot, ColumnForms.of(definitions[slot])] }
         @texts = forms.filter_map { |slot, form| slot if form == :text }
         @widest = @fixed = forms.value?(nil) ? Float::INFINITY : PlanStreams::HEAP_ROW + (PlanStreams::HEAP_VALUE + JoinedRowSize::DECIMAL) * forms.length
       end
 
       def projected? = !@projected.nil?
+
+      # Whether the sort keeps so few rows that they are made only when it is over. Till then a number
+      # stands for each: that of its frame, and its place there.
+      def late? = !@frames.nil?
+      LATE_ROWS = 64
+      # The most frames that may be held for them.
+      FRAMES = 3 * LATE_ROWS
+      PLACE_BITS = 32
+
+      # The numbers of rows, where the sort has those of `held`.
+      def point(frame, slots, held)
+        if @frames.length >= FRAMES
+          live = held.to_h { |number| [number >> PLACE_BITS, true] }
+          @frames.keep_if { |number, _| live.key?(number) }
+        end
+        @taken += 1
+        @frames[@taken] = frame
+        first = @taken << PLACE_BITS
+        slots.map { |slot| first + slot }
+      end
+
+      def finished(rows)
+        return rows unless late?
+        rows.flat_map { |number| read(@frames.fetch(number >> PLACE_BITS), [number & (1 << PLACE_BITS) - 1]) }
+      end
 
       def read(frame, slots)
         @widest = [@widest, @fixed + @texts.sum { |slot| frame.column(slot).widest }].max
