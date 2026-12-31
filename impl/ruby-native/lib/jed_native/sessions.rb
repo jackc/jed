@@ -78,7 +78,7 @@ module JedNative
   # and the file pager are shared. Readers retain their old roots until unpin.
   module SharedDatabase
     CATALOGS = %i[@tables @views @types @sequences @enums @domains].freeze
-    STORAGE = %i[@stored_definitions @storage @persisted_snapshot @storage_limits @native_page_size @storage_collations @default_collation @exported_tables].freeze
+    STORAGE = %i[@stored_definitions @storage @persisted_snapshot @storage_limits @native_page_size @storage_collations @default_collation @exported_tables @derived_tables].freeze
 
     def initialize(**options)
       @session_defaults = options.dup

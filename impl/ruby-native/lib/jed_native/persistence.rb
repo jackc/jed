@@ -25,7 +25,7 @@ module JedNative
     FOREIGN_ACTIONS = %i[no_action restrict cascade set_null set_default].freeze
 
     def initialize(**options)
-      @exported_tables = ExportedTables.new
+      @exported_tables, @derived_tables = ExportedTables.new, DerivedTables.new
       super
     end
 
@@ -140,7 +140,7 @@ module JedNative
 
     def export_storage
       {
-        tables: @tables.values.reject { |table| table[:temporary] || table[:database] }.map { |table| export_table(table) },
+        tables: export_tables(@tables.values.reject { |table| table[:temporary] || table[:database] }),
         types: @types.map { |name, fields| { name: name, fields: fields.map { |field| export_column(field, composite: true) } } },
         sequences: @sequences.reject { |_, sequence| sequence[:database] || sequence[:temporary] || @tables[sequence[:owned_by]&.first]&.dig(:temporary) }.map do |name, sequence|
           { name: name, increment: sequence[:increment], min_value: sequence[:min_value] || 1,
@@ -159,8 +159,8 @@ module JedNative
       base = attachment[:stored_catalog] || { types: [], sequences: [], views: [], collations: [], definitions: [] }
       stored_tables = @tables.values.select { |table| table[:database] == domain }
       names = stored_tables.to_h { |table| [table[:name], table[:local_name] || table[:name]] }
-      tables = stored_tables.map do |table|
-        state = export_table(table).dup
+      tables = stored_tables.zip(export_tables(stored_tables)).map do |table, exported|
+        state = exported.dup
         index_names = table[:indexes].to_h { |index| [index[:name], index[:local_name] || index[:name]] }
         local = ->(name) { names[name] || index_names[name] || name.to_s.split("\0").last }
         state[:name] = names.fetch(table[:name])
@@ -306,11 +306,14 @@ module JedNative
 
     # A table as the file format describes it. A commit exports every table, so one that did not change
     # keeps its export.
-    def export_table(table)
-      referenced = table[:constraints].filter_map { |constraint| constraint[:table] || constraint[:ref_table] if constraint[:kind] == :foreign_key }
-                                      .flat_map { |name| table(name).values_at(:name, :columns, :constraints) }
+    def export_tables(tables)
       inputs = @exported_tables.inputs(index_build_inputs << @stored_definitions)
-      @exported_tables.fetch(table, referenced, inputs) do
+      referred = method(:table)
+      tables.map { |table| export_table(table, inputs, referred) }
+    end
+
+    def export_table(table, inputs, referred)
+      @exported_tables.fetch(table, inputs, referred) do |referenced|
         definition = @exported_tables.definition(table, referenced, inputs) do
           state = export_definition(table)
           ExportedDefinition.new(state, storage_signature_form(state))

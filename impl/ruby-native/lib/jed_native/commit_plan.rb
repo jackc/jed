@@ -58,13 +58,43 @@ module JedNative
     end
   end
 
+  # What the entries of a committed catalog were made from. A commit that replaced no definition edits only
+  # the state entries of the tables whose trees or row counts it changed.
+  class CatalogSource
+    # The page numbers of a table's trees and its row count.
+    State = Struct.new(:definition, :root, :index_roots, :rows)
+
+    attr_reader :context, :states
+
+    # `context`: everything but the tables that has catalog entries, the types first.
+    def initialize(context, tables, data_roots, index_roots)
+      # A host type's stand-in equals the built-in type of its class, so its descriptor is compared too.
+      hosts = context.first.flat_map { |type| [type[:base], *type[:fields]&.map { |field| field[:type] }] }.grep(HostStandIn).map(&:host)
+      @context = [*context, hosts]
+      @states = tables.each_with_index.to_h do |table, position|
+        [table[:name], State.new(table[:encoding]&.definition, data_roots[position], index_roots[position], table[:row_count] || table[:rows].length)]
+      end
+    end
+
+    # The names of the tables whose state entries differ from those of `earlier`, or nil when another
+    # entry may differ too.
+    def changed_states(earlier)
+      return unless earlier && @states.length == earlier.states.length && @context == earlier.context
+      @states.filter_map do |name, state|
+        before = earlier.states[name]
+        return unless before && state.definition && state.definition.equal?(before.definition)
+        name unless state == before
+      end
+    end
+  end
+
   # Encoding is a preparation step: neither the file nor a node's committed page
   # identity changes until every page and manifest has been validated and synced.
   class CommitPlan
     attr_reader :retired, :live_pages, :pages, :root, :live, :allocator, :assignments, :table_catalog, :remap,
-                :catalog_tree, :catalog_entries, :catalog_grew
+                :catalog_tree, :catalog_entries, :catalog_source, :catalog_grew
 
-    # `catalog` is the committed catalog tree and its entries ({ tree:, entries: key => body }); it
+    # `catalog` is the committed catalog tree and its entries ({ tree:, entries: key => body, source: }); it
     # defaults to `previous`'s. `force_page`: the commit must write a page (a relaxed commit, or a
     # page client's), so with no tree page to write it puts the database entry (format.md *Catalog*,
     # *Commit* step 2). `committed_free` is the committed free list, against which the migration page
@@ -90,7 +120,7 @@ module JedNative
       @disk = !previous.nil?
       @capacity = codec.payload_capacity(page_size)
       @body, @assignments, @live = {}, [], 0
-      catalog ||= previous && previous[:catalog_tree] ? { tree: previous[:catalog_tree], entries: previous[:catalog_entries] } : nil
+      catalog ||= previous && previous[:catalog_tree] ? { tree: previous[:catalog_tree], entries: previous[:catalog_entries], source: previous[:catalog_source] } : nil
       @codec.set_types(snapshot.fetch(:types, []))
       types = snapshot.fetch(:types, []).sort_by { |type| type[:name].b }
       sequences = snapshot.fetch(:sequences, []).sort_by { |sequence| sequence[:name].b }
@@ -121,9 +151,21 @@ module JedNative
       end
       # v56: the catalog tree is edited once every other tree is allocated, since its table state
       # entries hold their roots (format.md *Catalog*, *Commit*), then planned and written last.
-      records = @codec.catalog_records(types, sequences, collations, tables, data_roots, index_roots, views, snapshot.fetch(:definitions, []))
-      @catalog_entries = records.to_h
-      @catalog_tree = edit_catalog(catalog, records, force_page)
+      definitions = snapshot.fetch(:definitions, [])
+      @catalog_source = CatalogSource.new([types, sequences, collations, views, definitions], tables, data_roots, index_roots)
+      changed = @catalog_source.changed_states(catalog && catalog[:source])
+      @catalog_tree = if changed
+        edit_catalog(catalog, state_edits(catalog[:entries], changed), force_page)
+      else
+        records = @codec.catalog_records(types, sequences, collations, tables, data_roots, index_roots, views, definitions)
+        @catalog_entries = records.to_h
+        if catalog
+          edit_catalog(catalog, catalog_edits(catalog[:entries]), force_page)
+        else
+          @catalog_grew = true
+          @codec.build_catalog_tree(records, @capacity)
+        end
+      end
       plan_catalog(catalog && catalog[:tree]) if previous
       @root = write_tree(@catalog_tree)
       @live = @live_pages.size
@@ -240,26 +282,32 @@ module JedNative
       metadata
     end
 
-    # Commit steps 1–2 of format.md *Catalog*: delete each committed key the new catalog lacks and put
-    # each entry whose body bytes differ, together in ascending key order; then, when the commit must
-    # write a page and has no tree page to write, put the database entry unchanged. With no committed
-    # catalog (a fresh store) the tree is built from scratch.
-    def edit_catalog(catalog, records, force_page)
-      unless catalog
-        @catalog_grew = true
-        return @codec.build_catalog_tree(records, @capacity)
+    # The edits of a commit that changed only table states, and the entries it leaves.
+    def state_edits(old, names)
+      ops = names.map do |name|
+        state = @catalog_source.states[name]
+        [@codec.cat_key(FileFormat::CAT_STATE, name), @codec.table_state_body(state.root, state.rows, state.index_roots)]
       end
-      old = catalog[:entries]
+      ops.sort_by!(&:first)
+      @catalog_entries = old.merge(ops.to_h)
+      ops
+    end
+
+    # Commit step 1 of format.md *Catalog*: each committed key the new catalog lacks, with nil, and each
+    # entry whose body bytes differ, in ascending key order.
+    def catalog_edits(old)
       wanted = @catalog_entries
-      ops = []
-      (old.keys | wanted.keys).sort.each do |key|
+      (old.keys | wanted.keys).sort.filter_map do |key|
         body = wanted[key]
-        if body.nil?
-          ops << [key, nil]
-        elsif old[key] != body
-          ops << [key, body]
-        end
+        [key, body] if old[key] != body
       end
+    end
+
+    # Commit steps 1–2 of format.md *Catalog*: delete or put each entry of `ops`; then, when the commit must
+    # write a page and has no tree page to write, put the database entry unchanged. With no committed
+    # catalog (a fresh store) the tree is built from scratch instead.
+    def edit_catalog(catalog, ops, force_page)
+      old = catalog[:entries]
       # The storage limit's repair exemption (memory.md §8.3): the edits add no entry and lengthen no body.
       @catalog_grew = ops.any? { |key, body| body && (old[key].nil? || body.bytesize > old[key].bytesize) }
       tree = catalog[:tree]

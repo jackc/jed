@@ -550,7 +550,22 @@ module JedNative
       index.merge(storage_tree_profile: tree_profile(metadata[:physical_tree]))
     end
 
+    # Derive what each table keeps beside its rows, for the tables that changed since it was last derived.
     def refresh_primary_indexes
+      inputs = @derived_tables.inputs(index_build_inputs.push(@stored_definitions, @environment))
+      whole = @tables
+      @tables = whole.reject { |_, table| @derived_tables.current?(table, inputs) }
+      begin
+        derive_changed_tables(inputs) { super() } unless @tables.empty?
+      ensure
+        @tables = @tables.empty? ? whole : whole.merge(@tables)
+      end
+      # A plan of an older version of the tables would keep its pages alive.
+      @native_execution_plans&.delete_if { |_, cached| !same_objects?(cached.tables, @tables) }
+      @staged_tables&.clear
+    end
+
+    def derive_changed_tables(inputs, &derive)
       skipped = {}
       @tables = @tables.transform_values do |table|
         indexes = table[:indexes]
@@ -559,7 +574,8 @@ module JedNative
         skipped[table[:name]] = indexes.map { |index| stale.include?(index) ? hold_index_tree(table, index) : index }
         table.merge(indexes: usable)
       end
-      rederived { super() }
+      rederived(&derive)
+      @tables.each_value { |table| @derived_tables.add(table, inputs) unless skipped.key?(table[:name]) }
     ensure
       skipped&.each { |name, indexes| @tables[name] = @tables[name].merge(indexes: indexes) if @tables[name] }
     end

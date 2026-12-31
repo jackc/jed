@@ -97,8 +97,6 @@ module JedNative
           native_secondary_metadata: secondary, native_secondary_indexes: entries, native_secondary_codec: codec,
           native_auxiliary_indexes: auxiliary, native_auxiliary_codec: codec)
       end
-      # A plan of an older version of the tables would keep its pages alive.
-      @native_execution_plans&.delete_if { |_, cached| !same_objects?(cached.tables, @tables) }
     rescue StandardError
       @tables = resident.merge(paged) if defined?(resident) && resident
       raise

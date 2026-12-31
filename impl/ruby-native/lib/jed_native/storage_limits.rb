@@ -93,7 +93,7 @@ module JedNative
 
     def export_temp_storage
       base = export_storage
-      base.merge(tables: @tables.values.select { |table| table[:temporary] }.map { |table| export_table(table) },
+      base.merge(tables: export_tables(@tables.values.select { |table| table[:temporary] }),
                  sequences: [], views: @views.select { |_, view| view[:temporary] }.map { |name, view| export_view(name, view) })
     end
   end

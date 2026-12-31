@@ -7,11 +7,16 @@ module JedNative
   class TableEncoding
     attr_reader :types
 
+    # One object for every export with the same definition and statistics, whose catalog entries then
+    # differ only in the table state entry.
+    attr_reader :definition
+
     # `previous`: the encoding of an earlier export with the same definition and statistics, whose
     # types and entries this one shares.
     def initialize(previous = nil)
       @types = @index = @entries = @roots = @committed = @earlier = nil
       @types, @index, @entries, @earlier = previous.shared if previous
+      @definition = previous ? previous.definition : Object.new
     end
 
     def shared = [@types, @index, @entries, @committed || @earlier]
@@ -59,6 +64,24 @@ module JedNative
     end
   end
 
+  # The table versions whose trees, entries and signatures were derived (refresh_primary_indexes), shared
+  # by the sessions of a database. A version never changes, so a statement derives only the tables it wrote.
+  class DerivedTables
+    def initialize
+      @versions = ObjectSpace::WeakMap.new
+      @inputs = nil
+    end
+
+    # `inputs` as one object for as long as its content stays the same.
+    def inputs(current)
+      @inputs = current unless @inputs == current
+      @inputs
+    end
+
+    def current?(table, inputs) = @versions[table].equal?(inputs)
+    def add(table, inputs) = @versions[table] = inputs
+  end
+
   # The last export of each table (Persistence#export_table), shared by the sessions of a database.
   class ExportedTables
     # What an index holds beside its definition.
@@ -76,12 +99,15 @@ module JedNative
     end
 
     # The export of `table`, made again when the table, a table it refers to or `inputs` changed.
-    def fetch(table, referenced, inputs)
+    # `referred` answers a table by name.
+    def fetch(table, inputs, referred)
       known = @tables[table[:name]]
-      return known.last if known && known[0].equal?(table) && known[1].equal?(inputs) && same_objects?(known[2], referenced)
+      return known.last if known && known[0].equal?(table) && known[1].equal?(inputs) && same_objects?(known[3], definitions_of(known[2], referred))
 
-      exported = yield
-      @tables[table[:name]] = [table, inputs, referenced, exported]
+      names = table[:constraints].filter_map { |constraint| constraint[:table] || constraint[:ref_table] if constraint[:kind] == :foreign_key }
+      referenced = definitions_of(names, referred)
+      exported = yield referenced
+      @tables[table[:name]] = [table, inputs, names, referenced, exported]
       exported
     end
 
@@ -110,7 +136,10 @@ module JedNative
 
     private
 
+    def definitions_of(names, referred) = names.empty? ? names : names.flat_map { |name| referred.call(name).values_at(:name, :columns, :constraints) }
+
     def same_objects?(left, right)
+      return true if left.equal?(right)
       left.length == right.length && left.each_index.all? { |index| left[index].equal?(right[index]) }
     end
 

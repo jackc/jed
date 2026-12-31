@@ -57,7 +57,7 @@ module JedNative
       @base.first(@base.length - remaining.length).each { |page| @listed.delete(page) }
       @base = remaining
       plan.adopt(@page_ids, @overflow_ids)
-      @catalog = { tree: plan.catalog_tree, entries: plan.catalog_entries }
+      @catalog = { tree: plan.catalog_tree, entries: plan.catalog_entries, source: plan.catalog_source }
       @state = state
       @version += 1
       orphans = plan.retired.to_a.concat(@image_pages)

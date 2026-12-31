@@ -7,7 +7,6 @@ module JedNative
         @tables[name] = table[:rows].base_table[:rows].is_a?(PagedRows) ? publish_paged_rows(table) : publish_resident_rows(table) if table[:rows].is_a?(PendingRows)
       end
       super
-      @staged_tables&.clear
     end
 
     private
