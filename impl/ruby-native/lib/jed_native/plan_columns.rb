@@ -23,9 +23,9 @@ module JedNative
 
       def grouped? = !@keys.nil?
 
-      # Whether `plan` has the block this was made for.
-      def runs?(plan)
-        plan.relations.first.stored[:columns].equal?(@definitions) && ColumnPlan.same?(@parts, ColumnPlan.parts(plan))
+      # Whether `plan` has the block this was made for, and streams it or not as that one did.
+      def runs?(plan, priced)
+        (plan.aggregate || priced == @priced) && plan.relations.first.stored[:columns].equal?(@definitions) && ColumnPlan.same?(@parts, ColumnPlan.parts(plan))
       end
 
       # What a block computes, whichever way it reads its table.
@@ -401,7 +401,8 @@ module JedNative
       unless columnar
         # A statement planned anew for other parameters mostly has the same block again.
         known = plan.programs&.first
-        columnar = known&.runs?(plan) ? known : ColumnPlan.new(self, plan, priced: !plan.aggregate && streaming_block?(plan))
+        priced = !plan.aggregate && streaming_block?(plan)
+        columnar = known&.runs?(plan, priced) ? known : ColumnPlan.new(self, plan, priced: priced)
         plan.programs&.replace([columnar])
         plan.instance_variable_set(:@native_column_plan, columnar)
       end

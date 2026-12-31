@@ -50,7 +50,7 @@ module JedNative
 
       def self.priced?(engine, plan) = !plan.projections.all? { |expression| engine.uncollated(expression).kind == :column }
 
-      def runs?(_plan) = false
+      def runs?(_plan, _priced) = false
 
       def serves?(engine, plan, role)
         return false unless role == @role
