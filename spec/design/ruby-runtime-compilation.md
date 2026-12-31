@@ -482,7 +482,9 @@ anyway, after a WHERE that is left has picked the rows of a frame, sort by colum
 hold, project columns beside which the joined rows are held till the block ends, and hand rows to the next stage otherwise.
 What the texts and decimals of a leaf or run hold is kept with its columns, at 8 bytes for a value, and gathered by
 position like the values. The rows that one left row finds count for the peak only near the end of a stage: before that,
-rows that were joined later hold more. Only the last frame is therefore gone through row by row. In a statement that may spill, the notes of the rows that a RIGHT
+rows that were joined later hold more. Only the last frame is therefore gone through row by row, from its end until
+no row before can have been at more. A sort with a small LIMIT measures the rows that stay once they are known.
+In a statement that may spill, the notes of the rows that a RIGHT
 or FULL join has matched count as well, and chains of lookups stay with the row lanes. Counts and sums over
 lookups by primary key have a join of their own there, which holds no joined rows (memory.md §6.6). The fold by
 column accounts for its tables, waiting keys and kept matches instead (`grouped_join_footprint.rb`), as long as
@@ -535,7 +537,7 @@ order, groups, `HAVING` or `DISTINCT`, the program finds up to 1024 rows and the
 stages of the block take them from memory. What a run owes is added up and paid at once. A
 run that would reach a ceiling, or meets an error, pays nothing, and the block runs instead. So do bodies that
 read an index in its order. Under a query-memory limit three kinds of bodies run here: those that fold plain
-columns without groups, those whose rows are plain columns or constants, also sorted, and those of several stages
+columns without groups, those whose rows are plain columns or constants, also sorted by columns, and those of several stages
 over the rows of an index. For the first two, the most that the block would hold follows from the number and
 size of the rows it would gather, and is reserved for a moment. A body that filters its table gathers rows there
 only where a ceiling applies as well. Where only its bounds are known, the body runs if the peak covers them.

@@ -47,8 +47,12 @@ module JedNative
         end
       end
 
-      # What the values of a text or decimal column hold beside their slots. Every frame and side tells.
-      def sizes(slot) = part(JoinFrames.typed(@batch, slot - @offset).sizes)
+      # What the values of a text or decimal column hold beside their slots, of all rows or those `at` some
+      # positions. Every frame tells, and every side for all of its rows.
+      def sizes(slot, at = nil)
+        sizes = part(JoinFrames.typed(@batch, slot - @offset).sizes)
+        at ? sizes.values_at(*at) : sizes
+      end
 
       # The engine's values of a column, of all rows or those `at` some positions.
       def values(slot, at = nil)
@@ -82,12 +86,9 @@ module JedNative
 
       def column(slot) = @columns[slot] ||= @range.cover?(slot) ? side_column(slot) : base_column(slot)
 
-      def sizes(slot)
-        unless @range.cover?(slot)
-          sizes = @base.sizes(slot)
-          return @picks ? sizes.values_at(*@picks) : sizes
-        end
-        sizes = @side.sizes(slot - @range.begin).values_at(*@positions)
+      def sizes(slot, at = nil)
+        return @base.sizes(slot, at && @picks ? @picks.values_at(*at) : at || @picks) unless @range.cover?(slot)
+        sizes = @side.sizes(slot - @range.begin).values_at(*(at ? @positions.values_at(*at) : @positions))
         @extended ? sizes.map { |size| size || 0 } : sizes
       end
 
@@ -138,7 +139,10 @@ module JedNative
                            end
       end
 
-      def sizes(slot) = @range.cover?(slot) ? @side.sizes(slot - @range.begin).values_at(*@positions) : Array.new(@length, 0)
+      def sizes(slot, at = nil)
+        return Array.new(at ? at.length : @length, 0) unless @range.cover?(slot)
+        @side.sizes(slot - @range.begin).values_at(*(at ? @positions.values_at(*at) : @positions))
+      end
 
       def values(slot, at = nil)
         return Array.new(at ? at.length : @length) unless @range.cover?(slot)

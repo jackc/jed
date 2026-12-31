@@ -316,7 +316,8 @@ module JedNative
       def self.open(plan, access, exact)
         projections = plan.projections
         constant = projections.all? { |expression| expression.kind == :literal }
-        return if exact || plan.offset || plan.sorted? && constant
+        # Computed sort keys are held beside every row.
+        return if exact || plan.offset || plan.sorted? && (constant || !plan.order_expressions.empty?)
         return unless constant || projections.all? { |expression| expression.kind == :column } && projections.map(&:value).uniq.length == projections.length
         new(plan, constant, access.kind == :secondary)
       end

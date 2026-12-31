@@ -26,19 +26,20 @@ module JedNative
 
       def total(frame) = @kinds.sum { |slot, kind| sizes(frame, slot, kind).sum }
 
-      # `fixed` and the payload of each row, or `fixed` alone where all rows have the same.
-      def each(frame, fixed)
+      # `fixed` and the payload of each row, or of those `at` some positions, or `fixed` alone where all rows
+      # have the same.
+      def each(frame, fixed, at = nil)
         return fixed if none?
-        columns = @kinds.map { |slot, kind| sizes(frame, slot, kind) }
+        columns = @kinds.map { |slot, kind| sizes(frame, slot, kind, at) }
         return columns[0].map { |size| size + fixed } if columns.length == 1
         columns[0].zip(*columns.drop(1)).map { |sizes| sizes.sum + fixed }
       end
 
       private
 
-      def sizes(frame, slot, kind)
-        return frame.sizes(slot) if kind.is_a?(Symbol)
-        frame.values(slot).map { |value| value.nil? ? 0 : LogicalMemory.payload(value, kind) }
+      def sizes(frame, slot, kind, at = nil)
+        return at ? frame.sizes(slot, at) : frame.sizes(slot) if kind.is_a?(Symbol)
+        (at ? frame.values(slot, at) : frame.values(slot)).map { |value| value.nil? ? 0 : LogicalMemory.payload(value, kind) }
       end
     end
 
@@ -57,14 +58,18 @@ module JedNative
       # their left rows `picks`, both in the order of the left rows. `fresh` says of each row of the frame
       # whether it is the first with its row of the relation, or is nil where nobody asks.
       def take(frame, side, positions, picks, fresh)
-        before = @joined + @marked
         @marked += fresh.count(true) * @mark if fresh
         add(frame)
         return if @found.nil? || positions.empty?
-        found = @found_payload.none? ? @found : candidate_bytes(side, positions)
         measure if waits?
-        @bound = @joined + @marked + (found.is_a?(Array) ? found.sum : found * positions.length)
-        @last = [before, frame, found, positions.length, picks, fresh]
+        # A step mostly has one side for all of its frames.
+        unless side.equal?(@side)
+          @side, @sizes = side, @found_payload.each(side, @found)
+          @widest = @sizes.is_a?(Array) ? @sizes.max : @sizes
+        end
+        level = @joined + @marked
+        @bound = level + (picks ? positions.length : 1) * @widest
+        @last = [level, frame, @sizes, @widest, positions, picks, fresh]
       end
 
       # The most held at once so far. While the rows joined since the last candidates hold more than all that
@@ -74,12 +79,19 @@ module JedNative
         @most
       end
 
+      # What the values of a joined frame hold beside their slots. The last one is asked for again as it leaves.
+      def total(frame)
+        return @total if frame.equal?(@frame)
+        @frame = frame
+        @total = @payload.total(frame)
+      end
+
       # Whether it needs to know which rows of the relation are matched for the first time.
       def marks? = @mark.positive?
 
       # Adds the rows of a frame that hold nothing else while they are made.
       def add(frame)
-        @joined += frame.length * @row + @payload.total(frame) if frame
+        @joined += frame.length * @row + total(frame) if frame
         JoinFrames.decline if @joined + @marked > @room
         @most = @joined + @marked if @joined + @marked > @most
       end
@@ -89,33 +101,32 @@ module JedNative
       def waits? = @bound > @joined + @marked
 
       def measure
-        @most = [@most, peak(*@last)].max
+        @most = [@most, peak(@joined + @marked, *@last)].max
         @bound = 0
       end
 
-      def candidate_bytes(side, positions)
-        # A step mostly has one side for all of its frames.
-        @side, @sizes = side, @found_payload.each(side, @found) unless side.equal?(@side)
-        @sizes.values_at(*positions)
-      end
-
-      # The most held at the end of a left row: what is joined by then, and its own candidates.
-      def peak(level, frame, found, count, picks, fresh)
+      # The most held at the end of a left row: what is joined by then, up to `level` at the last of them, and
+      # its own candidates. From the last to the first, till no row before can have been at more than that or
+      # than what is `reached` since.
+      def peak(reached, level, frame, sizes, widest, positions, picks, fresh)
+        index = positions.length
+        widest *= index unless picks.nil? || picks.uniq.length == index
+        return reached if level + widest <= reached
         rows = @payload.each(frame, @row) if frame
-        joined = frame ? frame.length : 0
+        out = frame ? frame.length : 0
         lefts = frame&.picks
-        most = index = out = 0
-        while index < count
-          left = picks ? picks[index] : index
-          held = 0
-          while index < count && (picks ? picks[index] : index) == left
-            held += found.is_a?(Array) ? found[index] : found
-            index += 1
+        most = reached
+        while index.positive? && level + widest > most
+          left = picks ? picks[index - 1] : index - 1
+          while out.positive? && (lefts ? lefts[out - 1] : out - 1) > left
+            out -= 1
+            level -= rows.is_a?(Array) ? rows[out] : rows
+            level -= @mark if fresh && fresh[out]
           end
-          while out < joined && (lefts ? lefts[out] : out) <= left
-            level += rows.is_a?(Array) ? rows[out] : rows
-            level += @mark if fresh && fresh[out]
-            out += 1
+          held = 0
+          while index.positive? && (picks ? picks[index - 1] : index - 1) == left
+            index -= 1
+            held += sizes.is_a?(Array) ? sizes[positions[index]] : sizes
           end
           most = level + held if level + held > most
         end
@@ -191,11 +202,14 @@ module JedNative
     # The rows that leave the join, after the WHERE that is left.
     def leave(frame)
       @left += frame.length
-      @kept += frame.length * row(@plan.input_width) + whole.total(frame)
+      @kept += frame.length * row(@plan.input_width) + @stages.last.total(frame)
     end
 
-    # What each row of a frame that leaves takes up, or one number for all.
-    def sizes(frame) = whole.each(frame, row(@plan.input_width))
+    # What each of the rows `at` some positions of a frame that leaves takes up.
+    def sizes(frame, at)
+      sizes = whole.each(frame, row(@plan.input_width), at)
+      sizes.is_a?(Array) ? sizes : Array.new(at.length, sizes)
+    end
 
     # Reserves what the join holds till the last row is joined, and keeps the joined rows held. Answers their owner.
     def finish_join(engine)

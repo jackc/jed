@@ -268,7 +268,7 @@ module JedNative
       rows = projected = nil
       done = join_attempt(plan, :sort) do |join, frames, footprint|
         reader = JoinedRowReader.new(self, plan, join.definitions)
-        sizes = RowSizes.new(footprint) if footprint && keep && !@spilling
+        sizes = RowSizes.new(footprint) if footprint && keep && !@spilling && !reader.late?
         taken = ColumnSort::HeldRows.new(join, plan.order, keep, sizes)
         seen = keys = 0
         order = catch(:wide) do
@@ -281,7 +281,10 @@ module JedNative
           taken.sorted
         end
         JoinFrames.decline if order == :full
-        account_sort(plan, footprint, seen * plan.order.length * MemorySchedule::VALUE + keys, sizes&.sum(order)) if footprint
+        if footprint
+          kept = sizes ? sizes.sum(order) : reader.reserved(KeyOrder.gather(taken.rows, order), footprint) if keep && !@spilling
+          account_sort(plan, footprint, seen * plan.order.length * MemorySchedule::VALUE + keys, kept)
+        end
         projected = reader.projected?
         rows = reader.finished(KeyOrder.gather(taken.rows, row_window(plan, order)))
         true
@@ -317,10 +320,7 @@ module JedNative
 
       def ranks? = false
 
-      def take(frame, slots)
-        @frame, @measured = frame, @footprint.sizes(frame) unless @frame.equal?(frame)
-        @sizes.concat(@measured.is_a?(Array) ? @measured.values_at(*slots) : Array.new(slots.length, @measured))
-      end
+      def take(frame, slots) = @sizes.concat(@footprint.sizes(frame, slots))
 
       def keep(numbers) = @sizes = KeyOrder.gather(@sizes, numbers)
       def sum(numbers) = KeyOrder.gather(@sizes, numbers).sum
@@ -391,8 +391,14 @@ module JedNative
 
       def finished(rows)
         return rows unless late?
-        rows.flat_map { |number| read(@frames.fetch(number >> PLACE_BITS), [number & (1 << PLACE_BITS) - 1]) }
+        rows.flat_map { |number| read(*place(number)) }
       end
+
+      # What those rows take up as joined rows.
+      def reserved(rows, footprint) = rows.sum { |number| footprint.sizes(*place(number)).sum }
+
+      # The frame of a row, and its position there.
+      def place(number) = [@frames.fetch(number >> PLACE_BITS), [number & (1 << PLACE_BITS) - 1]]
 
       def read(frame, slots)
         @widest = [@widest, @fixed + @texts.sum { |slot| frame.column(slot).widest } + @free.sum { |slot| JoinedRowSize.payloads(frame, slot).max }].max
