@@ -3610,19 +3610,21 @@ module JedNative
     # Decode a decimal value's body (flags + u16 scale + u16 ndigits + base-10^4 groups). Shared by the
     # inline decimal branch and by external reconstruction (a spilled decimal's payload is this body).
     def decode_decimal_body(buf, pos)
-      fb, pos = take(buf, pos, 1)
-      scb, pos = take(buf, pos, 2)
-      ndb, pos = take(buf, pos, 2)
+      flags = byte_at(buf, pos)
+      byte_at(buf, pos + 4)
+      scale, groups = buf.unpack("nn", offset: pos + 1)
+      pos += 5
+      raise "unexpected end of page data" if pos + 2 * groups > buf.bytesize
+
       coeff = 0
-      ndb.unpack1("n").times do
-        gb, pos = take(buf, pos, 2)
-        raise "decimal digit group out of range" if gb.unpack1("n") > 9999
+      buf.unpack("n#{groups}", offset: pos).each do |group|
+        raise "decimal digit group out of range" if group > 9999
 
-        coeff = coeff * 10_000 + gb.unpack1("n")
+        coeff = coeff * 10_000 + group
       end
-      raise "decimal flags have reserved bits" unless (fb.getbyte(0) & ~1).zero?
+      raise "decimal flags have reserved bits" unless (flags & ~1).zero?
 
-      [render_decimal((fb.getbyte(0) & 1) != 0, scb.unpack1("n"), coeff), pos]
+      [render_decimal((flags & 1) != 0, scale, coeff), pos + 2 * groups]
     end
 
     # Reconstruct a value from the P(v) content gathered from its overflow chain (large-values.md §12).
@@ -3783,16 +3785,20 @@ module JedNative
     def read_uvarint(buf, pos)
       result = 0
       shift = 0
-      loop do
-        b, pos = take(buf, pos, 1)
-        byte = b.getbyte(0)
+      while true
+        byte = byte_at(buf, pos)
+        pos += 1
+        return [byte, pos] if byte < 0x80 && shift.zero?
+
         result |= (byte & 0x7f) << shift
-        return [result, pos] if (byte & 0x80).zero?
+        return [result, pos] if byte < 0x80
 
         shift += 7
         raise "jsonb varint overflows u64" if shift >= 64
       end
     end
+
+    def byte_at(buf, pos) = buf.getbyte(pos) || raise("unexpected end of page data")
 
     # Read a varbytes body (v94): a varint byte length of at most five bytes, the shortest encoding of
     # a u32, then that many bytes -> [bytes, pos].
@@ -3821,8 +3827,8 @@ module JedNative
     # Ruby form -> [node, pos]. A nonzero flag nibble or the reserved NTAG_STRING_DICT (0x5) is data
     # corruption (XX001 in the cores). Numbers decode to [:num, rendered-decimal-string].
     def decode_jsonb_body(buf, pos)
-      tb, pos = take(buf, pos, 1)
-      tag = tb.getbyte(0)
+      tag = byte_at(buf, pos)
+      pos += 1
       raise "jsonb node tag has a reserved flag bit set" if (tag & 0xf0) != 0
 
       case tag & 0x0f
@@ -3848,8 +3854,8 @@ module JedNative
         count, pos = read_uvarint(buf, pos)
         members = []
         count.times do
-          ktb, pos = take(buf, pos, 1)
-          ktag = ktb.getbyte(0)
+          ktag = byte_at(buf, pos)
+          pos += 1
           raise "jsonb object key is not a string node" unless (ktag & 0x0f) == 0x4 && (ktag & 0xf0).zero?
 
           key, pos = read_jsonb_string(buf, pos)
@@ -3865,7 +3871,7 @@ module JedNative
     def read_jsonb_string(buf, pos)
       len, pos = read_uvarint(buf, pos)
       sb, pos = take(buf, pos, len)
-      [sb.dup.force_encoding("UTF-8"), pos]
+      [sb.force_encoding("UTF-8"), pos]
     end
 
     # Decode an array value body (inverse of encode_array_body, spec/design/array.md §4): ndim u8 ‖
