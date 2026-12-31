@@ -25,8 +25,9 @@ module JedNative
     end
 
     # A set-returning function: `arguments` read the preceding relations as
-    # outer level 0. `scope` is a catalog relation's database.
-    FunctionSource = Struct.new(:name, :arguments, :call, :signature, :scope, keyword_init: true)
+    # outer level 0. `scope` is a catalog relation's database. `left_scope` is the columns of those
+    # relations, one array for all their rows: the plans of subqueries are kept by the scopes around them.
+    FunctionSource = Struct.new(:name, :arguments, :call, :signature, :scope, :left_scope, keyword_init: true)
 
     Join = Struct.new(:kind, :on)
     OrderSlot = Struct.new(:slot, :descending, :nulls_first, :collation)

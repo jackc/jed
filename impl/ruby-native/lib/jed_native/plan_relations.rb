@@ -527,9 +527,12 @@ module JedNative
 
     def function_rows(plan, index, left, mask)
       relation = plan.relations[index]
-      scope = plan.relations.first(index).flat_map(&:columns)
       enclosing, @underway.relation_mask = @underway.relation_mask, mask
-      result = relation.lateral ? correlated(scope, left) { source_relation(relation.source) } : source_relation(relation.source)
+      result = if relation.lateral
+                 scope = relation.function.left_scope ||= plan.relations.first(index).flat_map(&:columns)
+                 correlated(scope, left) { source_relation(relation.source) }
+               else source_relation(relation.source)
+               end
       stage_result(result, mask)
     ensure
       @underway.relation_mask = enclosing

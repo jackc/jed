@@ -2,7 +2,7 @@
 # (spec/design/cost.md §3 "Subqueries"): an ORDER BY key that names an output column, and each
 # reference to a view. So does the compilation of a regular expression (regex.md §5). The rows
 # match PostgreSQL; the cost is jed's. Format: ../../../design/conformance.md.
-# requires: ddl.create_table, ddl.primary_key, ddl.view, dml.insert, dml.insert_multi_row, query.select, query.order_by, query.where_eq, query.comparison_order, query.join_inner, query.union, query.distinct, query.aggregates, query.subquery_scalar, query.subquery_in, query.subquery_correlated, expr.case, expr.arithmetic, expr.regex_match, types.i32, types.i64, types.text, resource.cost_metering
+# requires: ddl.create_table, ddl.primary_key, ddl.view, dml.insert, dml.insert_multi_row, query.select, query.order_by, query.where_eq, query.comparison_order, query.join_inner, query.union, query.distinct, query.aggregates, query.subquery_scalar, query.subquery_in, query.subquery_correlated, expr.case, expr.arithmetic, expr.regex_match, query.set_returning, func.unnest, types.array, types.i32, types.i64, types.text, resource.cost_metering
 
 statement ok
 CREATE TABLE a (id i32 PRIMARY KEY, g i32, t text)
@@ -129,4 +129,33 @@ query I nosort
 SELECT count(*) FROM r UNION ALL SELECT count(*) FROM r
 ----
 2
+2
+
+# --- a function in FROM, called for each row before it ------------------------------------------
+
+# The subquery in its arguments runs again for each row, but its pattern compiles once.
+# cost: 121
+query II nosort
+SELECT a.id, x FROM a, generate_series(1, (SELECT 2 WHERE a.t ~ 'b+$')) x ORDER BY 1, 2
+----
+1
+1
+1
+2
+2
+1
+2
+2
+
+# cost: 370
+query II nosort
+SELECT a.id, x FROM a, unnest(ARRAY[a.g, (SELECT b.id FROM b WHERE b.id = a.id AND a.t ~ 'b+$')]) x WHERE x > 0 ORDER BY 1, 2
+----
+1
+1
+2
+1
+2
+2
+3
 2
