@@ -76,6 +76,9 @@ module NativeValueListsTests
       Lookups::TALLY.clear
       outcome(database, 'SELECT count(*) FROM t WHERE k IN (1, 2, 3, 4, 5, 6, 7, 8, 9)', [], { :@native_compilation_immediate => true }, nil)
       assert(Lookups::TALLY[JedNative::ColumnLookups::ListedValues] == 1, "a column program tested IN with #{Lookups::TALLY}")
+      # An array of strings is cast whatever parameters stand beside it.
+      cast = outcome(database, "SELECT count(*) FROM t WHERE m = $1 AND k = ANY(ARRAY['7', '14', '21']::i64[])", [3], {}, nil)
+      assert(cast[1] == [[2]], "an array of strings beside a parameter gave #{cast}")
       # More values than one stack has room for.
       long = outcome(database, "SELECT count(*) FROM t WHERE id IN (#{(100..5000).to_a.join(', ')}) AND s <> 'x'", [], {}, nil)
       assert(long[1] == [[301]], "a list of 4901 values found #{long[1]}")

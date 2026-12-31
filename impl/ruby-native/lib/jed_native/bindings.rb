@@ -632,7 +632,7 @@ module JedNative
         # A parameter-free constructor has its own source type. An explicit
         # outer cast may convert that array, and multidimensional constructors
         # keep the same SQL element type rather than adding a type dimension.
-        element = !@count.zero? && wanted&.end_with?('[]') ? wanted[0...-2] : nil
+        element = wanted&.end_with?('[]') && parameterized?(args) ? wanted[0...-2] : nil
         text_elements(unify(args, scope, element).sub(/\[\]\z/, '') + '[]')
       when :row
         (node[:args] || node[:elements] || node[:values] || []).each { |arg| expression(arg, scope) }
@@ -823,6 +823,14 @@ module JedNative
       nodes = nodes.reject { |node| node[:kind] == :param } if untyped == 'text' && container?(type)
       nodes.each { |node| expression(node, scope, type) } if @count.positive? && known?(type)
       type
+    end
+
+    def parameterized?(node)
+      case node
+      when Array then node.any? { |child| parameterized?(child) }
+      when Hash then node[:kind] == :param || node.each_value.any? { |child| parameterized?(child) }
+      else false
+      end
     end
 
     # The parameter below the signs of `node`, if that is all there is.
