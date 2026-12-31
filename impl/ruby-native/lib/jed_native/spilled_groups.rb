@@ -267,8 +267,7 @@ module JedNative
     # What a JSON aggregate keeps of an input. A json one keeps no image of NULL.
     def json_image(value, argument)
       return if value.nil? && !binary?
-      image = @engine.json_image_value(value, argument.type, argument, binary: binary?)
-      JsonValue.new(image.value, binary: binary?, source: binary? ? nil : image.to_s)
+      @engine.json_image_value(value, argument.type, argument, binary: binary?)
     end
   end
 

@@ -646,7 +646,7 @@ module JedNative
     def builtin_json_object_keys(_name, args, _context, _arg_types)
       a = args[0]
       raise Error.new('22023', 'cannot call object_keys on a non-object') unless a.value.is_a?(Hash)
-      a.value.keys.sort_by { |k| [k.bytesize, k.b] }
+      JsonValue.ordered_keys(a.value)
     end
 
     def builtin_json_array_elements(name, args, _context, _arg_types)
@@ -658,7 +658,7 @@ module JedNative
     def builtin_json_each(name, args, _context, _arg_types)
       a = args[0]
       raise Error.new('22023', 'cannot call each on a non-object') unless a.value.is_a?(Hash)
-      a.value.keys.sort_by { |k| [k.bytesize, k.b] }.map { |k| v = JsonValue.new(a.value[k], binary: a.binary); [k, name.end_with?('_text') ? v.text : v] }
+      JsonValue.ordered_keys(a.value).map { |k| v = JsonValue.new(a.value[k], binary: a.binary); [k, name.end_with?('_text') ? v.text : v] }
     end
 
     def builtin_json_strip_nulls(_name, args, _context, _arg_types)

@@ -79,7 +79,19 @@ module JedNative
     end
 
     def json_image_value(value, type, expression = nil, binary: true)
-      JsonValue.parse(json_image_text(value, type, expression), binary: binary)
+      return JsonValue.new(json_image_node(value, type, expression)) if binary
+      JsonValue.new(json_image_node(value, type, expression, binary: false), binary: false, source: json_image_text(value, type, expression))
+    end
+
+    # What reading the image's text gives, without the text where the value shows it.
+    def json_image_node(value, type, expression = nil, binary: true)
+      case value
+      when nil, true, false, Decimal then return value
+      when Integer then return Decimal.new(value)
+      when String then return value if value.instance_of?(String)
+      when JsonValue then return value.value if value.binary
+      end
+      JsonValue.parse(json_image_text(value, type, expression), binary: binary).value
     end
 
     def json_key_text(value, type)
@@ -104,46 +116,63 @@ module JedNative
         args = args[0...-1] + array.map { Expression.new(kind: :literal, type: type) }
         values.concat(array)
       end
-      charge_checked(values.length + zone_render_count(values)) if name.include?('_build_')
-      if %w[json_object jsonb_object].include?(name)
-        return nil if values.any?(&:nil?)
-        if values.length == 2
-          raise Error.new('2202E', 'arrays must be one-dimensional') if values.any? { |v| v.dimensions.length > 1 }
-          raise Error.new('2202E', 'mismatched array dimensions') unless values[0].length == values[1].length
-          pairs = values[0].zip(values[1])
-        else
-          dims = values[0].dimensions
-          raise Error.new('2202E', 'array must have two columns') if dims.length > 2 || dims.length == 2 && dims[1] != 2
-          raise Error.new('2202E', 'array must have an even number of elements') unless values[0].length.even?
-          pairs = values[0].each_slice(2).to_a
-        end
-        charge_checked(pairs.length)
-        text = '{' + pairs.map do |key, value|
-          raise Error.new('22004', 'null JSON object key') if key.nil?
-          JsonValue.escape(key) + ' : ' + (value.nil? ? 'null' : JsonValue.escape(value))
-        end.join(', ') + '}'
-      elsif name.end_with?('_build_array')
-        text = '[' + values.each_with_index.map { |value, i| json_image_text(value, args[i].type, args[i]) }.join(', ') + ']'
-      elsif name.end_with?('_build_object')
-        raise Error.new('22023', 'argument list must have even number of elements') unless values.length.even?
-        pairs = []
-        0.step(values.length - 1, 2) do |i|
-          key = values[i]
-          raise Error.new(binary ? '22023' : '22004', 'JSON object key must not be null') if key.nil?
-          raise Error.new('22023', 'JSON object key must be scalar') if key.is_a?(Array) || key.is_a?(JsonValue)
-          pairs << JsonValue.escape(json_key_text(key, args[i].type)) + ' : ' + json_image_text(values[i + 1], args[i + 1].type, args[i + 1])
-        end
-        text = '{' + pairs.join(', ') + '}'
-      else
-        return nil if values[0].nil? || values.length > 1 && values[1].nil?
-        charge_zone_renders(values[0])
-        text = json_image_text(values[0], args[0].type, args[0], pretty: values[1] == true)
-      end
-      result = JsonValue.parse(text, binary: binary)
-      unless respond_to?(:growth_constant?) && growth_constant?(expression)
-        charge_checked(defined?(LogicalMemory) ? LogicalMemory.payload(result, expression.type) : binary ? JsonValue.payload(result.value) : text.bytesize)
-      end
+      result = case name
+               when 'json_build_object', 'jsonb_build_object' then built_json_object(values, args, binary)
+               when 'json_build_array', 'jsonb_build_array' then built_json_array(values, args, binary)
+               when 'json_object', 'jsonb_object' then paired_json_object(values, binary)
+               else
+                 return nil if values[0].nil? || values.length > 1 && values[1].nil?
+                 charge_zone_renders(values[0])
+                 if values[1] == true then JsonValue.parse(json_image_text(values[0], args[0].type, args[0], pretty: true), binary: binary)
+                 else json_image_value(values[0], args[0].type, args[0], binary: binary)
+                 end
+               end
+      return if result.nil?
+      charge_checked(LogicalMemory.payload(result, expression.type)) unless growth_constant?(expression)
       result
+    end
+
+    def built_json_array(values, args, binary)
+      charge_checked(values.length + zone_render_count(values))
+      text = "[#{values.each_with_index.map { |value, i| json_image_text(value, args[i].type, args[i]) }.join(', ')}]" unless binary
+      JsonValue.new(values.each_with_index.map { |value, i| json_image_node(value, args[i].type, args[i], binary: binary) }, binary: binary, source: text)
+    end
+
+    def built_json_object(values, args, binary)
+      charge_checked(values.length + zone_render_count(values))
+      raise Error.new('22023', 'argument list must have even number of elements') unless values.length.even?
+      0.step(values.length - 1, 2) do |i|
+        key = values[i]
+        raise Error.new(binary ? '22023' : '22004', 'JSON object key must not be null') if key.nil?
+        raise Error.new('22023', 'JSON object key must be scalar') if key.is_a?(Array) || key.is_a?(JsonValue)
+      end
+      object, members = {}, []
+      0.step(values.length - 1, 2) do |i|
+        key, value, argument = json_key_text(values[i], args[i].type), values[i + 1], args[i + 1]
+        key = String.new(key) unless key.instance_of?(String)
+        object[key] = json_image_node(value, argument.type, argument, binary: binary)
+        members << "#{JsonValue.escape(key)} : #{json_image_text(value, argument.type, argument)}" unless binary
+      end
+      JsonValue.new(object, binary: binary, source: binary ? nil : "{#{members.join(', ')}}")
+    end
+
+    # An object of the texts in one or two arrays, or nil when one of them is NULL.
+    def paired_json_object(values, binary)
+      return if values.any?(&:nil?)
+      if values.length == 2
+        raise Error.new('2202E', 'arrays must be one-dimensional') if values.any? { |v| v.dimensions.length > 1 }
+        raise Error.new('2202E', 'mismatched array dimensions') unless values[0].length == values[1].length
+        pairs = values[0].zip(values[1])
+      else
+        dims = values[0].dimensions
+        raise Error.new('2202E', 'array must have two columns') if dims.length > 2 || dims.length == 2 && dims[1] != 2
+        raise Error.new('2202E', 'array must have an even number of elements') unless values[0].length.even?
+        pairs = values[0].each_slice(2).to_a
+      end
+      charge_checked(pairs.length)
+      raise Error.new('22004', 'null JSON object key') if pairs.any? { |key, _| key.nil? }
+      text = "{#{pairs.map { |key, value| "#{JsonValue.escape(key)} : #{value.nil? ? 'null' : JsonValue.escape(value)}" }.join(', ')}}"
+      JsonValue.parse(text, binary: binary)
     end
   end
   Engine.prepend(JsonImages)

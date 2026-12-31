@@ -170,9 +170,9 @@ module JedNative
         seen = true
         next if strict && value.nil?
         charge_checked(1 + zone_render_count(value))
-        converted = json_image_value(value, argument.type, argument, binary: binary)
+        next data << json_image_node(value, argument.type, argument) if binary
+        converted = json_image_value(value, argument.type, argument, binary: false)
         data << converted.value
-        next if binary
         # PostgreSQL starts a new line before an array or composite element.
         texts << (value.is_a?(ArrayValue) || value.is_a?(CompositeValue) ? ", \n " : ', ') unless texts.empty?
         texts << converted.to_s
@@ -199,9 +199,10 @@ module JedNative
         raise Error.new('22030', 'duplicate JSON object key') if unique && keys[key]
         keys[key] = true
         next if skipped
-        converted = json_image_value(value, expression.args[1].type, expression.args[1], binary: binary)
+        next data[key] = json_image_node(value, expression.args[1].type, expression.args[1]) if binary
+        converted = json_image_value(value, expression.args[1].type, expression.args[1], binary: false)
         data[key] = converted.value
-        pairs << JsonValue.escape(key) + ' : ' + converted.to_s unless binary
+        pairs << "#{JsonValue.escape(key)} : #{converted}"
       end
       AggregateState.new(add, -> { JsonValue.new(data.dup, binary: binary, source: binary ? nil : "{ #{pairs.join(', ')} }") if seen })
     end

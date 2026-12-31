@@ -7,7 +7,7 @@ module JedNative
     include Comparable
     attr_reader :value, :binary, :source
     def initialize(value, binary: true, source: nil)
-      self.class.validate_depth(value)
+      self.class.validate_depth(value) if value.is_a?(Hash) || value.is_a?(Array)
       @value, @binary, @source = value, binary, source
       freeze
     end
@@ -16,11 +16,11 @@ module JedNative
       pending = [[value, 0]]
       until pending.empty?
         node, depth = pending.pop
-        next unless node.is_a?(Hash) || node.is_a?(Array)
         depth += 1
         raise Error.new('54001', "json nesting depth exceeds the maximum of #{JsonParser::MAX_DEPTH}") if depth > JsonParser::MAX_DEPTH
-        children = node.is_a?(Hash) ? node.values : node
-        children.each { |child| pending << [child, depth] }
+        if node.is_a?(Hash) then node.each_value { |child| pending << [child, depth] if child.is_a?(Hash) || child.is_a?(Array) }
+        else node.each { |child| pending << [child, depth] if child.is_a?(Hash) || child.is_a?(Array) }
+        end
       end
     end
     def self.parse(text, binary: false)
@@ -32,7 +32,8 @@ module JedNative
     def self.from_ruby(value, binary: true)
       return new(value.value, binary: binary) if value.is_a?(self)
       data = case value
-             when nil, true, false, Integer, Decimal, String then value
+             when nil, true, false, Decimal, String then value
+             when Integer then Decimal.new(value)
              when Bpchar then value.to_s
              when Float then value.finite? ? Decimal.parse(value.to_s) : Types.format(value)
              when CompositeValue
@@ -43,8 +44,10 @@ module JedNative
              end
       new(data, binary: binary)
     end
+    ESCAPED = /["\\\x00-\x1f]/
     def self.escape(text)
-      '"' + text.gsub(/["\\\x00-\x1f]/) do |char|
+      return "\"#{text}\"" unless text.match?(ESCAPED)
+      '"' + text.gsub(ESCAPED) do |char|
         case char
         when '"' then '\\"'
         when '\\' then '\\\\'
@@ -71,12 +74,17 @@ module JedNative
         '[' + children.join(spaces ? ', ' : ',') + ']'
       when Hash
         return pretty ? "{\n#{' ' * (4 * level)}}" : '{}' if value.empty?
-        keys = value.keys.sort_by { |k| [k.bytesize, k.b] }
-        children = keys.map { |k| escape(k) + (spaces ? ': ' : ':') + render(value[k], spaces: spaces, pretty: pretty, level: level + 1) }
+        children = ordered_keys(value).map { |k| escape(k) + (spaces ? ': ' : ':') + render(value[k], spaces: spaces, pretty: pretty, level: level + 1) }
         return "{\n#{' ' * (4 * (level + 1))}#{children.join(",\n" + ' ' * (4 * (level + 1)))}\n#{' ' * (4 * level)}}" if pretty
         '{' + children.join(spaces ? ', ' : ',') + '}'
       else raise Error.new('42804', 'unsupported JSON value')
       end
+    end
+    # The keys of an object in canonical order: by length, then by their bytes.
+    def self.ordered_keys(object)
+      keys = object.keys
+      return keys if keys.length < 2
+      keys.sort! { |a, b| a.bytesize == b.bytesize ? a <=> b : a.bytesize <=> b.bytesize }
     end
     def to_s = @source || self.class.render(@value, spaces: @binary)
     def tree
@@ -113,16 +121,16 @@ module JedNative
       case value
       when String then value.bytesize
       when Integer, Decimal
-        number = Decimal.parse(value)
-        return 0 if number.zero?
-        4 * ((number.coefficient.abs.to_s.length + 3) / 4)
+        coefficient = value.is_a?(Decimal) ? value.coefficient : value
+        coefficient.zero? ? 0 : 4 * ((Decimal.digits(coefficient) + 3) / 4)
       when Array then value.sum { |item| 32 + payload(item) }
       when Hash then value.sum { |key, item| key.bytesize + 32 + payload(item) }
       else 0
       end
     end
     def pretty = self.class.render(@value, pretty: true)
-    def text = @value.nil? ? nil : @value.is_a?(String) ? @value : self.class.render(@value)
+    def text = self.class.node_text(@value)
+    def self.node_text(node) = node.nil? || node.is_a?(String) ? node : render(node)
     def type_name
       case @value
       when nil then 'null'
@@ -160,8 +168,8 @@ module JedNative
       when Hash
         cmp = a.length <=> b.length
         return cmp unless cmp.zero?
-        ak = a.keys.sort_by { |k| [k.bytesize, k.b] }
-        bk = b.keys.sort_by { |k| [k.bytesize, k.b] }
+        ak = ordered_keys(a)
+        bk = ordered_keys(b)
         ak.each_index do |i|
           cmp = (ak[i] <=> bk[i])
           return cmp unless cmp.zero?
@@ -235,8 +243,7 @@ module JedNative
         end
       else raise Error.new('0A000', "JSON operator #{op} not implemented")
       end
-      wrapped = self.class.new(node, binary: @binary)
-      op.end_with?('>>') ? wrapped.text : wrapped
+      op.end_with?('>>') ? self.class.node_text(node) : self.class.new(node, binary: @binary)
     end
     def eql?(other) = other.is_a?(JsonValue) && self == other
     def hash = @value.hash

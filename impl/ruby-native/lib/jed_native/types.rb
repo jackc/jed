@@ -67,10 +67,11 @@ module JedNative
       new(coefficient, fraction.length - exponent)
     end
 
-    # The value of digits with a decimal point between them and perhaps a minus sign, nil for other text.
+    # The value of digits, perhaps with a decimal point between them and a minus sign, nil for other text.
     def self.parse_plain(text)
-      return unless text.instance_of?(String) && text.match?(/\A-?\d+\.\d+\z/)
-      new(text.delete('.').to_i, text.length - text.index('.') - 1)
+      return unless text.instance_of?(String) && text.match?(/\A-?\d+(?:\.\d+)?\z/)
+      point = text.index('.')
+      point ? new(text.delete('.').to_i, text.length - point - 1) : new(text.to_i)
     end
 
     def to_s
@@ -1259,7 +1260,7 @@ module JedNative
       when Integer, Decimal then [:num, value.to_s]
       when String then [:str, value]
       when Array then [:arr, value.map { |v| json_storage_node(v) }]
-      when Hash then [:obj, value.keys.sort_by { |key| [key.bytesize, key.b] }.map { |key| [key, json_storage_node(value[key])] }]
+      when Hash then [:obj, JsonValue.ordered_keys(value).map { |key| [key, json_storage_node(value[key])] }]
       end
     end
     def json_from_storage_node(node)

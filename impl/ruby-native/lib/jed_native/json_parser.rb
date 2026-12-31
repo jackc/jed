@@ -7,14 +7,16 @@ module JedNative
     MAX_DEPTH = 256
     # Levels read on one VM stack.
     STACK_SLICE = 32
-    # A string with nothing to decode or reject.
-    PLAIN_STRING = /\G"[^"\\\x00-\x1f]*"/
     STRING_RUN = /\G[^"\\\x00-\x1f]+/
     NUMBER = /\G-?(?:0|[1-9][0-9]*)(?:\.[0-9]+|(?!\.))(?:[eE][+-]?[0-9]+|(?![eE]))(?![0-9A-Za-z_\u{80}-\u{10ffff}])/
     # What PostgreSQL reads as one number token before it finds the token malformed.
     NUMBER_RUN = /\G-?(?:0|[1-9][0-9]*)?(?:\.[0-9]*)?(?:[eE][+-]?[0-9]*)?[0-9A-Za-z_\u{80}-\u{10ffff}]*/
     WORD = /\G[0-9A-Za-z_\u{80}-\u{10ffff}]+/
-    PUNCTUATION = '{}[],:'.bytes.freeze
+    PUNCTUATION = '{}[],:'.bytes.to_h { |byte| [byte, true] }.freeze
+    # What a string holds that the bytes between its quotes do not show, or that it may not hold.
+    ENCODED = /[\\\x00-\x1f]/
+    # The most digits of a number read byte by byte, which stays an immediate Integer.
+    SHORT_DIGITS = 17
     KEYWORDS = { 'true' => true, 'false' => false, 'null' => nil }.freeze
     ESCAPES = { '"' => '"', '\\' => '\\', '/' => '/', 'b' => "\b", 'f' => "\f", 'n' => "\n", 'r' => "\r", 't' => "\t" }.freeze
 
@@ -56,18 +58,46 @@ module JedNative
       @start = @finish
       if byte.nil? then @token = nil
       elsif byte == 34 then @token = :string; string
-      elsif PUNCTUATION.include?(byte)
+      elsif PUNCTUATION.key?(byte)
         @token = byte
         @finish += 1
       elsif byte == 45 || byte.between?(48, 57)
-        finish = match(NUMBER) or invalid_token(match(NUMBER_RUN))
-        @token, @finish = :number, finish
+        @token = :number
+        return if short_number(byte)
+        @content = nil
+        @finish = match(NUMBER) || invalid_token(match(NUMBER_RUN))
       else
         finish = match(WORD) or invalid_token(@start + 1)
         word = @text.byteslice(@start...finish)
         invalid_token(finish) unless KEYWORDS.key?(word)
         @token, @content, @finish = :word, KEYWORDS[word], finish
       end
+    end
+
+    # Reads a number of a few digits that a delimiter follows. Any other is left to the pattern.
+    def short_number(byte)
+      negative = byte == 45
+      place = first = negative ? @finish + 1 : @finish
+      number = 0
+      while (byte = @text.getbyte(place)) && byte >= 48 && byte <= 57
+        number = number * 10 + byte - 48
+        place += 1
+        return false if place - first > SHORT_DIGITS
+      end
+      digits, scale = place - first, 0
+      return false if digits.zero? || digits > 1 && @text.getbyte(first) == 48
+      if byte == 46
+        point = place
+        while (byte = @text.getbyte(place += 1)) && byte >= 48 && byte <= 57
+          number = number * 10 + byte - 48
+          return false if place - first > SHORT_DIGITS
+        end
+        scale = place - point - 1
+        return false if scale.zero?
+      end
+      return false unless byte.nil? || byte == 44 || byte == 125 || byte == 93 || byte == 32 || byte == 10 || byte == 13 || byte == 9
+      @content, @finish = Decimal.new(negative ? -number : number, scale), place
+      true
     end
 
     def value
@@ -80,7 +110,7 @@ module JedNative
     def scalar
       expected('JSON value') unless @token.is_a?(Symbol)
       start, finish, content = @start, @finish, @content
-      number = @text.byteslice(start...finish) if @token == :number
+      number = @text.byteslice(start...finish) if @token == :number && content.nil?
       advance
       content = Decimal.parse(number) if number
       record(:scalar, start, finish, content, [])
@@ -145,9 +175,9 @@ module JedNative
     end
 
     def string
-      if (finish = match(PLAIN_STRING))
-        @content = @text.byteslice((@start + 1)...(finish - 1))
-        @finish = finish
+      finish = @text.byteindex('"', @start + 1)
+      if finish && !(content = @text.byteslice((@start + 1)...finish)).match?(ENCODED)
+        @content, @finish = content, finish + 1
         return
       end
       @finish += 1

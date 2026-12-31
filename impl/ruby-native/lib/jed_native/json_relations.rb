@@ -116,7 +116,7 @@ module JedNative
         json_require_container(document, :object)
         document.decoded_value
         entries = if document.binary
-          document.value.keys.sort_by { |key| [key.bytesize, key.b] }.map { |key| [key, JsonValue.new(document.value[key])] }
+          JsonValue.ordered_keys(document.value).map { |key| [key, JsonValue.new(document.value[key])] }
         else
           document.tree[:children].map { |key, child, start, finish| [JsonParser.new(document.to_s.byteslice(start...finish)).parse, document.subtree(child)] }
         end
