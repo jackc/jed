@@ -18,6 +18,9 @@ module JedNative
 
       def cutoff? = @sort.cutoff
 
+      # The payload of all keys follows the rest.
+      def state = @sort ? [*super, 0] : super
+
       private
 
       def describe_sort(engine, plan, keep)

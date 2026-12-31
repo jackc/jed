@@ -139,6 +139,7 @@ module JedNative
       line('pool = @pool')
       line('work = 0')
       line('folding = 0') if folds
+      line('keyed = 0') if sort&.holds
       line('held = 0') if measured
       line("held, most = state[#{HELD}], state[#{MOST}]") if @tracked
       line('row = first - 1')
@@ -174,7 +175,8 @@ module JedNative
       end
       @lookups.each { |lookup| line("#{lookup[:input]}.probed(#{lookup[:segment][:count]})") }
       line("state[#{FILTERING}] += #{['work', *charges(filtering)].join(' + ')}")
-      line("state[#{FOLDING}] += #{['folding', *charges(folding)].join(' + ')}") if folds
+      line("state[#{FOLDING}] += #{['folding', *('keyed' if sort&.holds), *charges(folding)].join(' + ')}") if folds
+      line("state[#{SLOTS}] += keyed") if sort&.holds
       line("state[#{KEPT}] += #{kept[:count]}")
       line("state[#{SLOTS}] += #{@measured[:count]}") if measured
       line("state[#{SLOTS + 1}] += held") if measured
@@ -1295,12 +1297,13 @@ module JedNative
       line("slots, #{sort.keys.each_index.map { |index| "keys#{index}" }.join(', ')} = output")
     end
 
-    # Every row pays for its keys, whether the sort keeps it or not.
+    # Every row pays for its keys, whether the sort keeps it or not: text for its bytes and a decimal for its
+    # digit groups. A sort that holds its rows counts that apart from the work of computing the keys.
     def emit_sort_keys(sort)
       made = []
       values = sort.keys.map do |key|
         loaded(key).tap do |read|
-          key_work(read)
+          payload_work(read, sort.holds ? 'keyed' : @work)
           made << read if built?(key, read)
         end
       end
@@ -1310,9 +1313,6 @@ module JedNative
       line('slots << row')
       values.each_with_index { |read, index| line("keys#{index} << #{read.code}") }
     end
-
-    # Text pays for its bytes and a decimal for its digit groups.
-    def key_work(read) = payload_work(read, @work)
 
     # Adds the payload of a value (memory.md §3) to a local.
     def payload_work(read, total)

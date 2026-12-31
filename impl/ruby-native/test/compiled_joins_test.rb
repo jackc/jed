@@ -366,6 +366,7 @@ module NativeCompiledJoinsTests
     [:sort, 'SELECT t.id, u.c FROM t JOIN u ON t.a = u.id ORDER BY t.b + u.wide, t.id LIMIT 9'],
     [:sort, 'SELECT t.c, u.d FROM t LEFT JOIN u ON t.a = u.id ORDER BY t.b % 7 DESC, u.d * 2 LIMIT 30 OFFSET 4'],
     [:sort, 'SELECT t.id, t.d - u.d FROM t JOIN u ON t.a = u.id ORDER BY t.d - u.d'],
+    [:sort, 'SELECT t.id FROM t JOIN u ON t.a = u.id ORDER BY CASE WHEN t.b > 9 THEN t.b * 2 ELSE 0 END, t.c || u.c, t.d - u.d'],
     [:fold, 'SELECT u.flag, min(t.c), max(u.c), max(t.d), count(*) FROM t JOIN u ON t.a = u.id GROUP BY u.flag'],
     [:fold, 'SELECT min(t.c), max(t.c) FROM t LEFT JOIN u ON t.a = u.id']
   ].freeze

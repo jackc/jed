@@ -306,7 +306,7 @@ module JedNative
       true
     end
 
-    # Whether the bytes of the computed keys of a sort follow from what all keys owe.
+    # Whether the bytes of the computed keys of a sort follow from what all keys hold.
     def measured_sort?(plan)
       plan.order_expressions.length == plan.order.length || plan.order_expressions.all? { |key| JoinFootprint::SIZELESS.include?(key.type) }
     end
@@ -350,7 +350,7 @@ module JedNative
     end
 
     # Hands the rows of a join to a sort, and pays `width` for each and for its keys. Answers how many came,
-    # and what their keys owed.
+    # and what the values of their keys hold.
     def sort_frames(join, source, taken, width)
       inputs = column_inputs(join) or JoinFrames.decline
       state, room = join.state, values_room(false)
@@ -368,11 +368,10 @@ module JedNative
         end
         seen += frame.length
       end
-      keys = state[ColumnProgram::FOLDING] + taken.units
-      owed = seen * width + keys
+      owed = seen * width + state[ColumnProgram::FOLDING] + taken.units
       JoinFrames.decline if cost_limited? && owed >= cost_headroom
       debit(owed)
-      [seen, keys]
+      [seen, state[ColumnProgram::SLOTS] + taken.units]
     end
 
     # The rows of a frame as a sort holds them: finished ones where every projection names a column.
