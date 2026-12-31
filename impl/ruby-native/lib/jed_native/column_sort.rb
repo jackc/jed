@@ -156,6 +156,7 @@ module JedNative
           end
         end
         @total += sizes.sum
+        throw(:wide, :full) if @total > @room
         @sizes.concat(sizes) if @thins
       end
 
@@ -354,6 +355,7 @@ module JedNative
         @bounded = engine.spill_available?
         @widest = 0
         @rows = ColumnScans::BatchRows.new(plan, 0, @ordinals, nil) unless @projected
+        @stored = 0
       end
       # The digits of a decimal that has a typed form.
       DECIMAL_BYTES = MemorySchedule::DECIMAL_GROUP * (ColumnProgram::MAX_DIGITS / ColumnProgram::GROUP_DIGITS + 1)
@@ -364,8 +366,11 @@ module JedNative
         width = @fixed + @texts.sum { |ordinal| batch.column(ordinal)&.widest || 0 }
         width += @unformed.sum { |ordinal| batch.values(ordinal, slots).map { |value| LogicalMemory.payload(value) }.max || 0 } if @bounded
         @widest = width if width > @widest
-        return @rows.read(batch, slots) unless @projected
-        return @projected.map { |ordinal| batch.values(ordinal, slots) }.transpose if batch.is_a?(LeafBatch)
+        return @rows.read(batch, slots) || throw(:wide, :full) unless @projected
+        if batch.is_a?(LeafBatch)
+          throw(:wide, :full) if (@stored += @texts.sum { |ordinal| batch.large_bytes(ordinal, slots) }) > PlanColumns::RUN_VALUES
+          return @projected.map { |ordinal| batch.values(ordinal, slots) }.transpose
+        end
         slots.map { |slot| batch.row(slot).values_at(*@projected) }
       end
     end

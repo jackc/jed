@@ -229,6 +229,9 @@ module JedNative
       rows.each_with_object(stage_rows) { |row, output| output << row }
     end
 
+    # What the values that a projection builds may take up for each joined row, about as much as the row itself.
+    BUILT_BYTES = 64
+
     # Projects a join whose rows leave as they are joined. True when it did.
     def project_join(plan, output)
       return unless plan.relations.length > 1 && !plan.aggregate && plan.windows.empty? && !plan.distinct && !plan.distinct_on
@@ -239,12 +242,17 @@ module JedNative
         inputs = column_inputs(join) or JoinFrames.decline
         absent = inputs.include?(nil)
         rows = @spilling && !footprint ? scratch(HeldProjection) : ResidentProjection.new
-        seen = owed = 0
+        seen = owed = built = 0
         JoinSource.new(frames, footprint).each do |frame|
           # The whole join runs, but only the rows that LIMIT and OFFSET leave are projected.
           first, last = [skip - seen, 0].max, [stop ? stop - seen : frame.length, frame.length].min
           seen += frame.length
-          owed += project_frame(join, frame, first, last, inputs, absent, rows) if first < last
+          next unless first < last
+          spent, size = project_frame(join, frame, first, last, inputs, absent, rows)
+          # Untrusted statements may project far more than their ceiling allows, so each frame looks at it.
+          purse.test(owed += spent)
+          # The row lanes build the values of one row at a time.
+          JoinFrames.decline if (built += size) > PlanColumns::RUN_VALUES + seen * BUILT_BYTES && rows.is_a?(ResidentProjection)
         end
         # The rows pay as they leave. A ceiling between two of them is left to the row lanes.
         purse.test(owed)
@@ -345,15 +353,17 @@ module JedNative
     # and what their keys owed.
     def sort_frames(join, source, taken, width)
       inputs = column_inputs(join) or JoinFrames.decline
-      state = join.state
+      state, room = join.state, values_room(false)
       seen = 0
       source.each do |frame|
+        JoinFrames.decline if cost_limited? && seen * width + state[ColumnProgram::FOLDING] + taken.units >= cost_headroom
         columns = join.layout(false).ordinals.map { |slot| frame.column(slot) }
         dense = !inputs.include?(nil) && columns.all?(&:dense)
         values = join.layout(dense).ordinals.map { |slot| frame.column(slot).values }
         0.step(frame.length - 1, JoinSteps::FRAME_ROWS) do |first|
           last = [first + JoinSteps::FRAME_ROWS, frame.length].min
           join.kernel(dense).call(values, first, last, inputs, state, taken.cutoff, taken.output) or JoinFrames.decline
+          JoinFrames.decline if room && state[ColumnProgram::HELD] > room
           taken.take(frame) { |slots| yield frame, slots }
         end
         seen += frame.length
@@ -876,7 +886,7 @@ module JedNative
           @kernel = @scan.kernel(dense)
           @values = @scan.layout(dense).ordinals.map { |ordinal| batch.column(ordinal).values }
         end
-        state, slots = [0, 0, 0], []
+        state, slots = [0, 0, 0, 0], []
         @kernel.call(@values, first, first + count, @inputs, state, nil, slots) or JoinFrames.decline
         @purse.pay(state[ColumnProgram::FILTERING])
         slots.select! { |slot| @engine.passes?(@scan.rest, batch.row(slot)) } unless @scan.rest.empty?
@@ -1086,16 +1096,17 @@ module JedNative
 
     # Projections ---------------------------------------------------------------------
 
-    # Answers what the computed values of the rows owe beside the one unit of each.
+    # Answers what the computed values of the rows owe beside the one unit of each, and the bytes they take up.
     def project_frame(join, frame, from, to, inputs, absent, projected)
       columns = join.layout(false).ordinals.map { |slot| frame.column(slot) }
       dense = !absent && columns.all?(&:dense)
       values = join.layout(dense).ordinals.map { |slot| frame.column(slot).values }
-      total = 0
+      total = built = 0
       from.step(to - 1, JoinSteps::FRAME_ROWS) do |first|
         last = [first + JoinSteps::FRAME_ROWS, to].min
-        rows, spent = [], ([] if join.priced?)
-        join.kernel(dense).call(values, first, last, inputs, [0, 0, 0], spent, rows) or JoinFrames.decline
+        rows, spent, state = [], ([] if join.priced?), [0, 0, 0, 0]
+        join.kernel(dense).call(values, first, last, inputs, state, spent, rows) or JoinFrames.decline
+        built += state[ColumnProgram::HELD]
         next projected.add(rows, nil) unless spent
         before = 0
         prices = spent.each_slice(2).map do |owed, _|
@@ -1106,7 +1117,7 @@ module JedNative
         total += before + rows.length
         projected.add(rows, prices)
       end
-      total
+      [total, built]
     end
   end
   Engine.include(JoinColumns)

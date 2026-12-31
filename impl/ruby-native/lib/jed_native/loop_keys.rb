@@ -56,10 +56,11 @@ module JedNative
       values = if bare then columns[0]
                else
                  row = Array.new(slots.max + 1)
-                 Array.new(source.length) do |index|
+                 made, owed = engine.evaluate_all_apart(expression, source.length) do |index|
                    slots.each_with_index { |slot, place| row[slot] = columns[place][index] }
-                   engine.evaluate_apart(expression, row).tap { owed += engine.apart }
+                   row
                  end
+                 made || JoinFrames.decline
                end
       Side.new(values.map { |value| key(value, expression.type) }, (values.map { |value| LoopKeys.size(value) } if @sized), owed)
     rescue Error

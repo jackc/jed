@@ -51,7 +51,7 @@ module JedNative
         columns = @scan.layout(false).ordinals.map { |slot| frame.column(slot) }
         dense = !@absent && columns.all?(&:dense)
         values = @scan.layout(dense).ordinals.map { |slot| frame.column(slot).values }
-        state, slots = [0, 0, 0], []
+        state, slots = [0, 0, 0, 0], []
         first, last = 0, frame.length
         while first < last
           stop = [first + FRAME_ROWS, last].min

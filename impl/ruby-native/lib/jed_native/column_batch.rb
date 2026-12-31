@@ -457,6 +457,12 @@ module JedNative
       Array.new(width) { |ordinal| ordinals.include?(ordinal) ? values(ordinal, slots) : absent }.transpose
     end
 
+    # The bytes of the values of a text column at `slots` that are still in storage.
+    def large_bytes(ordinal, slots)
+      return 0 unless stored?(ordinal)
+      column(ordinal).values.values_at(*slots).sum { |value| value.is_a?(StoredReference) ? value.bytes : 0 }
+    end
+
     # The engine's values of a column at `slots`, among which a join has a row as often as it matched.
     def values(ordinal, slots)
       typed = column(ordinal)

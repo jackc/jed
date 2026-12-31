@@ -128,15 +128,17 @@ module JedNative
       end
     end
 
-    # The value of an expression for each row, paid for, or nil where the evaluator has to say.
-    def computed_values(places, expression, rows)
+    # The value of an expression for each row, paid for, or nil where the evaluator has to say. The values may
+    # take up `space` bytes, if that is given.
+    def computed_values(places, expression, rows, space = values_room(false))
       taken = taken_from_rows(places, expression, expression, rows, priced: false) or return
       program = taken.program(self, rows, rows.length) or return
       inputs = column_inputs(program) or return
       attempt = meter_mark
       values = []
       run = PlanColumns::ColumnRun.new(self, program, ColumnPipelines::BufferSource.new(rows, program.definitions), inputs, state: program.state, units: 0, read: 0)
-      return values if run.call(output: values) {} == :done
+      outcome = run.call(output: values) { break if space && run.state[ColumnProgram::HELD] > space }
+      return values if outcome == :done
       discard_column_run(attempt)
     end
 
@@ -144,7 +146,12 @@ module JedNative
     # has to take them one by one: a limit or an error may come between two of them.
     def computed_columns(places, expressions, rows, owner)
       attempt = meter_mark
-      columns = expressions.map { |expression| computed_values(places, expression, rows) || (return discard_column_run(attempt)) }
+      space = values_room(false)
+      columns = expressions.map do |expression|
+        values = computed_values(places, expression, rows, space) or return discard_column_run(attempt)
+        space -= LogicalMemory.payloads(values, expression.type) if space
+        values
+      end
       return columns unless owner
       bytes = columns.each_with_index.sum { |values, index| values.length * MemorySchedule::VALUE + LogicalMemory.payloads(values, expressions[index].type) }
       return discard_column_run(attempt) unless query_memory_room?(bytes)
@@ -202,7 +209,7 @@ module JedNative
       return false if columns.include?(nil)
       dense = !inputs.include?(nil) && columns.all?(&:dense)
       values = program.layout(dense).ordinals.map { |ordinal| batch.column(ordinal).values }
-      state, prices, projected, mark = [0, 0, 0], [], [], values_mark
+      state, prices, projected, mark = [0, 0, 0, 0], [], [], values_mark
       begin
         done = program.kernel(dense).call(values, 0, rows.length, inputs, state, prices, projected)
       rescue Error

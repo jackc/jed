@@ -192,7 +192,7 @@ module JedNative
       projected = column_projection(plan, output)
       return projected unless projected == :declined
       return project_checked_columns(plan, output) if cost_limited?
-      if output.code.pipeline
+      if output.code.pipeline && !reads_late?(plan, output)
         rows = []
         PlanKernels::UnpaidRows.new(self, plan, path: 'scan/row').each { |row| rows << row }
         charge_each(rows.length)
@@ -203,6 +203,12 @@ module JedNative
         return true
       end
       emit_gathered_rows(output, *gathered_rows(plan, scanned_rows(plan, output.code.filter)))
+    end
+
+    # A cursor reads a large value as its row leaves. Till then the rows stay in storage.
+    def reads_late?(plan, output)
+      rows = plan.relations.first.stored[:rows]
+      output.cursor? && rows.is_a?(PagedRows) && rows.scan_units(nil, touched_ordinals(plan, 0)).any?(&:positive?)
     end
 
     def emit_gathered_rows(output, rows, gathered)
@@ -216,7 +222,7 @@ module JedNative
     # and what its rows owe is tested before every 256th. Only charges made live can stop it between.
     # An error leaves the block to the stages, whose own checks decide it.
     def project_checked_columns(plan, output)
-      if output.code.pipeline
+      if output.code.pipeline && !reads_late?(plan, output)
         kept = output.cursor? ? [] : output.rows
         done = lane_attempt(plan) do
           each_unsettled_slice(plan) { |rows| output.code.pipeline.call(self, rows, @params, kept) }

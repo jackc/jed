@@ -317,6 +317,16 @@ group as it opens and hands groups over to scratch. In a statement that may spil
 running values, which can become shorter again: a variant of the program (`ColumnPlan#variant`) follows what the
 groups hold with each row, and keeps the most.
 
+**Limits within a run.** A run of 256 rows is short only while each row is: one parameter can make every value
+a megabyte, and nested derived tables can double a text at each level. So a program also looks at the ceiling
+right after work whose cost grows with a value, and ends the run there. The values that it builds for later
+stages may take up no more than the query-memory room that is left (`values_room`). The run is then discarded,
+and the row lanes meet the limit row by row. Values built for a cursor are in no account until their row
+leaves, so a run may hold at most 4 MiB of them (`RUN_VALUES`), whether there is a limit or not. The rows of a
+joined projection may hold that and 64 bytes for each row. Past it the row lanes take over, which build one
+row at a time. The same bound holds for large values that a run would read from their own pages, for its
+output, its sort keys or the rows of a later stage. The row lanes read such a value as its row leaves.
+
 **Rows for later stages** (`column_scans.rb`). A sort, window, DISTINCT, join or other stage that needs
 rows gets them from the same columns. A program answers the slots that pass the conditions of a WHERE, and
 only those rows are built, with only the values the block reads. Conditions without a program are left to
@@ -370,17 +380,18 @@ first: its peak is the larger of the whole scan and the kept rows with their key
 ON in a statement that may spill copies the rows that pass and holds them twice with their keys
 (`SpooledFootprint`).
 
-**Windows by pass** (`typed_windows.rb`). Each definition sorts the rows once, by partition, order and
-arrival packed as above, and marks where partitions and groups of peers start. A function is then one pass
-over that order. A frame that moves with the row is a pair of places in the order: sums and counts are
-differences of running totals, and the pass charges for the rows that the engine's frames fold again. An
-operator computes what it owes and holds before it changes anything. If that would reach a limit, or a
-value has no typed form, the window entries do the work and report the error. An operand or FILTER that is
-an expression is evaluated once for each row. A FILTER with a frame clause is left to the entries, which
-evaluate it again for each row that reads it. RANGE distances between integer keys move both ends of the frame
-forward with the key. A sum of floats adds in window order, again for each frame whose start moves, and
-leaves infinity, NaN and an overflow to the entries. Decimals of several
-scales are added in that order as well, at the largest scale so far, where the frame starts with the partition.
+**Windows by pass** (`typed_windows.rb`). Each definition sorts the rows once, by partition, order and arrival
+packed as above, and marks where partitions and groups of peers start. A function is then one pass over that
+order. A frame that moves with the row is a pair of places in the order: sums and counts are differences of
+running totals, and the pass charges for the rows that the engine's frames fold again. An operator computes
+what it owes and holds before it changes anything. If that would reach a limit, or a value has no typed form,
+the window entries do the work and report the error. An operand or FILTER that is an expression is evaluated
+once for each row. Where frames start anew at each row, how many rows they fold is counted from their bounds
+before the pass runs, since that can be far more work than a ceiling allows. A FILTER with a frame clause is
+left to the entries, which evaluate it again for each row that reads it. RANGE distances between integer keys
+move both ends of the frame forward with the key. A sum of floats adds in window order, again for each frame
+whose start moves, and leaves infinity, NaN and an overflow to the entries. Decimals of several scales are
+added in that order as well, at the largest scale so far, where the frame starts with the partition.
 
 **Groups by column** (`grouped_columns.rb`). The fold programs leave several grouping sets, and aggregates
 that filter, order or collect their inputs, to rows. When those rows are in memory, each key and argument is

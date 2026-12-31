@@ -73,7 +73,7 @@ module JedNative
     end
 
     def prepare(kernel, values, first, count, allocated)
-      state, prices, rows = [0, 0, 0], [], []
+      state, prices, rows = [0, 0, 0, 0], [], []
       begin
         return false unless kernel.call(values, first, first + count, @inputs, state, prices, rows)
       rescue Error

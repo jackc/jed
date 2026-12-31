@@ -7,8 +7,9 @@ module JedNative
   #
   # The method counts what it owes instead of paying for each node. A node costs the same whatever its
   # value is, so each branch counts the rows that reach it, and only work that depends on a value's size
-  # is added up row by row. The method returns nil at a row whose value would raise a SQL error; the
-  # caller then discards the run, and the ordinary lanes find the error and what it accrued.
+  # is added up row by row. The method returns nil at a row whose value would raise a SQL error, or where
+  # that work alone reaches a ceiling or the values it computed take up too much; the caller then discards
+  # the run, and the ordinary lanes find the error and what it accrued.
   #
   # An expression with no form here, in a block whose expressions leave nothing behind when a run is
   # discarded, is one call of the evaluator over the columns it reads.
@@ -39,7 +40,11 @@ module JedNative
     # themselves, the rows it kept, then the slots of the folds. In a grouped fold each slot is an array
     # over the groups. A `tracked` one keeps what its groups hold in scratch and the most they held, after each
     # of the :folds of a row or once for all of them at the end of the :rows (memory.md §6.6, §6.6.1).
+    # Other programs add up there what the values take up that they built and put out.
     FILTERING, FOLDING, KEPT, HELD, MOST, SLOTS = 0, 1, 2, 3, 4, 5
+
+    # The largest Integer that Ruby keeps immediate. Rows compare what they owe with the room there is.
+    MAX_ROOM = (1 << 62) - 1
 
     # What a sum of decimals starts from.
     NOTHING = Decimal.new(0)
@@ -109,8 +114,8 @@ module JedNative
     Stage = Struct.new(:filter, :projections)
 
     # `ordinals` are the columns a program reads, in the order it takes them, and `inputs` the expressions
-    # it takes the values of. One that `calls` the evaluator takes the engine after those.
-    Layout = Struct.new(:program, :ordinals, :inputs, :key_scales, :calls, keyword_init: true)
+    # it takes the values of. One that needs the `engine`, for a call or for the room there is, takes it after those.
+    Layout = Struct.new(:program, :ordinals, :inputs, :key_scales, :engine, keyword_init: true)
 
     def initialize(types, columns, dense, existence = nil, calls: false)
       super(types)
@@ -121,10 +126,12 @@ module JedNative
       @scopes = [{}]
       @names = 0
       @work = 'work'
+      @roomy = @taken = @joined = false
     end
 
     def prepare(filter, outputs, keys, folds, priced = false, sort = nil, stages = [], measured = false, tracked = false)
-      @tracked = tracked
+      @tracked, @streamed = tracked, priced
+      @holding = outputs && outputs != :slots || sort&.holds
       @staged = !stages.empty?
       line("def call(columns, first, last, inputs, state, #{priced ? 'prices' : sort&.cutoff ? 'cutoff' : 'groups'}, output)")
       @indent += 1
@@ -172,13 +179,17 @@ module JedNative
       line("state[#{SLOTS}] += #{@measured[:count]}") if measured
       line("state[#{SLOTS + 1}] += held") if measured
       line("state[#{HELD}], state[#{MOST}] = held, most") if @tracked
+      line("state[#{HELD}] += #{[*('taken' if @taken), *('work' if @joined)].join(' + ')}") if @taken || @joined
       line('true')
       @indent -= 1
       line('end')
       settle_segments(prologue)
       load_operands(prologue)
-      insert(prologue + 1, "engine, cells = inputs[#{@inputs.length}], ::Array.new(#{@columns.length})") if @called
-      Layout.new(program: Program.new(@lines.join, @node_count, @pool), ordinals: @ordinals.freeze, inputs: @inputs.freeze, key_scales: @key_scales, calls: @called)
+      insert(prologue + 1, "taken, space = 0, engine.values_room(#{priced ? true : false})") if @taken
+      insert(prologue + 1, "room = [engine.cost_headroom, #{@joined ? 'engine.values_room(true)' : MAX_ROOM}].min") if @roomy
+      insert(prologue + 1, "cells = ::Array.new(#{@columns.length})") if @called
+      insert(prologue + 1, "engine = inputs[#{@inputs.length}]") if (engine = @called || @roomy || @taken)
+      Layout.new(program: Program.new(@lines.join, @node_count, @pool), ordinals: @ordinals.freeze, inputs: @inputs.freeze, key_scales: @key_scales, engine: engine)
     end
 
     private
@@ -199,6 +210,13 @@ module JedNative
     end
 
     def owe(units = 1) = @segment[:weight] += units
+
+    # Ends the run where the work that depends on the sizes of values reaches a ceiling. One value can make
+    # the next several times as large, so this cannot wait for the end of the run.
+    def stop_at_ceiling
+      @roomy = true
+      line("return if #{@work} >= room")
+    end
 
     def charges(segments)
       segments.select { |segment| segment[:weight].positive? }.map do |segment|
@@ -371,6 +389,7 @@ module JedNative
     def apart(call)
       code = local(engine_call(call))
       line("#{@work} += engine.apart")
+      stop_at_ceiling
       code
     end
 
@@ -433,8 +452,20 @@ module JedNative
       key = [:loaded, read.raw]
       known = @scopes.reverse_each.find { |scope| scope[key] }
       return known[key] if known
-      line("#{read.code} = #{read.code}.value unless #{read.code}.nil? || #{read.code}.instance_of?(::String)") unless @dense
+      read_stored(read) unless @dense
       @scopes.last[key] = read.dup.tap { |copy| copy.raw = nil }
+    end
+
+    # A large value is left in storage until a row needs it. A program whose rows or sort keys leave would hold
+    # those of a whole run, where the row lanes read one as its row leaves.
+    def read_stored(read)
+      line("unless #{read.code}.nil? || #{read.code}.instance_of?(::String)")
+      line("  #{read.code} = #{read.code}.value")
+      if @holding
+        @taken = true
+        line("  return if (taken += #{read.code}.bytesize) > #{PlanColumns::RUN_VALUES}")
+      end
+      line('end')
     end
 
     def column(expression)
@@ -863,6 +894,7 @@ module JedNative
         a, b = [first, second].map { |operand| operand.form == :engine || operand.code.start_with?('constant') ? operand.code : local(operand.code) }
         [[a, first], [b, second]].each_with_index { |(code, operand), index| whole_decimal(code) if operand.form == :engine && expression.args[index].kind != :column }
         line("#{@work} += ::JedNative::ScalarWork.decimal_units(#{operator == '*' ? "'*'" : "'+'"}, #{a}, #{b}) - 1")
+        stop_at_ceiling
         assign(result, COMPARISONS.key?(operator) ? "(#{a} <=> #{b}) #{COMPARISONS.fetch(operator)} 0" : "#{a} #{operator} #{b}")
       end
       Value.new(code: name, form: COMPARISONS.key?(operator) ? :boolean : :engine, scale: 0, nullable: nullable?(left, right))
@@ -1172,7 +1204,10 @@ module JedNative
       end
       code = strict(left, right) do |result|
         # The node pays for the text it builds.
-        assign(result, "#{left.code} + #{right.code}").tap { |made| line("#{@work} += #{made}.bytesize") }
+        assign(result, "#{left.code} + #{right.code}").tap do |made|
+          line("#{@work} += #{made}.bytesize")
+          stop_at_ceiling
+        end
       end
       Value.new(code: code, form: :text, scale: 0, nullable: nullable?(left, right))
     end
@@ -1213,12 +1248,14 @@ module JedNative
       return line('output << row') if expressions == :slots
       raise Unsupported if expressions.is_a?(Array) && expressions.length > MAX_NODES
       lone = expressions.is_a?(Expression)
+      @made = []
       values = (lone ? [expressions] : expressions).map do |expression|
         next 'nil' unless expression
         label = expression.kind == :collate ? expression.value : expression.collation
         label = nil if expression.kind != :collate && label&.lone
         expression = expression.args.first while expression.kind == :collate
         read = loaded(expression, leaving: true)
+        @made << read if built?(expression, read)
         made = engine_value(read, expression.type)
         # Text takes its collation with it.
         made = "::JedNative::CollatedText.new(#{read.code}, #{constant(label)})" if read.form == :text && label
@@ -1226,6 +1263,29 @@ module JedNative
         read.nullable ? "(#{read.code}.nil? ? nil : #{made})" : made
       end
       line("output << #{lone ? values.first : "[#{values.join(', ')}]"}")
+      take_room(@made)
+    end
+
+    # Counts what the values that leave this row take up, and ends the run where that is more than there is room for.
+    def take_room(made)
+      made = made.uniq(&:code)
+      return if made.empty?
+      @taken = true
+      line('if space')
+      made.each { |read| line("  taken += #{read.form == :text ? "#{read.code}.bytesize#{" unless #{read.code}.nil?" if read.nullable}" : "engine.value_size(#{read.code})"}") }
+      line('  return if taken > space')
+      line('end')
+    end
+
+    # Whether a value of the output is built here. A column, a constant and a parameter are there already. A text
+    # that is put together owes its length, so in a run that streams its work says enough.
+    def built?(expression, read)
+      return false unless %i[text engine].include?(read.form)
+      if @streamed && expression.kind == :binary && expression.value == '||' && read.form == :text
+        @joined = true
+        return false
+      end
+      @width || !%i[column literal param outer].include?(expression.kind)
     end
 
     # Sort keys ---------------------------------------------------------------------------
@@ -1237,10 +1297,15 @@ module JedNative
 
     # Every row pays for its keys, whether the sort keeps it or not.
     def emit_sort_keys(sort)
+      made = []
       values = sort.keys.map do |key|
-        loaded(key).tap { |read| key_work(read) }
+        loaded(key).tap do |read|
+          key_work(read)
+          made << read if built?(key, read)
+        end
       end
       return unless sort.holds
+      take_room(made)
       emit_cutoff(values.first, sort) if sort.cutoff
       line('slots << row')
       values.each_with_index { |read, index| line("keys#{index} << #{read.code}") }
@@ -1364,7 +1429,12 @@ module JedNative
       when :text
         guarded(read) do
           size = local("#{read.code}.bytesize")
-          line("#{@work} += #{size} <= 8 ? #{size} : 8 + (#{size} - 1) / 8")
+          line("if #{size} <= 8")
+          line("  #{@work} += #{size}")
+          line('else')
+          line("  #{@work} += 8 + (#{size} - 1) / 8")
+          stop_at_ceiling
+          line('end')
         end
       when :decimal
         guarded(read) do

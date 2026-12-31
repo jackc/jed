@@ -568,7 +568,7 @@ module JedNative
     end
 
     def keep(key, rows, owed, held, exact)
-      return if rows.length > MAX_ROWS || rows.sum { |row| row.length * 8 + row.sum { |value| LogicalMemory.payload(value) } } > MAX_BYTES
+      return if rows.length > MAX_ROWS || rows.sum { |row| row.length * 8 + LogicalMemory.payloads(row) } + LogicalMemory.payloads([*key]) > MAX_BYTES
       @held.shift if @held.length >= MAX_ENTRIES
       @held[key] = [rows, owed, held, exact]
     end

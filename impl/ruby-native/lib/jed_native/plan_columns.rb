@@ -97,7 +97,7 @@ module JedNative
         general = layout(false)
         forms = @folds&.map { |fold| [fold.form, fold.scale] }
         layout = yield
-        return layout if layout && (general.calls || !layout.calls) && ColumnPlan.same?(layout.inputs, general.inputs) &&
+        return layout if layout && (general.engine || !layout.engine) && ColumnPlan.same?(layout.inputs, general.inputs) &&
                          (!@folds || layout.key_scales == general.key_scales && @folds.map { |fold| [fold.form, fold.scale] } == forms)
         @folds&.zip(forms) { |fold, (form, scale)| fold.form, fold.scale = form, scale }
         general
@@ -541,6 +541,19 @@ module JedNative
       @cost, @session_cost.total = spent, lifetime
     end
 
+    # The values of an expression for `count` rows, which the block finds, and what they owe, or nil once they
+    # reach a ceiling or take up more than there is room for.
+    def evaluate_all_apart(expression, count)
+      owed = taken = 0
+      room, space = cost_headroom, values_room(false)
+      values = Array.new(count) do |index|
+        value = evaluate_apart(expression, yield(index))
+        return if (owed += @apart) >= room || space && (taken += value_size(value)) > space
+        value
+      end
+      [values, owed]
+    end
+
     # Matches a text with a constant pattern.
     def regex_apart(expression, text)
       spent, lifetime = @cost, @session_cost.total
@@ -603,7 +616,7 @@ module JedNative
         return if CollationRules.label(value)&.table
         ColumnForms.raw(expression.type, value)
       end
-      layout.calls ? inputs << self : inputs
+      layout.engine ? inputs << self : inputs
     rescue Error
       nil
     end
@@ -840,7 +853,7 @@ module JedNative
       run, = column_run(plan, columnar, before: ->(_) { [0, 0] })
       return :declined unless run
       rows = []
-      outcome = run.call(output: rows) {}
+      outcome = run.call(output: rows) { break if run.state[ColumnProgram::HELD] > RUN_VALUES }
       if outcome == :ceiling
         debit([cost_headroom, 0].max)
         guard
@@ -878,7 +891,7 @@ module JedNative
       run, = column_run(plan, columnar, before: :scan, input: input)
       return unless run
       rows = []
-      outcome = run.call(output: rows) {}
+      outcome = run.call(output: rows) { break if run.state[ColumnProgram::HELD] > RUN_VALUES }
       owed = run.units + run.visited
       return discard_column_run(attempt) if outcome != :done || owed >= cost_headroom
       owner = input.hold(input.kept(rows.length) + input.shown(rows, slots)) || (return discard_column_run(attempt)) if input

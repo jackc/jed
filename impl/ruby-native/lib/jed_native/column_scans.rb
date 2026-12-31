@@ -115,7 +115,7 @@ module JedNative
       reader = BatchRows.new(plan, index, touched_ordinals(plan, index), row_reference_columns(plan, index))
       slots, passed = [], 0
       outcome = run.call(output: slots) do |batch, _, _|
-        found = reader.read(batch, slots)
+        found = reader.read(batch, slots) or return
         found.select! { |row| passes?(scan.rest, row) } unless scan.rest.empty?
         bytes = bytes_at(plan, index, batch, slots) if found.length == slots.length && (accounts_memory? || @spilling)
         if whole && !@spilling
@@ -170,7 +170,9 @@ module JedNative
       accounted = accounts_memory? || @spilling
       source.each do |batch, first, last|
         slots = (first...last).to_a
-        keep_batch(kept, batch.is_a?(LeafBatch) ? reader.read(batch, slots) : batch.slice(first, last), (bytes_at(plan, index, batch, slots) if accounted))
+        rows = batch.is_a?(LeafBatch) ? reader.read(batch, slots) : batch.slice(first, last)
+        return unless rows
+        keep_batch(kept, rows, (bytes_at(plan, index, batch, slots) if accounted))
       end
       debit(units + kept.length)
       trace_scan(plan, source, index)
@@ -188,10 +190,13 @@ module JedNative
       def initialize(plan, index, ordinals, deferrable)
         @ordinals, @deferrable = ordinals, deferrable
         @width = plan.relations[index].stored[:columns].length
+        @stored = 0
       end
 
+      # nil where the rows so far would hold too much of what is still in storage. The row lanes read it when it is needed.
       def read(batch, slots)
         return slots.map { |slot| batch.row(slot) } unless batch.is_a?(LeafBatch)
+        return if (@stored += @ordinals.sum { |ordinal| batch.large_bytes(ordinal, slots) }) > PlanColumns::RUN_VALUES
         batch.rows(slots, @ordinals, @width) || slots.map { |slot| @deferrable ? batch.row(slot).selected(@ordinals, @deferrable) : batch.row(slot) }
       end
     end

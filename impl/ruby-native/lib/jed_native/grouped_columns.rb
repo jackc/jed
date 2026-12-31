@@ -87,6 +87,7 @@ module JedNative
     # an error, or too close to a ceiling, the meter goes back and the result is nil.
     def paid_together
       spent, lifetime, mark = @cost, @session_cost.total, values_mark
+      @columns_room = values_room(false)
       begin
         result, owed = yield
         unless cost_limited? && owed >= cost_headroom
@@ -124,11 +125,18 @@ module JedNative
       !volatile_expression?(expression) && ColumnProgram.nodes(expression).none? { |node| ColumnProgram::UNCALLED_KINDS.include?(node.kind) }
     end
 
-    # The values of expressions over each of the rows, one Array for each expression.
+    # The values of expressions over each of the rows, one Array for each expression. All that a block computes
+    # so has to find room together, before the footprint tells what the row operators would hold of it.
     def expression_columns(plan, expressions, rows)
       expressions.map do |expression|
         next rows.map { |row| row[expression.value] } if expression.kind == :column
-        computed_values(row_places(plan), expression, rows) || rows.map { |row| evaluate(expression, row) }
+        values = computed_values(row_places(plan), expression, rows, @columns_room)
+        @columns_room -= LogicalMemory.payloads(values, expression.type) if values && @columns_room
+        values || rows.map do |row|
+          value = evaluate(expression, row)
+          raise Declined if @columns_room && (@columns_room -= value_size(value)).negative?
+          value
+        end
       end
     end
 

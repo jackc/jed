@@ -191,7 +191,7 @@ module JedNative
         spent = @cost - cost
         @cost, @session_cost.total = cost, lifetime
       else
-        values = rows.map { |row| evaluate_apart(expression, row).tap { spent += @apart } }
+        values, spent = evaluate_all_apart(expression, rows.length) { |index| rows[index] } || return
       end
       return [values, spent] if @scalar_bytes == allocated
       nil
@@ -236,10 +236,13 @@ module JedNative
         # Comparing text costs by its length.
         return if values.find { |value| !value.nil? }.is_a?(String)
         codes, least = KeyOrder.codes(values) || return, call.value == 'min'
+        return if frames && cost_limited? && MovingFrames.folded(order, frames) >= cost_headroom
         return WindowAnswer.new(WindowPasses.extremes(order, values, codes, least, extent), units, held) if extent
         answers, folded = MovingFrames.extremes(order, frames, values, codes, least)
         return WindowAnswer.new(answers, single + folded, held)
       end
+      # The passes below go through the rows of a frame again where it starts anew.
+      return if frames && cost_limited? && MovingFrames.folded(order, frames) >= cost_headroom
       return float_window_answer(call, argument, order, values, extent, frames, single, held) if call.type == 'f64'
       integers, scale = window_sum_inputs(values, call.type)
       return (scaled_window_answer(call, order, values, extent, units, held) if extent) unless integers
@@ -641,6 +644,8 @@ module JedNative
       end
       folded
     end
+
+    def folded(order, frames) = each_fold(order, frames) {}
 
     def edges(order, frames, values, least)
       lows, highs = frames
