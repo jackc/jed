@@ -48,7 +48,7 @@ module JedNative
         found = probe.found?(row)
         return expression.extra[:negated] ? !found : found
       end
-      relation = correlated(expression.extra[:scope], row) { nested_execution { correlated_query(expression) } }
+      relation = correlated_relation(expression, row)
       begin
         value = query_expression_value(expression.extra[:query_kind], relation, expression.type, expression.extra[:row_value], expression.extra[:negated])
         nested_checkpoint(expression, value)
@@ -90,7 +90,7 @@ module JedNative
       types = data[:row_value] ? operand.args.map(&:type) : [operand.type]
       if data[:correlated]
         charge
-        query_relation = correlated(data[:scope], row) { nested_execution { correlated_query(expression) } }
+        query_relation = correlated_relation(expression, row)
         guard
         left = evaluate(operand, row, group)
         choices = float_members(query_relation.rows, data[:field_types], types)
@@ -287,6 +287,15 @@ module JedNative
     # An integer or decimal compared with float rows is cast once, before them.
     def membership_operand(operand, type)
       %w[f32 f64].include?(operand.type) || !float_crossing?(operand.type, type) ? operand : widen_float(operand)
+    end
+
+    # What a subquery answers for the row around it.
+    def correlated_relation(expression, row)
+      correlated(expression.extra[:scope], row) do
+        body = expression.extra[:native_subplan]
+        rows = correlated_rows(body) if body
+        rows ? Relation.new(columns: body.columns, rows: rows) : nested_execution { correlated_query(expression) }
+      end
     end
 
     def correlated_query(expression) = select(expression.value)

@@ -350,8 +350,10 @@ later step reads it. A step finds the rows of its relation for a whole frame:
   without a gap are found by subtraction.
 - A lookup of a range of the primary key reads the columns of that range, and keeps the last 1024 ranges by
   the values they depend on.
-- A probe of a secondary index reads its rows as the row lanes do, one left row after another, and a nested
-  loop pairs a few left rows at a time with the whole of its right side.
+- A probe of a secondary index goes through the tree one left row after another, and keeps the leaf and slot
+  of each row it finds (`index_reader.rb`). An index that holds all the columns that are read gives the rows
+  itself. Other accesses read their rows as the row lanes do.
+- A nested loop pairs a few left rows at a time with the whole of its right side.
 
 ON clauses and the WHERE that is left run as filter programs over a frame. An ON clause that only repeats
 the integer equalities of the lookup is charged without being run. LEFT, RIGHT and FULL joins add their
@@ -381,6 +383,15 @@ looking a value up, and adds up what the row lanes would charge:
 
 All are made when the first row reaches the test. A subquery that fails there leaves the block to the row
 lanes, and under a ceiling an `IN` or a scalar subquery is read this way only if it has run before the block.
+
+**Correlated subqueries** (`correlated_bodies.rb`). The body of a scalar subquery, EXISTS, `IN`, ARRAY or
+LATERAL that reads the row around it runs once for each of those rows. A body over one base table that
+filters, projects or folds without groups does so without the setup of a block. Its rows are found by the
+primary key, by the index reader above or by reading the table, and one column program runs over them. An
+`ORDER BY` with or without `LIMIT` sorts them as a block would. What a run owes is added up and paid at once. A
+run that would reach a ceiling, or meets an error, pays nothing, and the block runs instead. So do all bodies
+under a query-memory limit, and those that read an index in its order. The program is made once eight rows
+have asked for it.
 
 **Cursors.** Rows that a run finishes together wait in the cursor while the host takes them one at a time,
 so the executor's Fiber resumes once per run. A projection of bare columns settles its scan before the

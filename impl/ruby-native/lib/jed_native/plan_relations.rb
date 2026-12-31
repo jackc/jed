@@ -481,8 +481,11 @@ module JedNative
     # A body runs in the scope it was planned in, and its result is measured
     # again for the columns the reader touches.
     def body_rows(relation, body, left, mask)
-      result = within(body_outer(relation, left)) { nested_execution { execute_plan(body) } }
-      stage_result(result, mask)
+      within(body_outer(relation, left)) do
+        rows = correlated_rows(body) if left && relation.lateral
+        next RowBuffer.adopt(self, rows, nil, mask: mask) if rows
+        stage_result(nested_execution { execute_plan(body) }, mask)
+      end
     end
 
     # The rows of a finished query as a stage's rows.

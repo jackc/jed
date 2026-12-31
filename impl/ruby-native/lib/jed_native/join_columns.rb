@@ -136,7 +136,7 @@ module JedNative
         when :trap, :full then JoinFrames.decline
         when :ceiling then guard
         end
-        JoinFrames.decline if unbounded_sum?(join, run)
+        JoinFrames.decline if unbounded_sum?(join, run.state)
         charge_state_entry(groups.length) if groups
         @paths&.filter(run.visited) if plan.residual_filter
         @paths&.aggregate(plan, run.folded)
@@ -480,6 +480,9 @@ module JedNative
         end
       end
       touched = plan.touched[index]
+      if !@paths && (reader = IndexReader.open(self, stored, access, touched))
+        return JoinSteps::IndexStep.new(self, shape.kind, relation.range, purse, reader, slots, filter)
+      end
       JoinSteps::ProbeStep.new(self, shape.kind, relation.range, purse, stored[:columns], slots, filter) do |left, &block|
         spent = @cost
         each_access_row(stored, access, touched, left: left, filtered: !filter.nil?, eager: true, &block)

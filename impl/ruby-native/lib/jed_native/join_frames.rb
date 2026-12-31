@@ -165,30 +165,36 @@ module JedNative
       end
     end
 
-    # The rows one frame looked up, each by its batch and slot.
+    # The rows one frame looked up, each by its batch and slot. All are added before the first is read.
     class FoundRows
-      attr_reader :length
+      attr_reader :batches, :slots
 
       def initialize(batches, slots)
         @batches, @slots = batches, slots
-        @length = slots.length
         @columns, @values = {}, {}
       end
 
-      def column(ordinal) = @columns[ordinal] ||= gather(ordinal)
+      def add(batch, slot)
+        @batches << batch
+        @slots << slot
+      end
 
-      def values(ordinal)
-        @values[ordinal] ||= Array.new(@length) { |index| @batches[index].row(@slots[index])[ordinal] }
+      def length = @slots.length
+      def row(index) = @batches[index].row(@slots[index])
+      def column(ordinal) = @columns[ordinal] ||= gather(ordinal)
+      def values(ordinal, slots = nil)
+        slots ? slots.map { |index| row(index)[ordinal] } : @values[ordinal] ||= Array.new(length) { |index| row(index)[ordinal] }
       end
 
       private
 
       # Lookups in a row mostly find the same batch, whose column is asked for once.
       def gather(ordinal)
-        values = Array.new(@length)
+        length = self.length
+        values = Array.new(length)
         batch = source = widest = nil
         dense, most, index = true, 0, 0
-        while index < @length
+        while index < length
           unless @batches[index].equal?(batch)
             batch = @batches[index]
             column = JoinFrames.typed(batch, ordinal)
@@ -201,6 +207,29 @@ module JedNative
         end
         widest ? Gathered.new(widest, values, dense) : EMPTY_COLUMN
       end
+    end
+
+    # The same where the rows themselves are at hand.
+    class ListedRows
+      attr_reader :rows
+
+      def initialize(definitions, rows)
+        @definitions, @rows = definitions, rows
+        @columns = {}
+      end
+
+      def length = @rows.length
+      def row(index) = @rows[index]
+
+      def column(ordinal)
+        @columns[ordinal] ||= begin
+          column = ColumnForms.typed(@definitions[ordinal], values(ordinal))
+          JoinFrames.decline if column.nil? || column.stored?
+          column
+        end
+      end
+
+      def values(ordinal, _slots = nil) = @rows.map { |row| row[ordinal] }
     end
 
     EMPTY_COLUMN = BatchColumn.new(:integer, [].freeze, dense: true).freeze

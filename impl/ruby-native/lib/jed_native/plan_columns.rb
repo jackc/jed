@@ -77,7 +77,7 @@ module JedNative
       def ready?(engine)
         @uses += 1 if @uses < 2
         return false unless @uses > 1 || engine.compiles_at_once?
-        @calls = engine.callable_block?(self) if @calls.nil?
+        @calls = engine.callable_block?(self, outer: @reads_outer) if @calls.nil?
         !layout(false).nil?
       end
 
@@ -415,7 +415,7 @@ module JedNative
 
     # Whether a program may leave parts of a block to the evaluator: a pass that is discarded leaves nothing
     # behind.
-    def callable_block?(columnar) = !labeled_collations? && columnar.expressions.all? { |expression| discard_safe?(expression) }
+    def callable_block?(columnar, outer: false) = !labeled_collations? && columnar.expressions.all? { |expression| discard_safe?(expression, outer: outer) }
 
     # What the last expression evaluated apart would have charged.
     attr_reader :apart
@@ -486,7 +486,7 @@ module JedNative
       end
       outcome = run.call(fits: groups && group_allowance(columnar, groups))
       # A sum that is not finite holds an infinite input or has overflowed, which the row lanes tell apart.
-      return discard_column_run(attempt) if outcome != :ceiling && unbounded_sum?(columnar, run)
+      return discard_column_run(attempt) if outcome != :ceiling && unbounded_sum?(columnar, run.state)
       case outcome
       when :trap then return discard_column_run(attempt)
       when :ceiling then charge_checked(run.owed)
@@ -501,10 +501,10 @@ module JedNative
       RowBuffer.new(self).push(row)
     end
 
-    def unbounded_sum?(columnar, run)
+    def unbounded_sum?(columnar, state)
       columnar.folds.any? do |fold|
         next unless fold.form == :float && %i[sum average].include?(fold.op)
-        [*run.state[fold.slots.first]].any? { |total| total && !total.finite? }
+        [*state[fold.slots.first]].any? { |total| total && !total.finite? }
       end
     end
 

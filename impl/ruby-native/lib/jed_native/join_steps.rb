@@ -337,19 +337,15 @@ module JedNative
         @probes += count
         batches, slots, picks = [], [], []
         asked, last = @reader.read(frame.column(@slot).values, batches, slots, picks)
+        found = JoinFrames::FoundRows.new(batches, slots)
         unless last.nil?
-          @purse.pay(asked * @fetch + slots.length + large_units(batches, slots))
+          @purse.pay(asked * @fetch + slots.length + LargeValues.units(@stored, found, 0, @columns))
           @purse.close(@stage, picks.last == last)
         end
-        settle_found(frame, picks, JoinFrames::FoundRows.new(batches, slots), 0, count, &block)
+        settle_found(frame, picks, found, 0, count, &block)
       end
 
       def proves? = true
-
-      private
-
-      # Overflow pages and decompression of the rows found.
-      def large_units(batches, slots) = @reader.large_units(batches, slots, @columns)
     end
 
     # Finds rows by integer primary key, starting from the batch that held the last one.
@@ -386,17 +382,6 @@ module JedNative
           index += 1
         end
         [asked, last]
-      end
-
-      def large_units(batches, slots, columns)
-        if @rows.is_a?(PagedRows)
-          batches.each_with_index.sum { |batch, index| batch.leaf.large_units.empty? ? 0 : batch.leaf.units(slots[index], columns).sum }
-        elsif (units = @stored[:native_primary_metadata][:scan_units]).empty? then 0
-        else
-          batches.each_with_index.sum do |batch, index|
-            units[batch.row(slots[index])].to_h.sum { |column, spent| columns.include?(column) ? spent.sum : 0 }
-          end
-        end
       end
 
       private
@@ -478,6 +463,47 @@ module JedNative
         length = parts.sum(&:length)
         @found.clear if @found.length >= RANGES
         @found[key] = Found.new(units + length, parts, length)
+      end
+    end
+
+    # Finds the rows of a base table by an ordered index, one left row after another.
+    class IndexStep < Step
+      # What lookups may owe before they are paid for.
+      PAID_TOGETHER = 4096
+
+      # `slots` are what the lookup depends on.
+      def initialize(engine, kind, range, purse, reader, slots, filter)
+        super(kind, range, purse)
+        @engine, @reader, @slots, @filter = engine, reader, slots, filter
+        @left = Array.new(@slots.max.to_i + 1)
+      end
+
+      def join(frame, &block)
+        count = frame.length
+        @probes += count
+        siblings = @slots.map { |slot| frame.values(slot) }
+        found, picks = @reader.found, []
+        units = from = row = 0
+        while row < count
+          @slots.each_with_index { |slot, index| @left[slot] = siblings[index][row] }
+          first = found.length
+          asked = @reader.find(@engine, @left, found) do |same, owed|
+            units += owed
+            if units > PAID_TOGETHER
+              @purse.pay(units)
+              units = 0
+            end
+            same
+          end
+          @purse.close(@stage, found.length > first) if asked
+          first.upto(found.length - 1) { picks << row }
+          row += 1
+          next if picks.length < FRAME_ROWS && row < count
+          @purse.pay(units)
+          settle_found(frame, picks, found, from, row, &block)
+          found, picks = @reader.found, []
+          units, from = 0, row
+        end
       end
     end
 
