@@ -336,8 +336,17 @@ module JedNative
     # A view's body reads nothing around it, so one shape serves every reference.
     def plan_view(query)
       scope = { ctes: {}, outer: [] }
-      { body: @view_shapes[query] ||= @engine.planning_scope(**scope) { shape_of(query) }, query: query, scope: scope }
+      shape = @view_shapes[query] ||= @engine.planning_scope(**scope) { shape_of(query) }
+      return { body: shape, query: query, scope: scope } if @planning_shape
+
+      own = @read_views[query] ? own_subqueries(query) : query
+      @read_views[query] = true
+      { body: shape, query: own, scope: scope }
     end
+
+    # What is written once but stands for another expression or query runs its own subqueries (cost.md
+    # §3), whose results are kept by their nodes.
+    def own_subqueries(node) = @engine.send(:host_subquery?, node) ? Marshal.load(Marshal.dump(node)) : node
 
     def plan_function(source, scope, base, lateral:)
       call = source[:expr] || source[:call] || source
@@ -837,14 +846,14 @@ module JedNative
       if node[:kind] == :literal && node[:value].is_a?(Integer) && collation.nil?
         raise Error.new('42P10', 'ORDER BY position is not in select list', position: position) unless node[:value].between?(1, frame[:aliases].length)
 
-        node = output_occurrence(frame[:aliases][node[:value] - 1][:expr])
+        node = own_subqueries(frame[:aliases][node[:value] - 1][:expr])
       elsif node[:kind] == :column && !node[:table] && !node.key?(:native_ordinal) && collation.nil?
         named = frame[:aliases].select { |item| item[:name] == node[:name] }
         if named.length > 1 && !@engine.send(:same_outputs?, named.map { |item| item[:expr] }) { |expr| resolve(expr, frame[:scope]) }
           raise Error.new('42702', 'ORDER BY name is ambiguous', position: position)
         end
 
-        node = output_occurrence(named.first[:expr]) unless named.empty?
+        node = own_subqueries(named.first[:expr]) unless named.empty?
       end
       return [node, collation] unless node[:kind] == :collate
 
@@ -854,13 +863,6 @@ module JedNative
     # Casts to these types stay conversions, whatever they are applied to.
     def conversion_node?(node, type)
       node[:kind] == :cast && (%w[bpchar interval].include?(type) || type.end_with?('[]') || Types::RANGES.key?(type))
-    end
-
-    # A key that names an output is that expression written again (cost.md §3): its
-    # subqueries and its patterns are others, which run or compile and are charged by themselves.
-    def output_occurrence(node)
-      own = @engine.send(:host_subquery?, node) || @engine.send(:regex_node?, node)
-      own ? Marshal.load(Marshal.dump(node)) : node
     end
 
     # What keys are matched by: the expression as written, before it folds.

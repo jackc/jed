@@ -44,6 +44,7 @@ module JedNative
       @subqueries = {}
       @scan_inventories = {}
       @view_shapes = {}.compare_by_identity
+      @read_views = {}.compare_by_identity
     end
 
     def plan(statement)

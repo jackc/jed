@@ -632,9 +632,10 @@ module JedNative
     end
 
     def host_subquery?(node)
+      return node.any? { |item| host_subquery?(item) } if node.is_a?(Array)
       return false unless node.is_a?(Hash)
-      return true if %i[subquery exists].include?(node[:kind]) || node[:query]
-      node.each_value.any? { |value| value.is_a?(Hash) ? host_subquery?(value) : value.is_a?(Array) && value.any? { |v| host_subquery?(v) } }
+
+      %i[subquery exists].include?(node[:kind]) || !!node[:query] || node.each_value.any? { |value| host_subquery?(value) }
     end
 
     def registered_cast(source, target)

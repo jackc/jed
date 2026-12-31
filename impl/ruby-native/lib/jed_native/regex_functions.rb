@@ -194,17 +194,6 @@ module JedNative
       @underway.regex_dispatch_active = false if owns_regex
     end
 
-    MATCH_OPERATORS = ['~', '~*', '!~', '!~*', 'similar to', 'not similar to'].freeze
-
-    def regex_node?(node)
-      return node.any? { |item| regex_node?(item) } if node.is_a?(Array)
-      return false unless node.is_a?(Hash)
-      return true if node[:kind] == :binary && MATCH_OPERATORS.include?(node[:op])
-      return true if node[:kind] == :call && (RegexFunctions::NAMES.include?(node[:name]) || node[:name] == 'substring')
-
-      node.each_value.any? { |value| regex_node?(value) }
-    end
-
     def compile(node, columns)
       similar = node[:kind] == :binary && ['similar to', 'not similar to'].include?(node[:op])
       if node[:kind] == :binary && (similar || %w[~ ~* !~ !~*].include?(node[:op]))
@@ -229,7 +218,7 @@ module JedNative
           program = (@underway.regex_programs ||= {}.compare_by_identity)[node] ||=
             similar ? Similar.compile(args[1].value) : RegexProgram.new(args[1].value, insensitive: options == 'i')
         end
-        return Expression.new(kind: :regex_operator, type: 'boolean', value: op, args: args, extra: { program: program, flags: options, charge_key: node, similar: similar })
+        return Expression.new(kind: :regex_operator, type: 'boolean', value: op, args: args, extra: { program: program, flags: options, charge_key: Object.new, similar: similar })
       end
       return super unless node[:kind] == :call && (RegexFunctions::NAMES.include?(node[:name]) || node[:name] == 'substring')
       if %w[regexp_matches regexp_split_to_table].include?(node[:name]) && !@underway.regex_source_compile
@@ -256,7 +245,7 @@ module JedNative
           expression.type = 'text'
           expression.kind = :regex_function
           expression.value = 'substring_similar'
-          expression.extra = { matcher: matcher, charge_key: node }
+          expression.extra = { matcher: matcher, charge_key: Object.new }
           return expression
         end
         name = 'substring_regex'
@@ -277,7 +266,7 @@ module JedNative
       end
       expression.kind = :regex_function
       expression.value = name
-      expression.extra = { program: program, charge_key: node }
+      expression.extra = { program: program, charge_key: Object.new }
       expression
     end
 
