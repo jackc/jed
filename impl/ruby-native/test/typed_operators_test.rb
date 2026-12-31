@@ -425,11 +425,14 @@ module NativeTypedOperatorsTests
     end
   end
 
-  # Tallies the windows that the entry operators compute, and what programs leave to the evaluator.
+  # Tallies the windows that the entry operators compute, what programs leave to the evaluator, and the rows
+  # that a filter or a sort takes one by one.
   module Rows
     TALLY = Hash.new(0)
     def evaluate_apart(*) = (TALLY[:evaluated] += 1; super)
     def evaluate_window_partition(*) = (TALLY[:partitions] += 1; super)
+    def keep_rows(*) = (TALLY[:filtered] += 1; super)
+    def sort_rows(*) = (TALLY[:sorted] += 1; super)
   end
   JedNative::Engine.prepend(Rows)
 
@@ -440,7 +443,9 @@ module NativeTypedOperatorsTests
   ].freeze
   PASSES = [
     'SELECT id, sum(id) OVER (ORDER BY id RANGE BETWEEN 5 PRECEDING AND CURRENT ROW), avg(f) OVER (ORDER BY id ROWS 6 PRECEDING) FROM z WHERE id < 900',
-    'SELECT id, nth_value(f, 2) OVER (ORDER BY id), sum(id * 2) OVER (ORDER BY id ROWS 3 PRECEDING) FROM z'
+    'SELECT id, nth_value(f, 2) OVER (ORDER BY id), sum(id * 2) OVER (ORDER BY id ROWS 3 PRECEDING) FROM z',
+    'SELECT id FROM z WHERE id > 3 ORDER BY id % 7, f LIMIT 9',
+    'SELECT x.id, x.g FROM (SELECT id, f * 2 AS g FROM z WHERE id < 900) x WHERE x.g > 5'
   ].freeze
 
   # The answers of the row operators are the same, so only a tally shows which of them ran.

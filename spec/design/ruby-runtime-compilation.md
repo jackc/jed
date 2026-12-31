@@ -358,7 +358,8 @@ are put together from their parts. A sort pays for its keys and reserves its row
 that would spill, or that query memory or a ceiling would stop, goes to them. Under a query-memory limit rows
 of different sizes are measured as they are held (`SortFootprint`). With a LIMIT the heap of the row operators
 is then replayed over the ranks of the held rows, which tells which of them entered and what was held beside
-them. The program only skips rows that would not have entered.
+them. The program only skips rows that would not have entered. A sort by computed keys reads all of its input
+first: its peak is the larger of the whole scan and the kept rows with their keys (`StagedFootprint`).
 
 **Windows by pass** (`typed_windows.rb`). Each definition sorts the rows once, by partition, order and
 arrival packed as above, and marks where partitions and groups of peers start. A function is then one pass
@@ -394,7 +395,8 @@ provided that all of them fit within work_mem and no ceiling or memory limit app
 
 **Fused blocks** (`column_pipelines.rb`). A block over derived tables, views or CTEs that are read once,
 down to one base table, compiles with the blocks below it into one program: the filter and the projections
-of each block in turn, then the folds or output of the outermost one. A block that folds a relation which
+of each block in turn, then the folds or output of the outermost one. Under a query-memory limit that output is
+fused with one body only, whose rows the program measures: all of them are held before the outer filter runs. A block that folds a relation which
 has to be computed first, such as a materialized CTE or a set operation, runs a program over those rows as
 a resident table's runs, and charges only what the fold owes. It needs each decimal column that it reads to
 have one scale. A set operation whose arms have the types of its result uses Ruby's `Array` operations on
@@ -513,9 +515,10 @@ A recursive term that reads only its working table runs in the same way over the
 so the executor's Fiber resumes once per run. Only a full scan or one range of the primary key hands over
 rows before its block has ended: an index, a set of intervals or a walk in index order finishes the block for
 the first row, as in the supported cores, with or without a memory limit. A projection of bare columns settles its scan before the
-first row leaves. A row that is priced by delivery is owed once the host has taken it. Under a ceiling it is
-paid for then; otherwise the rows taken from a run are paid for when it ends, when the cursor closes, or
-before anyone reads the meter of the cursor or its session. A finished result without a query-memory limit is handed over in the same runs. A cursor whose
+first row leaves. A row that is priced by delivery is owed once the host has taken it. A run holds only rows that fit the
+ceiling, so those taken are paid for when it ends, when the cursor closes, or before anyone reads the meter of
+the cursor or its session. Under a lifetime ceiling, which other statements draw on, each is paid for at once.
+A finished result is handed over in the same runs, and each row gives up its reservation as it is taken. A cursor whose
 types are all immutable hands out the engine's values without copying them. The class of a `Row` holds its
 column names, since Ruby keeps an instance variable of an Array outside the object at several times the cost
 of the row; at most 256 such classes are kept.
