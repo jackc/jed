@@ -308,21 +308,13 @@ module JedNative
         return Result.new if stmt[:if_not_exists]
         raise Error.new('42P07', "relation #{name} already exists")
       end
-      if stmt[:query]
-        rel = select(stmt[:query])
-        raise Error.new('42P16', 'anonymous record columns cannot be stored') if rel.columns.any? { |c| c[:type] == 'record' || c[:type] == 'record[]' }
-        cols = rel.columns.map { |c| { name: c[:name], type: c[:type], nullable: true } }
-        rows = stmt[:with_no_data] ? [] : rel.rows
-      else
-        cols = stmt.fetch(:columns).map do |column|
-          c = column.dup
-          c[:type] = Types.normalize(c[:type])
-          validate_column_type(c)
-          raise Error.new('0A000', 'identity columns are not implemented') if c[:identity]
-          c[:nullable] = false if c[:primary_key]
-          c
-        end
-        rows = []
+      cols = stmt.fetch(:columns).map do |column|
+        c = column.dup
+        c[:type] = Types.normalize(c[:type])
+        validate_column_type(c)
+        raise Error.new('0A000', 'identity columns are not implemented') if c[:identity]
+        c[:nullable] = false if c[:primary_key]
+        c
       end
       raise Error.new('42701', 'duplicate column') unless cols.map { |c| c[:name] }.uniq.length == cols.length
       constraints = (stmt[:constraints] || []).dup
@@ -344,7 +336,7 @@ module JedNative
       cols.each do |column|
         record_default(column, column[:default]) if column[:default] && !column[:identity]
       end
-      t = { name: name, columns: cols, rows: rows, rowids: (0...rows.length).to_a, next_rowid: rows.length,
+      t = { name: name, columns: cols, rows: [], rowids: [], next_rowid: 0,
             constraints: constraints, indexes: [], temporary: stmt[:temporary] }
       validate_definition(t)
       @tables[name] = t

@@ -21,6 +21,8 @@ module JedNative
       return super unless statement[:query]
       query = statement[:query]
       columns = view_query_columns(query)
+      # Every error of the query comes before one of the table (grammar.md §13).
+      resolve_view_body(query)
       names = statement[:column_names] || []
       if columns.any? { |column| (label = column[:collation_label]) && (label.none || label.conflict) }
         raise CollationRules.indeterminate('table column needs a determinate collation')
@@ -28,8 +30,6 @@ module JedNative
       raise Error.new('42601', 'too many table column names') if names.length > columns.length
       name = statement[:name]
       if relation_exists?(name)
-        # The query is analyzed before the name is looked at (grammar.md §13).
-        resolve_view_body(query)
         return Result.new if statement[:if_not_exists]
         raise Error.new('42P07', 'relation already exists')
       end

@@ -1,0 +1,46 @@
+# The query of a view, a materialized view or a new table is resolved before anything else is asked of the
+# statement: its column names, its options, WITH NO DATA (views.md §5, grammar.md §13). Codes verified
+# against PostgreSQL 18.
+# requires: ddl.create_table, ddl.primary_key, ddl.view, ddl.view_options, dml.view_check_option, ddl.materialized_view, ddl.create_table_as, query.select, query.order_by, query.distinct, query.aggregates, types.i32
+
+statement ok
+CREATE TABLE t (id i32 PRIMARY KEY, v i32)
+
+# WITH NO DATA does not run the query, which has to be one that could run.
+statement error 42804
+CREATE TABLE c AS SELECT id FROM t WHERE v WITH NO DATA
+
+statement error 42804
+CREATE MATERIALIZED VIEW m AS SELECT id FROM t WHERE v WITH NO DATA
+
+# Two columns with one name (42701) are looked at after the query.
+statement error 42702
+CREATE VIEW w AS SELECT id AS x, v AS x FROM t ORDER BY x
+
+statement error 42P10
+CREATE VIEW w AS SELECT id AS x, v AS x FROM t ORDER BY 4
+
+statement error 42803
+CREATE VIEW w AS SELECT id AS x, v AS x FROM t WHERE sum(v) > 1
+
+statement error 42702
+CREATE MATERIALIZED VIEW m AS SELECT id AS x, v AS x FROM t ORDER BY x
+
+statement error 42804
+CREATE TABLE c AS SELECT id AS x, v AS x FROM t WHERE v
+
+statement error 42701
+CREATE VIEW w AS SELECT id AS x, v AS x FROM t
+
+# So are too many names (42601) and the options of a view.
+statement error 42804
+CREATE VIEW w (p, q) AS SELECT id FROM t WHERE v
+
+statement error 42804
+CREATE TABLE c (p, q) AS SELECT id FROM t WHERE v
+
+statement error 42804
+CREATE VIEW w AS SELECT DISTINCT id FROM t WHERE v WITH CHECK OPTION
+
+statement error 42804
+CREATE VIEW w WITH (nope = 1) AS SELECT id FROM t WHERE v

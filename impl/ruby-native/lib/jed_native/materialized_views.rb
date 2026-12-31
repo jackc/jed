@@ -41,11 +41,11 @@ module JedNative
         raise Error.new('0A000', 'a materialized view cannot read a temporary relation')
       end
       columns = view_query_columns(frozen_query)
+      resolve_view_body(query)
       if columns.any? { |column| (label = column[:collation_label]) && (label.none || label.conflict) }
         raise CollationRules.indeterminate('materialized view column needs a determinate collation')
       end
       if relation_name_taken?(name)
-        resolve_view_body(frozen_query)
         return Result.new if statement[:if_not_exists]
         raise Error.new('42P07', 'relation already exists')
       end
