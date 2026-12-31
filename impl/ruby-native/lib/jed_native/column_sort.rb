@@ -213,8 +213,11 @@ module JedNative
       held = sort_reservation(plan)
       return if held == :unknown
       attempt = meter_mark
-      run, = column_run(plan, columnar, width: order_units(keep) * CostSchedule::ORDER_WORK)
+      run, = column_run(plan, columnar, width: order_units(keep) * CostSchedule::ORDER_WORK, before: ->(units) { [units + 1, 0] })
       return unless run
+      # A subquery of the filter keeps its rows beside those of the sort.
+      held = sort_reservation(plan) if held
+      return discard_column_run(attempt) if held == :unknown
       footprint = held if held.is_a?(SortFootprint)
       taken = HeldRows.new(columnar, plan.order, keep, footprint)
       run.groups = taken.cutoff

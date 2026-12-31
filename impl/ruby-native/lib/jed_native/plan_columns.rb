@@ -485,15 +485,18 @@ module JedNative
     end
 
     # Opens the pass of a relation of a block, or nil. `width` is what each kept row owes.
-    def column_run(plan, columnar, width: 0, index: 0)
+    def column_run(plan, columnar, width: 0, index: 0, before: nil)
       stored = plan.relations[index].stored
       ranges = primary_ranges(stored, plan.physical.accesses[index] || PlanAccess::FULL)
       source = ColumnSource.open(stored, ranges) or return
-      inputs = columnar.bulk? ? [] : column_inputs(columnar) or return
       columns = touched_ordinals(plan, index)
       # A projection under a ceiling tests the large values of the rows it has reached.
       return if !plan.aggregate && cost_limited? && !primary_scan_units(stored, nil, columns).sum.zero?
       units = ranges.sum { |range| primary_range_units(stored, range, columns) }
+      if before && (cost_limited? || @query_memory) && !columnar.bulk? && (scalars = waiting_scalars(plan, columnar)).any? && (row = source.rows(0).first)
+        run_first_scalars(plan, scalars, row, before.call(units)) or return
+      end
+      inputs = columnar.bulk? ? [] : column_inputs(columnar) or return
       state = columnar.state
       groups = ColumnGroups.new(columnar.keys.length) if columnar.grouped?
       [ColumnRun.new(self, columnar, source, inputs, state: state, units: units, width: width, groups: groups), groups]
@@ -519,7 +522,8 @@ module JedNative
     def column_groups(plan)
       columnar = column_plan(plan) or return
       attempt = meter_mark
-      run, groups = column_run(plan, columnar, width: plan.aggregates.length)
+      # The row lanes test a row before they pay for it, with the one group open where there are no keys.
+      run, groups = column_run(plan, columnar, width: plan.aggregates.length, before: ->(_) { [0, columnar.grouped? ? 0 : MemorySchedule::ENTRY] })
       fold_columns(plan, columnar, run, groups, attempt) { resumed_groups(plan, columnar, run, groups) }
     end
 
@@ -684,7 +688,7 @@ module JedNative
     def column_projection(plan, output)
       columnar = column_plan(plan) or return :declined
       return project_held_columns(plan, columnar, output) if output.cursor? || !output.code.pipeline
-      run, = column_run(plan, columnar)
+      run, = column_run(plan, columnar, before: ->(_) { [0, 0] })
       return :declined unless run
       return project_limited_columns(plan, output, run) if cost_limited?
       # The whole scan is paid for before a row leaves it.
@@ -725,7 +729,7 @@ module JedNative
     # a cursor: its host may close it after any row, and has by then paid for the scan and what it took.
     def project_held_columns(plan, columnar, output)
       attempt = meter_mark
-      run, = column_run(plan, columnar)
+      run, = column_run(plan, columnar, before: ->(_) { [0, 0] })
       return :declined unless run
       rows = []
       outcome = run.call(output: rows) {}

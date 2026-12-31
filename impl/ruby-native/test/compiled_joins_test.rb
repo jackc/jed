@@ -46,6 +46,13 @@ module NativeCompiledJoinsTests
   end
   JedNative::Engine.prepend(Sorts)
 
+  # Counts the scans whose scalar subqueries ran for their first row, under a limit.
+  module FirstScalars
+    TALLY = Hash.new(0)
+    def run_first_scalars(...) = super.tap { |ran| TALLY[!!ran] += 1 }
+  end
+  JedNative::Engine.prepend(FirstScalars)
+
   # Counts the blocks whose joined rows were grouped or told apart by column.
   module Groups
     TALLY = Hash.new(0)
@@ -281,6 +288,17 @@ module NativeCompiledJoinsTests
   ].freeze
 
   # Set operations over arms that have the types of the result.
+  SCALARS = [
+    'SELECT count(*), sum(t.b) FROM t WHERE t.d > (SELECT avg(d) FROM u)',
+    'SELECT t.a, count(*), max(t.d) FROM t WHERE t.b < (SELECT max(a) FROM u WHERE wide > (SELECT min(wide) FROM u)) GROUP BY t.a',
+    'SELECT t.id, t.c FROM t WHERE t.id > (SELECT avg(id) FROM u)',
+    'SELECT t.id, t.b FROM t WHERE t.b > (SELECT min(b) FROM t) ORDER BY t.b DESC, t.id LIMIT 7',
+    'SELECT t.id, t.c FROM t WHERE t.b <> (SELECT max(b) FROM t) AND t.id > (SELECT min(id) FROM u) ORDER BY t.c, t.id',
+    # Only a later row asks for the value, and this block reads all its rows before it tests one.
+    'SELECT count(*) FROM t WHERE t.id < 5 OR t.b > (SELECT avg(b) FROM t)',
+    'SELECT count(DISTINCT t.a) FROM t WHERE t.b > (SELECT avg(b) FROM t)'
+  ].freeze
+
   SETS = [
     'SELECT a, c FROM t UNION SELECT a, c FROM u',
     'SELECT a FROM t UNION ALL SELECT a FROM u ORDER BY 1 LIMIT 20',
@@ -330,7 +348,7 @@ module NativeCompiledJoinsTests
   def limits_fall_where_they_did
     random = Random.new(7)
     stores do |database, _|
-      (QUERIES + KEYED_LOOPS + COMPUTED_INPUTS + SORTS + PROBED_GROUPS + JOINED_GROUPS + FREE_DECIMALS.map(&:last) + SEMI_JOINS + CORRELATED + CORRELATED_JOINS + SETS + FAILING).each do |sql|
+      (QUERIES + KEYED_LOOPS + COMPUTED_INPUTS + SORTS + PROBED_GROUPS + JOINED_GROUPS + FREE_DECIMALS.map(&:last) + SEMI_JOINS + CORRELATED + CORRELATED_JOINS + SCALARS + SETS + FAILING).each do |sql|
         cost = same_answers(database, sql, {})[-2]
         [cost, cost + 1, 1 + random.rand(cost), 1 + random.rand(cost)].each { |ceiling| same_answers(database, sql, max_cost: ceiling) }
         peak = same_answers(database, sql, max_query_memory_bytes: 10_000_000)[-3]
@@ -397,6 +415,13 @@ module NativeCompiledJoinsTests
         Groups::TALLY.clear
         outcome(database, sql, On.merge(max_query_memory_bytes: 10_000_000))
         assert(Groups::TALLY == { true => 1 }, "#{store} ran #{sql} under a memory limit as #{Groups::TALLY}")
+      end
+      SCALARS.each_with_index do |sql, index|
+        [{ max_cost: 10_000_000 }, { max_query_memory_bytes: 10_000_000 }].each do |options|
+          FirstScalars::TALLY.clear
+          outcome(database, sql, On.merge(options))
+          assert(FirstScalars::TALLY[true].positive? == (index < 5), "#{store} ran the subquery of #{sql} with #{options} as #{FirstScalars::TALLY}")
+        end
       end
       SORTS.first(4).each do |sql|
         Sorts::TALLY.clear

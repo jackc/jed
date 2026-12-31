@@ -114,15 +114,46 @@ module JedNative
         return members && ColumnLookups::ListedValues.new(members)
       end
       return @plan_run.existence[expression] if expression.kind == :query_value
-      return if @query_memory
       # A run that is given up takes back what its subqueries did, which has to be all in the meter.
       return if stateful_query?(expression.value)
       if expression.kind == :initplan
-        known = @initplan_values&.[](expression.value)&.key?(subquery_cte_scope(expression.value))
-        return cost_limited? && !known ? nil : ColumnLookups::Scalar.new(self, expression)
+        return if (cost_limited? || @query_memory) && !scalar_ran?(expression)
+        return ColumnLookups::Scalar.new(self, expression)
       end
+      return if @query_memory
       return if cost_limited? && !@subquery_hoists&.key?(expression.value)
       ColumnLookups::Membership.new(self, expression)
+    end
+
+    def scalar_ran?(expression) = @initplan_values&.[](expression.value)&.key?(subquery_cte_scope(expression.value))
+
+    # Under a limit, runs the scalar subqueries that the first row of a scan asks for where the row lanes
+    # would, since what they may spend and hold depends on what the block has spent and holds by then.
+    # `before` has those units and bytes. Only what the subqueries spent stays paid.
+    def run_first_scalars(plan, scalars, row, before)
+      attempt, spent = meter_mark, @underway.initplan_spent || 0
+      units, bytes = before
+      if @query_memory && bytes.positive?
+        owner = query_memory_owner
+        query_memory_add(owner, bytes)
+      end
+      charge(units) if units.positive?
+      evaluate(plan.residual_filter, row)
+      own = @cost - attempt.cost - (@underway.initplan_spent || 0) + spent
+      @cost -= own
+      @session_cost.total -= own
+      rewind_values(attempt.values)
+      query_memory_release(owner) if owner
+      scalars.all? { |scalar| scalar_ran?(scalar) } || discard_column_run(attempt)
+    rescue Error => error
+      raise if FoldLane::ENDING_STATES.include?(error.sqlstate)
+      discard_column_run(attempt)
+    end
+
+    # The scalar subqueries in the filter of a plan over one table that have yet to run.
+    def waiting_scalars(plan, columnar)
+      return [] unless plan.relations.length == 1 && plan.residual_filter && plan.physical.existence.empty?
+      columnar.layout(false).inputs.select { |input| input.kind == :initplan && !stateful_query?(input.value) && !scalar_ran?(input) }
     end
 
     # The value of an uncorrelated scalar subquery in an Array, or nil when it fails.
