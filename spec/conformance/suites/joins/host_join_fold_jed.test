@@ -280,6 +280,28 @@ JOIN packet_keys d ON d.r=p.r GROUP BY p.r,p.t
 6
 6
 
+# The derived WHERE is pushed into the driver. Each probe has several
+# matches, and the aggregate must not retest the predicate per match.
+# max_cost: 5000
+# cost: 112
+query TI nosort
+SELECT sum(lane_scale(x+y,3)),count(*) FROM
+ (SELECT p.v AS x,d.w AS y FROM packets p JOIN packet_keys d ON p.r=d.r) z
+WHERE x<6
+----
+114
+6
+
+# max_cost: 5000
+# cost: 67
+query TI nosort
+SELECT sum(lane_scale(x+y,3)),count(*) FROM
+ (SELECT p.v AS x,d.w AS y FROM packets p JOIN tags d ON p.k=d.k) z
+WHERE x<6
+----
+48
+4
+
 # Repeated grouping positions can share one decoded value while both
 # positions count toward the logical key cost. Use enough rows to
 # exercise the packed membership reader on disk.

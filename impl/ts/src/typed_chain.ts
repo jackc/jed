@@ -1122,7 +1122,10 @@ export function* typedChainSteps(
         demand?.source ?? mask,
         env,
         payloads?.selected,
-        !!joined && plan === joined.plan,
+        // The join has already applied its predicates, including those
+        // pushed through an alias. Derived parents with a remaining
+        // filter are excluded by joinedAggregateSteps.
+        !!joined,
         joined?.payloads,
       )
     : null;

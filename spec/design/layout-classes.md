@@ -562,6 +562,10 @@ or the writer for an owned CTE. Use the existing expression, grouping
 and transition operations, including checked arithmetic, selection
 before strict callbacks and independent aggregate filters. The producer
 must not need to know which aggregate list will consume its output.
+Joined positions have already passed the producer's predicates. When
+an outer WHERE has been pushed through a derived projection into that
+producer, apply and charge it there once. Only remaining predicates
+belong to the consuming stage.
 Decide integer eligibility by layout, equality and key capabilities,
 including for registered types.
 
