@@ -535,10 +535,11 @@ module JedNative
       return if !plan.aggregate && cost_limited? && !primary_scan_units(stored, nil, columns).sum.zero?
       units = ranges.sum { |range| primary_range_units(stored, range, columns) }
       return if before == :scan && @query_memory && !(input ||= InputFootprint.new(self, plan, @spilling)).open(source)
-      if before && (cost_limited? || @query_memory) && !columnar.bulk? && (subqueries = waiting_subqueries(plan, columnar)).any? && (row = source.rows(0).first)
+      if before && (cost_limited? || @query_memory) && !columnar.bulk? && (subqueries = waiting_subqueries(plan, columnar)).any? && source.length.positive?
         spent, held = before == :scan ? [units + source.length, input&.scanned] : before.call(units)
         return unless held || !@query_memory
-        run_first_subqueries(plan.residual_filter, subqueries, row, spent, held.to_i) or return
+        run_first_subqueries(plan.residual_filter, subqueries, source.rows(0), spent, held.to_i, input) or return
+        input&.begun
         begun = plan.aggregate
       end
       inputs = columnar.bulk? ? [] : column_inputs(columnar) or return

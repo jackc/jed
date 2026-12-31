@@ -18,10 +18,10 @@ module JedNative
     PAGE = 8192
 
     # A block this can run, or nil.
-    def self.open(engine, plan)
+    def self.open(engine, plan, staged: false)
       return unless plan.is_a?(QueryPlan::SelectPlan) && plan.relations.length == 1 && !plan.contradiction?
       return if plan.physical.ordered? || !plan.physical.existence.empty?
-      staged = !whole?(engine, plan)
+      staged ||= !whole?(engine, plan)
       return if staged && !gathers?(engine, plan)
       return if expressions(engine, plan).any? { |expression| ColumnProgram.uncalled?(expression) }
       lookup = Lookup.open(engine, plan) or return
@@ -98,6 +98,14 @@ module JedNative
 
     # Whether `held` tells what the block would hold.
     def accountable? = !@footprint.nil?
+
+    # The body under a query-memory limit. Where one program cannot tell what the block would hold, or only
+    # within bounds that keep being too wide, the later stages of the block take the rows and reserve it.
+    def accounted(engine)
+      return self if @staged || accountable? && !hopeless?
+      @accounted = CorrelatedBody.open(engine, @plan, staged: true) || self if @accounted.nil?
+      @accounted
+    end
 
     # The most that the block would have held at once in the last run, or more where that is not `exact`.
     attr_reader :held
@@ -268,11 +276,12 @@ module JedNative
 
       def begin(limited)
         @gathers = @indexed || @scans && limited
-        @found = @largest = 0
+        @found = @largest = @read = 0
       end
 
       def read(side, first, last)
         return unless measures?
+        @read += last - first
         @found += (last - first) * @row
         return if @sized.empty?
         columns = @sized.map do |slot|
@@ -285,6 +294,11 @@ module JedNative
       end
 
       private
+
+      # The least and the most that `count` of the rows hold.
+      def some(count)
+        count == @read ? [@found, @found] : [count * @row, [@found, count * (@row + @largest)].min]
+      end
 
       # The most of two bounds. Between them it does not matter below `free`, what the statement has held
       # before beside what it holds now, and is declined above it.
@@ -318,25 +332,27 @@ module JedNative
         constant = projections.all? { |expression| expression.kind == :literal }
         # Computed sort keys are held beside every row.
         return if exact || plan.offset || plan.sorted? && (constant || !plan.order_expressions.empty?)
-        return unless constant || projections.all? { |expression| expression.kind == :column } && projections.map(&:value).uniq.length == projections.length
-        new(plan, constant, access.kind == :secondary)
+        columns = projections.all? { |expression| expression.kind == :column }
+        return if columns && projections.map(&:value).uniq.length != projections.length
+        new(plan, constant, columns, access.kind == :secondary)
       end
 
-      def initialize(plan, constant, indexed)
+      def initialize(plan, constant, columns, indexed)
         super(plan, gathers: indexed, scans: !plan.sorted? && !plan.filter.nil?)
-        @constant, @sorted, @filtered = constant, plan.sorted?, !plan.residual_filter.nil?
+        @constant, @columns, @sorted = constant, columns, plan.sorted?
       end
 
       # `kept` rows passed the filter, `left` of them leave, and those take `taken` bytes. A sort that keeps
       # the first few has `replaced` one of them if a later row is among those that leave.
       def most(kept, left, replaced, taken, budget, free)
         @exact = true
-        return taken if @constant
+        # Computed values leave as they are made, for one row after another.
+        return taken if @constant || !@columns && !@sorted
         return 2 * taken - left * MemorySchedule::ROW unless @gathers || @sorted
-        most = @filtered || left < kept ? [@found, left * (@row + @largest)].min : @found
-        least = @filtered || left < kept ? left * @row : @found
+        least, most = some(left)
         JoinFrames.decline if budget && @found + most + taken > budget
-        if @gathers then least, most = [least, most].map { |rows| [@found, rows + taken].max }
+        if @gathers
+          least, most = [least, most].map { |rows| [@found, rows + taken].max }
         else
           # A row that is replaced goes once the next one is there.
           most = [most + taken, replaced ? (left + 1) * (@row + @largest) : 0].max
@@ -347,7 +363,7 @@ module JedNative
 
       private
 
-      def measures? = !@constant && (@gathers || @sorted)
+      def measures? = @sorted || @columns && @gathers
     end
 
     # What a block holds at once that projects the rows of a common table: a reference to each of them, and
@@ -355,14 +371,10 @@ module JedNative
     class WorkingFootprint < FoundRows
       def self.open(plan) = (new(plan) unless plan.aggregate || plan.sorted?)
 
-      def initialize(plan)
-        super(plan, gathers: false, scans: false)
-        @filtered = !plan.residual_filter.nil?
-      end
+      def initialize(plan) = super(plan, gathers: false, scans: false)
 
       def most(kept, _left, _replaced, taken, _budget, free)
-        least = @filtered ? kept * @row : @found
-        most = @filtered ? [@found, kept * (@row + @largest)].min : @found
+        least, most = some(kept)
         bounded([@found, least + taken].max, [@found, most + taken].max, free)
       end
 
@@ -381,15 +393,18 @@ module JedNative
 
       def self.open(plan, access, exact)
         arguments = plan.aggregates.map { |call| call.args.first }.reject { |argument| argument.kind == :star }
-        return unless arguments.all? { |argument| argument.kind == :column }
         # A text could be held in the group while an index is folded.
         return if exact && arguments.any? { |argument| !JoinFootprint::SIZELESS.include?(argument.type) }
-        new(plan, scans: !exact && access.kind != :secondary, gathers: !exact && access.kind == :secondary)
+        # Rows whose arguments are computed are gathered as well.
+        gathers = access.kind == :secondary || !arguments.all? { |argument| argument.kind == :column }
+        new(plan, scans: !exact && !gathers, gathers: !exact && gathers)
       end
 
       def initialize(plan, scans:, gathers:)
         super(plan, gathers: gathers, scans: scans)
-        @filtered, @states = !plan.residual_filter.nil?, GROUP + plan.aggregates.length * STATE
+        # The running values have one size where they are neither decimals nor texts, of columns.
+        @fixed = plan.aggregates.all? { |call| JoinFootprint::SIZELESS.include?(call.type) && %i[column star].include?(call.args.first.kind) }
+        @states = @fixed ? MemorySchedule::ENTRY + MemorySchedule::VALUE + MemorySchedule::ROW + plan.aggregates.sum { |call| GroupFootprint.state(call) } : GROUP + plan.aggregates.length * STATE
       end
 
       # `budget` is what one owner holds before it moves to scratch, if any does. The answer has bounds where
@@ -399,11 +414,11 @@ module JedNative
         finished = group + LogicalMemory.row_bytes(row)
         @exact = true
         return finished unless @gathers
-        least = @filtered ? kept * @row : @found
-        most = @filtered ? [@found, kept * (@row + @largest)].min : @found
+        least, most = some(kept)
         if budget
           JoinFrames.decline if @found + most > budget
-          least, most = @found + least, [@found, @states + group].max + most
+          folded = [@found, @states + group].max
+          least, most = (@fixed ? folded : @found) + least, folded + most
         else
           least, most = [least, most].map { |rows| [@found, rows + group].max }
         end
@@ -613,6 +628,7 @@ module JedNative
         block_facts(plan) if plan.is_a?(QueryPlan::SelectPlan)
         body = plan.instance_variable_set(:@native_correlated_body, CorrelatedBody.open(self, plan) || false)
       end
+      body = body.accounted(self) if body && @query_memory
       return if !body || body.hopeless? || @query_memory && !body.accountable? || !body.ready?(self)
       recall = (@plan_run.recalls ||= {}.compare_by_identity)[body] ||= Recall.new(body.reads)
       key = recall.key(self) if recall.useful?

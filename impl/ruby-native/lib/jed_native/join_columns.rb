@@ -1020,7 +1020,7 @@ module JedNative
       first = Array.new(plan.input_width)
       flagged_columns(plan.touched.flatten(1)).each { |slot| first[slot] = frames[0].values(slot, [0])[0] }
       owner = run.footprint&.finish_join(self)
-      run_first_subqueries(plan.residual_filter, waiting, first, 0, 0) or JoinFrames.decline
+      run_first_subqueries(plan.residual_filter, waiting, [first], 0, 0) or JoinFrames.decline
       query_memory_release(owner) if owner
       run.footprint&.refresh
       test = JoinSteps::FrameTest.new(self, run.join.filter_test, run.purse)

@@ -39,6 +39,15 @@ module JedNative
       @scanned <= @room && tells_tables?
     end
 
+    # Tells that all rows were reserved beside the subqueries that the first of them asked for.
+    def begun = @begun = true
+
+    # What a row that fails gives back before the next is tested.
+    def given_back(row)
+      return 0 if @copied
+      @row + @ordinals.sum { |ordinal| LogicalMemory.payloads([row[ordinal]], @plan.relations.first.columns[ordinal][:type]) }
+    end
+
     # Follows `run`, which is about to begin.
     def follow(run)
       @run = run
@@ -69,7 +78,7 @@ module JedNative
     # Reserves the rows for `owner`, and gives those back that do not pass: `kept` bytes are left. nil where they
     # do not fit. The tables are held already.
     def hold(kept, owner = @engine.query_memory_owner)
-      most = (@copied ? @scanned + @entries + kept : [@scanned, *@tables].max) - @entries
+      most = (@copied ? @scanned + @entries + kept : [(@begun ? kept : @scanned), *@tables].max) - @entries
       return unless @engine.query_memory_room?(most)
       @engine.query_memory_add(owner, most)
       @engine.query_memory_release(owner, most - kept)

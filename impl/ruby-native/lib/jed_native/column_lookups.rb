@@ -127,25 +127,37 @@ module JedNative
       !!kept&.[](expression.value)&.key?(subquery_cte_scope(expression.value))
     end
 
-    # Under a limit, runs the subqueries that the first row of a scan asks for where the row lanes
+    # Rows that may be asked for the subqueries of a filter.
+    FIRST_ROWS = 1024
+
+    # Under a limit, runs the subqueries of a filter for the first of `rows` that ask for them, as the row lanes
     # would, since what they may spend and hold depends on what the block has spent and holds by then.
-    # That is `units` and `bytes`. Only what the subqueries spent stays paid.
-    def run_first_subqueries(filter, subqueries, row, units, bytes)
+    # That is `units` and `bytes`, of which rows of `input` that fail give theirs back. Only what the subqueries
+    # spent stays paid.
+    def run_first_subqueries(filter, subqueries, rows, units, bytes, input = nil)
+      tested = 0
       attempt, spent = meter_mark, @underway.hoisted_spent || 0
       if @query_memory && bytes.positive?
         owner = query_memory_owner
         query_memory_add(owner, bytes)
       end
       charge(units) if units.positive?
-      evaluate(filter, row)
+      ran = rows.each do |row|
+        passed = evaluate(filter, row) == true
+        break true if subqueries.all? { |subquery| subquery_ran?(subquery) }
+        # A row that fails leaves nothing behind, while one that passes may be held.
+        break if passed && @query_memory || (tested += 1) == FIRST_ROWS
+        query_memory_release(owner, input.given_back(row)) if owner && input
+      end
       own = @cost - attempt.cost - (@underway.hoisted_spent || 0) + spent
       @cost -= own
       @session_cost.total -= own
       rewind_values(attempt.values)
       query_memory_release(owner) if owner
-      subqueries.all? { |subquery| subquery_ran?(subquery) } || discard_column_run(attempt)
+      ran == true || discard_column_run(attempt)
     rescue Error => error
-      raise if FoldLane::ENDING_STATES.include?(error.sqlstate)
+      # What the rows before this one paid is not counted here, so the row lanes tell where a limit is reached.
+      raise if FoldLane::ENDING_STATES.include?(error.sqlstate) && tested.zero?
       discard_column_run(attempt)
     end
 

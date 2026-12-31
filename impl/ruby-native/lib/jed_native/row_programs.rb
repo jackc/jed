@@ -181,7 +181,7 @@ module JedNative
     def first_subqueries_ran?(filter, program, rows)
       return true unless cost_limited? || @query_memory
       waiting = subqueries_to_run(program)
-      waiting.empty? || !filter.nil? && run_first_subqueries(filter, waiting, rows.first, 0, 0)
+      waiting.empty? || !filter.nil? && run_first_subqueries(filter, waiting, rows, 0, 0)
     end
 
     # Where a plan keeps what its parts compute from rows.

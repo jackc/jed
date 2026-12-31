@@ -40,6 +40,15 @@ module JedNative
     # Whether an aggregate sorts its inputs when its group is finished.
     def self.arranged?(call) = !(call.extra[:aggregate_order] || []).empty?
 
+    # What an aggregate that only folds notes for a group, beside the payload of its value.
+    def self.state(call)
+      values = case call.value
+               when 'count', 'min', 'max' then 1
+               else call.type == 'f64' ? 5 : 2
+               end
+      (1 + values) * VALUE
+    end
+
     # `held` are the bytes of the input, and `budget` what one owner may hold before it moves to scratch, or
     # nil where none does. A `streamed` input is folded as it is read, and holds nothing.
     def initialize(engine, plan, held, budget, streamed = false)
@@ -134,11 +143,7 @@ module JedNative
         @states += payload(results)
       elsif call.type == 'decimal' && call.value != 'min' && totals.nil? && results.any? then raise GroupedColumns::Declined
       end
-      values = case call.value
-               when 'count', 'min', 'max' then 1
-               else call.type == 'f64' ? 5 : 2
-               end
-      @states += @entries.length * (1 + values) * VALUE + (totals ? payload(totals) : 0)
+      @states += @entries.length * GroupFootprint.state(call) + (totals ? payload(totals) : 0)
       @varies = true if totals
     end
 

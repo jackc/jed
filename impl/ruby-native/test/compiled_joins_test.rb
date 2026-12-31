@@ -294,6 +294,11 @@ module NativeCompiledJoinsTests
     'SELECT t.id, (SELECT count(DISTINCT u.c) FROM u WHERE u.a = t.a HAVING count(*) > t.a % 3) FROM t WHERE t.id < 90',
     'SELECT t.id, ARRAY(SELECT DISTINCT u.wide % 7 FROM u WHERE u.a > t.a ORDER BY 1) FROM t WHERE t.id < 90',
     'SELECT t.id, l.x FROM t CROSS JOIN LATERAL (SELECT u.d * 2 AS x FROM u WHERE u.a = t.a ORDER BY u.d - t.d, u.id LIMIT 2) l WHERE t.id < 90',
+    # Computed arguments and projections, with and without a condition beside the key.
+    'SELECT t.id, (SELECT max(u.wide * 2) FROM u WHERE u.a = t.a) FROM t WHERE t.id < 90',
+    'SELECT t.id, (SELECT min(u.wide - t.b) FROM u WHERE u.id = t.a) FROM t WHERE t.id < 90',
+    'SELECT t.id, (SELECT upper(u.c) || t.c FROM u WHERE u.id = t.a AND u.wide > 9) FROM t WHERE t.id < 90',
+    "SELECT t.id, l.x FROM t CROSS JOIN LATERAL (SELECT u.c || t.c AS x FROM u WHERE u.a = t.a AND u.wide % 3 > 0) l WHERE t.id < 90",
     # Recursive terms that read only the rows added last.
     'WITH RECURSIVE n(i, s) AS (SELECT id, c FROM t WHERE id < 4 UNION ALL SELECT i + 4, s FROM n WHERE i < 60) SELECT i, s FROM n',
     'WITH RECURSIVE n(i) AS (SELECT 1 UNION SELECT (i * 3 + 1) % 50 FROM n) SELECT count(*), sum(i) FROM n',
@@ -324,7 +329,11 @@ module NativeCompiledJoinsTests
     # These read all their rows before they test one, which only a memory limit can tell.
     'SELECT count(DISTINCT t.a) FROM t WHERE t.b > (SELECT avg(b) FROM t)',
     'SELECT DISTINCT t.a FROM t WHERE t.b > (SELECT avg(b) FROM t)',
-    # Only a later row asks for the value.
+    # A later row asks for the value, after some have failed or passed.
+    'SELECT t.id FROM t WHERE t.a > 12 AND t.b > (SELECT avg(b) FROM t)',
+    'SELECT t.c, count(*) FROM t WHERE t.b > (SELECT avg(b) FROM t) AND t.a IN (SELECT a FROM u WHERE flag) GROUP BY t.c',
+    'SELECT t.id, row_number() OVER (ORDER BY t.b, t.id) FROM t WHERE t.d > 20 AND t.b > (SELECT avg(b) FROM t) AND t.a IN (SELECT a FROM u)',
+    'SELECT DISTINCT t.c FROM t WHERE t.id > 30 AND t.b > (SELECT avg(b) FROM t)',
     'SELECT count(*) FROM t WHERE t.id < 5 OR t.b > (SELECT avg(b) FROM t)'
   ].freeze
 
@@ -515,7 +524,7 @@ module NativeCompiledJoinsTests
         FILTERED.each_with_index do |sql, index|
           FirstSubqueries::TALLY.clear
           outcome(database, sql, On.merge(options))
-          assert(FirstSubqueries::TALLY[true].positive? == (index < 10), "#{store} ran the subquery of #{sql} with #{options} as #{FirstSubqueries::TALLY}")
+          assert(FirstSubqueries::TALLY[true].positive? == (index < FILTERED.length - 1 || options.key?(:max_cost)), "#{store} ran the subquery of #{sql} with #{options} as #{FirstSubqueries::TALLY}")
         end
       end
       FILTERED_JOINS.last(2).each do |sql|
@@ -563,7 +572,7 @@ module NativeCompiledJoinsTests
         outcome(database, sql, On.merge(max_query_memory_bytes: 10_000_000))
         assert(Kept::TALLY[:kept] > Kept::TALLY[:read], "#{store} kept the scans of #{sql} under a memory limit as #{Kept::TALLY}")
       end
-      (CORRELATED[1, 7] + CORRELATED.values_at(8, 9, 11, 13, 16, 17, 19, 21)).each do |sql|
+      (CORRELATED[1, 7] + CORRELATED.values_at(8, 9, 11, 13, 16, 17, 19, 21, 22, 24, 25)).each do |sql|
         [{}, { max_cost: 10_000_000 }].each do |options|
           Bodies::TALLY.clear
           outcome(database, sql, On.merge(max_query_memory_bytes: 10_000_000, **options))
