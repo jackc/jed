@@ -85,7 +85,13 @@ module JedNative
     def evaluate_literal(expression, _row, _group = nil) = expression.value
     def evaluate_column(expression, row, _group = nil) = row[expression.value]
     def evaluate_param(expression, _row, _group = nil) = @params[expression.value]
-    def evaluate_typed_param(expression, _row, _group = nil) = cast_value(@params[expression.value], expression.type)
+
+    # A parameter read as another type than it was bound as, converted once for each run of a statement.
+    def evaluate_typed_param(expression, _row, _group = nil)
+      @typed_params = [@params, {}.compare_by_identity] unless @typed_params && @typed_params[0].equal?(@params)
+      known = @typed_params[1]
+      known.fetch(expression) { known[expression] = cast_value(@params[expression.value], expression.type) }
+    end
 
     def evaluate_outer(expression, _row, _group = nil)
       depth, slot = expression.value

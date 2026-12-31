@@ -182,13 +182,30 @@ module JedNative
       return nil if left.nil? || right.nil?
       return JsonMutator.delete(left, right) if expression.value == '-'
       return JsonMutator.change(left, right, mode: :delete) if expression.value == '#-'
-      result = Types.binary(expression.value, left, right, type: expression.type)
-      if %w[->> #>>].include?(expression.value) && left.binary && result && !growth_constant?(expression)
-        selected = left.operator(expression.value == '->>' ? '->' : '#>', right)
-        charge_checked(result.bytesize) if selected && (selected.value.is_a?(Hash) || selected.value.is_a?(Array))
-      end
+      return json_text(expression, left, right) if (expression.value == '->>' || expression.value == '#>>') && left.is_a?(JsonValue) && left.binary
+      result = json_result(expression, left, right)
       charge_checked(JsonValue.payload(result.value)) if expression.value == '||' && !(respond_to?(:growth_constant?, true) && growth_constant?(expression))
       return result
+    end
+
+    def json_result(expression, left, right)
+      if left.is_a?(JsonValue)
+        case expression.value
+        when '->', '#>', '->>', '#>>', '?', '?|', '?&' then return left.operator(expression.value, right)
+        when '@>' then return left.contains?(right)
+        when '<@' then return right.contains?(left) if right.is_a?(JsonValue)
+        end
+      end
+      Types.binary(expression.value, left, right, type: expression.type)
+    end
+
+    # The text of a part of a jsonb value, which has to be written out when the part is an object or an array.
+    def json_text(expression, value, key)
+      node = value.selected(expression.value, key)
+      return nil if JsonValue::ABSENT.equal?(node)
+      text = JsonValue.node_text(node)
+      charge_checked(text.bytesize) if (node.is_a?(Hash) || node.is_a?(Array)) && !growth_constant?(expression)
+      text
     end
 
     def evaluate_json_mutator(expression, row, group = nil)

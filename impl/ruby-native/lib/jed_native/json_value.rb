@@ -128,15 +128,15 @@ module JedNative
     end
     def decoded_value = @binary ? @value : JsonParser.new(to_s).parse
     def self.payload(value)
+      bytes = 0
       case value
-      when String then value.bytesize
-      when Integer, Decimal
-        coefficient = value.is_a?(Decimal) ? value.coefficient : value
-        coefficient.zero? ? 0 : 4 * ((Decimal.digits(coefficient) + 3) / 4)
-      when Array then value.sum { |item| 32 + payload(item) }
-      when Hash then value.sum { |key, item| key.bytesize + 32 + payload(item) }
-      else 0
+      when String then bytes = value.bytesize
+      when Decimal then bytes = ColumnProgram.payload(value.coefficient)
+      when Hash then value.each { |key, item| bytes += key.bytesize + 32 + payload(item) }
+      when Array then value.each { |item| bytes += 32 + payload(item) }
+      when Integer then bytes = ColumnProgram.payload(value)
       end
+      bytes
     end
     def pretty = self.class.render(value, pretty: true)
     def text = self.class.node_text(value)
@@ -226,34 +226,39 @@ module JedNative
         exists = ->(k) { value.is_a?(Hash) ? value.key?(k) : value.is_a?(Array) ? value.include?(k) : value.is_a?(String) && value == k }
         return exists.call(key) if op == '?'
         return op == '?|' ? key.compact.any?(&exists) : key.compact.all?(&exists)
-      when '->', '->>'
-        node = value
-        if node.is_a?(Hash) && key.is_a?(String)
-          return nil unless node.key?(key)
-          node = node[key]
-        elsif node.is_a?(Array) && key.is_a?(Integer)
-          return nil unless key >= -node.length && key < node.length
-          node = node[key]
-        elsif !node.is_a?(Hash) && !node.is_a?(Array) && key.is_a?(Integer) && [0, -1].include?(key)
-          node = value
-        else return nil
-        end
-      when '#>', '#>>'
-        node = value
-        key.each do |part|
-          return nil if part.nil?
-          if node.is_a?(Hash)
-            return nil unless node.key?(part)
-            node = node[part]
-          elsif node.is_a?(Array) && (index = self.class.path_index(part))
-            return nil unless index >= -node.length && index < node.length
-            node = node[index]
-          else return nil
-          end
-        end
+      when '->', '->>', '#>', '#>>'
+        node = selected(op, key)
+        return nil if ABSENT.equal?(node)
+        op.end_with?('>>') ? self.class.node_text(node) : self.class.new(node, binary: @binary, measured: true)
       else raise Error.new('0A000', "JSON operator #{op} not implemented")
       end
-      op.end_with?('>>') ? self.class.node_text(node) : self.class.new(node, binary: @binary)
+    end
+
+    # What an extraction operator selects when there is nothing, which is not a JSON null.
+    ABSENT = Object.new.freeze
+
+    # The part of a jsonb value that an extraction operator selects.
+    def selected(op, key)
+      node = value
+      if op == '->' || op == '->>'
+        if node.is_a?(Hash) then key.is_a?(String) ? node.fetch(key, ABSENT) : ABSENT
+        elsif !key.is_a?(Integer) then ABSENT
+        elsif node.is_a?(Array) then key >= -node.length && key < node.length ? node[key] : ABSENT
+        else key.zero? || key == -1 ? node : ABSENT
+        end
+      else
+        key.each do |part|
+          return ABSENT if part.nil?
+          if node.is_a?(Hash)
+            node = node.fetch(part) { return ABSENT }
+          elsif node.is_a?(Array) && (index = self.class.path_index(part))
+            return ABSENT unless index >= -node.length && index < node.length
+            node = node[index]
+          else return ABSENT
+          end
+        end
+        node
+      end
     end
     def eql?(other) = other.is_a?(JsonValue) && self == other
     def hash = value.hash

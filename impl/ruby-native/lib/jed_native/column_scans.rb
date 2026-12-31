@@ -10,6 +10,10 @@ module JedNative
 
     # What the scan of one relation compiles to: the slots that pass its first conditions.
     class ScanPlan < PlanColumns::ColumnPlan
+      # What a program calls the evaluator for although it could be left to the rows that pass the rest: most of
+      # a row's work is around these.
+      CALLED_KINDS = %i[regex_operator json_operator].freeze
+
       # The conditions left to the evaluator, in the form of `ColumnProgram#emit_steps`.
       attr_reader :rest
 
@@ -48,7 +52,7 @@ module JedNative
         return steps.length if program?(steps)
         count = steps.index { |step| step.is_a?(Expression) && !program?([step]) } || steps.length
         return 0 unless steps.drop(count).all? { |step| step.is_a?(Integer) || engine.discard_safe?(step, program: true) }
-        return count unless steps.grep(Expression).any? { |step| step.kind == :regex_operator } && !engine.labeled_collations? && program?(steps, calls: true)
+        return count unless steps.grep(Expression).any? { |step| ColumnProgram.nodes(step).any? { |node| CALLED_KINDS.include?(node.kind) } } && !engine.labeled_collations? && program?(steps, calls: true)
         @calls = true
         steps.length
       end
