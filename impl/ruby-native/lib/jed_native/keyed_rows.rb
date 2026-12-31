@@ -26,7 +26,7 @@ module JedNative
       return unless @outer.empty? && @ctes.empty?
       return unless keyed_statement?(statement)
       ast, binding, metadata = cursor_metadata(statement)
-      return unless binding.reusable_bound_values?
+      return unless binding.reusable_bound_values?(params)
       bound = binding.admit(params)
       kept = current_plans(ast, binding.types) if @native_execution_plans.key?(ast)
       custom = kept&.serving(bound)

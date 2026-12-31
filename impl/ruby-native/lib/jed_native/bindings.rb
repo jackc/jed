@@ -164,11 +164,25 @@ module JedNative
     end
     private :statement_error
 
-    # Cursor construction validates bindings immediately. Primitive host
-    # coercions can be retained for its later pull; temporal and container
-    # conversions keep the ordinary execution-time path because they can charge
+    # Cursor construction validates bindings immediately. Primitive host coercions, arrays of them and
+    # temporal values that do not read the session's zone can be retained for its later pull. Other
+    # temporal and container conversions keep the ordinary execution-time path because they can charge
     # work, consult the statement clock, or recursively perform either action.
-    def reusable_bound_values? = @types.all? { |type| UNMETERED_SCALARS.include?(type) }
+    def reusable_bound_values?(values)
+      @types.each_with_index.all? do |type, index|
+        value = values[index]
+        next true if value.nil? || UNMETERED_SCALARS.include?(type)
+        case type
+        when 'date' then value.is_a?(DateValue) || value.instance_of?(String)
+        when 'time' then value.is_a?(TimeValue) || value.instance_of?(String)
+        when 'timestamp' then value.is_a?(TimestampValue) ? !value.zoned : value.instance_of?(String)
+        when 'timestamptz' then value.is_a?(TimestampValue) ? value.zoned : value.instance_of?(String) && ZONED_TEXT.match?(value)
+        else value.is_a?(Array) && UNMETERED_SCALARS.include?(type.delete_suffix('[]'))
+        end
+      end
+    end
+    # A time of day and its offset end the text.
+    ZONED_TEXT = /\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d(?::\d\d)?)\z/i
 
     def validate_host_text(value, type)
       case value

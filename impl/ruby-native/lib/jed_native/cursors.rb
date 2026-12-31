@@ -232,7 +232,7 @@ module JedNative
       session.engine.native_statement_clock
       ast, binding, metadata = session.engine.cursor_metadata(statement.tree)
       bound = binding.admit(params)
-      prebound_types = binding.types if binding.reusable_bound_values?
+      prebound_types = binding.types if binding.reusable_bound_values?(params)
       params = bound if prebound_types && bound
       SHARED_CACHES.each do |name|
         next if session.engine.instance_variable_defined?(name)
