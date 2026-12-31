@@ -675,7 +675,7 @@ module JedNative
     # Reads the scan of a relation, whose rows `owner` holds for the `footprint`, or answers nil with nothing
     # charged.
     def read_input(plan, join, footprint, index, owner)
-      attempt = meter_mark
+      attempt, spent = meter_mark, @cost
       run = JoinAttempt.new(plan, join, {}, JoinSteps::Purse.new(self))
       tally, parts, offset = KeptJoin::Tally.new(run.purse), [], plan.relations[index].offset
       catch(JoinFrames::DECLINED) do
@@ -686,7 +686,7 @@ module JedNative
           parts << part
         end
         JoinFrames.decline if run.purse.short?
-        return ReadInput.new(parts, tally.units, tally.closed, tally.tested)
+        return ReadInput.new(parts, @cost - spent, tally.closed, tally.tested)
       end
       discard_column_run(attempt)
     rescue Error
