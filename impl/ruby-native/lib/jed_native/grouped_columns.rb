@@ -163,7 +163,8 @@ module JedNative
       def set_rows(set, first)
         numbers, firsts = numbers(set)
         kept = set.to_h { |slot| [slot, column(slot).values_at(*firsts)] }
-        @footprint&.open(kept.values, kept.keys.map { |slot| @engine.input_slot_type(@plan, slot) }, firsts.length, numbers)
+        # A group notes a key once for each time that the set names it.
+        @footprint&.open(kept.values_at(*set), set.map { |slot| @engine.input_slot_type(@plan, slot) }, firsts.length, numbers)
         @owed += set.sum { |slot| hashed(slot) } + (set.empty? ? 0 : firsts.length * CostSchedule::STATE_ENTRY)
         results = @plan.aggregates.each_with_index.map { |call, index| results(call, @operands[index], numbers, firsts.length, first) }
         positions, masks = @engine.group_set_shape(@plan, set)

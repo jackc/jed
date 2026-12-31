@@ -270,6 +270,21 @@ module NativeCompiledColumnsTests
     end
   end
 
+  # A group notes a key once for each time that GROUP BY names it.
+  def keys_named_twice_are_held_twice
+    database = JedNative.memory
+    database.execute('CREATE TABLE r (id i32 PRIMARY KEY, a i32, c text)')
+    database.execute("INSERT INTO r SELECT x, x % 40, repeat('k', x % 7 + 30) FROM generate_series(1, 400) x")
+    ['SELECT c, c, count(DISTINCT id) FROM r GROUP BY 1, 2', "SELECT c || a, max(id) FROM r GROUP BY 1, c || a",
+     'SELECT a, count(*) FROM (SELECT * FROM r OFFSET 1) r GROUP BY GROUPING SETS ((a, c, a), (c, c))'].each do |sql|
+      peaks = [Off, On].map do |options|
+        outcome(database, sql, :query, options.merge(max_query_memory_bytes: 10_000_000))
+        Accounts::LAST[0].peak
+      end
+      assert(peaks.uniq.length == 1, "held at most #{peaks} for #{sql}")
+    end
+  end
+
   # Running values that shrink: each group folds wide values first and then takes them back, or meets shorter ones.
   SHRINKING = ['sum(p.d)', 'sum(p.b), min(p.c)', 'min(p.c), sum(p.b), max(p.c)', 'max(p.n)', 'avg(p.e), max(p.d), count(*)', 'sum(DISTINCT p.b), sum(p.d) FILTER (WHERE p.id > 5)',
                Array.new(9) { |factor| "sum(p.e + #{factor})" }.join(', ')].freeze
@@ -441,6 +456,7 @@ module NativeCompiledColumnsTests
     ceilings_stop_cursors_after_the_same_rows
     limits_fall_where_they_did
     groups_account_for_their_scan
+    keys_named_twice_are_held_twice
     groups_that_shrink_held_more
     the_first_limit_is_reported
     puts 'ruby-native compiled columns: decoding, versions, limits, spilling, cursors and cache bounds passed'
