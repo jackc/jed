@@ -48,11 +48,24 @@ module JedNative
       # The ON clauses that a step tests.
       def self.clauses(plan, step) = plan.physical.relation_order && plan.relations.length > 2 ? plan.physical.steps[step].on : [step]
 
+      # Whether a step pairs all rows, so that a loop evaluates the keys of its first clause.
+      def self.pairs_all?(engine, plan, step)
+        index = engine.join_order(plan)[step + 1]
+        clause = clauses(plan, step).first
+        !clause.nil? && !plan.join_on(clause).nil? && plan.physical.probes[index].nil? && engine.join_shape(plan, step, index).hash_keys.nil?
+      end
+
+      # How each step finds its rows, and which relations are read by column.
+      def self.steps(engine, plan)
+        [engine.join_order(plan), plan.joins.each_index.map { |step| [clauses(plan, step), pairs_all?(engine, plan, step)] },
+         plan.relations.each_index.map { |index| [!plan.physical.probes[index].nil?, engine.scans_columns?(plan, index)] }]
+      end
+
       # Everything of the plan that a program was made from.
       def self.block(engine, plan, role)
         sort = [plan.order.map { |order| [order.slot, order.descending, order.nulls_first] }, plan.order_expressions, plan.physical.top_k.nil?] if role == :sort
         [plan.relations.map { |relation| relation.base? && relation.stored[:columns] }, plan.joins.each_index.map { |index| plan.join_on(index) },
-         engine.block_facts(plan).filters, *PlanColumns::ColumnPlan.parts(plan), sort]
+         engine.block_facts(plan).filters, *PlanColumns::ColumnPlan.parts(plan), sort, steps(engine, plan)]
       end
 
       def self.priced?(engine, plan) = !plan.projections.all? { |expression| engine.uncollated(expression).kind == :column }
@@ -120,7 +133,7 @@ module JedNative
       def describe_loop(engine, plan, step)
         index = engine.join_order(plan)[step + 1]
         clause = JoinPlan.clauses(plan, step).first
-        return if clause.nil? || plan.join_on(clause).nil? || plan.physical.probes[index] || engine.join_shape(plan, step, index).hash_keys
+        return unless JoinPlan.pairs_all?(engine, plan, step)
         keys = LoopKeys.open(engine, plan.join_on(clause), plan.relations[index].range) or return
         @tests[clause] = keys.rest.empty? ? nil : ColumnScans::ScanPlan.new(engine, @definitions, nil, steps: keys.rest)
         keys
