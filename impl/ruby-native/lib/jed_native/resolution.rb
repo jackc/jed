@@ -54,7 +54,11 @@ module JedNative
         end
         # An array cast with the same element type is the identity (array.md
         # §7), including a constructor whose elements already have that type.
-        return arg if (expression.type.end_with?('[]') || Types::RANGES.key?(expression.type) || expression.type == 'jsonpath') && expression.type == arg.type && !expression.extra&.dig(:type_mod)
+        if (expression.type.end_with?('[]') || Types::RANGES.key?(expression.type) || expression.type == 'jsonpath') && expression.type == arg.type && !expression.extra&.dig(:type_mod)
+          # The cast fixes the type of a parameter, which what stands beside it does not change then.
+          arg.extra = (arg.extra || {}).merge(explicit_cast: true, bare_identity: true) if arg.kind == :param
+          return arg
+        end
         # So is the cast of a constant that already has the type, but for a number, a boolean and JSON.
         return arg if arg.kind == :literal && arg.type == expression.type && !expression.extra&.dig(:type_mod) &&
                       bare_identity_type?(arg.type) && !arg.extra&.dig(:untyped)

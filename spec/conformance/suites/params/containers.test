@@ -283,3 +283,24 @@ SELECT id FROM c WHERE p = ANY($1) ORDER BY id
 # params: ROW(1, 2)
 statement error 42P18
 SELECT id FROM c WHERE ROW(1, 2) = $1
+
+# --- a cast fixes the type of a parameter -----------------------------------------------------------
+
+# A column of another type beside the cast does not change the type that the cast gave.
+# params: '{1}'
+statement error 42883
+SELECT id FROM t WHERE tags = $1::i32[]
+
+# params: '[1,2)'
+statement error 42883
+SELECT id FROM t WHERE nums = $1::i32range
+
+# params: '{1}'
+statement error 42846
+SELECT CASE WHEN id = 1 THEN tags ELSE $1::i32[] END FROM t
+
+# params: '{1,2}'
+query I nosort
+SELECT id FROM t WHERE nums = $1::i32[]
+----
+1
