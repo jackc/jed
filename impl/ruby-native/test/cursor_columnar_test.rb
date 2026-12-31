@@ -157,6 +157,41 @@ module NativeCursorColumnarTests
     end
   end
 
+  # What the first row of a cursor costs. A walk of the primary tree hands its rows over as it reads them.
+  # Any other read finishes the block for the first one, so a cursor shows no row of a block that fails.
+  def check_prefixes
+    JedNative.memory do |database|
+      session = database.session
+      session.execute('CREATE TABLE t (id i32 PRIMARY KEY, k i32, g i32[])')
+      session.execute('CREATE INDEX by_k ON t (k)')
+      session.execute('CREATE INDEX by_g ON t USING gin (g)')
+      session.execute('INSERT INTO t SELECT i, i % 5, ARRAY[i % 5] FROM generate_series(1, 40) AS s(i)')
+      ['id > 3', 'id < 30 LIMIT 9', 'id > 3 ORDER BY id DESC LIMIT 9'].each do |rest|
+        full, first = first_cost(session, "SELECT k + 1 FROM t WHERE #{rest}")
+        assert(first < full, "one row was charged for all: #{rest}")
+      end
+      ['id IN (2, 5, 9, 11)', 'k = 3', 'k IN (1, 2)', 'k = 3 ORDER BY id', 'k > 2 ORDER BY k LIMIT 5', 'id <> 7 ORDER BY k LIMIT 3',
+       'g @> ARRAY[3]', 'g @> ARRAY[3] LIMIT 4'].each do |rest|
+        sql = "SELECT k + 1 FROM t WHERE #{rest}"
+        full, first = first_cost(session, sql)
+        assert(first == full, "the first row was not charged for all: #{rest}")
+        session.max_cost = full - 1
+        cursor = session.query(sql)
+        error('54P01') { cursor.next }
+        session.max_cost = 0
+      end
+      session.close
+    end
+  end
+
+  def first_cost(session, sql)
+    full = session.query(sql).then { |cursor| cursor.each.to_a.then { cursor.cost } }
+    cursor = session.query(sql)
+    cursor.next
+    cursor.close
+    [full, cursor.cost]
+  end
+
   def run
     early_close
     meter_between_rows
@@ -283,6 +318,7 @@ module NativeCursorColumnarTests
       assert((session.instance_variable_get(:@cursors) || {}).empty?, 'columnar cursor remained registered')
       session.close
     end
+    check_prefixes
     puts 'ruby-native cursor columnar: shared lane/collector thresholds, unique lanes, deferred gather faults, cost prefixes and cleanup passed'
   end
 end

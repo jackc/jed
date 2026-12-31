@@ -11,9 +11,10 @@ module JedNative
     end
 
     # Whether the lane finishes the block before its first row leaves it: only a
-    # walk of the primary tree hands each row to the host (memory.md §5.4).
+    # walk of the primary tree hands each row to the host (memory.md §5.4). What
+    # a cursor has shown and paid for when it stops depends on it.
     def collects_output?(plan)
-      return false if plan.contradiction? || !accounts_memory?
+      return false if plan.contradiction?
       return !plan.physical.index_order.nil? || !%i[full primary].include?((plan.physical.accesses.first || PlanAccess::FULL).kind) if streaming_block?(plan)
       # A join that may spill holds its result in a spool instead.
       plan.physical.join_primary_order && !spills_block?(plan)

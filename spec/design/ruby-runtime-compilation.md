@@ -508,7 +508,9 @@ misses, too few rows find an answer.
 A recursive term that reads only its working table runs in the same way over the rows added last.
 
 **Cursors.** Rows that a run finishes together wait in the cursor while the host takes them one at a time,
-so the executor's Fiber resumes once per run. A projection of bare columns settles its scan before the
+so the executor's Fiber resumes once per run. Only a full scan or one range of the primary key hands over
+rows before its block has ended: an index, a set of intervals or a walk in index order finishes the block for
+the first row, as in the supported cores, with or without a memory limit. A projection of bare columns settles its scan before the
 first row leaves. A row that is priced by delivery is owed once the host has taken it. Under a ceiling it is
 paid for then; otherwise the rows taken from a run are paid for when it ends, when the cursor closes, or
 before anyone reads the meter of the cursor or its session. A finished result without a query-memory limit is handed over in the same runs. A cursor whose
