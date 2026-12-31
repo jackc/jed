@@ -393,13 +393,17 @@ would not fit or would move to scratch stays with the row operators, and in a st
 In a statement that may spill, a fold over one table that no program has takes the rows its scan leaves in this way too,
 provided that all of them fit within work_mem and no ceiling or memory limit applies. Otherwise its groups go to scratch as they grow.
 
+A filter over such rows without a program of its own block, as over the rows of a CTE or a join, tests them in
+a program of its own. The subqueries that its first row asks for run before it.
+
 **Fused blocks** (`column_pipelines.rb`). A block over derived tables, views or CTEs that are read once,
 down to one base table, compiles with the blocks below it into one program: the filter and the projections
 of each block in turn, then the folds or output of the outermost one. Under a query-memory limit that output is
 fused with one body only, whose rows the program measures: all of them are held before the outer filter runs. A block that folds a relation which
 has to be computed first, such as a materialized CTE or a set operation, runs a program over those rows as
 a resident table's runs, and charges only what the fold owes. It needs each decimal column that it reads to
-have one scale. A set operation whose arms have the types of its result uses Ruby's `Array` operations on
+have one scale. Under a query-memory limit a filtered fold reserves the rows that pass, which the block would
+copy, beside all of them. A set operation whose arms have the types of its result uses Ruby's `Array` operations on
 rows or lone values, which keep the first of several equal rows. Under a query-memory limit it reserves the
 rows of both arms and the entries that the row lanes would remember, or leaves them to those lanes if that
 does not fit.
@@ -509,7 +513,8 @@ have asked for it. Within a statement up to 1024 small answers are kept by the v
 the rows around it. An equal row pays what the first one did. This ends when, past the first 1024
 misses, too few rows find an answer.
 
-A recursive term that reads only its working table runs in the same way over the rows added last.
+A recursive term that reads only its working table runs in the same way over the rows added last, also under a
+query-memory limit, where it reserves what the block would copy of them.
 
 **Cursors.** Rows that a run finishes together wait in the cursor while the host takes them one at a time,
 so the executor's Fiber resumes once per run. Only a full scan or one range of the primary key hands over
@@ -518,7 +523,9 @@ the first row, as in the supported cores, with or without a memory limit. A proj
 first row leaves. A row that is priced by delivery is owed once the host has taken it. A run holds only rows that fit the
 ceiling, so those taken are paid for when it ends, when the cursor closes, or before anyone reads the meter of
 the cursor or its session. Under a lifetime ceiling, which other statements draw on, each is paid for at once.
-A finished result is handed over in the same runs, and each row gives up its reservation as it is taken. A cursor whose
+A finished result is handed over in the same runs. What the rows taken were reserved with is given up when
+they are paid for: the executor waits meanwhile, so nothing is reserved in between. Under a query-memory limit
+a host that keeps the rows has a run reserved whole if it fits, and otherwise row by row. A cursor whose
 types are all immutable hands out the engine's values without copying them. The class of a `Row` holds its
 column names, since Ruby keeps an instance variable of an Array outside the object at several times the cost
 of the row; at most 256 such classes are kept.
