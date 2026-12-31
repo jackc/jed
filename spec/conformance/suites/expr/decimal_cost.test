@@ -10,7 +10,7 @@
 # a cost ceiling (cost.md §6) aborts ahead of the expensive operation. Cost is a CROSS-CORE
 # contract: the single `# cost: N` asserted here holds for Rust, Go, and TS alike.
 # Format + `requires`: ../../../design/conformance.md.
-# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.where_eq, query.comparison_order, query.point_lookup, query.aggregates, types.i32, types.decimal, expr.decimal_arithmetic, resource.cost_metering
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.where_eq, query.comparison_order, query.point_lookup, query.aggregates, types.i32, types.decimal, expr.decimal_arithmetic, resource.cost_metering, query.subquery_scalar
 
 statement ok
 CREATE TABLE d (id i32 PRIMARY KEY, v numeric)
@@ -118,3 +118,25 @@ query D nosort
 SELECT avg(a * b) FROM pairs
 ----
 -19997.799980000000
+
+# A zero counts the digits it is widened by, on either side: against avg(n) = 0.0000000000000000 a
+# column value of 0 is 16 digits, 4 groups, so each comparison adds 3.
+statement ok
+CREATE TABLE zeros (id i32 PRIMARY KEY, n i32, v numeric)
+
+statement ok
+INSERT INTO zeros VALUES (1, 0, 0), (2, 0, 0.00000)
+
+# cost: 21
+query I nosort
+SELECT id FROM zeros WHERE n >= (SELECT avg(q.n) FROM zeros q) ORDER BY id
+----
+1
+2
+
+# cost: 20
+query I nosort
+SELECT id FROM zeros WHERE v >= (SELECT avg(q.n) FROM zeros q) ORDER BY id
+----
+1
+2

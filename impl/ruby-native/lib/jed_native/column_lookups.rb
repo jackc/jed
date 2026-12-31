@@ -95,7 +95,9 @@ module JedNative
         value = @ran.first or return
         common = [scale, value.scale].max
         factor, coefficient = 10**(common - scale), value.coefficient * 10**(common - value.scale)
-        groups = ColumnProgram.groups(coefficient.abs)
+        # A zero counts the digits it is widened by.
+        widened = [common - scale, value.zero? ? common - value.scale : 0].max
+        groups = [ColumnProgram.groups(coefficient.abs), ScalarWork.digit_groups(widened)].max
         whole, rest = coefficient.divmod(factor)
         [whole * 2 + (rest.zero? ? 0 : 1), (10**(ColumnProgram::GROUP_DIGITS * groups) - 1) / factor, groups - 1, factor]
       end
