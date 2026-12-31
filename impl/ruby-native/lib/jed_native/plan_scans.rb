@@ -214,11 +214,14 @@ module JedNative
           next if tag != part.present
         end
         if part.column
-          value = 0
-          part.bytes.times { |index| value = (value << 8) | key.getbyte(offset + index) }
-          limit = 1 << (part.bytes * 8)
-          value = limit - 1 - value if part.descending
-          row[part.column] = value - (limit >> 1)
+          # The first byte has the sign.
+          value = key.getbyte(offset) - 0x80 << 8 | key.getbyte(offset + 1)
+          index, last = offset + 2, offset + part.bytes
+          while index < last
+            value = value << 16 | key.getbyte(index) << 8 | key.getbyte(index + 1)
+            index += 2
+          end
+          row[part.column] = part.descending ? -1 - value : value
         end
         offset += part.bytes
       end
