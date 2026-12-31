@@ -8,6 +8,21 @@ module JedNative
     PLAIN_TYPES = %w[i16 i32 i64 boolean f32 f64 decimal date time timestamp timestamptz].freeze
 
     module_function
+
+    # The places of the columns whose values `own_values!` copies.
+    def copied_columns(types) = types.each_index.reject { |index| PLAIN_TYPES.include?(types[index]) }
+
+    # Puts the caller's own copy of each value in `row`, an Array that nothing else holds.
+    def own_values!(row, columns)
+      index = 0
+      while (column = columns[index])
+        value = row.at(column)
+        row[column] = copy(value) unless value.nil?
+        index += 1
+      end
+      row
+    end
+
     def copy(value, validate: true)
       case value
       when String
@@ -53,10 +68,12 @@ module JedNative
       end
     end
 
-    def [](key, *rest)
-      return super if key.is_a?(Integer) || key.is_a?(Range)
+    # The value of a column, by its place or its name, or a part of the row as Array#[] takes it.
+    def [](key, length = (single = true))
+      return single ? super(key) : super if key.is_a?(Integer)
+      return super(*[key, *(length unless single)]) if key.is_a?(Range)
       index = self.class.column_names.index(key.to_s)
-      index ? super(index) : nil
+      index && super(index)
     end
 
     def to_h = self.class.column_names.zip(self).to_h
@@ -86,7 +103,8 @@ module JedNative
     def detach
       @columns = @columns.map(&:dup)
       @column_types = @column_types.map(&:dup)
-      @rows = @rows.map { |row| row.map { |value| HostValues.copy(value) } }
+      copied = HostValues.copied_columns(@column_types)
+      @rows = @rows.map { |row| HostValues.own_values!([*row.to_a], copied) }
       self
     end
   end
