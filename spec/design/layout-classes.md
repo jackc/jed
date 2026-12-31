@@ -656,6 +656,30 @@ hash table or existence set rules, including keys used only in ON.
 Do not allocate an unaccounted copy of every probe key, reconstruct a
 row for a key or run callbacks again on handover.
 
+**Filters and expressions over joined positions.** Apply the same
+predicate rules to a bounded driver and to an indexed probe. A predicate
+belonging to the complete join can compare slots from any earlier
+prefix, including another edge of a cycle. Evaluate it on completed
+positions after ON and NULL extension. Carry just its survivors to the
+projection or reductions. Retain SQL three-valued logic, argument order
+and short circuiting for OR and IN, including the NULL result of an
+unmatched search with a NULL alternative. A parameter belongs to its
+current execution. Compose exact arithmetic, comparisons and CASE over
+selected slots through the same binding interface as an inline projection.
+Evaluate only the chosen arm, preserving intermediate widths and errors.
+Keep uncollated text extrema in the ordinary ordering and retain an
+owned winner if the input can expire.
+
+**Distinct transitions.** A COUNT over a distinct integer slot can
+consume the same selected positions as other aggregates. Apply its
+own filter and ignore NULL before looking up membership. Use the
+resolved equality and scope each set to its group and aggregate. A
+duplicate suppresses only that transition. Preserve all other counts
+and sums, including repeats introduced by a join. Preserve the usual
+state charges, [admission and spill](memory.md#resident-hash-aggregation-and-indexed-join-chains)
+under both limits. Do not infer uniqueness from a source key that
+can repeat among the selected positions.
+
 **Independent aggregate inputs.** Resolve each surviving row's group once,
 including when no aggregate accepts it. A whole-table fold uses its
 single accumulator set even on empty input. Within that window each

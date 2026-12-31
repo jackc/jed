@@ -18,6 +18,7 @@ use std::ops::Range;
 
 enum Mask {
     Fixed(FoldFilter),
+    Comparison(Box<expressions::Comparison>),
     Decimal(span_filter::DecimalTest, Box<[i64; ROWS]>),
 }
 
@@ -33,11 +34,13 @@ enum Operand {
     Decimal(usize),
     Extremum(usize),
     Integer(Program),
+    Case(Box<expressions::Case>),
     Float(WordProjection, Box<[Option<i64>]>),
 }
 
 struct Input {
     filter: Option<Filter>,
+    distinct: bool,
     operand: Operand,
     // Prices are per reached position. Integer expressions additionally
     // track their own per-position units, including COALESCE.
@@ -112,8 +115,14 @@ impl MixedWindow {
                 Some(Filter {
                     test: if projected && let Some(d) = span_filter::DecimalTest::bind(f, types) {
                         Mask::Decimal(d, Box::new([0; ROWS]))
+                    } else if let Some(fixed) = FoldFilter::bind(&test, types, env.params) {
+                        Mask::Fixed(fixed)
+                    } else if projected {
+                        let cmp = expressions::Comparison::bind(f, types, env.params)?;
+                        space = space.checked_sub(cmp.slots())?;
+                        Mask::Comparison(Box::new(cmp))
                     } else {
-                        Mask::Fixed(FoldFilter::bind(&test, types, env.params)?)
+                        return None;
                     },
                     keep: Box::new([false; ROWS]),
                     batch: HostBatch::bind_exprs(
@@ -127,6 +136,7 @@ impl MixedWindow {
             };
             let filter_units = match filter.as_ref().map(|f| &f.test) {
                 Some(Mask::Fixed(t)) => t.cost(),
+                Some(Mask::Comparison(t)) => t.cost,
                 Some(Mask::Decimal(..)) => {
                     units = units.checked_add(
                         COSTS.operator_eval + COSTS.decimal_work * pipeline::DECIMAL_GROUP_BOUND,
@@ -185,22 +195,36 @@ impl MixedWindow {
                         tags.resize(si + 1, None);
                         tags[si] = Some(tag.clone());
                     }
-                    let program = Program::compile(
-                        std::slice::from_ref(spec),
-                        types,
-                        env.params,
-                        false,
-                        calls.map(|b| (b, db)),
-                    )?;
-                    space = space.checked_sub(program.slots())?;
-                    units = units.checked_add(program.bound)?;
-                    Operand::Integer(program)
+                    if projected && matches!(e, RExpr::Case { .. }) {
+                        let case = expressions::Case::bind(e, types, env.params)?;
+                        space = space.checked_sub(case.slots())?;
+                        units = units.checked_add(case.bound)?;
+                        if matches!(spec.plan, AggPlan::SumDecimal | AggPlan::Avg) {
+                            units = units.checked_add(9 * COSTS.decimal_work)?;
+                        }
+                        Operand::Case(Box::new(case))
+                    } else {
+                        let program = Program::compile(
+                            std::slice::from_ref(spec),
+                            types,
+                            env.params,
+                            false,
+                            calls.map(|b| (b, db)),
+                        )?;
+                        space = space.checked_sub(program.slots())?;
+                        units = units.checked_add(program.bound)?;
+                        Operand::Integer(program)
+                    }
                 }
             } else {
                 Operand::Star
             };
+            if spec.distinct {
+                units = units.checked_add(COSTS.state_entry)?;
+            }
             inputs.push(Input {
                 filter,
+                distinct: spec.distinct,
                 operand,
                 filter_units,
                 float_units,
@@ -279,6 +303,9 @@ impl MixedWindow {
                             t.select(node, start..start + n, bits, log)
                         }
                         (Mask::Fixed(t), Source::Projected(cols)) => t.select_projected(cols, bits),
+                        (Mask::Comparison(t), Source::Projected(cols)) => {
+                            t.select(cols, keep, bits).ok()
+                        }
                         (Mask::Decimal(t, units), Source::Projected(cols)) => {
                             for (i, bit) in bits.iter_mut().enumerate() {
                                 let Ok(value) = cols.decimal(t.col, i) else {
@@ -333,6 +360,12 @@ impl MixedWindow {
                 | Operand::Present(_)
                 | Operand::Decimal(_)
                 | Operand::Extremum(_) => continue,
+                Operand::Case(case) => {
+                    let Source::Projected(cols) = source else {
+                        unreachable!("projected case")
+                    };
+                    case.prepare(cols, selected)
+                }
                 Operand::Integer(program) => {
                     let slots = calls.map(|b| (b, env.exec));
                     match source {
@@ -394,7 +427,7 @@ impl MixedWindow {
             whole,
             meter,
             progress,
-            |_, _, _| {},
+            |_, _, _, _| {},
         )
     }
 
@@ -407,7 +440,7 @@ impl MixedWindow {
         whole: &mut [Acc],
         meter: &mut Meter,
         progress: &mut Progress,
-        mut resident: impl FnMut(usize, i64, i64),
+        mut resident: impl FnMut(usize, i64, i64, usize),
     ) -> Result<()> {
         // Advance one scan position at a time. A variable-width exact
         // numerator can force handover after any complete group row.
@@ -451,6 +484,19 @@ impl MixedWindow {
                 if input.filter.as_ref().is_some_and(|f| !f.keep[offset]) {
                     progress.skipped += 1;
                     continue;
+                }
+                if input.distinct {
+                    let (Operand::Present(c), Source::Projected(cols)) = (&input.operand, source)
+                    else {
+                        unreachable!("integer distinct input")
+                    };
+                    let Some(word) = cols.get(*c, offset) else {
+                        continue;
+                    };
+                    let state = table.as_deref_mut().unwrap().distinct.as_mut().unwrap();
+                    if !state.first(group, si, word, meter) {
+                        continue;
+                    }
                 }
                 let acc = match table.as_deref_mut() {
                     Some(groups) => &mut groups.groups[group].1[si],
@@ -523,8 +569,13 @@ impl MixedWindow {
                                 .resize(delta * crate::costs::MEMORY_DECIMAL_GROUP, &mut rejected);
                         }
                     }
-                    Operand::Integer(program) => {
-                        if let Some(v) = program.read(0, pos, &mut progress.work) {
+                    Operand::Integer(_) | Operand::Case(_) => {
+                        let v = match &input.operand {
+                            Operand::Integer(program) => program.read(0, pos, &mut progress.work),
+                            Operand::Case(case) => case.read(offset, &mut progress.work),
+                            _ => unreachable!(),
+                        };
+                        if let Some(v) = v {
                             let delta =
                                 transition(acc, v, &mut progress.work, None, &self.tags, si)?;
                             if delta != 0
@@ -552,7 +603,12 @@ impl MixedWindow {
             if let Some(groups) = table.as_deref_mut()
                 && groups.bounded
             {
-                resident(groups.groups.len(), groups.resident, groups.key_payload);
+                resident(
+                    groups.groups.len(),
+                    groups.resident,
+                    groups.key_payload,
+                    groups.distinct.as_ref().map_or(0, |set| set.keys.len()),
+                );
                 if rejected || groups.resident > self.budget {
                     groups.handover()?;
                     break;
@@ -581,12 +637,32 @@ impl<'a> ProjectedFold<'a> {
         meter: &Meter,
         sealed: bool,
     ) -> Option<Self> {
-        if !plan.agg_specs.iter().all(direct_fold_spec) {
-            return None;
+        let mut distinct = false;
+        for spec in &plan.agg_specs {
+            if direct_fold_spec(spec) {
+                continue;
+            }
+            if sealed
+                && spec.distinct
+                && spec.plan == AggPlan::Count
+                && let Some(RExpr::Column(c)) = &spec.operand
+                && pipeline::integer_slot(types.get(*c)?).is_some()
+                && spec.order.is_none()
+                && spec.osa.is_none()
+                && spec.hypo.is_none()
+                && spec.filter.as_ref().is_none_or(discard_safe)
+            {
+                distinct = true;
+            } else {
+                return None;
+            }
         }
         let host = HostBatch::bind_fold(plan, env, Some(types));
         let window = MixedWindow::bind(plan, types, host.as_ref(), env, true)?;
         let mut table = GroupTable::new(env.exec, plan, meter);
+        if distinct {
+            table.distinct = Some(Box::default());
+        }
         if sealed {
             // The eager reader accounts for all overlapping structures,
             // including this one, at the ordinary logical boundaries.
@@ -621,6 +697,10 @@ impl<'a> ProjectedFold<'a> {
         self.table.finish(meter)
     }
 
+    pub fn membership_entries(&self) -> usize {
+        self.table.distinct.as_ref().map_or(0, |set| set.keys.len())
+    }
+
     pub fn consume(
         &mut self,
         input: BoundColumns<'_>,
@@ -628,7 +708,7 @@ impl<'a> ProjectedFold<'a> {
         meter: &mut Meter,
         mut pending: i64,
         through: impl Fn(usize, usize) -> i64,
-        mut resident: impl FnMut(usize, i64, i64),
+        mut resident: impl FnMut(usize, i64, i64, usize),
     ) -> Result<()> {
         let n = input.rows.len();
         if n == 0 {
@@ -742,6 +822,7 @@ impl<'a> ProjectedFold<'a> {
                     self.table.groups.len(),
                     self.table.resident,
                     self.table.key_payload,
+                    self.membership_entries(),
                 );
             }
         }

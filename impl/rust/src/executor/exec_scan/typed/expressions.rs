@@ -274,7 +274,7 @@ impl Program {
         })
     }
 
-    pub(super) fn slots(&self) -> usize {
+    pub(in crate::executor) fn slots(&self) -> usize {
         self.ops.len()
     }
 
@@ -318,6 +318,21 @@ impl Program {
                 *x = input.get(c, rows.map_or(i, |r| r[i] as usize));
             }
         })
+    }
+
+    // A joined projection can supply columns directly from positions,
+    // without a temporary row or a second program for composed arithmetic.
+    pub(in crate::executor) fn project(
+        &mut self,
+        len: usize,
+        mut read: impl FnMut(usize, usize) -> Option<i64>,
+    ) -> std::result::Result<&[Option<i64>], ()> {
+        self.evaluate(len, None, None, |c, _, _, dst| {
+            for (i, x) in dst.iter_mut().enumerate() {
+                *x = read(c, i);
+            }
+        })?;
+        Ok(&self.slots[self.outputs[0].slot][..len])
     }
 
     fn evaluate(
@@ -441,5 +456,138 @@ impl Program {
             *work += price;
             v
         })
+    }
+}
+
+// FILTER and CASE both select the TRUE positions of a comparison.
+// Compute either side only on positions surviving the outer selection.
+pub(super) struct Comparison {
+    left: Program,
+    right: Program,
+    op: CmpOp,
+    pub(super) cost: i64,
+}
+
+impl Comparison {
+    pub(super) fn bind(e: &RExpr, types: &[ColType], params: &[Value]) -> Option<Self> {
+        let RExpr::Compare {
+            lhs,
+            rhs,
+            op,
+            collation: None,
+            kreg: None,
+            ..
+        } = e
+        else {
+            return None;
+        };
+        let left = Program::computed(lhs, types, params)?;
+        let right = Program::computed(rhs, types, params)?;
+        let cost = left.bound + right.bound + operator_cost(op.op_name());
+        Some(Self {
+            left,
+            right,
+            op: *op,
+            cost,
+        })
+    }
+
+    pub(super) fn slots(&self) -> usize {
+        self.left.slots() + self.right.slots()
+    }
+
+    pub(super) fn select(
+        &mut self,
+        cols: pipeline::BoundColumns<'_>,
+        keep: Option<&[bool]>,
+        bits: &mut [bool],
+    ) -> std::result::Result<(), ()> {
+        self.left.prepare_projected(cols, keep, None)?;
+        self.right.prepare_projected(cols, keep, None)?;
+        let mut pos = 0;
+        for (i, pass) in bits.iter_mut().enumerate() {
+            if keep.is_some_and(|k| !k[i]) {
+                *pass = false;
+                continue;
+            }
+            *pass = self.right.read(0, pos, &mut 0).is_some_and(|rhs| {
+                pipeline::IntegerPredicate::new(self.op, rhs).passes(self.left.read(0, pos, &mut 0))
+            });
+            pos += 1;
+        }
+        Ok(())
+    }
+}
+
+// CASE is a pair of independent selections. Evaluate the branch programs
+// only on the positions chosen by the predicate, preserving checked errors
+// and charging each selected arm separately.
+pub(super) struct Case {
+    condition: Comparison,
+    arms: [Program; 2],
+    chosen: Vec<(usize, usize)>,
+    pub(super) bound: i64,
+}
+
+impl Case {
+    pub(super) fn bind(e: &RExpr, types: &[ColType], params: &[Value]) -> Option<Self> {
+        let RExpr::Case {
+            arms,
+            els,
+            coerce_decimal: false,
+        } = e
+        else {
+            return None;
+        };
+        let [(predicate, yes)] = arms.as_slice() else {
+            return None;
+        };
+        let condition = Comparison::bind(predicate, types, params)?;
+        let arms = [
+            Program::computed(els, types, params)?,
+            Program::computed(yes, types, params)?,
+        ];
+        let bound = COSTS.operator_eval + condition.cost + arms[0].bound.max(arms[1].bound);
+        Some(Self {
+            condition,
+            arms,
+            chosen: Vec::with_capacity(ROWS),
+            bound,
+        })
+    }
+
+    pub(super) fn slots(&self) -> usize {
+        self.arms[0].slots() + self.arms[1].slots() + self.condition.slots()
+    }
+
+    pub(super) fn prepare(
+        &mut self,
+        cols: pipeline::BoundColumns<'_>,
+        keep: Option<&[bool]>,
+    ) -> std::result::Result<(), ()> {
+        let mut selections = [[false; ROWS]; 2];
+        let mut counts = [0; 2];
+        let n = cols.rows.len();
+        self.condition.select(cols, keep, &mut selections[1][..n])?;
+        self.chosen.resize(n, (0, 0));
+        for (i, choice) in self.chosen.iter_mut().enumerate() {
+            if keep.is_some_and(|bits| !bits[i]) {
+                continue;
+            }
+            let arm = usize::from(selections[1][i]);
+            *choice = (arm, counts[arm]);
+            counts[arm] += 1;
+            selections[0][i] = arm == 0;
+        }
+        for (arm, bits) in self.arms.iter_mut().zip(&selections) {
+            arm.prepare_projected(cols, Some(&bits[..n]), None)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn read(&self, offset: usize, work: &mut i64) -> Option<i64> {
+        let (arm, i) = self.chosen[offset];
+        *work += COSTS.operator_eval + self.condition.cost;
+        self.arms[arm].read(0, i, work)
     }
 }

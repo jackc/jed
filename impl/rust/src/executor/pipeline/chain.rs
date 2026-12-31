@@ -905,6 +905,7 @@ struct Budget {
     key_row: i64,
     peak_state: i64,
     peak_map_and_keys: i64,
+    membership: i64,
     held: i64,
 }
 impl Budget {
@@ -940,6 +941,7 @@ impl Budget {
             decoration_payload: 0,
             peak_state: 0,
             peak_map_and_keys: 0,
+            membership: 0,
         }
     }
 
@@ -983,13 +985,17 @@ impl Budget {
         self.held -= released;
         true
     }
+    fn membership_width(&self) -> i64 {
+        MEMORY_ENTRY + if self.work.is_some() { 3 } else { 1 } * MEMORY_VALUE
+    }
+
     // A sealed reader's map commits one packed replacement per row.
     // A later cancellation in SUM may shrink it before the block ends.
     fn reader_state(&mut self, n: i64) {
         let state = n * self.state + self.key_payload + self.variable;
         self.peak_state = self.peak_state.max(state);
         let keys = n * self.key_row + self.key_payload;
-        self.peak_map_and_keys = self.peak_map_and_keys.max(state + keys);
+        self.peak_map_and_keys = self.peak_map_and_keys.max(state + keys + self.membership);
     }
     fn reader(
         &mut self,
@@ -1016,22 +1022,28 @@ impl Budget {
         if let Some(w) = self.work {
             // The ordinary key pass keeps the filtered spool until
             // the last decorated row is admitted. Only the decorated
-            // input remains while the map and output are built.
+            // input remains while the map and output are built. DISTINCT
+            // membership overlaps the map and its output only, never the
+            // earlier reference and filter spools.
             let keys = n * self.key_row + self.key_payload;
             input <= w
                 && decorated <= w
                 && output <= w
                 && state.max(self.peak_state) <= w
                 && keys <= w
+                && self.membership <= w
                 && self.admit(meter, input + filtered)
                 && (self.decoration_width == 0 || self.admit(meter, filtered + decorated))
                 && self.admit(
                     meter,
-                    decorated + self.peak_map_and_keys.max(state + keys + output),
+                    decorated
+                        + self
+                            .peak_map_and_keys
+                            .max(state + keys + output + self.membership),
                 )
         } else {
             // The eager fold replaces one fixed-size entry at a time.
-            self.admit(meter, decorated + state.max(output))
+            self.admit(meter, decorated + (state + self.membership).max(output))
         }
     }
 }

@@ -354,12 +354,21 @@ fn read(
     let row = width(rel.col_count);
     let mut needed = Vec::new();
     let mut bodies = Vec::new();
+    let mut extra_test = Tests::default();
     let test = match plan.pushed_local_filter(ri) {
         Some(e) => {
-            let Some(p) = IntegerPredicate::bind(e) else {
+            if let Some(p) = IntegerPredicate::bind(e) {
+                Some(p)
+            } else if budget.typed {
+                let store = env.exec.store_scoped(rel.db.as_deref(), &rel.table_name);
+                let Some(tests) = Tests::local(Some(e), store.col_types(), env.params) else {
+                    return Ok(None);
+                };
+                extra_test = tests;
+                None
+            } else {
                 return Ok(None);
-            };
-            Some(p)
+            }
         }
         None => None,
     };
@@ -455,7 +464,11 @@ fn read(
                 for &(c, t) in &needed {
                     data.cols[c].push(node.integer_at(i, c, t))
                 }
-                data.n += 1;
+                if !extra_test.0.is_empty() && !extra_test.passes(m, |c| (&data, c, data.n))? {
+                    data.truncate(data.n);
+                } else {
+                    data.n += 1;
+                }
             }
             Ok(true)
         })?;
@@ -666,15 +679,33 @@ enum WordOperand {
     Literal(i64),
 }
 
-enum Test {
-    And(i64),
-    Words(CmpOp, i64, WordOperand, WordOperand),
-    Bodies(CmpOp, i64, usize, usize),
-    Like(usize, String, bool),
+enum BodyOperand {
+    Column(usize),
+    Literal(Span),
 }
 
-// Bind operands and charges once per edge. Flatten in evaluation order:
-// an AND pays before its left child and any rejection ends the chain.
+impl BodyOperand {
+    fn get<'a>(&'a self, body: impl Fn(usize) -> Option<&'a Span>) -> Option<&'a Span> {
+        match self {
+            Self::Column(c) => body(*c),
+            Self::Literal(s) => Some(s),
+        }
+    }
+}
+
+enum Test {
+    ChargeAnd,
+    Unknown(i64),
+    Words(CmpOp, i64, WordOperand, WordOperand),
+    Bodies(CmpOp, i64, BodyOperand, BodyOperand),
+    Like(usize, String, bool),
+    All(Box<(Test, Test)>),
+    Any(Vec<Test>),
+}
+
+// At a filter root, FALSE and UNKNOWN both stop an AND chain. An AND
+// inside OR evaluates its right arm after UNKNOWN. Keep
+// those subtrees intact, including the variable-width comparison work.
 #[derive(Default)]
 struct Tests(Vec<Test>);
 
@@ -682,20 +713,21 @@ impl Tests {
     fn bind<'a>(
         chains: impl Iterator<Item = &'a FilterChain<'a>>,
         bodies: &[usize],
+        params: &[Value],
     ) -> Option<Self> {
         let mut tests = Self::default();
         for f in chains {
             for _ in 1..f.conjuncts.len() {
-                tests.0.push(Test::And(operator_cost("and")));
+                tests.0.push(Test::ChargeAnd);
             }
             for e in &f.conjuncts {
-                tests.push(e, bodies)?;
+                tests.push(e, bodies, params)?;
             }
         }
         Some(tests)
     }
 
-    fn local(expr: Option<&RExpr>, types: &[ColType]) -> Option<Self> {
+    fn local(expr: Option<&RExpr>, types: &[ColType], params: &[Value]) -> Option<Self> {
         let mut tests = Self::default();
         if let Some(expr) = expr {
             let mut used = vec![false; types.len()];
@@ -709,30 +741,62 @@ impl Tests {
                     bodies.push(c);
                 }
             }
-            tests.push(expr, &bodies)?;
+            tests.push(expr, &bodies, params)?;
         }
         Some(tests)
     }
 
-    fn push(&mut self, e: &RExpr, bodies: &[usize]) -> Option<()> {
+    fn push(&mut self, e: &RExpr, bodies: &[usize], params: &[Value]) -> Option<()> {
         if let RExpr::And(l, r, None) = e {
-            self.0.push(Test::And(operator_cost("and")));
-            self.push(l, bodies)?;
-            return self.push(r, bodies);
+            self.0.push(Test::ChargeAnd);
+            self.push(l, bodies, params)?;
+            return self.push(r, bodies, params);
         }
-        if let RExpr::Like {
-            lhs,
-            rhs,
-            negated,
-            insensitive: false,
-            ..
-        } = e
-            && let (RExpr::Column(c), RExpr::ConstText(pattern)) = (lhs.as_ref(), rhs.as_ref())
-            && bodies.binary_search(c).is_ok()
-            && pushdown_safe(e)
-        {
-            self.0.push(Test::Like(*c, pattern.clone(), *negated));
-            return Some(());
+        self.0.push(Test::bind(e, bodies, params, 16)?);
+        Some(())
+    }
+
+    fn passes<'a>(
+        &self,
+        m: &mut Meter,
+        at: impl Fn(usize) -> (&'a Input, usize, usize),
+    ) -> Result<bool> {
+        for test in &self.0 {
+            if test.evaluate(m, &at)? != Some(true) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+}
+
+impl Test {
+    fn bind(e: &RExpr, bodies: &[usize], params: &[Value], depth: usize) -> Option<Self> {
+        let depth = depth.checked_sub(1)?;
+        let child = |e| Self::bind(e, bodies, params, depth);
+        match e {
+            RExpr::ConstNull => return Some(Self::Unknown(0)),
+            RExpr::And(l, r, None) => return Some(Self::All(Box::new((child(l)?, child(r)?)))),
+            RExpr::Or(l, r, None) => return Some(Self::Any(vec![child(l)?, child(r)?])),
+            RExpr::InList(operands) => {
+                return Some(Self::Any(
+                    operands.iter().map(child).collect::<Option<_>>()?,
+                ));
+            }
+            RExpr::Like {
+                lhs,
+                rhs,
+                negated,
+                insensitive: false,
+                ..
+            } if let (RExpr::Column(c), RExpr::ConstText(pattern)) =
+                (lhs.as_ref(), rhs.as_ref())
+                && bodies.binary_search(c).is_ok()
+                && pushdown_safe(e) =>
+            {
+                return Some(Self::Like(*c, pattern.clone(), *negated));
+            }
+            _ => {}
         }
         let RExpr::Compare {
             lhs,
@@ -746,26 +810,54 @@ impl Tests {
             return None;
         };
         let cost = operator_cost(op.op_name());
+        let null = |e: &RExpr| {
+            matches!(e, RExpr::ConstNull)
+                || matches!(e,RExpr::Param(i) if matches!(params.get(*i),Some(Value::Null)))
+        };
+        let leaf = |e: &RExpr| {
+            matches!(
+                e,
+                RExpr::Column(_)
+                    | RExpr::ConstText(_)
+                    | RExpr::ConstInt(..)
+                    | RExpr::Param(_)
+                    | RExpr::ConstNull
+            )
+        };
+        if null(lhs) && leaf(rhs) || null(rhs) && leaf(lhs) {
+            return Some(Self::Unknown(cost));
+        }
         let is_body = |c: &usize| bodies.binary_search(c).is_ok();
         let word = |e: &RExpr| match e {
             RExpr::Column(c) if !is_body(c) => Some(WordOperand::Column(*c)),
             RExpr::ConstInt(n, _) => Some(WordOperand::Literal(*n)),
+            RExpr::Param(i) if let Value::Int(n) = params.get(*i)? => {
+                Some(WordOperand::Literal(*n))
+            }
             _ => None,
         };
-        self.0.push(match (lhs.as_ref(), rhs.as_ref()) {
-            (RExpr::Column(x), RExpr::Column(y)) if is_body(x) && is_body(y) => {
-                Test::Bodies(*op, cost, *x, *y)
-            }
-            _ => Test::Words(*op, cost, word(lhs)?, word(rhs)?),
-        });
-        Some(())
+        if let (Some(l), Some(r)) = (word(lhs), word(rhs)) {
+            return Some(Self::Words(*op, cost, l, r));
+        }
+        let body = |e: &RExpr| {
+            let s = match e {
+                RExpr::Column(c) if is_body(c) => return Some(BodyOperand::Column(*c)),
+                RExpr::ConstText(s) => s,
+                _ => return None,
+            };
+            Some(BodyOperand::Literal(Span::Bytes {
+                bytes: Rc::from(s.as_bytes()),
+                work: s.chars().count() as i64,
+            }))
+        };
+        Some(Self::Bodies(*op, cost, body(lhs)?, body(rhs)?))
     }
 
-    fn passes<'a>(
+    fn evaluate<'a>(
         &self,
         m: &mut Meter,
-        at: impl Fn(usize) -> (&'a Input, usize, usize),
-    ) -> Result<bool> {
+        at: &impl Fn(usize) -> (&'a Input, usize, usize),
+    ) -> Result<Option<bool>> {
         let word = |operand| match operand {
             WordOperand::Literal(n) => Some(n),
             WordOperand::Column(c) => {
@@ -777,52 +869,74 @@ impl Tests {
             let (input, c, i) = at(c);
             input.body(c, i)
         };
-        for test in &self.0 {
-            m.guard()?;
-            let keep = match *test {
-                Test::And(cost) => {
-                    m.charge(cost);
-                    continue;
+        m.guard()?;
+        Ok(match *self {
+            Self::Unknown(cost) => {
+                m.charge(cost);
+                None
+            }
+            Self::ChargeAnd => {
+                m.charge(operator_cost("and"));
+                Some(true)
+            }
+            Self::All(ref pair) => {
+                m.charge(operator_cost("and"));
+                let left = pair.0.evaluate(m, at)?;
+                if left == Some(false) {
+                    return Ok(left);
                 }
-                Test::Words(op, cost, l, r) => {
-                    m.charge(cost);
-                    m.guard()?;
-                    let Some(rhs) = word(r) else {
-                        return Ok(false);
-                    };
-                    IntegerPredicate { op, rhs }.passes(word(l))
+                let right = pair.1.evaluate(m, at)?;
+                if left == Some(true) || right == Some(false) {
+                    right
+                } else {
+                    None
                 }
-                Test::Like(c, ref pattern, negated) => {
-                    m.charge(COSTS.operator_eval);
-                    let Some(x) = body(c) else { return Ok(false) };
-                    let text = std::str::from_utf8(x.data().0).expect("validated text");
-                    like_match(text, pattern)? != negated
-                }
-                Test::Bodies(op, cost, l, r) => {
-                    m.charge(cost);
-                    m.guard()?;
-                    let (Some(x), Some(y)) = (body(l), body(r)) else {
-                        return Ok(false);
-                    };
-                    let (x, a) = x.data();
-                    let (y, b) = y.data();
-                    m.charge(COSTS.varlen_compare * (a.min(b).max(1) - 1));
-                    m.guard()?;
-                    match op {
-                        CmpOp::Eq => x == y,
-                        CmpOp::Ne => x != y,
-                        CmpOp::Lt => x < y,
-                        CmpOp::Gt => x > y,
-                        CmpOp::Le => x <= y,
-                        CmpOp::Ge => x >= y,
+            }
+            Self::Any(ref choices) => {
+                m.charge((choices.len() as i64 - 1) * operator_cost("or"));
+                let mut value = Some(false);
+                for test in choices {
+                    match test.evaluate(m, at)? {
+                        Some(true) => return Ok(Some(true)),
+                        None => value = None,
+                        _ => {}
                     }
                 }
-            };
-            if !keep {
-                return Ok(false);
+                value
             }
-        }
-        Ok(true)
+            Self::Words(op, cost, l, r) => {
+                m.charge(cost);
+                m.guard()?;
+                word(l)
+                    .zip(word(r))
+                    .map(|(x, rhs)| IntegerPredicate { op, rhs }.passes(Some(x)))
+            }
+            Self::Like(c, ref pattern, negated) => {
+                m.charge(COSTS.operator_eval);
+                let Some(x) = body(c) else { return Ok(None) };
+                let text = std::str::from_utf8(x.data().0).expect("validated text");
+                Some(like_match(text, pattern)? != negated)
+            }
+            Self::Bodies(op, cost, ref l, ref r) => {
+                m.charge(cost);
+                m.guard()?;
+                let (Some(x), Some(y)) = (l.get(body), r.get(body)) else {
+                    return Ok(None);
+                };
+                let (x, a) = x.data();
+                let (y, b) = y.data();
+                m.charge(COSTS.varlen_compare * (a.min(b).max(1) - 1));
+                m.guard()?;
+                Some(match op {
+                    CmpOp::Eq => x == y,
+                    CmpOp::Ne => x != y,
+                    CmpOp::Lt => x < y,
+                    CmpOp::Gt => x > y,
+                    CmpOp::Le => x <= y,
+                    CmpOp::Ge => x >= y,
+                })
+            }
+        })
     }
 }
 
@@ -1024,10 +1138,10 @@ fn hash_matches(
     }
     let on = plan.join_on(0);
     let filter = plan.post_join_filter();
-    let Some(tests) = Tests::bind(on.iter(), bodies) else {
+    let Some(tests) = Tests::bind(on.iter(), bodies, env.params) else {
         return Ok(None);
     };
-    let Some(filter) = Tests::bind(filter.iter(), bodies) else {
+    let Some(filter) = Tests::bind(filter.iter(), bodies, env.params) else {
         return Ok(None);
     };
     let Some(mut keys) = HashColumns::bind(

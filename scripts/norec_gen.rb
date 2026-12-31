@@ -9488,7 +9488,7 @@ def gen_host_fold(seed)
            null.three_valued resource.cost_limit resource.query_memory]
   req += %w[query.derived_table query.table_alias query.cte query.order_by_pk_scan query.order_by_keys query.limit query.offset types.i16]
   req += %w[host.type_codecs types.text types.bytea ddl.secondary_index maintenance.analyze]
-  req += %w[query.join_left query.hash_join query.index_nested_loop query.qualified_column
+  req += %w[query.join_left query.hash_join query.index_nested_loop query.qualified_column query.aggregate_distinct
             query.subquery_exists query.subquery_correlated query.correlated_pushdown]
   out = header(seed, req, "host kernels over direct and projected inputs")
   out.insert(-2, "# load-extension: layouts")
@@ -10024,6 +10024,21 @@ def host_join_fold(out, probes, by_key, step)
     [key, terms.empty? ? "NULL" : terms.sum, group.count { |_, v, w| w && v && v < 0 }, group.size]
   end.map(&:to_s)
   join = "probes s LEFT JOIN hits d ON d.k=s.k AND d.id<>s.id"
+  # Each side has its own membership set. Preserve every occurrence
+  # for sibling transitions, including the unmatched position. Compare
+  # direct membership to a computed key in the ordinary row fold.
+  counts = pairs.group_by { |id, _, _| id % step }.sort.flat_map do |key, group|
+    hits = group.filter_map(&:last)
+    [key, group.map(&:first).uniq.size, hits.uniq.size, hits.size, group.size,
+     group.sum { |id, v, w| v && v == w ? id * 2 + 1 : 0 }]
+  end.map(&:to_s)
+  ["SELECT s.id%#{step},count(DISTINCT s.id),count(DISTINCT d.v),count(d.v),count(*)," \
+   "sum(CASE WHEN s.v=d.v THEN s.id*2+1 ELSE 0 END)",
+   "SELECT s.id%#{step},count(DISTINCT s.id+0),count(DISTINCT d.v+0),count(d.v)," \
+   "count(*)#{ROW_FOLD_FILTER},sum(CASE WHEN d.v=s.v THEN s.id+s.id+1 ELSE 0 END)"].each do |projection|
+    out << "# max_cost: 2000000" << "# max_query_memory_bytes: 4194304"
+    q(out, "IIIIII", "#{projection} FROM #{join} GROUP BY s.id%#{step} ORDER BY s.id%#{step}", counts)
+  end
   ref = "SELECT s.id%#{step},sum(CASE WHEN s.v>0 THEN (d.v-s.v)*3 END)," \
         "count(CASE WHEN s.v<0 THEN d.v END),count(*)#{ROW_FOLD_FILTER} FROM #{join} GROUP BY s.id%#{step}"
   direct = "SELECT s.id%#{step},sum(lane_scale(d.v-s.v,3)) FILTER (WHERE s.v>0)," \

@@ -143,6 +143,34 @@ export function bindProjectedFold(
     : bindOrderedFold(specs, types, env.params, undefined, 0n, filters?.cost, undefined, input);
   if (fold?.kind !== "ordered") return null;
   const { charges, fill } = fold;
+  // DISTINCT needs the exact key rather than the validity-only reader
+  // of plain COUNT. Keep one membership set for each (aggregate, group).
+  // The ordered transition applies its FILTER before this reader runs.
+  let active = 0;
+  let memberships = 0;
+  let distinct = 0;
+  for (const [i, spec] of specs.entries()) {
+    if (!spec.distinct) continue;
+    if (callbacks || streamed || spec.plan !== "count" || spec.operand?.kind !== "column")
+      return null;
+    const c = spec.operand.index;
+    if (!integerColumn(types[c])) return null;
+    // ProjectedColumns.read returns a number for every safe magnitude
+    // (including computed bigints) and a bigint only outside that range.
+    const sets: Set<number | bigint>[] = [];
+    distinct++;
+    fold.reads[i] = (j) => {
+      const value = input.read(c, j);
+      if (value === null) return null;
+      sets[active] ??= new Set();
+      const seen = sets[active];
+      if (seen.has(value)) return null;
+      seen.add(value);
+      memberships++;
+      charges.pending += Number(COSTS.stateEntry);
+      return value;
+    };
+  }
   for (const [i, cost] of argumentCosts.entries()) {
     if (!cost) continue;
     const reader = fold.reads[i]!;
@@ -211,6 +239,7 @@ export function bindProjectedFold(
     charges.active = complete;
   }
   function apply(id: number, j: number) {
+    active = id;
     const accs = states[id]!.accs;
     if (complete && j < end) transition(accs, j);
     else {
@@ -267,5 +296,17 @@ export function bindProjectedFold(
     charges.active = false;
     return units;
   }
-  return { create, start, apply, settle, states, callbacks, maxInputCost: charges.maxInputCost };
+  return {
+    create,
+    start,
+    apply,
+    settle,
+    states,
+    callbacks,
+    distinct,
+    get memberships() {
+      return memberships;
+    },
+    maxInputCost: charges.maxInputCost + BigInt(distinct) * COSTS.stateEntry,
+  };
 }

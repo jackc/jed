@@ -359,15 +359,31 @@ singleton buckets so dropping a comparison or retaining only the first
 candidate changes an answer. Require the same plan, charge, cardinality,
 typed handoff and scan checks for these 42 cases.
 
-Finally generate the medium issue-tracker fixture locally and run
-the unchanged `issues_thread_text` query, with the iteration ceiling
-raised for calibration. Its 72 lookups visit 836 comments, of which
-165 reach 34 groups before the top ten. Check the PostgreSQL checksum
-and the path through the real filtered index probes to the grouped
-consumer. Use a temporary database and retain only the ordinary
-benchmark manifests, timings and profiles. This brings the total
-to **2,567 cases per core**. Exercise long duplicate runs, resource
-errors, fresh executions and forced spill in the shared corpus.
+Finally generate the medium issue-tracker fixture locally and run the
+eight reads aggregating join output. Use unchanged workload SQL, seeds
+and bindings, raising the iteration ceiling for calibration. Check the
+PostgreSQL checksums and require every execution sampled by the native
+profiles to pass the same scan, prefix, projection and fold checks.
+
+- `issues_thread_text` visits 836 comments in 72 lookups. Of these,
+  165 reach 34 groups before the top ten.
+- `issues_statistics` exercises eight parameter sets with a left join,
+  distinct and ordinary counts. `issues_release` counts distinct IDs
+  after nine indexed steps.
+- `issues_team_cte` and `issues_team_flat` compute the same conditional
+  and unconditional totals with different projection boundaries.
+- `issues_handoffs` and `issues_ownership` project computed values over
+  multiple inputs and residual comparisons.
+- `issues_triage` checks a cyclic graph, a post-join filter and three
+  text minima in one whole-input fold.
+
+Use a temporary database and retain only the ordinary benchmark
+manifests, timings and profiles. `mise run bench:join_pairs --tracker-only`
+runs just these eight reads. For queries with several sampled bindings
+the TSV lists estimates, costs, driver counts and final matches in
+execution order, separated by commas. The full matrix has **2,574
+cases per core**. Exercise long duplicate runs, resource errors, fresh
+executions and forced spill in the shared corpus.
 
 ### Registered engine kernels and host callbacks
 

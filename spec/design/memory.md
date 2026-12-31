@@ -436,7 +436,7 @@ contract, because it decides what a statement reserves:
   transitions are skipped. Selections and row-to-group positions occupy
   bounded [window scratch](layout-classes.md#74-host-lane-kernels).
   Retain the existing group reservations and spill handover.
-  Exclude aggregate `DISTINCT` and in-aggregate `ORDER BY`, as well
+  For this streaming rule exclude aggregate `DISTINCT` and in-aggregate `ORDER BY`, as well
   as windows and query-level `DISTINCT`. A
   `HAVING` and an `ORDER BY` over the result are part of the shape in every form.
 - *Multiple columns.* Use the same lane for a tuple of qualifying
@@ -773,6 +773,20 @@ and the final output. Release a consumed prefix before advancing to
 the next step. For a depth-first chain the live positions can stand
 in for the transient evaluation row below. Do not retain a buffer
 of earlier matches for a streaming depth.
+
+A consumer of a completed resident join can gather a distinct argument
+from columns. Keep the ordinary fold's membership reservations and
+lifetimes. For bounded execution use the §6.6 set keyed by group ordinal,
+aggregate index and value. A resident implementation can establish
+capacity from the input length and fixed entry widths before it starts.
+This capacity test makes no reservation. Count actual membership entries
+alongside the group state through finalization. In particular a materialized
+reader can have an earlier peak while copying the input into its filtered
+spool, before any membership entries exist.
+If it cannot keep the required state, use the ordinary spillable set or
+hand the input to the spillable fold before consuming it. Do not retain
+an additional uncharged membership set. A failed reservation must not
+cause a second execution of the join or its callbacks.
 
 Include the ordinary logical size of each touched variable-width
 payload at these boundaries. Size a hash entry, a candidate and

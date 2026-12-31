@@ -7,7 +7,15 @@ import { COSTS } from "./costs.ts";
 import { COOPERATE, shouldCooperate, type Steps } from "./execution.ts";
 import { physicalRelOrdinal, type EvalEnv, type SelectPlan } from "./executor.ts";
 import { buildPositionHash } from "./join_keys.ts";
-import { type Budget, columnCondition, Input, read, type ReadBody, width } from "./resident.ts";
+import {
+  type Budget,
+  columnCondition,
+  Input,
+  read,
+  type ReadBody,
+  selectedMatches,
+  width,
+} from "./resident.ts";
 import { joinOn, pushdownSafe } from "./rewrite.ts";
 import type { TableStore } from "./storage.ts";
 
@@ -22,6 +30,7 @@ export type IndexProbe = {
     hits: Input,
     running: number,
     joined: number,
+    prefix?: (c: number) => number,
   ): Steps<boolean>;
 };
 
@@ -72,7 +81,7 @@ function bindOn(
   body: ReadBody,
   stats: JoinCounts,
 ) {
-  const tests: ((left: number, right: number) => boolean)[] = [];
+  const tests: ((left: number, right: number) => boolean | null)[] = [];
   for (const i of indices) {
     const on = joinOn(plan, i);
     if (!on) continue;
@@ -99,9 +108,10 @@ function* probeSteps(
   hits: Input,
   running: number,
   joined: number,
+  prefix?: (c: number) => number,
 ) {
   const before = stats.meter.accrued;
-  if (!(yield* probe.seek(input, slot, pos, hits, running, joined))) return false;
+  if (!(yield* probe.seek(input, slot, pos, hits, running, joined, prefix))) return false;
   stats.scans[ordinal]! += stats.meter.accrued - before;
   stats.emitted[ordinal]! += hits.n;
   return true;
@@ -123,6 +133,10 @@ function* indexedPositions(
     mask.map((used, c) => (used ? { r, c } : undefined)),
   );
   const output = new Input(slots.length);
+  const prefix = (slot: number) => {
+    const { r, c } = slots[slot]!;
+    return inputs[r]!.get(c, at[r]!);
+  };
   const columns = plan.relMasks.flatMap((mask, r) =>
     mask.flatMap((used, c) => (used ? [{ r, c, target: plan.rels[r]!.offset + c }] : [])),
   );
@@ -194,6 +208,7 @@ function* indexedPositions(
         hits,
         0,
         output.bytes,
+        prefix,
       ))
     )
       return null;
@@ -369,7 +384,7 @@ function* stagedPositions(
 
 export function* prefixPositions(
   plan: SelectPlan,
-  env: Pick<EvalEnv, "ctes">,
+  env: Pick<EvalEnv, "ctes" | "params">,
   storeAt: (i: number) => TableStore,
   stats: JoinCounts,
   probes: (IndexProbe | null)[],
@@ -400,11 +415,6 @@ export function* prefixPositions(
     stats.work && indexedChainEligible(plan)
       ? yield* indexedPositions(plan, stats, inputs, probes)
       : yield* stagedPositions(plan, stats, inputs, probes);
-  if (!out || (stats.work && !stats.phase(out.bytes, out.bytes))) return null;
-  return {
-    n: out.n,
-    filtered: out.bytes,
-    get: (i: number, c: number) => out.get(c, i),
-    body: (i: number, c: number) => out.bodies[c]?.[i],
-  };
+  if (!out) return null;
+  return yield* selectedMatches(plan, stats, out, out.bytes, stats.types);
 }

@@ -3,6 +3,7 @@
 #MISE description="Check typed join output through projections and aggregation under both cost limits"
 #MISE depends=["bench:workloads:build"]
 #USAGE flag "--time-ms <ms>" help="Target per query and core (default 100)"
+#USAGE flag "--tracker-only" help="Check only the eight medium issue-tracker reads"
 #USAGE flag "--resume <dir>" help="Resume a saved join comparison"
 
 require_relative "../../bench/workloads/setup"
@@ -11,18 +12,22 @@ require_relative "../../scripts/lib/bench_paths"
 require_relative "../../scripts/lib/bench_join_inputs"
 require "tmpdir"
 
-tests = BenchJoinInputs.cases
 resume = ENV["usage_resume"]
 abort "resume restores the time target" if resume && ENV["usage_time_ms"]
 dir = resume || "bench/results/join-pairs-#{Tasks.stamp}"
 ms = resume ? BenchRun.saved(dir, "cost").fetch("time_ms") : BenchRun.time_ms(ENV.fetch("usage_time_ms", "100"))
+tracker_only = ENV["usage_tracker_only"] == "true"
+if resume
+  saved = TomlRB.load_file("#{dir}/benchmarks.toml").fetch("bench")
+  tracker_only = saved.none? { |b| b["dataset"] == "scratch" }
+end
+tests = tracker_only ? {} : BenchJoinInputs.cases.transform_values { |test| [test] }
 ENV["JED_BENCH_KEY_EXTENSIONS"] = "1"
 BenchRun.lock do
   Dir.mktmpdir("join-pairs-", "bench/data") do |source|
     dataset, entries = Workloads.dataset("issues", "medium", true, source)
-    tracker = BenchJoinInputs.tracker_control(entries)
-    tests[tracker.pair] = tracker
-    cases = tests.values.map(&:query)
+    tests.merge!(BenchJoinInputs.tracker_controls(entries))
+    cases = tests.values.map { |series| series.first.query }
     manifest = {"schema_version" => 1, "generator_version" => 3, "dataset" => [dataset]}
     BenchRun.write("#{source}/datasets.toml", TomlRB.dump(manifest))
     # Keep the generated database isolated from other workload runs.
@@ -43,14 +48,17 @@ BenchRun.lock do
   failures = []
   BenchResults.load_dir(dir).each do |row|
     name, core = row.fetch_values("bench", "lang")
-    test = tests.fetch(name)
-    abort "#{name} wrong answer on #{core}" unless row.fetch("checksum") == test.checksum
-    _, cost, events = paths.fetch(core).fetch(name).first
-    nodes = profiles.fetch(name)
-    why = BenchJoinInputs.failure(test, profiles, nodes, events)
+    series = tests.fetch(name)
+    abort "#{name} wrong answer on #{core}" unless row.fetch("checksum") == series.first.checksum
+    samples = paths.fetch(core).fetch(name)
+    why = BenchJoinInputs.sample_failure(series, profiles, samples)
     failures << "#{name} #{core} #{why}" if why
-    report << [name, core, format("%.2f", row.fetch("ns_per_op") / 1000.0), nodes.first[2],
-               cost, test.probes, test.matches, events.map(&:first).join(" "),
+    # Preserve every observed count in execution order for variable bindings.
+    roots = profiles.fetch(name).select { |node| node.first.zero? }
+    labels = samples.flat_map { |_, _, events| events.map(&:first) }.uniq
+    report << [name, core, format("%.2f", row.fetch("ns_per_op") / 1000.0),
+               roots.map { |n| n[2] }.join(","), samples.map { |s| s[1] }.join(","),
+               series.map(&:probes).join(","), series.map(&:matches).join(","), labels.join(" "),
                row["allocs_per_op"]&.round(2), row["bytes_per_op"]&.round]
   end
   lines = report.map { |row| row.join("\t") }

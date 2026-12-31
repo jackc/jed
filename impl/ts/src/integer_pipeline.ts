@@ -221,6 +221,14 @@ export function integerTest(op: BinaryOp, k: number) {
   };
 }
 
+// A projected comparison can mix a compact slot and a wide exact
+// operand. Compare directly, without converting the wide side to Number.
+export function integerPairTest(op: BinaryOp) {
+  const test = integerTest(op, 0);
+  return (x: number | bigint | null, y: number | bigint | null) =>
+    x !== null && y !== null && test(x < y ? -1 : x > y ? 1 : 0);
+}
+
 export function integerOp(expr: RExpr, conditional = false) {
   if (expr.kind !== "arith") return { lhs: expr, rhs: null, cost: 0n, apply: null };
   const { op, rhs, result } = expr;

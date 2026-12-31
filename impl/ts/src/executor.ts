@@ -39413,15 +39413,20 @@ export class Engine {
       );
       this.recordExplainActualParent("Filter", total, length);
     }
+    const residual = plan.rels.length > 1 && postJoinFilter(plan);
     for (const [i, step] of stats.steps.entries()) {
       if (plan.rels.length > 1)
         this.recordExplainActualParent(
           step.method === "join/hash" ? "Hash Join" : "Nested Loop",
-          i + 1 === stats.steps.length ? total : step.cost,
+          !residual && i + 1 === stats.steps.length ? total : step.cost,
           step.rows,
         );
       paths?.record(step.method, step.probes, 0);
       paths?.record("join/typed", step.rows, 0);
+    }
+    if (residual) {
+      paths?.record("filter/typed", stats.steps.at(-1)!.rows, 0);
+      this.recordExplainActualParent("Filter", total, length);
     }
     if (projected) {
       paths?.record("project/typed", length, 0);
@@ -39446,7 +39451,10 @@ export class Engine {
       set.keyCols.length !== plan.groupKeys.length ||
       set.slotSrc.length !== plan.groupKeys.length ||
       plan.groupKeys.some((c, i) => set.keyCols[i] !== c || set.slotSrc[i] !== i) ||
-      !plan.aggSpecs.every(vectorizedSpecEligible) ||
+      !plan.aggSpecs.every((s) => s.distinct
+        ? s.plan === "count" && s.operand?.kind === "column" &&
+          vectorizedSpecEligible({ ...s, distinct: false })
+        : vectorizedSpecEligible(s)) ||
       plan.groupExprs.some((e) => !discardSafe(e) || callsHostKernel(e))
     )
       return null;
@@ -39503,7 +39511,7 @@ export class Engine {
       // The dedicated ungrouped hash reduction reads integer slots.
       // A bare COUNT over a payload still needs the joined validity view.
       if (!child && !joined.payloads && plan.phys.hashJoin && !plan.groupKeys.length &&
-          plan.aggSpecs.every((s) => !s.filter && (!s.operand || s.operand.kind === "column")))
+          plan.aggSpecs.every((s) => !s.distinct && !s.filter && (!s.operand || s.operand.kind === "column")))
         return null;
       let entry = MEMORY_ENTRY + plan.groupKeys.length * MEMORY_VALUE;
       if (work)

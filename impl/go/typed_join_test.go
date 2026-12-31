@@ -441,6 +441,12 @@ func TestLeafTypedJoinChain(t *testing.T) {
 		"SELECT count(f.x),count(f.flag),count(f.amount) FROM f JOIN a ON f.k=a.k WHERE f.k=1",
 		"SELECT count(x),sum(x) FROM (SELECT a.v+b.v AS x FROM (SELECT v,k FROM a WHERE id<87) a JOIN b ON a.k=b.k) z",
 		"WITH src AS MATERIALIZED (SELECT a.id,a.k,a.v FROM a) SELECT count(b.body) FROM src a LEFT JOIN d b ON a.k=b.k WHERE a.v>3",
+		// Keep membership entries beside live groups, even when a
+		// sibling reads the unmasked slot. Cross a window with multiple
+		// distinct operands and compare the serialized spill records.
+		"SELECT a.k,count(DISTINCT b.v),count(b.v),count(DISTINCT a.id) FROM a LEFT JOIN b ON a.k=b.k LEFT JOIN b c ON a.k=c.k GROUP BY a.k",
+		"SELECT a.k,count(DISTINCT b.v) FILTER (WHERE a.id>5),count(DISTINCT b.v),count(b.v) FROM a LEFT JOIN b ON a.k=b.k GROUP BY a.k",
+		"SELECT a.k,count(DISTINCT f.k),min(f.body) FROM a LEFT JOIN f ON f.k=a.k AND f.body IN ('ξ1','ξ2','ξ3') GROUP BY a.k",
 	} {
 		for _, cfg := range []struct {
 			work  int
@@ -451,9 +457,14 @@ func TestLeafTypedJoinChain(t *testing.T) {
 			s.setWorkMemRaw(cfg.work)
 			s.setMaxQueryMemoryBytesRaw(cfg.bytes)
 			want, peak, files := run(sql, true)
+			tools.typed = executionPaths{}
 			got, actual, observed := run(sql, false)
 			if want != got || actual != peak || !reflect.DeepEqual(files, observed) {
 				t.Fatalf("%s %+v: got %s peak %d spills %v, want %s peak %d spills %v", sql, cfg, got, actual, observed.kinds, want, peak, files.kinds)
+			}
+			if cfg.work == 1<<20 && cfg.bytes == 1<<24 && strings.Contains(sql, "GROUP BY") &&
+				(!strings.HasPrefix(got, "cost ") || tools.typed.grouped != 1) {
+				t.Fatalf("expected resident grouped reduction for %s: %s, paths %+v", sql, got, tools.typed)
 			}
 		}
 	}

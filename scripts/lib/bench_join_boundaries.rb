@@ -6,15 +6,37 @@
 module BenchJoinInputs
   module_function
 
-  # Use the actual medium tracker query and data, including the predicate
-  # on the comment body and the top ten result. The checksum is from the
-  # PostgreSQL workload run. Only the timing ceiling differs.
-  def tracker_control(entries)
-    name = "issues_thread_text"
-    query = entries.find { |entry| entry.fetch("name") == name }.merge("iterations" => 100_000)
-    Case.new(query: query, method: "Nested Loop", strategy: "index", probes: 72, matches: 165,
-             fold: "group", groups: 34, checksum: "4b75fd83a0c35e13", pair: name,
-             access: "scan/index", hits: 836)
+  # PostgreSQL checksums over the medium workload's verification prefix.
+  # Each sample lists group count, driver rows and all indexed prefix
+  # cardinalities in physical order. Keep the original seed and bindings.
+  TRACKER = {
+    "issues_thread_text" => ["4b75fd83a0c35e13", [[34, 72, 165]]],
+    "issues_statistics" => ["75cc9ed1290e2e64", [
+      [4, 5, 17], [4, 5, 17], [4, 5, 17], [4, 5, 17],
+      [3, 5, 17], [4, 5, 46], [4, 5, 17], [11, 83, 934]
+    ]],
+    "issues_team_cte" => ["88bd5ac5f99c1e31", [[4, 1, 10, 10, 160, 64, 64, 64, 64]]],
+    "issues_team_flat" => ["88bd5ac5f99c1e31", [[4, 1, 10, 10, 160, 64, 64, 64, 64]]],
+    "issues_triage" => ["23662563a7df1a34", [[1, 10, 45, 17, 17, 17, 17, 34, 20]]],
+    "issues_release" => ["9b6a9217feed8239", [[3, 1, 104, 104, 33, 16, 16, 16, 16, 16, 16]]],
+    "issues_handoffs" => ["ffe508131fd4e8d1", [[8, 2, 160, 120, 120, 58, 58]]],
+    "issues_ownership" => ["d6687e33c7f7cd70", [[11, 10, 10, 28, 28, 28, 28]]]
+  }.freeze
+
+  def tracker_controls(entries)
+    queries = entries.to_h { |entry| [entry.fetch("name"), entry] }
+    TRACKER.to_h do |name, (checksum, samples)|
+      query = queries.fetch(name).merge("iterations" => 100_000)
+      tests = samples.map do |groups, *prefix|
+        steps = prefix.each_cons(2).map { |from, to| ["index", from, to] }
+        thread = name == "issues_thread_text"
+        Case.new(query: query, steps: steps, probes: prefix.first, matches: prefix.last,
+                 fold: name == "issues_triage" ? "aggregate" : "group", groups: groups,
+                 checksum: checksum, pair: name, projected: query.fetch("sql").start_with?("WITH "),
+                 access: thread ? "scan/index" : nil, hits: thread ? 836 : nil)
+      end
+      [name, tests]
+    end
   end
 
   def add_boundaries(result)

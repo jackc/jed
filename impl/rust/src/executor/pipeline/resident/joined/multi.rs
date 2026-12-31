@@ -177,7 +177,7 @@ pub(super) fn produce(
     let n = plan.rels.len();
     let physical = plan.phys.relation_order.len() == n && plan.phys.join_steps.len() == n - 1;
     let ons = plan.join_ons();
-    let Some(filter) = Tests::bind(plan.post_join_filter().iter(), bodies) else {
+    let Some(filter) = Tests::bind(plan.post_join_filter().iter(), bodies, env.params) else {
         return Ok(None);
     };
     if plan
@@ -213,13 +213,16 @@ pub(super) fn produce(
         } else {
             None
         };
-        let lookup = Lookup::bind(plan, inner, env.exec, covers[inner].as_ref());
+        let lookup = Lookup::bind(plan, inner, env, covers[inner].as_ref());
         if lookup.is_none() && plan.phys.rel_inl_bounds[inner].is_some() {
             return Ok(None);
         }
         joined.scans[inner].dynamic = lookup.as_ref().map(Lookup::path);
-        let Some(tests) = Tests::bind(indices.iter().filter_map(|&i| ons[i].as_ref()), bodies)
-        else {
+        let Some(tests) = Tests::bind(
+            indices.iter().filter_map(|&i| ons[i].as_ref()),
+            bodies,
+            env.params,
+        ) else {
             return Ok(None);
         };
         edges.push(Edge {
@@ -394,13 +397,12 @@ fn extend(
         if let Some(lookup) = &mut edge.lookup {
             right.truncate(0);
             let start = m.accrued;
-            if !lookup.append(
-                left.key(lookup.key, i),
-                right,
-                m,
-                b,
-                prior + row * next.n as i64 + next.payload,
-            )? {
+            let key = if lookup.agrees(|c| left.key(c, i)) {
+                left.key(lookup.key, i)
+            } else {
+                ColumnKey::Null
+            };
+            if !lookup.append(key, right, m, b, prior + row * next.n as i64 + next.payload)? {
                 return Ok(None);
             }
             scan.cost += m.accrued - start;
@@ -561,9 +563,17 @@ impl Joined {
             let edge = &mut edges[depth];
             let lookup = edge.lookup.as_mut().unwrap();
             m.checkpoint()?;
+            let agreed = lookup.agrees(|c| {
+                let (input, column, row) = at(c);
+                input.key(column, row)
+            });
             let (r, c) = slot[lookup.key];
             let [source, input] = inputs.get_disjoint_mut([r, edge.inner]).unwrap();
-            let x = source.key(c, pos[r]);
+            let x = if agreed {
+                source.key(c, pos[r])
+            } else {
+                ColumnKey::Null
+            };
             let start = m.accrued;
             if !lookup.append(x, input, m, b, live + self.input.bytes())? {
                 return Ok(false);

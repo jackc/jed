@@ -134,30 +134,24 @@ enum Seek<'a> {
 }
 
 impl<'a> Seek<'a> {
-    fn bind(bound: &'a ScanBound) -> Option<(Self, usize)> {
+    fn bind(bound: &'a ScanBound) -> Option<(Self, &'a [BoundSrc])> {
         match bound {
             ScanBound::Pk(p) if p.member_count == 1 && p.range.is_none() => {
                 let [eq] = p.eq_cols.as_slice() else {
-                    return None;
-                };
-                let [BoundSrc::Sibling(c)] = eq.srcs.as_slice() else {
                     return None;
                 };
                 (ColumnKey::supports(eq.col_type)
                     && eq.host.is_none()
                     && eq.coll.is_none()
                     && eq.ranges.is_empty())
-                .then_some((Self::Primary(eq.col_type), *c))
+                .then_some((Self::Primary(eq.col_type), &eq.srcs))
             }
             ScanBound::Index(b) if b.range.is_none() && b.endpoint.is_none() => {
                 let [eq] = b.eq_cols.as_slice() else {
                     return None;
                 };
-                let [BoundSrc::Sibling(c)] = eq.srcs.as_slice() else {
-                    return None;
-                };
                 (ColumnKey::supports(eq.col_type) && eq.host.is_none() && eq.coll.is_none())
-                    .then_some((Self::Secondary(b), *c))
+                    .then_some((Self::Secondary(b), &eq.srcs))
             }
             _ => None,
         }
@@ -169,6 +163,7 @@ impl<'a> Seek<'a> {
 // has been exhausted. A staged join can reuse the storage immediately.
 pub(super) struct Lookup<'a> {
     pub(super) key: usize,
+    same: Vec<usize>,
     seek: Seek<'a>,
     filter: Tests,
     table: &'a TableStore,
@@ -210,10 +205,11 @@ pub(in crate::executor::pipeline::resident) fn interval(
     let Some(mut reader) = Lookup::new(
         plan,
         ri,
-        env.exec,
+        env,
         cover.as_ref(),
         Seek::Range(ib, range),
         0,
+        Vec::new(),
     ) else {
         return Ok(None);
     };
@@ -228,23 +224,45 @@ impl<'a> Lookup<'a> {
     pub(super) fn bind(
         plan: &'a SelectPlan,
         inner: usize,
-        db: &'a Engine,
+        env: &EvalEnv<'a>,
         cover: Option<&'a IntegerCover>,
     ) -> Option<Self> {
-        let (seek, key) = Seek::bind(plan.phys.rel_inl_bounds[inner].as_ref()?)?;
-        Self::new(plan, inner, db, cover, seek, key)
+        let (seek, sources) = Seek::bind(plan.phys.rel_inl_bounds[inner].as_ref()?)?;
+        let [BoundSrc::Sibling(key), rest @ ..] = sources else {
+            return None;
+        };
+        let mut same = Vec::new();
+        for src in rest {
+            let BoundSrc::Sibling(c) = src else {
+                return None;
+            };
+            same.push(*c);
+        }
+        Self::new(plan, inner, env, cover, seek, *key, same)
+    }
+
+    // Cyclic join graphs can constrain one indexed component from
+    // several earlier relations. A disagreement or NULL empties the
+    // interval before even the first page read.
+    pub(super) fn agrees<'b>(&self, read: impl Fn(usize) -> ColumnKey<'b>) -> bool {
+        self.same.iter().all(|c| match (read(self.key), read(*c)) {
+            (ColumnKey::Word(a), ColumnKey::Word(b)) => a == b,
+            (ColumnKey::Body(a), ColumnKey::Body(b)) => a == b,
+            _ => false,
+        })
     }
 
     fn new(
         plan: &'a SelectPlan,
         inner: usize,
-        db: &'a Engine,
+        env: &EvalEnv<'a>,
         cover: Option<&'a IntegerCover>,
         seek: Seek<'a>,
         key: usize,
+        same: Vec<usize>,
     ) -> Option<Self> {
         let rel = &plan.rels[inner];
-        let snapshot = db.relation_snap(rel.db.as_deref(), &rel.table_name);
+        let snapshot = env.exec.relation_snap(rel.db.as_deref(), &rel.table_name);
         let table = snapshot.store(&rel.table_name);
         let mask = &plan.rel_masks[inner];
         let mut columns = Vec::new();
@@ -275,8 +293,13 @@ impl<'a> Lookup<'a> {
         });
         Some(Self {
             key,
+            same,
             seek,
-            filter: Tests::local(plan.pushed_local_filter(inner), table.col_types())?,
+            filter: Tests::local(
+                plan.pushed_local_filter(inner),
+                table.col_types(),
+                env.params,
+            )?,
             table,
             mask,
             index,
@@ -421,17 +444,17 @@ pub(super) fn loops(
     if matches!(edge.kind, JoinKind::Right | JoinKind::Full) {
         return Ok(None);
     }
-    let Some(on) = Tests::bind(plan.join_on(0).iter(), bodies) else {
+    let Some(on) = Tests::bind(plan.join_on(0).iter(), bodies, env.params) else {
         return Ok(None);
     };
-    let Some(filter) = Tests::bind(plan.post_join_filter().iter(), bodies) else {
+    let Some(filter) = Tests::bind(plan.post_join_filter().iter(), bodies, env.params) else {
         return Ok(None);
     };
     let driver = optimize::physical_rel_ordinal(plan, 0);
     let inner = 1 - driver;
     let rel = &plan.rels[inner];
     let cover = cover(plan, inner, env.exec);
-    let mut dynamic = Lookup::bind(plan, inner, env.exec, cover.as_ref());
+    let mut dynamic = Lookup::bind(plan, inner, env, cover.as_ref());
     if dynamic.is_none() && plan.phys.rel_inl_bounds[inner].is_some() {
         return Ok(None);
     }
@@ -478,7 +501,12 @@ pub(super) fn loops(
         if let Some(lookup) = &mut dynamic {
             let [a, z] = &mut pairs.inputs;
             let (left, right) = if driver == 0 { (a, z) } else { (z, a) };
-            let x = left.key(lookup.key - plan.rels[driver].offset, i);
+            let read = |c| left.key(c - plan.rels[driver].offset, i);
+            let x = if lookup.agrees(read) {
+                read(lookup.key)
+            } else {
+                ColumnKey::Null
+            };
             let before = m.accrued;
             start = right.n;
             if !lookup.append(x, right, m, b, running + joined)? {

@@ -90,6 +90,27 @@ func (program *typedExpressions) predicate(e *rExpr, types []colType, mask []boo
 			return nil
 		}
 		p.charge = p.boolean.cost
+	case reInList:
+		// The resolver already supplied the comparisons in evaluation
+		// order. A short list is exactly a left-deep OR, including the
+		// up-front connective cost and UNKNOWN on a NULL miss. Keep
+		// longer lists on the iterative evaluator to bound tree depth.
+		if len(e.sargs) == 0 || len(e.sargs) > maxTypedSlots {
+			return nil
+		}
+		left := program.predicate(e.sargs[0], types, mask, env, false, bound)
+		if left == nil {
+			return nil
+		}
+		for _, operand := range e.sargs[1:] {
+			right := program.predicate(operand, types, mask, env, false, bound)
+			if right == nil {
+				return nil
+			}
+			left = &leafPredicate{kind: reOr, left: left, right: right, charge: operatorCost("or")}
+			*bound += left.charge
+		}
+		return left
 	case reAnd, reOr:
 		if e.kind == reAnd {
 			p.filterAnd = filter

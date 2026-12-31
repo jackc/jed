@@ -32,7 +32,7 @@ plan = [[0, 4, 0, 0, "Aggregate", "", [4, 176]], [1, 176, 0, 0, "Nested Loop", "
         [2, 128, 0, 0, "Scan s", "", [128, 128]], [2, 192, 0, 0, "Scan d", "", [192, 192]]]
 events = [["scan/covering", 126, 192, 0, -1], ["scan/column", 1, 128, 0, -1], ["join/index", 1, 128, -1, -1],
           ["join/typed", 1, 176, 0, -1], ["group/typed", 1, 176, 0, -1]]
-failure = ->(paths) { BenchJoinInputs.failure(test, {test.pair => plan}, plan, paths) }
+failure = ->(paths) { BenchJoinInputs.failure(test, plan, paths) }
 check(!failure.call(events), "complete typed join")
 check(failure.call(events.drop(1)), "accepted missing inner access")
 check(failure.call(events + [["project/row", 1, 176, 176, -1]]), "accepted row handover")
@@ -54,7 +54,7 @@ nodes = [[0, 4, 0, 0, "Aggregate", "", [4, 384]],
          [2, 384, 0, 0, "Scan d", "Index-nested-loop", [384, 384, 0, 192]]]
 paths = [["scan/column", 1, 128, 0, -1], ["scan/covering", 318, 576, 0, -1],
          ["join/index", 2, 320, -1, -1], ["join/typed", 2, 576, 0, -1], ["group/typed", 1, 384, 0, -1]]
-reason = -> { BenchJoinInputs.failure(chain, {chain.pair => nodes}, nodes, paths) }
+reason = -> { BenchJoinInputs.failure(chain, nodes, paths) }
 check(!reason.call, "complete multiway handover")
 [[2, 2, 128], [3, 1, 1], [3, 2, 384], [3, 3, 192], [0, 2, 64], [4, 2, 576]].each do |path, field, wrong|
   saved = paths[path][field]
@@ -62,6 +62,16 @@ check(!reason.call, "complete multiway handover")
   check(reason.call, "accepted incomplete joined path #{path}, field #{field}")
   paths[path][field] = saved
 end
+name = chain.query.fetch("name")
+plans = {name => nodes * 2, chain.pair => nodes * 2}
+sample = [4, 0, paths]
+verify = ->(samples) { BenchJoinInputs.sample_failure([chain, chain], plans, samples) }
+check(!verify.call([sample, sample]), "complete parameter stream")
+check(verify.call([sample]), "accepted a missing parameter sample")
+check(verify.call([sample, [4, 0, sample[2].take(4)]]).include?("sample 2"), "ignored a late fallback")
+plans[chain.pair] = nodes
+check(verify.call([sample, sample]), "unequal callback profiles")
+
 nodes[2][6][0] = 191
 check(reason.call, "accepted the wrong intermediate cardinality")
 check(inputs.fetch("join_multi_nullable_whole_plain_direct_sql").matches == 320, "lost NULL extensions")
@@ -82,7 +92,7 @@ nodes = [[0, 1, 0, 0, "Aggregate", "", [1, 224]], [1, 224, 0, 0, "CTE p", "mater
          [3, 128, 0, 0, "Scan s", "", [128, 128]], [3, 96, 0, 0, "Scan d", "", [96, 96]]]
 paths = [["scan/column", 2, 224, 0, -1], ["join/hash", 1, 128, -1, -1], ["join/typed", 1, 224, 0, -1],
          ["aggregate/typed", 1, 224, 0, -1], ["project/typed", 1, 224, 0, -1]]
-reason = -> { BenchJoinInputs.failure(owned, {owned.pair => nodes}, nodes, paths) }
+reason = -> { BenchJoinInputs.failure(owned, nodes, paths) }
 check(!reason.call, "complete projected payload")
 paths.last[2] = 223
 check(reason.call, "accepted incomplete payload projection")
@@ -101,7 +111,7 @@ nodes = [[0, 1, 0, 0, "Aggregate", "", [1, 192]], [1, 192, 0, 0, "Hash Join", "i
          [2, 128, 0, 0, "Scan s", "", [128, 128]], [2, 96, 0, 0, "Scan d", "", [96, 96]]]
 paths = [["scan/column", 2, 224, 0, -1], ["join/hash", 1, 128, -1, -1], ["join/typed", 1, 192, 0, -1],
          ["aggregate/typed", 1, 192, 0, -1]]
-reason = -> { BenchJoinInputs.failure(compound, {compound.pair => nodes}, nodes, paths) }
+reason = -> { BenchJoinInputs.failure(compound, nodes, paths) }
 check(!reason.call, "complete mixed equality key")
 nodes[1][5] = "inner; keys=1; on:conjuncts=2"
 check(reason.call, "accepted an incomplete mixed equality key")
@@ -112,6 +122,13 @@ check(inputs.fetch("join_boundary_single_semi_sql").matches == 3024, "ignored re
 check(inputs.fetch("join_boundary_hash_semi_sql").matches == 3072, "lost the second candidate")
 check(inputs.fetch("join_boundary_index_left_reject_sql").matches == 128, "missing NULL extensions")
 check(inputs.fetch("join_boundary_input_materialized_sql").materialized_input == 4096, "lost the owned input")
+
+# A small first parameter can hide an expensive fallback on the last one.
+entries = BenchJoinInputs::TRACKER.keys.map { |name| {"name" => name, "sql" => "SELECT 1"} }
+tracker = BenchJoinInputs.tracker_controls(entries)
+check(tracker.size == 8, "incomplete application join coverage")
+series = tracker.fetch("issues_statistics")
+check(series.size == 8 && series.last.matches == 934, "missing high fan-out statistics sample")
 
 %w[0 -1 0.5 3600001 junk].each { |s| rejected("--time-ms") { BenchRun.time_ms(s) } }
 corpus = TomlRB.load_file("bench/corpus/benchmarks.toml")

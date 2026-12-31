@@ -34,6 +34,7 @@ import {
   integerColumn,
   integerComparison,
   integerConstant,
+  integerPairTest,
   integerTest,
   NULL_INTEGER,
 } from "./integer_pipeline.ts";
@@ -314,6 +315,26 @@ export function bindProjectedTest(
 ): FoldSelection | null {
   const simple = bindFoldSelection(e, types, params);
   if (simple?.projected) return simple;
+  if (
+    e.kind === "compare" &&
+    !e.collation &&
+    !kregOf(e) &&
+    e.lhs.kind === "column" &&
+    e.rhs.kind === "column" &&
+    integerColumn(types[e.lhs.index]) &&
+    integerColumn(types[e.rhs.index])
+  ) {
+    const left = e.lhs.index;
+    const right = e.rhs.index;
+    const test = integerPairTest(e.op);
+    return {
+      first: 0,
+      keep: new Uint8Array(INTEGER_BATCH),
+      cost: operatorCost(e.op),
+      projected: (slots, j) => test(slots.read(left, j), slots.read(right, j)),
+      select: () => false,
+    };
+  }
   if (
     e.kind !== "compare" ||
     e.lhs.kind !== "column" ||

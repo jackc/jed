@@ -31,7 +31,7 @@ import {
   NULL_INTEGER,
 } from "./integer_pipeline.ts";
 import { payloadBytes } from "./memsize.ts";
-import { TextSlot } from "./pipeline_text.ts";
+import { bindPredicate, bindTextTest, TextSlot } from "./pipeline_text.ts";
 import {
   colAtNow,
   colIsNull,
@@ -264,10 +264,47 @@ export function bodyReader(types: ColType[], mask: boolean[]) {
   };
 }
 
+// A full scan and an index lookup can supply different readers for
+// the same local predicate. Evaluate it over the live input slots,
+// before copying any surviving bodies into the candidate buffer.
+export function joinFilter(
+  filter: RExpr,
+  text: (TextSlot | undefined)[],
+  params: Value[],
+  reader: (c: number) => ((node: PNode, i: number) => number | bigint | null) | undefined,
+  m: Meter,
+) {
+  const work = { units: 0n, decimal: 0, textBytes: 0 };
+  const test = bindPredicate(filter, text, work, (e) => {
+    const v = e.kind === "compare" && e.rhs.kind === "param" ? params[e.rhs.index] : undefined;
+    const pred = integerPredicate(
+      v?.kind === "int" && e.kind === "compare"
+        ? { ...e, rhs: { kind: "constInt", value: v.int } }
+        : e,
+    );
+    const read = pred && reader(pred.lhs.index);
+    if (!pred || !read) return null;
+    return (node, i) => {
+      const value = read(node!, i);
+      const raw = value === null ? NULL_INTEGER : Number(value);
+      if (raw !== NULL_INTEGER && !Number.isSafeInteger(raw)) return null;
+      work.units += pred.cost;
+      return pred.test(raw);
+    };
+  });
+  if (!test) return null;
+  return (node: PNode, i: number) => {
+    work.units = 0n;
+    const pass = test(node, i);
+    m.charge(work.units);
+    return pass;
+  };
+}
+
 export function* read(
   plan: SelectPlan,
   ri: number,
-  env: Pick<EvalEnv, "ctes">,
+  env: Pick<EvalEnv, "ctes" | "params">,
   storeAt: Store,
   b: Budget,
   prior: number,
@@ -291,17 +328,11 @@ export function* read(
     data = new Input(rel.colCount, framedKey);
   const f = pushedFilter(plan, ri).local;
   const test = f && integerPredicate(f);
-  if (f && !test) return null;
+  if (f && !test && !typed) return null;
   if (framedKey !== undefined && (rel.cte !== undefined || !mask[framedKey] || f)) return null;
   if (rel.cte !== undefined) {
     const d = env.ctes.buffers[rel.cte]!;
-    if (
-      Array.isArray(d) ||
-      d.floats ||
-      d.payloads ||
-      test ||
-      !b.phase(prior, d.rowBytes * d.length)
-    )
+    if (Array.isArray(d) || d.floats || d.payloads || f || !b.phase(prior, d.rowBytes * d.length))
       return null;
     const cost = COSTS.cteScanRow * BigInt(d.length);
     m.charge(cost);
@@ -343,6 +374,17 @@ export function* read(
     readers.push({ out: data.cols[c]!, get: inputs.column(c) });
   }
   const bodies = variable ? bodyReader(types, mask) : null;
+  const condition =
+    f && !test
+      ? joinFilter(
+          f,
+          bodies?.text ?? [],
+          env.params,
+          (c) => (mask[c] && integerColumn(types[c]) ? inputs.column(c) : undefined),
+          m,
+        )
+      : null;
+  if (f && !test && !condition) return null;
   const row = width(rel.colCount);
   if (test && !integerColumn(types[test.lhs.index])) return null;
   const pred = test && inputs.column(test.lhs.index);
@@ -376,6 +418,14 @@ export function* read(
             return false;
           }
           if (!test.test(v)) continue;
+        }
+        if (condition) {
+          const pass = condition(node, i);
+          if (pass === null) {
+            failed = true;
+            return false;
+          }
+          if (!pass) continue;
         }
         if (framedKey !== undefined) {
           const v = colAtNow(node, i, framedKey);
@@ -525,7 +575,7 @@ function* distinct(
 
 // As in evalFilter, stop at the first NULL or FALSE conjunct.
 // No temporary joined row is needed for a failed pair.
-type Test = (l: number, r: number) => boolean;
+type Test = (l: number, r: number) => boolean | null;
 export type ReadBody = (c: number) => (l: number, r: number) => ByteBody | undefined;
 export function condition(
   expr: RExpr,
@@ -550,16 +600,26 @@ export function columnCondition(
   column: (c: number) => (l: number, r: number) => number,
   body: ReadBody,
   types?: ColType[],
+  qualifier = true,
+  depth = 64,
 ): Test | null {
-  if (expr.kind === "and") {
-    const lhs = columnCondition(expr.lhs, m, column, body, types),
-      rhs = columnCondition(expr.rhs, m, column, body, types);
+  if (!depth) return null;
+  if (expr.kind === "and" || expr.kind === "or") {
+    const or = expr.kind === "or";
+    const qual = qualifier && !or;
+    const lhs = columnCondition(expr.lhs, m, column, body, types, qual, depth - 1),
+      rhs = columnCondition(expr.rhs, m, column, body, types, qual, depth - 1);
     if (!lhs || !rhs) return null;
-    const unit = operatorCost("and");
+    const unit = operatorCost(expr.kind);
     return (l, r) => {
       m.guard();
       m.charge(unit);
-      return lhs(l, r) && rhs(l, r);
+      const x = lhs(l, r);
+      // Only top-level filter conjuncts can skip a NULL left input.
+      // Under OR, preserve the exact three-valued evaluation order.
+      if (x === or || (qual && x === null)) return x;
+      const y = rhs(l, r);
+      return x === null && y !== or ? null : y;
     };
   }
   if (expr.kind !== "compare" || expr.collation) return null;
@@ -570,6 +630,26 @@ export function columnCondition(
   const ta = a.kind === "column" ? types?.[a.index] : undefined;
   const tz = z.kind === "column" ? types?.[z.index] : undefined;
   if ((ta && !integerColumn(ta)) || (tz && !integerColumn(tz))) {
+    const cmp = bindTextTest(expr, []);
+    const t = cmp && types?.[cmp.col];
+    if (cmp && t?.kind === "scalar" && !t.host && isText(t.scalar)) {
+      const read = body(cmp.col);
+      const slot = new TextSlot(cmp.col);
+      return (l, r) => {
+        m.guard();
+        m.charge(unit);
+        m.guard();
+        const x = read(l, r);
+        if (!x) return null;
+        m.charge(varlenCompareCost(Math.max(0, Math.min(cmp.width, x.points) - 1)));
+        m.guard();
+        slot.buf = x.bytes;
+        slot.end = x.bytes.length;
+        slot.missing = false;
+        const pass = cmp.test(slot);
+        return pass === 2 ? null : pass === 1;
+      };
+    }
     if (
       a.kind !== "column" ||
       z.kind !== "column" ||
@@ -587,7 +667,7 @@ export function columnCondition(
       m.guard();
       const x = left(l, r),
         y = right(l, r);
-      if (!x || !y) return false;
+      if (!x || !y) return null;
       const shorter = text
         ? Math.min(x.points, y.points)
         : Math.min(x.bytes.length, y.bytes.length);
@@ -612,7 +692,7 @@ export function columnCondition(
     m.guard();
     const x = lhs(l, r),
       y = rhs(l, r);
-    return x !== NULL_INTEGER && y !== NULL_INTEGER && compare(x, y);
+    return x === NULL_INTEGER || y === NULL_INTEGER ? null : compare(x, y);
   };
   function compare(x: number, y: number) {
     switch (op) {
@@ -684,11 +764,77 @@ function* join(
   });
 }
 
+// At the last edge a binary join owns position pairs and a multiway
+// prefix owns gathered columns. Apply the same final WHERE to either
+// representation after NULL extension. Count all matches at the join,
+// then copy only selected positions into the logical survivor spool.
+export function* selectedMatches(
+  plan: SelectPlan,
+  b: Budget,
+  input: Input,
+  joined: number,
+  types?: ColType[],
+  pair?: { other: Input; left: number[]; right: number[] },
+) {
+  const split = input.cols.length;
+  const row = width(split + (pair?.other.cols.length ?? 0));
+  const get = pair
+    ? (i: number, c: number) =>
+        c < split ? input.get(c, pair.left[i]!) : pair.other.get(c - split, pair.right[i]!)
+    : (i: number, c: number) => input.get(c, i);
+  const body = pair
+    ? (i: number, c: number) =>
+        c < split
+          ? input.bodies[c]?.[pair.left[i]!]
+          : pair.other.bodies[c - split]?.[pair.right[i]!]
+    : (i: number, c: number) => input.bodies[c]?.[i];
+  let n = pair?.left.length ?? input.n;
+  let filtered = joined;
+  b.joined = b.meter.accrued;
+  b.joinedRows = n;
+  const residual = postJoinFilter(plan);
+  if (residual) {
+    const test = columnCondition(
+      residual,
+      b.meter,
+      (c) => (i) => get(i, c),
+      (c) => (i) => body(i, c),
+      types,
+    );
+    if (!test) return null;
+    n = 0;
+    let payload = 0;
+    for (let i = 0; i < b.joinedRows; i++) {
+      if ((i & 255) === 0) cancellationCheckpoint();
+      if (shouldCooperate()) yield COOPERATE;
+      if (!test(i, 0)) continue;
+      if (pair) {
+        const l = pair.left[i]!,
+          r = pair.right[i]!;
+        payload += input.extra(l) + pair.other.extra(r);
+        pair.left[n] = l;
+        pair.right[n] = r;
+      } else {
+        payload += input.extra(i);
+        if (i !== n) input.move(i, n);
+      }
+      n++;
+    }
+    if (pair) pair.left.length = pair.right.length = n;
+    else input.truncate(n, payload);
+    filtered = row * n + payload;
+  }
+  b.filtered = b.meter.accrued;
+  b.filteredRows = n;
+  if (b.work && !b.phase(joined, filtered)) return null;
+  return { n, filtered, get, body };
+}
+
 // Preserve candidate order and the existing framed hash for every
 // consumer. A typed reader can keep the carrier of a registered key.
 export function* hashPositions(
   plan: SelectPlan,
-  env: Pick<EvalEnv, "ctes">,
+  env: Pick<EvalEnv, "ctes" | "params">,
   store: Store,
   b: Budget,
   types?: ColType[],
@@ -750,9 +896,8 @@ export function* hashPositions(
     build = driver ? a : z;
   const split = plan.rels[1]!.offset,
     w = split + plan.rels[1]!.colCount;
-  const on = onExpr && condition(onExpr, a, z, split, m, types),
-    filter = residual && condition(residual, a, z, split, m, types);
-  if ((onExpr && !on) || (residual && !filter)) return null;
+  const on = onExpr && condition(onExpr, a, z, split, m, types);
+  if (onExpr && !on) return null;
   const row = width(w),
     buildRow = width(build.cols.length),
     running = b.work ? row * probe.n + probe.payload : a.bytes + z.bytes;
@@ -774,12 +919,6 @@ export function* hashPositions(
   function push(i: number, j: number) {
     left.push(driver ? j : i);
     right.push(driver ? i : j);
-  }
-  function get(i: number, c: number) {
-    return c < split ? a!.get(c, left[i]!) : z!.get(c - split, right[i]!);
-  }
-  function body(i: number, c: number) {
-    return c < split ? a!.bodies[c]?.[left[i]!] : z!.bodies[c - split]?.[right[i]!];
   }
   function fill(out: Row, l: number, r: number) {
     for (let c = 0; c < w; c++) out[c] = c < split ? a!.value(c, l) : z!.value(c - split, r);
@@ -827,25 +966,8 @@ export function* hashPositions(
     }
   }
   table.clear();
-  b.joined = m.accrued;
-  b.joinedRows = left.length;
-  let n = left.length;
-  if (filter) {
-    n = 0;
-    for (let i = 0; i < left.length; i++) {
-      if (shouldCooperate()) yield COOPERATE;
-      if (filter(left[i]!, right[i]!)) {
-        left[n] = left[i]!;
-        right[n++] = right[i]!;
-      }
-    }
-    left.length = right.length = n;
-  }
-  b.filtered = m.accrued;
-  b.filteredRows = n;
-  const filtered = filter ? row * n : joined;
-  if (b.work && !b.phase(joined, filtered)) return null;
-  return { n, filtered, get, body, fill, left, right };
+  const selected = yield* selectedMatches(plan, b, a, joined, types, { other: z, left, right });
+  return selected && { ...selected, fill, left, right };
 }
 
 // Consume positions without constructing joined rows. Keep the hot fold

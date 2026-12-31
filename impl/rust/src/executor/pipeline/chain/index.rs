@@ -74,7 +74,7 @@ pub(in crate::executor) fn indexed(
     let groups = if plan.group_keys.is_empty() { 1 } else { hits };
     if !fold
         .budget
-        .resident_reader_fits(meter, hits, groups, plan.agg_specs.len())
+        .resident_reader_fits(meter, hits, groups, &plan.agg_specs)
         || (fold.budget.work.is_none() && !meter.query.active() && nodes > index.height() + 1)
     {
         return Ok(None);

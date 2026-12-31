@@ -1278,13 +1278,17 @@ and finalization are unchanged.
 
 This is a representation choice within the eager or bounded fold.
 It leaves the [shared columnar admission rule](memory.md#54-lanes)
-unchanged. Keep cost ceilings and active query accounts on the row
-path. For bounded execution, prove the membership map fits even if
+unchanged. For bounded execution, prove the membership map fits even if
 each selected row adds a distinct `[group ordinal, aggregate index,
 argument]` entry, including text bytes. Otherwise use the ordinary
-spill-capable fold before any membership probe. Grouped and mixed
-aggregates, aggregate FILTER or ORDER BY clauses, computed arguments,
-decimal keys and collated expressions retain their existing execution.
+spill-capable fold before any membership probe.
+
+The [common consumer](layout-classes.md#common-aggregate-consumer)
+also accepts integer membership over completed join positions, including
+grouped and mixed lists. Keep both cost ceilings and query accounts
+active. Scope membership to each group and aggregate and read the
+argument's validity separately from its key. A repeated match still
+reaches the other accumulators.
 
 ### COUNT(DISTINCT) measurements
 

@@ -33,7 +33,7 @@ import {
 import { HostContext } from "./host_context.ts";
 import { HostLaneScratch, laneResultValue, PackedInput } from "./host_lane.ts";
 import type { HostSig } from "./host_type.ts";
-import { integerColumn, NULL_INTEGER } from "./integer_pipeline.ts";
+import { integerColumn, integerPairTest, NULL_INTEGER } from "./integer_pipeline.ts";
 import { decodeWindow } from "./integer_selection.ts";
 import { checkedOperation, type ProjectedColumns } from "./integer_window.ts";
 import { floatProjection, type FloatBind, type FloatRead } from "./pipeline_float.ts";
@@ -458,6 +458,36 @@ export function bindOrderedFold(
           if (x !== null && !(typeof x === "number" ? x >= lo && x <= hi : inRange(e.target, x)))
             throw e.kreg?.hostResult?.outOfRange() ?? overflow(e.target);
           return x;
+        };
+      }
+      case "case": {
+        if (e.coerceDecimal || callbacks || !projected) return;
+        // CASE evaluates the comparisons in order. Only read and
+        // charge the selected arm, including its checked arithmetic.
+        const arms: { test: (j: number) => boolean; result: WindowRead }[] = [];
+        for (const { cond, result } of e.arms) {
+          if (cond.kind !== "compare" || cond.collation) return;
+          const left = bind(cond.lhs),
+            right = bind(cond.rhs),
+            value = bind(result);
+          if (!left || !right || !value) return;
+          const test = integerPairTest(cond.op);
+          const cost = price(operatorCost(cond.op));
+          arms.push({
+            test(j) {
+              charges.pending += cost;
+              return test(left(j), right(j));
+            },
+            result: value,
+          });
+        }
+        const other = bind(e.els);
+        if (!other) return;
+        const cost = price(COSTS.operatorEval);
+        return (j) => {
+          charges.pending += cost;
+          for (const arm of arms) if (arm.test(j)) return arm.result(j);
+          return other(j);
         };
       }
       case "coalesce": {

@@ -368,6 +368,26 @@ export function bindPredicate(
   depth = 16,
 ): Check | null {
   if (depth === 0) return null;
+  if (expr.kind === "inList") {
+    // IN owns a left-deep OR. Charge the spine first and stop at
+    // the first TRUE. Keep the ordered window's predicate work bounded.
+    if (expr.operands.length > 16) return null;
+    const terms: Check[] = [];
+    for (const e of expr.operands) {
+      const test = bindPredicate(e, text, work, numeric, false, depth - 1);
+      if (!test) return null;
+      terms.push(test);
+    }
+    const unit = BigInt(terms.length - 1) * operatorCost("or");
+    return (node, i) => {
+      work.units += unit;
+      for (const term of terms) {
+        const pass = term(node, i);
+        if (pass !== false) return pass;
+      }
+      return false;
+    };
+  }
   if (expr.kind === "and" || expr.kind === "or") {
     const and = expr.kind === "and";
     if (and && !qual) return null;

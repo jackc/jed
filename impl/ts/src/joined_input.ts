@@ -38,13 +38,7 @@ import {
   payloadBytesOf,
   sealBytes,
 } from "./integer_cte.ts";
-import {
-  INTEGER_BATCH,
-  integerColumn,
-  integerPredicate,
-  IntegerInputs,
-  NULL_INTEGER,
-} from "./integer_pipeline.ts";
+import { INTEGER_BATCH, integerColumn, IntegerInputs, NULL_INTEGER } from "./integer_pipeline.ts";
 import { bindCheckedSlot, checkedSlotType, ProjectedColumns } from "./integer_window.ts";
 import { type IndexProbe, type JoinCounts, prefixPositions } from "./join_steps.ts";
 import { bindJoinSource, type JoinProducer } from "./join_source.ts";
@@ -60,14 +54,16 @@ import {
   Input,
   joinBodyColumn,
   joinBodyKey,
+  joinFilter,
   joinValidity,
   read,
+  selectedMatches,
   width,
 } from "./resident.ts";
 import { joinOn, postJoinFilter, pushedFilter, whereContradiction } from "./rewrite.ts";
 import { callsHostKernel } from "./session.ts";
 import type { Snapshot } from "./snapshot.ts";
-import { bindPredicate, TextSlot } from "./pipeline_text.ts";
+import { TextSlot } from "./pipeline_text.ts";
 import { ByteGroupSlot } from "./typed_group_keys.ts";
 import { inRange, isInteger, isText, isVarbytesCarrier } from "./types.ts";
 
@@ -119,6 +115,7 @@ function indexReader(
   lookup: Lookup,
   stats: JoinCounts,
   ctx: Context,
+  touched: boolean[],
 ): IndexProbe | null {
   const dynamic = plan.phys.relINLBounds[inner];
   const access = dynamic ?? plan.phys.relBounds[inner];
@@ -138,9 +135,21 @@ function indexReader(
   const eq = bound.eqCols[0];
   const src = eq?.srcs[0];
   const from = src?.kind === "column" ? src.index : -1;
-  const encode =
-    dynamic && eq && eq.srcs.length === 1 && from >= 0 ? indexKey(eq, stats.types[from]!) : null;
-  if (dynamic && !encode) return null;
+  const encode = dynamic && eq && from >= 0 ? indexKey(eq, stats.types[from]!) : null;
+  if (dynamic && (!encode || !touched[from])) return null;
+  const peers: number[] = [];
+  if (dynamic && eq && eq.srcs.length > 1) {
+    if (!integerColumn(stats.types[from])) return null;
+    for (const other of eq.srcs.slice(1)) {
+      if (
+        other.kind !== "column" ||
+        !touched[other.index] ||
+        !integerColumn(stats.types[other.index])
+      )
+        return null;
+      peers.push(other.index);
+    }
+  }
   const interval = !dynamic && ib && buildIndexBound(ib, ctx.params, ctx.outer, []);
   if (!dynamic && !interval) return null;
   const rel = plan.rels[inner]!;
@@ -158,21 +167,15 @@ function indexReader(
     ? cols.map((c) => bindCoveredInteger(cover, { ...ib!, foldColumn: c }))
     : cols.map((c) => inputs.column(c));
   const filter = pushedFilter(plan, inner).local;
-  const work = { units: 0n, decimal: 0, textBytes: 0 };
   const test =
     filter &&
-    bindPredicate(filter, bodies?.text ?? [], work, (e) => {
-      const pred = integerPredicate(e);
-      if (!pred || !cols.includes(pred.lhs.index)) return null;
-      const read = readers[cols.indexOf(pred.lhs.index)]!;
-      return (node, i) => {
-        const v = read(node!, i);
-        const raw = v === null ? NULL_INTEGER : Number(v);
-        if (raw !== NULL_INTEGER && !Number.isSafeInteger(raw)) return null;
-        work.units += pred.cost;
-        return pred.test(raw);
-      };
-    });
+    joinFilter(
+      filter,
+      bodies?.text ?? [],
+      ctx.params,
+      (c) => readers[cols.indexOf(c)],
+      stats.meter,
+    );
   if (filter && !test) return null;
   const size = store.leafKeyLen();
   const fetch = index && !cover ? store.indexSlots() : undefined;
@@ -195,9 +198,7 @@ function indexReader(
     stats.examined[inner]!++;
     if (size < 0) return false;
     if (test) {
-      work.units = 0n;
       const keep = test(leaf, j);
-      m.charge(work.units);
       if (!keep) return keep !== null;
     }
     const bytes = (hits.n + 1) * row - start + hits.payload + size;
@@ -239,7 +240,17 @@ function indexReader(
     hits: Input,
     running: number,
     joined: number,
+    readPrefix?: (c: number) => number,
   ): Steps<boolean> {
+    // A cyclic join can constrain the same index slot from several
+    // earlier inputs. Disagreement means an empty interval. Matching
+    // compact integers share the same encoder and range check.
+    if (peers.length) {
+      const key = input.get(slot, pos);
+      for (const c of peers) {
+        if (key !== (readPrefix ? readPrefix(c) : input.get(c - from + slot, pos))) return true;
+      }
+    }
     const encoded = encode?.(input, slot, pos);
     if (!interval && !encoded) return true;
     // Only this probe's new candidates occupy its spool.
@@ -383,15 +394,7 @@ function* loopPositions(
       right.push(-1);
     }
   }
-  stats.joined = m.accrued;
-  stats.joinedRows = stats.filteredRows = left.length;
-  if (stats.work && !stats.phase(joined, joined)) return null;
-  return {
-    n: left.length,
-    filtered: joined,
-    get: (i, c) => (c < split ? a.get(c, left[i]!) : z.get(c - split, right[i]!)),
-    body: (i, c) => (c < split ? a.bodies[c]?.[left[i]!] : z.bodies[c - split]?.[right[i]!]),
-  };
+  return yield* selectedMatches(plan, stats, a, joined, stats.types, { other: z, left, right });
 }
 
 // Build each existence key directly from its leaf and probe it from
@@ -757,7 +760,6 @@ export function bindJoinedColumns(
         (edge.kind !== "left" && edge.kind !== "inner" && edge.kind !== "cross") ||
         (edge.on && callsHostKernel(edge.on)),
     ) ||
-      postJoinFilter(plan) ||
       (plan.filter && callsHostKernel(plan.filter)))
   )
     return null;
@@ -783,6 +785,8 @@ export function bindJoinedColumns(
   // A payload may have a custom equality rule. Require a bytewise
   // key capability only where a comparison actually consumes the slot.
   const keys = new Array<boolean>(columns.length).fill(false);
+  const residual = n > 1 && postJoinFilter(plan);
+  if (residual) collectTouched(residual, 0, keys);
   for (const [i] of plan.joins.entries()) {
     const on = joinOn(plan, i);
     if (on) collectTouched(on, 0, keys);
@@ -824,15 +828,15 @@ export function bindJoinedColumns(
   for (let i = 0; i < n; i++) {
     const bound = plan.phys.relBounds[i];
     if (plan.phys.relINLBounds[i]) {
-      probes[i] = indexReader(plan, i, lookup, stats, ctx);
-      if (i === driver || !probes[i] || !touched[probes[i]!.from]) return null;
+      probes[i] = indexReader(plan, i, lookup, stats, ctx, touched);
+      if (i === driver || !probes[i]) return null;
     } else if (bound?.kind === "pk") {
       const range = buildKeyBound(bound.pk, ctx.params, ctx.outer, []);
       if (!range) return null;
       stats.bounds ??= [];
       stats.bounds[i] = range;
     } else if (bound?.kind === "index") {
-      const index = indexReader(plan, i, lookup, stats, ctx);
+      const index = indexReader(plan, i, lookup, stats, ctx, touched);
       if (!index) return null;
       stats.access[i] = index.access;
       stats.sources ??= [];
@@ -911,8 +915,8 @@ export function bindJoinedColumns(
           method: hash ? "join/hash" : indexed ? "join/index" : "join/nested",
           access: probe?.access ?? "scan/column",
           probes: stats.emitted[driver]!,
-          rows: matches.n,
-          cost: m.accrued,
+          rows: n === 2 ? stats.joinedRows : matches.n,
+          cost: n === 2 ? stats.joined : m.accrued,
         });
       }
       this.length = matches.n;

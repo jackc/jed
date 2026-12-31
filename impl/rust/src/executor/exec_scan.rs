@@ -5237,6 +5237,25 @@ impl Engine {
     }
 }
 
+// A sealed reader proves that every selected position can have a
+// distinct value before starting the fold. The set belongs to that
+// reader, including when a checked operation forces an ordered suffix.
+#[derive(Default)]
+struct DistinctWords {
+    keys: std::collections::HashSet<(usize, usize, i64)>,
+}
+
+impl DistinctWords {
+    fn first(&mut self, group: usize, index: usize, word: i64, meter: &mut Meter) -> bool {
+        if !self.keys.insert((group, index, word)) {
+            return false;
+        }
+        // A word has no variable payload to charge as hash work.
+        meter.charge(COSTS.state_entry);
+        true
+    }
+}
+
 /// Shared by leaf scans and inline producers. Only the operand reader differs.
 /// The table owns the group charge until finalization or hand-over.
 pub(crate) struct GroupTable<'a> {
@@ -5250,6 +5269,7 @@ pub(crate) struct GroupTable<'a> {
     resident: i64,
     key_payload: i64,
     spilled: Option<super::blocking_spill::LaneGroupSpill>,
+    distinct: Option<Box<DistinctWords>>,
 }
 impl<'a> GroupTable<'a> {
     pub(crate) fn new(db: &'a Engine, plan: &'a SelectPlan, meter: &Meter) -> Self {
@@ -5273,6 +5293,7 @@ impl<'a> GroupTable<'a> {
             base,
             resident: 0,
             key_payload: 0,
+            distinct: None,
             spilled: None,
         }
     }
@@ -5372,6 +5393,14 @@ impl<'a> GroupTable<'a> {
             if !direct(si, &mut accs[si], meter)?
                 && let Some(v) = operand(si, meter)?
             {
+                if plan.agg_specs[si].distinct {
+                    let Some(word) = engine_kernel::kernel_int_arg(&v) else {
+                        continue;
+                    };
+                    if !self.distinct.as_mut().unwrap().first(gi, si, word, meter) {
+                        continue;
+                    }
+                }
                 accs[si].fold(v, meter)?;
             }
             if let Some(before) = before {

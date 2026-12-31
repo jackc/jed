@@ -420,8 +420,20 @@ module BenchJoinInputs
     nil
   end
 
-  def failure(test, profiles, nodes, events)
+  def sample_failure(tests, profiles, samples)
+    test = tests.first
+    nodes = profiles.fetch(test.query.fetch("name"))
     return "unequal SQL and callback profiles" unless nodes == profiles.fetch(test.pair)
+    plans = nodes.slice_before { |n| n.first.zero? }.to_a
+    return "wrong sample count" unless tests.size == plans.size && tests.size == samples.size
+    tests.each_with_index do |expected, i|
+      why = failure(expected, plans[i], samples[i][2])
+      return "sample #{i + 1} #{why}" if why
+    end
+    nil
+  end
+
+  def failure(test, nodes, events)
     if test.steps
       why = multi_failure(test, nodes, events)
       return why if why
@@ -456,6 +468,10 @@ module BenchJoinInputs
     end
     return "rebuilt or unmeasured scan input" unless scans.values.all? { |_, rebuilt| rebuilt.zero? }
     return "incomplete projection" if test.projected && counts["project/typed"] != [test.matches, 0]
+    filtered = nodes.sum { |node| node[4] == "Filter" ? node[6][1] : 0 }
+    if test.steps && filtered.positive? && counts.fetch("filter/typed", [0]).first < filtered
+      return "incomplete join filter"
+    end
     return "fallback" if counts.keys.any? { |path| path.start_with?("fallback/") }
     counts.each do |path, (rows, rebuilt)|
       next if rows.zero? || !path.start_with?("filter/", "project/")

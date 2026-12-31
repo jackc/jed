@@ -470,12 +470,13 @@ func (r *typedRelation) admitProjection(m *costMeter) error {
 // typedReader owns a separate bitmap per block. Expressions borrow
 // immutable source slices for one block at a time.
 type typedReader struct {
-	source       *typedRelation
-	selected     [][4]uint64
-	count        int
-	retained     int64 // logical bytes before slicing the projection window
-	filterInputs uint8 // prefix of inputs bound for WHERE or HAVING (at most maxTypedSlots)
-	copyFilter   bool  // a bounded WHERE keeps its input until the new spool is complete
+	source         *typedRelation
+	selected       [][4]uint64
+	count          int
+	retained       int64 // logical bytes before slicing the projection window
+	filterInputs   uint8 // prefix of inputs bound for WHERE or HAVING (at most maxTypedSlots)
+	copyFilter     bool  // a bounded WHERE keeps its input until the new spool is complete
+	distinctCounts uint8 // grouped integer COUNT(DISTINCT) operands (at most maxTypedSlots)
 	typedExpressions
 	filter   *leafPredicate
 	roots    []*typedExpr
@@ -1206,13 +1207,25 @@ func (r *typedReader) bindAggregates(types []colType) bool {
 	var window bool
 	for j := range p.aggSpecs {
 		spec := &p.aggSpecs[j]
-		if !vectorizedSpecEligible(spec) {
+		if spec.distinct {
+			if len(p.groupKeys) == 0 || spec.plan != planCount || spec.order != nil || !discardSafe(spec.filter) ||
+				spec.operand == nil || spec.operand.kind != reColumn || spec.operand.collation != nil ||
+				!leafIntegerLayout(&types[spec.operand.index]) {
+				return false
+			}
+			r.distinctCounts++
+		} else if !vectorizedSpecEligible(spec) {
 			return false
 		}
 		window = window || spec.filter != nil || callsHost(spec.operand)
 	}
+	if r.distinctCounts != 0 && !r.env.exec.boundedBlockingEligible(p) {
+		return false
+	}
 	if window {
-		return r.bindConsumer(types)
+		// A membership table can decline before the group fold. Its
+		// ordered callback handover would also need the private sets.
+		return r.bindConsumer(types) && (r.distinctCounts == 0 || !r.hasCallbacks())
 	}
 	for j, spec := range p.aggSpecs {
 		r.cost += costs.AggregateAccumulate

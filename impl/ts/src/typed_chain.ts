@@ -3,7 +3,7 @@ import { cancellationCheckpoint } from "./cancel.ts";
 import { byteGroupColumn, hostColType } from "./catalog.ts";
 import type { PropertyTable } from "./collation.ts";
 import { executionStopped, type Meter } from "./cost.ts";
-import { COSTS, MEMORY_DECIMAL_GROUP, MEMORY_ROW, MEMORY_VALUE } from "./costs.ts";
+import { COSTS, MEMORY_DECIMAL_GROUP, MEMORY_ENTRY, MEMORY_ROW, MEMORY_VALUE } from "./costs.ts";
 import { EngineError } from "./errors.ts";
 import { COOPERATE, shouldCooperate, type Steps } from "./execution.ts";
 import { collectTouched, type EvalEnv, type RExpr, type SelectPlan } from "./executor.ts";
@@ -1335,6 +1335,9 @@ export function* typedChainSteps(
   // aggregates use the same projected operand or omit a source column.
   const width = MEMORY_ROW + (joined?.types.length ?? plan.rels[0]!.colCount) * MEMORY_VALUE;
   const output = MEMORY_ROW + (plan.groupKeys.length + plan.aggSpecs.length) * MEMORY_VALUE;
+  // A spillable DISTINCT map owns the group and aggregate ordinals
+  // along with the key. Eager groups own separate scalar-key sets.
+  const membership = MEMORY_ENTRY + (work ? 3 : 1) * MEMORY_VALUE;
   let held = 0;
   function admit(bytes: number) {
     if (bytes <= held) return true;
@@ -1422,19 +1425,22 @@ export function* typedChainSteps(
     // then only committed map entries and the key spool overlap the input.
     const rows = finalized ?? (ordered ? 0 : groups.size * output + groups.retained);
     const keyBytes = groups.size * (MEMORY_ROW + keys.length * MEMORY_VALUE) + groups.retained;
-    if (!work) return admit(extended + Math.max(state, rows));
+    const seen = (ordered?.memberships ?? 0) * membership;
+    if (!work) return admit(extended + Math.max(state + seen, rows));
     // The ordinary blocking path copies survivors, then appends key
     // expressions into a separate spool. Only the latter reaches grouping.
     return (
       bytes <= work &&
       extended <= work &&
       state <= work &&
+      seen <= work &&
       keyBytes <= work &&
       rows <= work &&
       admit(bytes + filtered) &&
       (!plan.groupExprs.length || admit(filtered + extended)) &&
       admit(
         extended +
+          seen +
           (ordered && finalized === undefined
             ? statePeak
             : Math.max(statePeak, state + keyBytes + rows)),
@@ -1506,12 +1512,15 @@ export function* typedChainSteps(
     const inputBytes = blocking
       ? Math.max(original, n * width + (producer ? payloadBytesOf(payloads?.columns) : 0))
       : 0;
-    // Pure SQL over sealed blocks has no callback to replay. Admit its
-    // actual groups and transitions like the other numeric reductions.
+    // A DISTINCT reader can retain one key per position per aggregate.
+    // Check that separate map before the first window, even for a sealed
+    // reader that admits its actual group sizes at each window boundary.
+    const seen = ordered.distinct * n * membership;
     const preflight = !data || ordered.callbacks;
     if (
       work &&
-      (inputBytes > work ||
+      (seen > work ||
+        inputBytes > work ||
         (blocking && preflight && inputBytes + n * plan.groupExprs.length * MEMORY_VALUE > work))
     )
       return false;
@@ -1520,7 +1529,8 @@ export function* typedChainSteps(
     const peak = blocking
       ? 2 * inputBytes + state + groupKeys + rows + n * plan.groupExprs.length * MEMORY_VALUE
       : state;
-    if (preflight && meter.query.active() && peak > meter.query.limit - meter.query.used)
+    const required = seen + (preflight ? peak : 0);
+    if (required && meter.query.active() && required > meter.query.limit - meter.query.used)
       return false;
     const unitCost =
       stages.reduce((c, s) => c + s.testCost + s.emitCost, unit + testCost) +

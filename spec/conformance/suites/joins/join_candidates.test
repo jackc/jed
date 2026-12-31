@@ -1,6 +1,6 @@
 # A NULL candidate, a rejected candidate and a later match must remain
 # distinguishable with either a hash bucket or a secondary index.
-# requires: ddl.create_table, ddl.primary_key, ddl.secondary_index, maintenance.analyze, dml.insert, dml.insert_select, dml.insert_multi_row, query.select, query.where_eq, query.comparison_order, query.qualified_column, query.table_alias, query.subquery_exists, query.subquery_correlated, query.correlated_pushdown, query.logical_connectives, query.join_inner, query.join_left, query.hash_join, query.index_nested_loop, query.derived_table, query.cte, query.aggregates, query.set_returning, query.order_by, query.group_by, expr.arithmetic, expr.like, expr.not_equal, types.i32, types.i64, types.text, types.boolean, types.f64, types.decimal, null.three_valued, resource.cost_limit, resource.query_memory
+# requires: ddl.create_table, ddl.primary_key, ddl.secondary_index, maintenance.analyze, dml.insert, dml.insert_select, dml.insert_multi_row, query.select, query.where_eq, query.comparison_order, query.qualified_column, query.table_alias, query.subquery_exists, query.subquery_correlated, query.correlated_pushdown, query.logical_connectives, query.join_inner, query.join_left, query.hash_join, query.index_nested_loop, query.derived_table, query.cte, query.aggregates, query.aggregate_distinct, query.set_returning, query.order_by, query.group_by, expr.arithmetic, error.division_by_zero, expr.like, expr.not_equal, types.i32, types.i64, types.text, types.boolean, types.f64, types.decimal, null.three_valued, resource.cost_limit, resource.query_memory
 
 statement ok
 CREATE TABLE probes(id integer PRIMARY KEY,k integer,v integer)
@@ -118,3 +118,10 @@ SELECT count(p.x),count(p.f),count(p.a),count(*) FROM (SELECT k,v FROM probes WH
 36
 48
 96
+
+# An ordered suffix only needs validity for its sibling COUNT. A
+# failing transition must still surface the original arithmetic error.
+# max_cost: 20000
+statement error 22012
+SELECT count(DISTINCT p.k),count(p.x),sum(s.id/(s.id-s.id))
+FROM probes s JOIN payload p ON s.k=p.k

@@ -16,7 +16,7 @@ struct Slots {
     slots: Vec<Option<BoundSlot>>,
     sources: Vec<usize>,
     input_width: usize,
-    expressions: Vec<IntegerProjection>,
+    expressions: Vec<exec_scan::IntegerProgram>,
     // Logical source ordinals, before aliases or physical reordering.
     bodies: Vec<usize>,
 }
@@ -108,7 +108,7 @@ impl Slots {
                     collect_touched(f, 0, &mut values);
                 }
                 if let Some(e) = &s.operand
-                    && !(s.plan == AggPlan::Count && matches!(e, RExpr::Column(_)))
+                    && !(s.plan == AggPlan::Count && !s.distinct && matches!(e, RExpr::Column(_)))
                 {
                     collect_touched(e, 0, &mut values);
                 }
@@ -183,12 +183,14 @@ impl Slots {
             {
                 return None;
             }
+            let mut remaining = COLUMNS;
             for (p, ty) in source.projections.iter().zip(&source.column_types) {
                 let RExpr::Column(c) = *p else {
                     let ResolvedType::Int(ty) = ty else {
                         return None;
                     };
-                    let expr = IntegerProjection::bind(p, &input)?;
+                    let expr = exec_scan::IntegerProgram::computed(p, &input, env.params)?;
+                    remaining = remaining.checked_sub(expr.slots())?;
                     let slot = output.sources.len();
                     output.sources.push(input.len() + output.expressions.len());
                     output.expressions.push(expr);
@@ -330,7 +332,7 @@ pub(super) fn blocks(
     let CteBuffer::Integers(d) = buffer else {
         return Ok(None);
     };
-    let Some(filter) = Tests::local(plan.pushed_local_filter(ri), &d.types) else {
+    let Some(filter) = Tests::local(plan.pushed_local_filter(ri), &d.types, env.params) else {
         return Ok(None);
     };
     let mixed = d.mixed.as_ref();
@@ -457,8 +459,13 @@ impl Window<'_> {
         row: usize,
         ty: &ColType,
     ) -> Value {
-        let Some(body) = self.source.body(self.columns[slot], self.start + row) else {
-            return Value::Null;
+        let body = match self.source.span(self.columns[slot], self.start + row) {
+            None => return Value::Null,
+            // Slots::bind proves only COUNT uses this validity column.
+            // On an ordered suffix use the same internal non-NULL marker
+            // as the scan reader's OperandRead::Nullness.
+            Some(Span::Present(_)) => return Value::Bool(true),
+            Some(Span::Bytes { bytes, .. }) => bytes,
         };
         match ty {
             ColType::Host(h) => crate::host_type::host_value_of(&h.entry, body.to_vec()),
@@ -556,7 +563,7 @@ impl Output {
 
 fn produce(
     plan: &SelectPlan,
-    slots: &Slots,
+    slots: &mut Slots,
     env: &EvalEnv,
     m: &mut Meter,
 ) -> Result<Option<Output>> {
@@ -636,12 +643,8 @@ fn produce(
         // Finish checked projections into their admitted output slots
         // before the first aggregate callback. A trap must reach the
         // ordered evaluator without replaying a callback.
-        let unit = COSTS.row_produced
-            + slots
-                .expressions
-                .iter()
-                .map(IntegerProjection::cost)
-                .sum::<i64>();
+        let unit =
+            COSTS.row_produced + slots.expressions.iter().map(|expr| expr.bound).sum::<i64>();
         computed = slots
             .expressions
             .iter()
@@ -650,19 +653,14 @@ fn produce(
         for start in (0..n as usize).step_by(INTEGER_BATCH) {
             m.checkpoint()?;
             let end = (start + INTEGER_BATCH).min(n as usize);
-            for (expr, out) in slots.expressions.iter().zip(&mut computed) {
-                for i in start..end {
-                    let Ok(value) = expr.eval(|operand| match operand {
-                        IntegerInput::Literal(x) => Some(x),
-                        IntegerInput::Column(c, _) => {
-                            let (src, col, row) = src.position(c, i);
-                            src.get(col, row)
-                        }
-                    }) else {
-                        return Ok(None);
-                    };
-                    out.push(value);
-                }
+            for (expr, out) in slots.expressions.iter_mut().zip(&mut computed) {
+                let Ok(values) = expr.project(end - start, |c, i| {
+                    let (src, col, row) = src.position(c, start + i);
+                    src.get(col, row)
+                }) else {
+                    return Ok(None);
+                };
+                out.extend_from_slice(values);
             }
             m.charge((end - start) as i64 * unit);
         }
@@ -719,12 +717,11 @@ pub(in crate::executor) fn aggregate_join(
             .eq((0..plan.group_keys.len()).map(Some))
         || !plan.grouping_specs.is_empty()
         || !plan.group_exprs.iter().all(non_trapping)
-        || !plan.agg_specs.iter().all(direct_fold_spec)
         || plan.agg_specs.is_empty()
     {
         return Ok(None);
     }
-    let Some(slots) = Slots::bind(source, env) else {
+    let Some(mut slots) = Slots::bind(source, env) else {
         return Ok(None);
     };
     // Preserve direct integer reductions and streaming grouped PK probes.
@@ -747,7 +744,7 @@ pub(in crate::executor) fn aggregate_join(
     let mut nested = (!source.is_agg).then(|| env.exec.session.new_meter());
     // A derived body owns its existence state through its final projection.
     let _sets = (!source.is_agg).then(|| existence::ExecutionSets(source));
-    let attempt = produce(source, &slots, env, nested.as_mut().unwrap_or(meter))?;
+    let attempt = produce(source, &mut slots, env, nested.as_mut().unwrap_or(meter))?;
     let Some(mut out) = attempt else {
         source.release_existence_sets();
         meter.rewind(mark);
@@ -820,13 +817,13 @@ pub(in crate::executor) fn project_join(
     if plan.is_agg {
         return Ok(None);
     }
-    let Some(slots) = Slots::bind(plan, env) else {
+    let Some(mut slots) = Slots::bind(plan, env) else {
         return Ok(None);
     };
     let mut m = env.exec.session.new_meter();
     let mark = m.mark();
     let _sets = existence::ExecutionSets(plan);
-    let Some(out) = produce(plan, &slots, env, &mut m)? else {
+    let Some(out) = produce(plan, &mut slots, env, &mut m)? else {
         plan.release_existence_sets();
         m.rewind(mark);
         return Ok(None);

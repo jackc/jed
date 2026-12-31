@@ -1054,11 +1054,12 @@ impl<'a> Projected<'a> {
             meter,
             pending,
             through,
-            |groups, bytes, key_payload| {
+            |groups, bytes, key_payload, entries| {
                 if budget.reference != 0 {
                     self.committed = groups as i64;
                     budget.key_payload = key_payload;
                     budget.variable = bytes - self.committed * budget.state - key_payload;
+                    budget.membership = entries as i64 * budget.membership_width();
                     budget.reader_state(self.committed);
                 }
             },
@@ -1126,7 +1127,7 @@ impl<'a> Projected<'a> {
         } else {
             data.len
         };
-        if !budget.resident_reader_fits(meter, data.len, groups, plan.agg_specs.len()) {
+        if !budget.resident_reader_fits(meter, data.len, groups, &plan.agg_specs) {
             return Ok(None);
         }
         let scan = index_scan.unwrap_or(COSTS.cte_scan_row * data.len as i64);
@@ -1172,6 +1173,8 @@ impl<'a> Projected<'a> {
                 fold.admit_resident_reader(meter, charged, 0)?;
                 return Err(error);
             }
+            fold.budget.membership =
+                self.consumer.membership_entries() as i64 * fold.budget.membership_width();
             fold.budget.key_payload = self.consumer.key_payload();
             fold.admit_resident_reader(meter, self.consumer.groups(), 0)?;
         }
@@ -1219,6 +1222,7 @@ impl Budget {
         committed: i64,
         meter: &mut Meter,
     ) -> i64 {
+        self.membership = consumer.membership_entries() as i64 * self.membership_width();
         let reached = consumer.groups();
         if !plan.group_keys.is_empty() {
             meter.charge(reached * COSTS.state_entry);
@@ -1227,7 +1231,7 @@ impl Budget {
             let map = committed * self.state + self.variable + self.key_payload;
             self.peak_map_and_keys = self
                 .peak_map_and_keys
-                .max(map + reached * self.key_row + consumer.key_payload());
+                .max(map + reached * self.key_row + consumer.key_payload() + self.membership);
             committed
         } else {
             self.key_payload = consumer.key_payload();
@@ -1243,8 +1247,11 @@ impl Budget {
         meter: &Meter,
         n: usize,
         groups: usize,
-        columns: usize,
+        specs: &[AggSpec],
     ) -> bool {
+        let columns = specs.len();
+        let distinct = specs.iter().filter(|s| s.distinct).count() as i128;
+        let seen = distinct * n as i128 * i128::from(self.membership_width());
         let groups = groups as i128;
         let digits =
             i128::from(DECIMAL_GROUP_BOUND * crate::costs::MEMORY_DECIMAL_GROUP) * columns as i128;
@@ -1265,9 +1272,9 @@ impl Budget {
         let original = i128::from(self.original);
         let peak = (original + input)
             .max(input * 2)
-            .max(input + state + keys + output);
+            .max(input + state + keys + output + seen);
         self.work
-            .is_none_or(|w| input.max(state).max(output).max(original) <= i128::from(w))
+            .is_none_or(|w| input.max(state).max(output).max(original).max(seen) <= i128::from(w))
             && (!meter.query.active()
                 || peak <= i128::from(meter.query.limit - meter.query.used.get() + self.held))
     }
@@ -1348,7 +1355,7 @@ impl<'a> Joined<'a> {
             n
         };
         self.budget
-            .resident_reader_fits(meter, n, groups, self.plan.agg_specs.len())
+            .resident_reader_fits(meter, n, groups, &self.plan.agg_specs)
     }
 
     pub fn start(&mut self, meter: &mut Meter) -> Result<()> {
@@ -1364,10 +1371,11 @@ impl<'a> Joined<'a> {
             meter,
             0,
             |_, _| 0,
-            |groups, bytes, key_payload| {
+            |groups, bytes, key_payload, entries| {
                 committed = groups as i64;
                 budget.key_payload = key_payload;
                 budget.variable = bytes - committed * budget.state - key_payload;
+                budget.membership = entries as i64 * budget.membership_width();
                 budget.reader_state(committed);
             },
         );
@@ -1383,6 +1391,7 @@ impl<'a> Joined<'a> {
             }
             return Err(error);
         }
+        budget.membership = self.consumer.membership_entries() as i64 * budget.membership_width();
         budget.admit_reader(meter, None, self.kept, self.consumer.groups(), 0)
     }
 

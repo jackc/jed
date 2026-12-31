@@ -3,6 +3,7 @@ package jed
 import (
 	"encoding/binary"
 	"math"
+	"math/bits"
 	"slices"
 )
 
@@ -26,6 +27,7 @@ type pipelineGroups struct {
 	keyExprs       typedGroupKeys
 	decorated      [][]batchColumn
 	inputTypes     []colType
+	distinct       []distinctGroupCount
 }
 
 func newBatchGroups(plan *selectPlan, env *evalEnv, m *costMeter, bounded bool) pipelineGroups {
@@ -227,6 +229,9 @@ func (g *pipelineGroups) foldRow(row storedRow) error {
 // Multiple reductions of the same slot share a scatter over the ordinals.
 func (g *pipelineGroups) bind(r *typedReader, types []colType) bool {
 	g.inputTypes = types
+	if r.distinctCounts != 0 && !g.bindDistinctCounts(r) {
+		return false
+	}
 	if !g.keyExprs.bind(&r.typedExpressions, g.plan, types, g.env) {
 		return false
 	}
@@ -438,6 +443,7 @@ func residentDecimalGroup(p *selectPlan, types []colType, env *evalEnv, m *costM
 type bufferedGroupMemory struct {
 	free, decoration     int64
 	keyWidth, keys, peak int64
+	seen                 int64
 }
 
 func (g *pipelineGroups) admitBufferedBatch(entries, remaining int64) bool {
@@ -456,7 +462,7 @@ func (g *pipelineGroups) admitBufferedBatch(entries, remaining int64) bool {
 	if t := f.extrema; t != nil {
 		delta, mapPeak, combined = t.delta, t.rowPeak, t.spoolPeak
 	}
-	b.peak = max(b.peak, g.resident+b.keys+combined)
+	b.peak = max(b.peak, g.resident+b.keys+b.seen+combined)
 	b.keys += keys
 	g.resident += delta
 	return mapPeak <= remaining && b.peak <= b.free-b.decoration
@@ -479,7 +485,7 @@ func (g *pipelineGroups) admitBufferedOutput(r *typedReader, out *groupOutput) b
 		if size > int64(g.env.exec.session.workMem) {
 			return false
 		}
-		peak = b.decoration + max(b.peak, g.resident+b.keys+size)
+		peak = b.decoration + max(b.peak, g.resident+b.keys+b.seen+size)
 		if len(r.plan.groupExprs) > 0 {
 			peak = max(peak, r.retained+b.decoration)
 		}
@@ -512,6 +518,70 @@ func (g *pipelineGroups) failedGroupFold(out groupOutput, cause error) error {
 		return err
 	}
 	return cause
+}
+
+// The set belongs to one aggregate index. Its remaining key is the
+// group ordinal and the exact signed word. Neither carries a payload.
+type distinctGroupCount struct {
+	source, target int
+	seen           map[[2]int64]struct{}
+}
+
+// Require a sealed input and prove the membership table fits even
+// when every argument is new. On a decline the original input can
+// still pass to the ordinary spillable set before any transition.
+func (g *pipelineGroups) bindDistinctCounts(r *typedReader) bool {
+	m := g.meter
+	size := int64(r.count) * int64(r.distinctCounts) * (memoryEntry + 3*memoryValue)
+	if r.source == nil || !g.bounded || size > int64(g.env.exec.session.workMem) ||
+		m.queryMemoryActive() && size > m.query.limit-m.mark().queryUsed {
+		return false
+	}
+	g.distinct = make([]distinctGroupCount, 0, r.distinctCounts)
+	for i, spec := range g.plan.aggSpecs {
+		if !spec.distinct {
+			continue
+		}
+		// FILTER already produces an independent view. A plain COUNT
+		// needs its own before masking duplicates on a shared slot.
+		src := r.roots[i].slot
+		if spec.filter == nil {
+			x := r.addSlot(r.batch.columns[src].class, true)
+			if x == nil {
+				return false
+			}
+			r.roots[i] = x
+		}
+		g.distinct = append(g.distinct, distinctGroupCount{source: src, target: r.roots[i].slot, seen: make(map[[2]int64]struct{})})
+	}
+	return true
+}
+
+// Use the same first-seen ordinals and transition kernel as a plain
+// count. Only validity is private. One logical membership entry remains
+// live through output, alongside the bounded group map and key spool.
+func (g *pipelineGroups) selectDistinctCounts(r *typedReader, active *[4]uint64) {
+	for j := range g.distinct {
+		c := &g.distinct[j]
+		dst := &r.batch.columns[c.target]
+		*dst = r.batch.columns[c.source]
+		for w, selected := range active {
+			present := selected &^ binary.BigEndian.Uint64(dst.nulls[8*w:])
+			for mask := bits.Reverse64(present); mask != 0; mask &= mask - 1 {
+				i := w*64 + bits.TrailingZeros64(mask)
+				key := [2]int64{int64(g.fold.dense.ids[i]), dst.integer(i)}
+				if _, duplicate := c.seen[key]; duplicate {
+					dst.nulls[i/8] |= 0x80 >> (i % 8)
+					continue
+				}
+				c.seen[key] = struct{}{}
+				g.fold.hashCharge += costs.StateEntry
+				if g.buffered != nil {
+					g.buffered.seen += memoryEntry + 3*memoryValue
+				}
+			}
+		}
+	}
 }
 
 // The sealed input can be traversed again. A speculative trap or a
@@ -591,6 +661,9 @@ func (r *typedReader) groupRows(m *costMeter, bounded bool) (groupOutput, bool, 
 				m.rewind(mark)
 				return groupOutput{}, false, nil
 			}
+		}
+		if len(g.distinct) != 0 {
+			g.selectDistinctCounts(r, active)
 		}
 		if !g.prepare(r, *active, n, math.MaxInt64) {
 			tools.declinedBudget++

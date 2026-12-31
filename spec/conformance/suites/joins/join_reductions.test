@@ -1,0 +1,214 @@
+# Count repeated and missing positions independently after an indexed join.
+# requires: ddl.create_table, ddl.primary_key, ddl.secondary_index, maintenance.analyze, dml.insert, dml.insert_select, dml.insert_multi_row, query.select, query.where_eq, query.comparison_order, query.qualified_column, query.table_alias, query.logical_connectives, query.join_inner, query.join_left, query.hash_join, query.index_nested_loop, query.derived_table, query.cte, query.aggregates, query.aggregate_distinct, query.aggregate_filter, query.set_returning, query.order_by, query.group_by, expr.arithmetic, harness.params, expr.case, expr.in_list, expr.like, expr.not_equal, types.i32, types.i64, types.text, null.three_valued, resource.cost_limit, resource.query_memory
+
+statement ok
+CREATE TABLE tasks(id integer PRIMARY KEY,team integer,owner_id integer,title text)
+
+statement ok
+CREATE TABLE updates(id integer PRIMARY KEY,task_id integer,actor integer,label text)
+
+statement ok
+CREATE TABLE users(id integer PRIMARY KEY,team integer,display_name text)
+
+statement ok
+INSERT INTO tasks VALUES (1,1,1,'open'),(2,1,1,'review'),(3,2,2,'open'),(4,2,NULL,'closed'),
+ (5,2,3,NULL),(6,NULL,3,'open'),(7,NULL,1,'review'),(8,3,2,'open')
+
+statement ok
+INSERT INTO users VALUES (1,1,'Zoë'),(2,2,'Lea'),(3,1,'Ben')
+
+statement ok
+INSERT INTO updates SELECT g,1+g%5,1+g%3,'new' FROM generate_series(1,1400) g
+
+statement ok
+INSERT INTO updates VALUES (1401,1,NULL,''),(1402,6,1,'new'),(1403,7,1,NULL),(1404,7,1,'other')
+
+statement ok
+CREATE INDEX task_updates ON updates(task_id)
+
+statement ok
+CREATE INDEX by_team ON tasks(team)
+
+statement ok
+ANALYZE tasks
+
+statement ok
+ANALYZE updates
+
+statement ok
+ANALYZE users
+
+# Multiple membership sets cross batch boundaries. NULL extensions
+# count in the left set and leave the right set empty.
+# max_query_memory_bytes: 4194304
+# max_cost: 500000
+query IIIIII nosort
+SELECT t.team,count(DISTINCT t.id),count(DISTINCT u.actor),count(u.actor),count(*),count(t.id)
+FROM tasks t LEFT JOIN updates u ON u.task_id=t.id
+GROUP BY t.team ORDER BY t.team
+----
+1
+2
+3
+560
+561
+561
+2
+3
+3
+840
+840
+840
+3
+1
+0
+0
+1
+1
+NULL
+2
+1
+3
+3
+3
+
+# Unselected values do not enter a filtered set.
+# max_query_memory_bytes: 4194304
+# max_cost: 500000
+query IIII nosort
+SELECT t.team,count(DISTINCT u.actor) FILTER (WHERE u.actor=t.owner_id),count(DISTINCT u.actor),count(*)
+FROM tasks t LEFT JOIN updates u ON u.task_id=t.id
+GROUP BY t.team ORDER BY t.team
+----
+1
+1
+3
+561
+2
+2
+3
+840
+3
+0
+0
+1
+NULL
+1
+1
+3
+
+# A cyclic condition compares the joined slots across earlier prefixes.
+# The nonmatching alternative in the IN list yields UNKNOWN.
+# max_query_memory_bytes: 4194304
+# max_cost: 500000
+query TTTI nosort
+SELECT min(t.title),min(p.display_name),min(u.label),count(*)
+FROM tasks t JOIN updates u ON u.task_id=t.id JOIN users p ON p.id=u.actor
+WHERE p.team=t.team AND (t.title LIKE '%open%' OR t.title LIKE '%view%')
+ AND u.label IN ('',NULL,'new')
+----
+open
+Ben
+new
+466
+
+# The overflow is in an untaken arm. Nest the same exact arithmetic in
+# an inline input and in an ordinary grouped expression.
+# max_query_memory_bytes: 4194304
+# max_cost: 500000
+query III nosort
+WITH projected AS (
+ SELECT t.team,t.owner_id,u.actor,u.id-t.id+1 AS score
+ FROM tasks t JOIN updates u ON u.task_id=t.id
+ WHERE t.title IN ('open','review') AND u.id>0)
+SELECT team,sum(CASE WHEN owner_id=actor THEN score ELSE 0 END),
+ sum(CASE WHEN score>=0 THEN score ELSE score+2147483647 END)
+FROM projected GROUP BY team ORDER BY team
+----
+1
+130200
+393401
+2
+64635
+195300
+NULL
+2795
+4192
+
+# max_query_memory_bytes: 4194304
+# max_cost: 500000
+query III nosort
+SELECT t.team,sum(CASE WHEN t.owner_id=u.actor THEN u.id-t.id+1 ELSE 0 END),
+ sum(CASE WHEN u.id-t.id+1>=0 THEN u.id-t.id+1 ELSE u.id-t.id+1+2147483647 END)
+FROM tasks t JOIN updates u ON u.task_id=t.id
+WHERE t.title IN ('open','review') AND u.id>0
+GROUP BY t.team ORDER BY t.team
+----
+1
+130200
+393401
+2
+64635
+195300
+NULL
+2795
+4192
+
+# max_query_memory_bytes: 4194304
+# max_cost: 500000
+# params: 2
+query III nosort
+SELECT t.team,count(DISTINCT t.id),count(u.actor)
+FROM tasks t LEFT JOIN updates u ON u.task_id=t.id WHERE t.team=$1
+GROUP BY t.team ORDER BY t.team
+----
+2
+3
+840
+
+# max_query_memory_bytes: 4194304
+# max_cost: 500000
+# params: 3
+query III nosort
+SELECT t.team,count(DISTINCT t.id),count(u.actor)
+FROM tasks t LEFT JOIN updates u ON u.task_id=t.id WHERE t.team=$1
+GROUP BY t.team ORDER BY t.team
+----
+3
+1
+0
+
+# The owned input survives the fold. The copied input and filtered
+# spool overlap earlier, before the first membership entry exists.
+# max_query_memory_bytes: 4194304
+# max_cost: 500000
+query IIIIII nosort
+WITH positions AS MATERIALIZED (
+ SELECT t.team,t.id,u.actor FROM tasks t LEFT JOIN updates u ON u.task_id=t.id)
+SELECT team,count(DISTINCT id),count(DISTINCT actor),count(actor),count(*),count(id)
+FROM positions GROUP BY team ORDER BY team
+----
+1
+2
+3
+560
+561
+561
+2
+3
+3
+840
+840
+840
+3
+1
+0
+0
+1
+1
+NULL
+2
+1
+3
+3
+3

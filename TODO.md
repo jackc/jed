@@ -685,6 +685,11 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     [2,567-case join matrix](spec/design/benchmarks.md#join-output-and-aggregate-inputs)
     under both cost ceilings, including the medium tracker. Exercise
     high fan-out and forced spill in the shared corpus.
+  - [x] Keep the [eight medium tracker join reductions](spec/design/benchmarks.md#join-output-and-aggregate-inputs)
+    in columns across all three cores. Cover parameter changes, mixed
+    distinct and ordinary counts, projected arithmetic, conditional sums,
+    cyclic predicates and text extrema. Check every gathered prefix and
+    aggregate handoff under both cost limits.
   - [ ] _follow-on:_ remaining index-driven streaming scans, streaming joins and join conditions,
     filters evaluated inside tree walks, filtered operands without a ready selection,
     spilled aggregate operands, remaining
