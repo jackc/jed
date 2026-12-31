@@ -125,12 +125,12 @@ module JedNative
           positions = positions.values_at(*slots)
           joined = JoinFrames::JoinedFrame.new(frame, picks, side, positions, @range)
         end
-        positions.each { |position| @matched[position] = true } if @keeps_right
         if @keeps_left && picks && !covered?(picks, from, to)
           picks, positions = extended(picks, positions, from, to, side.length)
           joined = JoinFrames::JoinedFrame.new(frame, picks, side, positions, @range, extended: true)
         end
-        @footprint&.take(joined, side, candidates, lefts)
+        fresh = matched(positions) if @keeps_right
+        @footprint&.take(joined, side, candidates, lefts, (fresh if @footprint.marks?))
         yield joined unless positions.empty?
       end
 
@@ -140,6 +140,13 @@ module JedNative
         positions = @filter&.call(side)
         picks = picks.values_at(*positions) if positions
         settle(frame, picks, side, positions || (0...picks.length).to_a, from, to, &block)
+      end
+
+      # Notes the rows of the relation that `positions` name, and says of each whether it is the first match.
+      # The row of NULLs has the place behind the last.
+      def matched(positions)
+        count = @matched.length
+        positions.map { |position| position < count && !@matched[position] && (@matched[position] = true) }
       end
 
       # Whether every row has a match.

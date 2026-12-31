@@ -360,8 +360,6 @@ module NativeCompiledJoinsTests
         assert(Observed::TALLY[role] == 1, "#{store} ran #{sql} under a memory limit as #{Observed::TALLY}")
       end
       (KEYED_LOOPS.first(4) + COMPUTED_INPUTS).each do |sql|
-        # In a statement that may spill, RIGHT and FULL joins stay with the row lanes.
-        next if store == :file && sql.match?(/RIGHT|FULL/)
         [{}, { max_cost: 10_000_000 }, { max_query_memory_bytes: 10_000_000 }].each do |options|
           Observed::TALLY.clear
           outcome(database, sql, On.merge(options))

@@ -555,14 +555,14 @@ module JedNative
     end
 
     # Whether what a join holds is known from its frames alone. In a statement that may spill, a chain of
-    # lookups keeps only complete rows, and the rows of the right side that matched are held as well.
-    def measured_join?(plan)
-      !(@spilling && (indexed_chain?(plan, join_order(plan)) || plan.joins.any? { |join| %i[right full].include?(join.kind) }))
-    end
+    # lookups keeps only complete rows.
+    def measured_join?(plan) = !(@spilling && indexed_chain?(plan, join_order(plan)))
 
     def join_footprint(plan, join)
-      hashed = join_order(plan).drop(1).each_with_index.map { |index, step| !join_shape(plan, step, index).hash_keys.nil? && plan.physical.probes[index].nil? }
-      JoinFootprint.new(self, plan, join.definitions, hashed, @query_memory, (work_mem if @spilling))
+      steps = join_order(plan).drop(1).each_with_index.map { |index, step| [join_shape(plan, step, index), plan.physical.probes[index]] }
+      hashed = steps.map { |shape, probe| !shape.hash_keys.nil? && probe.nil? }
+      keeps_right = steps.map { |shape, probe| %i[right full].include?(shape.kind) && probe.nil? }
+      JoinFootprint.new(self, plan, join.definitions, hashed, keeps_right, @query_memory, (work_mem if @spilling))
     end
 
     def join_plan(plan, role)

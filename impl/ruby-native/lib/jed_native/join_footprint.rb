@@ -50,30 +50,36 @@ module JedNative
     end
 
     # A step of the join. The rows it finds for one row on the left are `held` until that row is joined, if it
-    # looks them up in the table or if the statement may spill.
+    # looks them up in the table or if the statement may spill. `mark` is what the note takes up that a row of
+    # the relation was matched, where such notes are held till the unmatched rows have followed.
     class Stage
       attr_reader :joined, :most
 
-      def initialize(row, payload, found, found_payload, room)
-        @row, @payload, @found, @found_payload, @room = row, payload, found, found_payload, room
-        @joined = @most = 0
+      def initialize(row, payload, found, found_payload, mark, room)
+        @row, @payload, @found, @found_payload, @mark, @room = row, payload, found, found_payload, mark, room
+        @joined = @most = @marked = 0
       end
 
       # Takes the rows `frame` that the step made of its candidates, the rows `positions` of `side` with
-      # their left rows `picks`, both in the order of the left rows.
-      def take(frame, side, positions, picks)
-        before = @joined
+      # their left rows `picks`, both in the order of the left rows. `fresh` says of each row of the frame
+      # whether it is the first with its row of the relation, or is nil where nobody asks.
+      def take(frame, side, positions, picks, fresh)
+        before = @joined + @marked
+        @marked += fresh.count(true) * @mark if fresh
         add(frame)
         return if @found.nil? || positions.empty?
         found = @found_payload.none? ? @found : candidate_bytes(side, positions)
-        @most = [@most, peak(before, frame, found, positions.length, picks)].max
+        @most = [@most, peak(before, frame, found, positions.length, picks, fresh)].max
       end
+
+      # Whether it needs to know which rows of the relation are matched for the first time.
+      def marks? = @mark.positive?
 
       # Adds the rows of a frame that hold nothing else while they are made.
       def add(frame)
         @joined += frame.length * @row + @payload.total(frame) if frame
-        JoinFrames.decline if @joined > @room
-        @most = @joined if @joined > @most
+        JoinFrames.decline if @joined + @marked > @room
+        @most = @joined + @marked if @joined + @marked > @most
       end
 
       private
@@ -84,7 +90,7 @@ module JedNative
       end
 
       # The most held at the end of a left row: what is joined by then, and its own candidates.
-      def peak(level, frame, found, count, picks)
+      def peak(level, frame, found, count, picks, fresh)
         rows = @payload.each(frame, @row) if frame
         joined = frame ? frame.length : 0
         lefts = frame&.picks
@@ -98,6 +104,7 @@ module JedNative
           end
           while out < joined && (lefts ? lefts[out] : out) <= left
             level += rows.is_a?(Array) ? rows[out] : rows
+            level += @mark if fresh && fresh[out]
             out += 1
           end
           most = level + held if level + held > most
@@ -106,10 +113,11 @@ module JedNative
       end
     end
 
-    # `hashed` says of each step whether it builds a table. `account` is that of the statement, and `budget`
+    # `hashed` says of each step whether it builds a table, and `keeps_right` whether rows of its relation that
+    # nothing matched follow the others. `account` is that of the statement, and `budget`
     # what one owner may hold before it moves to scratch, or nil where none does.
-    def initialize(engine, plan, definitions, hashed, account, budget)
-      @plan, @definitions, @hashed, @budget = plan, definitions, hashed, budget
+    def initialize(engine, plan, definitions, hashed, keeps_right, account, budget)
+      @plan, @definitions, @hashed, @keeps_right, @budget = plan, definitions, hashed, keeps_right, budget
       @account = account
       @order = plan.physical.relation_order || plan.relations.each_index.to_a
       @wide = !plan.physical.relation_order.nil? || !budget.nil?
@@ -200,7 +208,7 @@ module JedNative
       release.call(@order[0]) if @budget
       @stages.each_with_index do |stage, step|
         reserve.call(@tables[step])
-        release.call(@order[step + 1]) if @budget && @hashed[step]
+        release.call(@order[step + 1]) if @budget && @hashed[step] && !stage.marks?
         most = [most, level + stage.most].max
         level += stage.joined - left - @tables[step]
         release.call(@order[step + 1]) if @budget
@@ -258,7 +266,8 @@ module JedNative
       index = @order[step]
       relation = @plan.relations[index]
       found = row(relation.width) if @plan.physical.probes[index] || @budget && hashed
-      Stage.new(row(width(index)), Payload.new(@definitions, slots(@order.first(step + 1))), found, payload(index, 0), @room)
+      mark = @budget && @keeps_right[step - 1] ? MemorySchedule::ENTRY + LogicalMemory.value_bytes(0) : 0
+      Stage.new(row(width(index)), Payload.new(@definitions, slots(@order.first(step + 1))), found, payload(index, 0), mark, @room)
     end
   end
 end

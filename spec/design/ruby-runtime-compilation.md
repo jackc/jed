@@ -445,8 +445,8 @@ cost ceiling, starts over in the row lanes, which find the limit that is reached
 base tables are read first, beside the rows of the scans that come before them, and their rows count with what
 is reserved for them. Only joins whose conditions cannot fail run this way. They fold where the block would hold its joined rows
 anyway and has no WHERE left, sort by columns of the joined rows with what `sort_rows` or `sort_spooled` would
-hold, and hand rows to the next stage otherwise. In a statement that may spill, RIGHT
-and FULL joins and chains of lookups stay with the row lanes.
+hold, and hand rows to the next stage otherwise. In a statement that may spill, the notes of the rows that a RIGHT
+or FULL join has matched count as well, and chains of lookups stay with the row lanes.
 
 **Subqueries by lookup** (`column_lookups.rb`). A program over one table can test subqueries by
 looking a value up, and adds up what the row lanes would charge:
