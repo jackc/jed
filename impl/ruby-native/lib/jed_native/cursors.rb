@@ -363,13 +363,14 @@ module JedNative
       @columns = columns.map { |column| column[:name].dup }
       @row_type = Row.of(@columns)
       @column_types = columns.map { |column| Types.result_name(column[:type]) }
-      @copied_columns = HostValues.copied_columns(columns.map { |column| column[:type] })
+      copied = HostValues.copied_columns(columns.map { |column| column[:type] })
+      @copied_columns = (copied unless copied.empty?)
     end
 
     # The host's own copy of a row.
     def detach(row)
-      own = @row_type[*row.to_a]
-      @copied_columns.empty? ? own : HostValues.own_values!(own, @copied_columns)
+      own = @row_type[*row]
+      @copied_columns ? HostValues.own_values!(own, @copied_columns) : own
     end
 
     def take_ready
