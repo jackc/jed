@@ -85,6 +85,16 @@ module JedNative
       dup.tap { |copy| copy.own_memos(params) }
     end
 
+    # Whether what this planner asks of other parameters needs none of its tables.
+    def tables_unread? = @rows_between.empty? && @engine_answers.empty?
+
+    # A planner without tables that knows which parameters its plan serves.
+    def rested
+      self.class.new(nil, @params).tap { |planner| planner.reads_of(@values_read, @nulls_read, @answers, @bound_pairs) }
+    end
+
+    def serve(engine) = @engine = engine
+
     # The lines of a plan this planner, or the one it was forked from, made.
     def describe(plan) = @engine.with_planner(self) { rendered_lines(plan, false) }
 
@@ -97,6 +107,8 @@ module JedNative
     end
 
     protected
+
+    def reads_of(values, nulls, answers, pairs) = (@values_read, @nulls_read, @answers, @bound_pairs = values, nulls, answers, pairs)
 
     # Asks a copy of the planner its questions about other parameters.
     def same_answers?(params)

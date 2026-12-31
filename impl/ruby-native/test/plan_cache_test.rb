@@ -301,6 +301,48 @@ module NativePlanCacheTests
     session&.close
   end
 
+  # Counts the statements that are planned.
+  module Planned
+    TALLY = [0]
+    def plan(...) = (TALLY[0] += 1; super)
+  end
+  JedNative::QueryPlanner.prepend(Planned)
+
+  # An UPDATE that changes no number the planner reads leaves the plans over its table, which then answer and
+  # are explained as new ones. An INSERT does not. An open cursor keeps the version it began on.
+  def renewals(database)
+    session, captured = database.session, database.session(capture_plan: true)
+    touch = -> { %w[pc_a pc_b pk_a pk_b].each { |table| database.execute("UPDATE #{table} SET k = k WHERE id = 1") } }
+    # The first write after an ANALYZE makes its statistics stale, which the planner reads.
+    touch.call
+    [*STATEMENTS.first(5), STATEMENTS[7], *KEYED, 'SELECT id, k FROM pk_a WHERE id > $1 ORDER BY id LIMIT 3', 'SELECT count(*) FROM pc_b WHERE k = $1'].each do |sql|
+      kept = [session, captured].map { |own| own.prepare(sql) }
+      read = lambda do
+        [outcome(session, :query_prepared, kept[0], sql, [2]), estimates(captured, kept[1], [2])]
+      end
+      anew = lambda do
+        other = database.session(capture_plan: true)
+        [fresh(database, sql, [2]), estimates(other, other.prepare(sql), [2])].tap { other.close }
+      end
+      2.times { read.call }
+      touch.call
+      open, rows = session.query_prepared(kept[0], 2), fresh(database, sql, [2]).first
+      before = Planned::TALLY[0]
+      read.call
+      assert(Planned::TALLY[0] == before, "an update of one row dropped the plan of #{sql}")
+      database.execute('UPDATE pc_a SET k = 3 WHERE id = 2')
+      database.execute('UPDATE pk_a SET k = 9 WHERE id = 2')
+      assert(open.map(&:to_a) == rows, "a renewed plan moved an open cursor: #{sql}")
+      assert(read.call == anew.call, "a renewed plan differs: #{sql}")
+      %w[pc_a pk_a].each { |table| database.execute("INSERT INTO #{table} VALUES (1000, 2)") }
+      assert(read.call == anew.call, "an insert left a stale plan: #{sql}")
+      %w[pc_a pk_a].each { |table| database.execute("DELETE FROM #{table} WHERE id = 1000") }
+    end
+  ensure
+    session&.close
+    captured&.close
+  end
+
   def estimates(session, statement, params)
     rows = session.query_prepared(statement, *params)
     rows.each {}
@@ -326,6 +368,7 @@ module NativePlanCacheTests
     unrelated(database)
     keyed(database)
     keyed_in_blocks(database)
+    renewals(database)
     absent_limit(database)
     ceilings(database)
     bounds(database)

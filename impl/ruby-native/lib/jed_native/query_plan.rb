@@ -74,6 +74,15 @@ module JedNative
                     :order_expressions, :projections, :columns, :distinct, :distinct_on, :limit, :offset,
                     :touched, :pushdown, :physical, :join_group, :group_columns, :group_before_join, :execution, :streams, :columnar, :pipelined, :sources, :programs, :keyed
 
+      # The plan as it was chosen, with relations of its own and without what execution derived.
+      def unread
+        dup.tap do |plan|
+          plan.relations = relations.map(&:dup)
+          plan.execution = plan.streams = plan.columnar = plan.pipelined = plan.sources = plan.keyed = nil
+          plan.remove_instance_variable(:@native_join_plans) if plan.instance_variable_defined?(:@native_join_plans)
+        end
+      end
+
       def input_width = relations.sum(&:width)
       def grouped_width = group_keys.length + aggregates.length + groupings.length
 

@@ -19,7 +19,7 @@ module JedNative
       return unless @outer.empty? && @ctes.empty?
       ast = @native_domain_routes&.[](statement)&.first
       kept = ast && @native_execution_plans&.[](ast)
-      return unless kept&.admitted && kept.plans.any? { |custom| keyed_program(custom.plan, ast) }
+      return unless kept&.admitted && (kept.rested? || kept.plans.any? { |custom| keyed_program(custom.plan, ast) })
       ast, binding, metadata = cursor_metadata(statement)
       return unless binding.reusable_bound_values?
       bound = binding.admit(params)

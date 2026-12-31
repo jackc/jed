@@ -28,6 +28,9 @@ module JedNative
         counts = {}
         plans.find { |custom| custom.planner.same_reads?(params, counts) }
       end
+
+      # Whether the plans wait for the current version of a table (plan_renewal.rb).
+      def rested? = tables.any? { |_, table| table.is_a?(PlanRenewal::RestedTable) }
     end
     # `renderings` are its EXPLAIN lines, each with the planner that estimated
     # them: an estimate can read more of a parameter than the choice did.
@@ -189,17 +192,23 @@ module JedNative
 
     # A table that the statement does not read may have other rows, but not another definition: an
     # expression can name its row type.
-    def same_tables?(cached)
+    # `resting` leaves plans over a replaced table for the statement's next run.
+    def same_tables?(cached, resting: false)
       tables, reads = cached.tables, cached.reads
       return false unless tables.length == @tables.length
       tables.each do |name, table|
         current = @tables[name]
         next if current.equal?(table)
-        return false if reads.nil? || reads.key?(name) || current.nil? || !current[:columns].equal?(table[:columns])
+        return false if current.nil?
+        if table.is_a?(PlanRenewal::RestedTable) || reads&.key?(name)
+          next if rest_plans(cached, name)
+          return false
+        end
+        return false if reads.nil? || !current[:columns].equal?(table[:columns])
         # The older version would keep its pages alive.
         tables[name] = current
       end
-      true
+      resting || wake_plans(cached)
     end
 
     # The names of the tables a query reads, or nil when it could read any: a write, or one that reads the

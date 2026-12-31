@@ -531,6 +531,11 @@ FROM, has cursors of its own that keep both limits as well. In a transaction all
 table that is pending when they open. What a read of one table resolves is kept over writes to the table, which
 only replace its rows.
 
+**Plans over writes.** A plan of base tables also outlives a write that leaves every number the planner reads as
+it was: the rows, height and nodes of the table and of its indexes, and its statistics (`plan_renewal.rb`). That
+is mostly so after an UPDATE of a few rows and never after an INSERT. Between the write and its statement's next
+run such a plan holds no version of the table.
+
 The tier compiles for the second run of a plan, as the policy below has it, and already for the first where the
 scan, the join or the rows in hand come to 128 rows or more. Making a program takes 0.15 to 0.3 ms, which row lanes
 need for about 100 to 200 rows, and it spares a JIT the compilation of the row lanes for a statement that runs once.

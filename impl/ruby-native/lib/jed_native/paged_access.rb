@@ -91,7 +91,7 @@ module JedNative
       seen = @kept.tables_seen
       return if seen && seen.length == @tables.length && @tables.all? { |name, table| table.equal?(seen[name]) }
       @kept.tables_seen = @tables.dup
-      @native_execution_plans&.delete_if { |_, cached| !same_tables?(cached) }
+      @native_execution_plans&.delete_if { |_, cached| !same_tables?(cached, resting: true) }
       return unless @kept.point_cursor_plans&.any?
       current = @tables.each_value.with_object({}.compare_by_identity) { |table, held| held[table] = true }
       @kept.point_cursor_plans.delete_if { |_, plan| !current.key?(plan.table) && plan.filter.nil? }
