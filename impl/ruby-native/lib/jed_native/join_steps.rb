@@ -164,74 +164,45 @@ module JedNative
       end
     end
 
-    # Looks up the rows of a relation in a hash table (cost.md §3 "hash JOIN").
-    class HashStep < Step
-      # `keys` are KeyColumns.
-      def initialize(kind, range, purse, side, keys)
-        super(kind, range, purse)
+    # The rows of a relation by their key (cost.md §3 "hash JOIN"). Rows with equal keys are chained from the
+    # first, so a single lookup finds them in order.
+    class KeyTable
+      # `blocks` are those of all its keys, by which it is paid for. `rows` is the position of the first row
+      # of each key, and `following` that of the next row with the key of this one, if any key has several.
+      attr_reader :side, :keys, :blocks, :rows, :following
+
+      # `slots` are the places of the key columns in the relation.
+      def initialize(side, keys, slots)
         @side, @keys = side, keys
-        @matched = Array.new(side.length, false) if @keeps_right
-        @frame_bytes = keys.sum { |key| 4 + (key.width || 2) }
-        @sized = keys.any? { |key| key.width.nil? }
-        build
-      end
-
-      def join(frame, &block)
-        count = frame.length
-        @probes += count
-        columns = @keys.map { |key| frame.column(key.left) }
-        @purse.pay(columns.each_with_index.sum { |column, index| units(column, @keys[index]) } * CostSchedule::HASH_PROBE)
-        values = key_values(columns)
-        return join_many(frame, columns, values, count, &block) if @following
-        found = @table.values_at(*values)
-        @purse.close(@stage, !found.last.nil?)
-        picks = nil
-        if found.include?(nil)
-          picks = present(found)
-          found.compact!
-        end
-        @purse.pay(match_units(columns, picks || (0...count)))
-        settle(frame, picks, @side, found, 0, count, &block)
-      end
-
-      attr_reader :table
-
-      def proves? = true
-      def built? = @side.length.positive?
-
-      private
-
-      # Rows with equal keys are chained from the first, so a single lookup finds them in order.
-      def build
-        columns = @keys.map { |key| @side.column(key.right - @range.begin) }
-        @purse.pay(columns.each_with_index.sum { |column, index| units(column, @keys[index]) } * CostSchedule::HASH_BUILD)
-        keys = key_values(columns)
-        absent = columns.all?(&:dense) ? nil : absent_rows(columns)
-        @table = table = {}
-        index = keys.length
+        @columns = slots.map { |slot| side.column(slot) }
+        @blocks = KeyTable.blocks(@columns, keys)
+        values = self.values
+        absent = @columns.all?(&:dense) ? nil : absent_rows
+        @rows = {}
+        index = values.length
         while index.positive?
           index -= 1
           next if absent && absent[index]
-          key = keys[index]
-          if (next_row = table[key])
-            (@following ||= Array.new(keys.length))[index] = next_row
+          key = values[index]
+          if (next_row = @rows[key])
+            (@following ||= Array.new(values.length))[index] = next_row
           end
-          table[key] = index
+          @rows[key] = index
         end
       end
 
-      # NULL equals nothing, so a row with one in its key is not in the table.
-      def absent_rows(columns)
-        columns.map { |column| column.values.map(&:nil?) }.transpose.map(&:any?)
-      end
+      # The keys of all rows, in their order.
+      def values = KeyTable.values(@columns)
 
-      def key_values(columns)
+      def self.values(columns)
         return columns[0].values if columns.length == 1
         columns[0].values.zip(*columns.drop(1).map(&:values))
       end
 
-      # The blocks of one key column. A NULL counts as one.
-      def units(column, key)
+      def self.blocks(columns, keys) = columns.each_with_index.sum { |column, index| column_blocks(column, keys[index]) }
+
+      # A NULL counts as one block.
+      def self.column_blocks(column, key)
         values = column.values
         if key.width
           return values.length if key.width <= 4
@@ -249,6 +220,78 @@ module JedNative
         end
         total
       end
+
+      private
+
+      # NULL equals nothing, so a row with one in its key is not in the table.
+      def absent_rows
+        @columns.map { |column| column.values.map(&:nil?) }.transpose.map(&:any?)
+      end
+    end
+
+    # Looks up the rows of a relation in a hash table.
+    class HashStep < Step
+      attr_reader :keys
+
+      def initialize(kind, range, purse, table)
+        super(kind, range, purse)
+        @table, @keys, @side = table, table.keys, table.side
+        @matched = Array.new(@side.length, false) if @keeps_right
+        @frame_bytes = @keys.sum { |key| 4 + (key.width || 2) }
+        @sized = @keys.any? { |key| key.width.nil? }
+        purse.pay(table.blocks * CostSchedule::HASH_BUILD)
+      end
+
+      def join(frame, &block)
+        count = frame.length
+        @probes += count
+        columns = @keys.map { |key| frame.column(key.left) }
+        @purse.pay(KeyTable.blocks(columns, @keys) * CostSchedule::HASH_PROBE)
+        values = KeyTable.values(columns)
+        return join_many(frame, columns, values, count, &block) if @table.following
+        found = @table.rows.values_at(*values)
+        @purse.close(@stage, !found.last.nil?)
+        picks = nil
+        if found.include?(nil)
+          picks = present(found)
+          found.compact!
+        end
+        @purse.pay(match_units(columns, picks || (0...count)))
+        settle(frame, picks, @side, found, 0, count, &block)
+      end
+
+      # The same for all rows of the first relation at once, which `driver` finds by their keys. It looks up
+      # the rows of this relation there, since they are few.
+      def join_whole(frame, driver)
+        @probes += frame.length
+        @purse.pay(driver.blocks * CostSchedule::HASH_PROBE)
+        rows, following = driver.rows, driver.following
+        pairs = []
+        @table.values.each_with_index do |key, position|
+          row = rows[key]
+          while row
+            pairs << (row << POSITION_BITS | position)
+            row = following && following[row]
+          end
+        end
+        pairs.sort!
+        @purse.close(@stage, !pairs.empty? && pairs.last >> POSITION_BITS == frame.length - 1)
+        columns = @keys.map { |key| frame.column(key.left) }
+        pairs.each_slice(FRAME_ROWS) do |slice|
+          picks = slice.map { |pair| pair >> POSITION_BITS }
+          @purse.pay(match_units(columns, picks))
+          settle(frame, picks, @side, slice.map { |pair| pair & (1 << POSITION_BITS) - 1 }, 0, frame.length) { |joined| yield joined }
+        end
+      end
+      POSITION_BITS = 31
+
+      # Whether that is less work than looking up each of `count` rows here.
+      def few?(count) = !@keeps_left && @side.length * 8 <= count
+
+      def proves? = true
+      def built? = @side.length.positive?
+
+      private
 
       # What comparing the whole key with one match costs, for each of `rows`.
       def match_units(columns, rows)
@@ -270,7 +313,7 @@ module JedNative
       end
 
       def join_many(frame, columns, values, count, &block)
-        table, following = @table, @following
+        table, following = @table.rows, @table.following
         @purse.close(@stage, table.key?(values.last))
         picks, positions = [], []
         row = from = 0

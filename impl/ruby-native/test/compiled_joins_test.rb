@@ -39,6 +39,16 @@ module NativeCompiledJoinsTests
   end
   JedNative::Engine.prepend(Bodies)
 
+  # Counts the scans that a run of a join takes from an earlier one.
+  module Kept
+    TALLY = Hash.new(0)
+    def input(engine, index, purse, stage, &read)
+      TALLY[known(index) ? :kept : :read] += 1
+      super
+    end
+  end
+  JedNative::KeptJoin.prepend(Kept)
+
   def assert(value, message) = (raise(message) unless value)
 
   def fill(database)
@@ -106,7 +116,10 @@ module NativeCompiledJoinsTests
     'SELECT sum(t.free) FROM t JOIN u ON t.a = u.id',
     'SELECT 1000 / (t.a - 7), count(*) FROM t JOIN u ON t.a = u.id GROUP BY 1',
     # A relation looked up by key, one of whose own conditions has no program.
-    'SELECT t.id, u.id FROM u JOIN t ON t.id = u.id WHERE u.id < 25 AND t.a > 5 AND t.a::f32 > 60'
+    'SELECT t.id, u.id FROM u JOIN t ON t.id = u.id WHERE u.id < 25 AND t.a > 5 AND t.a::f32 > 60',
+    # Relations that an index finds as a whole.
+    'SELECT t.id, u.id, u.c FROM u JOIN t ON t.b = u.wide WHERE u.a = 7',
+    'SELECT count(*), sum(t.b) FROM t LEFT JOIN u ON t.c = u.c AND u.a < 20'
   ].freeze
 
   SEMI_JOINS = [
@@ -152,6 +165,15 @@ module NativeCompiledJoinsTests
     'WITH RECURSIVE n(i) AS (SELECT 1 UNION SELECT (i * 3 + 1) % 50 FROM n) SELECT count(*), sum(i) FROM n'
   ].freeze
 
+  # Bodies over several relations, one of which does not depend on the row around the body.
+  CORRELATED_JOINS = [
+    'SELECT t.id, (SELECT count(*) FROM u JOIN pairs p ON p.v = u.id WHERE u.a = t.a) FROM t WHERE t.id < 90',
+    'SELECT t.id, (SELECT sum(p.v) FROM u JOIN pairs p ON p.v = u.id AND p.k > t.a WHERE u.d < 80) FROM t WHERE t.id < 40',
+    'SELECT count(*) FROM t WHERE EXISTS (SELECT 1 FROM u LEFT JOIN pairs p ON p.v = u.id WHERE u.a = t.a AND p.k IS NULL)',
+    'SELECT t.id, l.c, l.v FROM t CROSS JOIN LATERAL (SELECT u.c, p.v FROM pairs p JOIN u ON p.v = u.wide WHERE u.a = t.a ORDER BY p.v, u.id LIMIT 2) l WHERE t.id < 90',
+    'SELECT t.id, (SELECT max(1000 / (p.v - 7)) FROM u JOIN pairs p ON p.v = u.id WHERE u.a = t.a) FROM t WHERE t.id < 90'
+  ].freeze
+
   # Bodies that fail for some row: with two rows for one value, and with a value that raises.
   FAILING = [
     'SELECT t.id, (SELECT u.id FROM u WHERE u.a = t.a) FROM t',
@@ -191,7 +213,7 @@ module NativeCompiledJoinsTests
   def limits_fall_where_they_did
     random = Random.new(7)
     stores do |database, _|
-      (QUERIES + SEMI_JOINS + CORRELATED + FAILING).each do |sql|
+      (QUERIES + SEMI_JOINS + CORRELATED + CORRELATED_JOINS + FAILING).each do |sql|
         cost = same_answers(database, sql, {})[-2]
         [cost, cost + 1, 1 + random.rand(cost), 1 + random.rand(cost)].each { |ceiling| same_answers(database, sql, max_cost: ceiling) }
         [3000, 200_000, 10_000_000].each { |bytes| same_answers(database, sql, max_query_memory_bytes: bytes) }
@@ -203,7 +225,8 @@ module NativeCompiledJoinsTests
   # Which joins leave by which way, already on the first run over enough rows, and with a ceiling.
   def joins_run_by_column
     stores do |database, store|
-      [[:fold, QUERIES[0]], [:fold, QUERIES[7]], [:fold, QUERIES[13]], [:project, QUERIES[4]], [:sort, QUERIES[16]], [:rows, QUERIES[17]], [:project, QUERIES[20]], [:sort, QUERIES[21]], [:rows, SEMI_JOINS[12]]].each do |role, sql|
+      [[:fold, QUERIES[0]], [:fold, QUERIES[7]], [:fold, QUERIES[13]], [:project, QUERIES[4]], [:sort, QUERIES[16]], [:rows, QUERIES[17]], [:project, QUERIES[20]], [:sort, QUERIES[21]], [:rows, SEMI_JOINS[12]],
+       *%i[project fold].zip(QUERIES.last(2))].each do |role, sql|
         [{}, { max_cost: 10_000_000 }].each do |options|
           Observed::TALLY.clear
           outcome(database, sql, options, runs: 1)
@@ -220,6 +243,13 @@ module NativeCompiledJoinsTests
           Bodies::TALLY.clear
           outcome(database, sql, On.merge(options))
           assert(Bodies::TALLY.keys == [:program], "#{store} ran the bodies of #{sql} by #{Bodies::TALLY}")
+        end
+      end
+      CORRELATED_JOINS.first(4).each do |sql|
+        [{}, { max_cost: 10_000_000 }].each do |options|
+          Kept::TALLY.clear
+          outcome(database, sql, On.merge(options))
+          assert(Kept::TALLY[:kept] > Kept::TALLY[:read], "#{store} kept the scans of #{sql} as #{Kept::TALLY}")
         end
       end
       Observed::TALLY.clear

@@ -30,7 +30,7 @@ module JedNative
       column
     end
 
-    # Rows of a scan: `slots` of a batch, or `count` of them from `first`.
+    # Rows of a scan: `slots` of a batch or of a Side, or `count` of them from `first`.
     class ScanFrame
       attr_reader :length
 
@@ -50,7 +50,9 @@ module JedNative
       # The engine's values of a column, of all rows or those `at` some positions.
       def values(slot, at = nil)
         ordinal = slot - @offset
-        JoinFrames.decline if @batch.column(ordinal)&.stored?
+        JoinFrames.decline if @batch.stored?(ordinal)
+        # Positions in a whole batch are its slots.
+        return @batch.values(ordinal, at) if at && @slots.nil? && @first.zero?
         slots = @slots || (@first...@first + @length).to_a
         return @batch.values(ordinal, slots) unless at
         # A batch takes as many slots as it has rows for all of its rows in order, which positions need not be.
@@ -82,6 +84,7 @@ module JedNative
 
       def values(slot, at = nil)
         if @range.cover?(slot)
+          return @side.values(slot - @range.begin, @positions.values_at(*at)) if at && !@extended
           values = @side.values(slot - @range.begin)
           return values.values_at(*(at ? @positions.values_at(*at) : @positions))
         end
@@ -163,7 +166,11 @@ module JedNative
         end
       end
 
-      def values(ordinal)
+      def stored?(_ordinal) = false
+
+      # The engine's values of a column, of all rows or those at `slots`.
+      def values(ordinal, slots = nil)
+        return values(ordinal).values_at(*slots) if slots
         @values[ordinal] ||= @parts.length == 1 ? @parts[0].values(ordinal) : @parts.flat_map { |part| part.values(ordinal) }
       end
     end
@@ -183,13 +190,21 @@ module JedNative
       end
 
       def length = @slots.length
+      # A value left in storage is read when it is asked for.
+      def stored?(_ordinal) = false
       def row(index) = @batches[index].row(@slots[index])
       def column(ordinal) = @columns[ordinal] ||= gather(ordinal)
       def values(ordinal, slots = nil)
-        slots ? slots.map { |index| row(index)[ordinal] } : @values[ordinal] ||= Array.new(length) { |index| row(index)[ordinal] }
+        slots ? found_values(ordinal, slots) : @values[ordinal] ||= found_values(ordinal, (0...length))
       end
 
       private
+
+      # The engine's values of the rows `slots`. Those in a row from one leaf are read together.
+      def found_values(ordinal, slots)
+        return slots.map { |slot| row(slot)[ordinal] } unless @batches[0].is_a?(LeafBatch)
+        slots.chunk_while { |left, right| @batches[left].equal?(@batches[right]) }.flat_map { |run| @batches[run[0]].values(ordinal, @slots.values_at(*run)) }
+      end
 
       # Lookups in a row mostly find the same batch, whose column is asked for once.
       def gather(ordinal)
@@ -222,6 +237,7 @@ module JedNative
       end
 
       def length = @rows.length
+      def stored?(_ordinal) = false
       def row(index) = @rows[index]
 
       def column(ordinal)
@@ -232,7 +248,7 @@ module JedNative
         end
       end
 
-      def values(ordinal, _slots = nil) = @rows.map { |row| row[ordinal] }
+      def values(ordinal, slots = nil) = slots ? slots.map { |slot| @rows[slot][ordinal] } : @rows.map { |row| row[ordinal] }
     end
 
     EMPTY_COLUMN = BatchColumn.new(:integer, [].freeze, dense: true).freeze

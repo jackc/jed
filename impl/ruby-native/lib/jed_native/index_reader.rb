@@ -10,8 +10,11 @@ module JedNative
     # nil for an access that has to be read row by row. `touched` flags the columns read of the table, and
     # `large` says whether their large values are owed for.
     def self.open(engine, stored, access, touched, large: true)
-      return unless access.kind == :secondary && access.endpoint.nil? && (stored[:rows].is_a?(ResidentRows) || stored[:rows].is_a?(PagedRows))
-      new(engine, stored, access, touched, large)
+      new(engine, stored, access, touched, large) if reads?(stored, access)
+    end
+
+    def self.reads?(stored, access)
+      access.kind == :secondary && access.endpoint.nil? && (stored[:rows].is_a?(ResidentRows) || stored[:rows].is_a?(PagedRows))
     end
 
     def initialize(engine, stored, access, touched, large)

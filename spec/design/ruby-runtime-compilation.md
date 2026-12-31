@@ -370,9 +370,15 @@ later step reads it. A step finds the rows of its relation for a whole frame:
 - A lookup of a range of the primary key reads the columns of that range, and keeps the last 1024 ranges by
   the values they depend on.
 - A probe of a secondary index goes through the tree one left row after another, and keeps the leaf and slot
-  of each row it finds (`index_reader.rb`). An index that holds all the columns that are read gives the rows
+  of each row it finds (`index_reader.rb`). A relation that an index finds as a whole is read in the same way. An index that holds all the columns that are read gives the rows
   itself. Other accesses read their rows as the row lanes do.
 - A nested loop pairs a few left rows at a time with the whole of its right side.
+
+The body of a correlated subquery joins the same tables for each row around it. From the second run on
+(`kept_joins.rb`) a scan that does not depend on that row is kept, with the key table of its hash step, and
+each run pays for it again. A kept relation has at most 2^16 rows, and none is kept with a query-memory limit
+or in a write. Where the first relation is one of those kept, and the next has few rows, these are looked up
+among the keys of the first.
 
 ON clauses and the WHERE that is left run as filter programs over a frame. An ON clause that only repeats
 the integer equalities of the lookup is charged without being run. LEFT, RIGHT and FULL joins add their
@@ -388,7 +394,7 @@ file database a right side past work_mem goes to them as well, which hold it in 
 that would not fit. A WHERE that no program can test, such as one with a correlated subquery, is evaluated
 over the finished joined rows. Joined rows for a window, or for a sort without a LIMIT, stay in memory while
 the most they could measure is within work_mem, and move to scratch from there. Under a ceiling a join runs
-here if none of its conditions or grouping keys can raise an error and all its inputs are base tables: only
+here if none of its conditions or grouping keys can raise an error and all its inputs are base tables, read by column or through an index: only
 then does the order in which joined rows are made stay hidden. After two runs in a row that came to nothing
 a join stays with the row lanes.
 

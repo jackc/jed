@@ -319,6 +319,9 @@ module JedNative
     # The typed column `ordinal`, or nil.
     def column(ordinal) = @leaf.column(ordinal)
 
+    # Whether a value of the column was left in storage.
+    def stored?(ordinal) = !!column(ordinal)&.stored?
+
     # The row at `slot` as the evaluator reads it.
     def row(slot) = @rows.row_at(@leaf, slot)
 
@@ -380,6 +383,7 @@ module JedNative
       @columns[ordinal] = typed
     end
 
+    def stored?(ordinal) = !!column(ordinal)&.stored?
     def row(slot) = @rows[slot]
     def slice(first, last) = first.zero? && last == @rows.length ? @rows : @rows[first...last]
     def values(ordinal, slots) = slots.map { |slot| @rows[slot][ordinal] }

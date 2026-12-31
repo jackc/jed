@@ -152,17 +152,17 @@ module JedNative
       end
       keys = join.inner.each_with_index.map { |slot, part| JoinSteps::KeyColumn.new(join.outer[part], slot, JoinSteps::WIDTHS[join.types[part]]) }
       purse = JoinSteps::Purse.new(self)
-      step = catch(JoinFrames::DECLINED) do
+      table = catch(JoinFrames::DECLINED) do
         locally do
           side = gathered_side(touched_ordinals(join.body, 0), columns) do |&take|
             each_scanned_part(stored, [ScanBounds::KeyBound.new], touched_ordinals(join.body, 0), join.scan, purse, 0, &take)
           end
-          JoinSteps::HashStep.new(:inner, 0...columns.length, purse, side, keys)
+          JoinSteps::KeyTable.new(side, keys, join.inner).tap { |built| purse.pay(built.blocks * CostSchedule::HASH_BUILD) }
         end
       rescue Error => error
         raise if FoldLane::ENDING_STATES.include?(error.sqlstate)
       end
-      return step.table if step
+      return table.rows if table
       meter_rewind(attempt)
       nil
     end
