@@ -336,7 +336,7 @@ module JedNative
           best = most = held = nil
           run = 0
           list.each do |value|
-            run = held && Types.compare(held, value).zero? ? run + 1 : 1
+            run = run.positive? && Types.compare(held, value).zero? ? run + 1 : 1
             held = value if run == 1
             best, most = held, run if most.nil? || run > most
           end
