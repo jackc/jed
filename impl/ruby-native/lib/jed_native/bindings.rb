@@ -316,7 +316,7 @@ module JedNative
         scope = scope.map { |column| column.merge(binding_scope: @scope_depth) } + outer
         @clause_rank = 2
         output = (node[:columns] || []).each_with_index.flat_map do |projection, output_index|
-          expr = star_expression(projection, scope, !(node[:group_by] || []).empty?)
+          expr = star_expression(projection, scope)
           # INSERT … SELECT types a bare item where it would adapt a string literal (grammar.md §24).
           constrain(expr, targets[output_index][:type]) if targets&.[](output_index) && @engine.untyped_item?(node, projection, output_index)
           if expr[:kind] == :star
@@ -395,7 +395,7 @@ module JedNative
           @engine.table_columns(table, aliases[name.to_sym] || name).map { |column| column.merge(binding_scope: @scope_depth, qualified_only: true) }
         end
         (node[:returning] || []).flat_map do |item|
-          expr = star_expression(item, returning_scope, false)
+          expr = star_expression(item, returning_scope)
           if expr[:kind] == :star
             returning_scope.select { |column| expr[:table] ? column[:table] == expr[:table] : !column[:qualified_only] }
           else

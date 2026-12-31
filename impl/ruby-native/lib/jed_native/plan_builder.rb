@@ -553,6 +553,8 @@ module JedNative
     def plan_grouping(plan, frame)
       statement, scope = frame[:statement], frame[:scope]
       plan.aggregate = !(statement[:group_by] || []).empty? || !!statement[:having] || @engine.send(:local_aggregate?, [statement[:columns], statement[:windows], statement[:distinct_on]])
+      # A key may name an output by its position, which counts the columns of a star one by one.
+      statement = statement.merge(columns: frame[:aliases].map { |item| { alias: item[:name], expr: item[:expr] } }) if plan.aggregate
       # A key's collation is settled before the outputs are held to the keys.
       query_columns(statement) if statement[:group_by] && @engine.send(:labeled_collations?)
       # A call no aggregate matches is reported before the columns it reads.
@@ -563,7 +565,7 @@ module JedNative
       frame[:keys] = []
       return unless plan.aggregate
 
-      nodes = @engine.send(:resolve_group_nodes, statement.merge(columns: frame[:aliases].map { |item| { alias: item[:name], expr: item[:expr] } }), scope)
+      nodes = @engine.send(:resolve_group_nodes, statement, scope)
       frame[:explicit_keys] = 0
       written = (statement[:group_by] || []).length
       implied = nodes.drop(written)

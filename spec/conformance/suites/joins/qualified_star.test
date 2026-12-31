@@ -4,7 +4,7 @@
 # resolves against the local FROM scope (an unknown label is 42P01). It takes no `AS` alias and is a
 # select-list construct only — both narrowings are deliberate divergences from PostgreSQL (which
 # accepts `t.* AS x` and treats a scalar `t.*` as a row value), documented in oracle_overrides.toml.
-# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.where_eq, query.order_by, query.order_by_keys, query.qualified_star, query.qualified_column, query.join_inner, query.index_nested_loop, query.table_alias, query.derived_table, types.i32, types.text, resource.cost_metering
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.where_eq, query.order_by, query.order_by_keys, query.qualified_star, query.qualified_column, query.join_inner, query.index_nested_loop, query.table_alias, query.derived_table, types.i32, types.text, resource.cost_metering, query.join_using, query.group_by, query.group_by_expr, query.aggregates, types.decimal, types.i64, ddl.create_table_as
 
 statement ok
 CREATE TABLE a (id i32 PRIMARY KEY, k i32)
@@ -126,3 +126,72 @@ SELECT a.* x FROM a
 # PostgreSQL treats `a.*` as a row value and reports 42883 "operator does not exist: a = integer").
 statement error 42601
 SELECT id FROM a WHERE a.* = 1
+
+# USING and NATURAL move the merged column of `*` to the front. `t.*` keeps its relation's own order,
+# and a query around it reads the columns by that order.
+statement ok
+CREATE TABLE p (id i32 PRIMARY KEY, k i32, n numeric)
+
+statement ok
+INSERT INTO p VALUES (7, 10, 1.5), (8, 20, 2.5), (9, 30, 3.5)
+
+# names: id, k, n
+# cost: 45
+query IID nosort
+SELECT x.* FROM (SELECT p.* FROM a JOIN p USING (k)) AS x ORDER BY x.id
+----
+7
+10
+1.5
+8
+20
+2.5
+
+# names: id, k, n
+# cost: 10
+query IID nosort
+SELECT p.* FROM a JOIN p USING (k) WHERE p.n > 9
+----
+
+statement ok
+CREATE TABLE q AS SELECT p.* FROM a NATURAL JOIN (SELECT k, n FROM p) AS y JOIN p USING (k)
+
+# names: id, k, n
+query IID nosort
+SELECT * FROM q ORDER BY id
+----
+7
+10
+1.5
+8
+20
+2.5
+
+# A position in GROUP BY counts the columns of a star one by one.
+# names: id, k, n, count
+# cost: 77
+query IIDI nosort
+SELECT p.*, count(*) FROM a JOIN p USING (k) GROUP BY 1, 2, 3 ORDER BY 1
+----
+7
+10
+1.5
+1
+8
+20
+2.5
+1
+
+# names: count, id, k, n
+# cost: 77
+query IIID nosort
+SELECT count(*), p.* FROM a JOIN p USING (k) GROUP BY p.id, p.k, p.n ORDER BY p.id
+----
+1
+7
+10
+1.5
+1
+8
+20
+2.5

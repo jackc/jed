@@ -4,6 +4,11 @@ module JedNative
   # Typmods are planning facts. They follow a column through query boundaries
   # without evaluating an expression, advancing a sequence, or visiting rows.
   module QueryColumns
+    # The columns of one relation in its own order. USING and NATURAL move the columns they merge.
+    def self.as_declared(columns)
+      columns.each_with_index.sort_by { |column, index| [column[:source_ordinal] || 0, index] }.map(&:first)
+    end
+
     def view_query_columns(query, ctes = nil, outer = [])
       ctes ||= @ctes.transform_values(&:columns)
       ctes = ctes.dup
@@ -55,7 +60,8 @@ module JedNative
         expanded = projections.flat_map do |item|
           expr = item[:expr]
           if expr[:kind] == :star
-            scope.select { |column| !column[:star_hidden] && (expr[:table] ? column[:table] == expr[:table] : !column[:qualified_only]) }.map do |column|
+            read = scope.select { |column| !column[:star_hidden] && (expr[:table] ? column[:table] == expr[:table] : !column[:qualified_only]) }
+            (expr[:table] ? QueryColumns.as_declared(read) : read).map do |column|
               { expr: { kind: :column, name: column[:name], table: column[:table] }, modifier: column[:type_mod], domain: column[:domain] }
             end
           elsif expr[:kind] == :field_star

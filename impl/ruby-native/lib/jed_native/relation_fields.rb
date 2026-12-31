@@ -44,11 +44,9 @@ module JedNative
       false
     end
 
-    # A star's columns are needed one by one where a clause may name them by
-    # position, and where the star reads an enclosing query's relation.
+    # A star's columns are named one by one where it reads an enclosing query's relation.
     def star_candidate?(select)
-      return false unless (select[:columns] || []).any? { |item| item[:expr][:kind] == :star }
-      !(select[:group_by] || []).empty? || (select[:from] || []).empty?
+      (select[:from] || []).empty? && (select[:columns] || []).any? { |item| item[:expr][:kind] == :star }
     end
 
     def replace(value, replacements)
@@ -120,26 +118,20 @@ module JedNative
       super
     end
 
-    def star_expression(item, scope, group)
+    def star_expression(item, scope)
       expression = item[:expr]
       if expression[:kind] == :field_star && (relation = RelationFields.label(expression, scope))
         expression = { kind: :star, table: relation }
         @relation_fields[item] = item.merge(expr: expression) if @relation_fields
       end
       refuse_left_side(star_columns(expression, scope)) if expression[:kind] == :star && expression[:table]
-      return expression unless expression[:kind] == :star && @relation_fields && (group || expression[:table])
+      return expression unless expression[:kind] == :star && @relation_fields && expression[:table]
       columns = star_columns(expression, scope)
       if columns.empty?
-        raise Error.new('42601', 'SELECT * with no tables specified is not valid') unless expression[:table]
         raise Error.new('42P01', "missing FROM-clause entry for table \"#{expression[:table]}\"")
       end
-      return expression unless group || columns.first && columns.first[:binding_scope] != @scope_depth
-      items = columns.map do |column|
-        slot = scope.index { |candidate| candidate.equal?(column) }
-        node = { kind: :column, table: column[:table], name: column[:name] }
-        node[:native_ordinal] = slot if column[:binding_scope] == @scope_depth
-        { expr: node, alias: column[:name] }
-      end
+      return expression if columns.first[:binding_scope] == @scope_depth
+      items = columns.map { |column| { expr: { kind: :column, table: column[:table], name: column[:name] }, alias: column[:name] } }
       @relation_fields[item] = RelationFields::Replacements.new(items)
       expression
     end
@@ -151,7 +143,7 @@ module JedNative
       end
       columns = scope.select { |column| !column[:star_hidden] && column[:table] == expression[:table] }
       depth = columns.map { |column| column[:binding_scope] || @scope_depth }.max
-      columns.select { |column| (column[:binding_scope] || @scope_depth) == depth }
+      QueryColumns.as_declared(columns.select { |column| (column[:binding_scope] || @scope_depth) == depth })
     end
   end
   ParameterBindings.prepend(RelationFieldBindings)
