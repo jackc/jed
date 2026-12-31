@@ -837,7 +837,7 @@ module JedNative
       raise Unsupported unless numbers && !@types.key?('decimal') && (COMPARISONS.key?(operator) || %w[+ - *].include?(operator))
       first, second = [left, right].zip(expression.args).map do |operand, argument|
         next operand if operand.form == :engine
-        next operand.dup.tap { |copy| copy.code = constant(Decimal.parse(argument.value)) } if argument.kind == :literal
+        next operand.dup.tap { |copy| copy.code = constant(argument.value && Decimal.parse(argument.value)) } if argument.kind == :literal
         operand.dup.tap { |copy| copy.code = "::JedNative::Decimal.new(#{operand.code}, #{operand.scale}, check: false)" }
       end
       name = strict(left, right) do |result|

@@ -104,3 +104,27 @@ query D nosort
 SELECT i + 0.25 FROM m WHERE id = 1
 ----
 3.25
+
+# A typed NULL beside a decimal column whose scales vary.
+statement ok
+CREATE TABLE null_operand (id i32 PRIMARY KEY, n numeric)
+
+statement ok
+INSERT INTO null_operand VALUES (1, 1.5), (2, 2.25), (3, NULL)
+
+query R rowsort
+SELECT n + NULL::i32 FROM null_operand
+----
+NULL
+NULL
+NULL
+
+query I rowsort
+SELECT id FROM null_operand WHERE n IN (2.25, NULL::i32)
+----
+2
+
+query I nosort
+SELECT count(*) FROM null_operand WHERE n > NULL::i64
+----
+0
