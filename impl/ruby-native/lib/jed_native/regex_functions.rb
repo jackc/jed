@@ -8,6 +8,7 @@ module JedNative
   module RegexFunctions
     NAMES = %w[regexp_replace regexp_match regexp_matches regexp_split_to_array regexp_split_to_table regexp_like regexp_count regexp_substr regexp_instr].freeze
     FLAGS_INDEX = { 'regexp_replace' => 3, 'regexp_count' => 3, 'regexp_substr' => 4, 'regexp_instr' => 5 }.freeze
+    KEPT_PIECES = 256
     module_function
 
     def flags(name, args) = args[FLAGS_INDEX.fetch(name, 2)] || ''
@@ -81,19 +82,18 @@ module JedNative
       end
       if name == 'regexp_replace'
         template = replacement_tokens(args[2])
-        bytes = 0
+        bytes, pieces = 0, []
         replacement_pieces(program, input, template, options.include?('g'), args[2].bytesize, context) do |piece|
           bytes += piece.is_a?(String) ? piece.bytesize : original.byte_offset(piece[1]) - original.byte_offset(piece[0])
+          pieces = pieces.length < KEPT_PIECES ? pieces << piece : nil if pieces
         end
         context&.charge_checked(bytes)
         context&.consume_scalar_bytes(bytes)
-        # Replay the deterministic matcher only after exact output admission.
-        # The first pass owns its canonical VM/template cost; neither pass
-        # retains match captures beyond the current match.
+        # The output is built once its size is admitted. Where there were too many pieces to keep, the
+        # matches are found again.
         output = +''
-        replacement_pieces(program, input, template, options.include?('g'), 0, nil) do |piece|
-          output << (piece.is_a?(String) ? piece : original.slice(*piece))
-        end
+        add = ->(piece) { output << (piece.is_a?(String) ? piece : original.slice(*piece)) }
+        pieces ? pieces.each(&add) : replacement_pieces(program, input, template, options.include?('g'), 0, nil, &add)
         return output
       end
       if name == 'regexp_matches'

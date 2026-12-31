@@ -29,8 +29,11 @@ module JedNative
     def with_case(insensitive)
       copy = dup
       copy.instance_variable_set(:@insensitive, insensitive)
+      copy.instance_variable_set(:@codes, nil)
       copy
     end
+
+    def codes = @codes ||= RegexAutomaton.codes(@text, @insensitive)
 
     def byte_offset(index)
       @offsets ? @offsets.unpack1('L<', offset: index * 4) : index
@@ -106,9 +109,14 @@ module JedNative
       (text.is_a?(RegexText) ? text : RegexText.new(text)).with_case(@insensitive)
     end
 
-    def match?(text, context: nil)
+    # Runs on cached steps, or false where only the VM can run.
+    def automaton
       @automaton = RegexAutomaton.for(@code, @newline_sensitive) if @automaton.nil?
-      if @automaton && text.is_a?(String) && @automaton.usable?
+      @automaton && @automaton.usable? && @automaton
+    end
+
+    def match?(text, context: nil)
+      if text.is_a?(String) && automaton
         return @automaton.match?(RegexAutomaton.codes(text, @insensitive), context)
       end
       !search(input(text), 0, context: context).nil?
@@ -127,10 +135,16 @@ module JedNative
       end
     end
 
-    # gate: one flag per position for the gated wrappers; ends: an ends run
-    # records every position a match ends at and does not stop (§8f.3).
     def search(input, start = 0, context: nil, gate: nil, ends: nil)
       return nil if start > input.length
+      # A program with more captures than one node of the VM's tree holds stays with it.
+      return @automaton.search(input.codes, start, 16, context) if @slot_depth == 1 && gate.nil? && ends.nil? && automaton
+      run_threads(input, start, context, gate, ends)
+    end
+
+    # The VM itself. gate: one flag per position for the gated wrappers; ends: an ends run
+    # records every position a match ends at and does not stop (§8f.3).
+    def run_threads(input, start, context, gate, ends)
       current = []
       generation = next_generation
       closure(current, 0, nil, start, input, generation, context, gate)

@@ -230,11 +230,13 @@ before grouping, aggregate reduction, or HAVING. These loops do not move
 profiling checkpoints or compile grouped projections/HAVING, where grouping-set
 substitutions can replace a whole expression with NULL.
 
-A regular expression is no compiled code either. The Pike VM runs it, except that a test without captures
+A regular expression is no compiled code either. The Pike VM runs it, except that a test or a search
 (`regex_automaton.rb`) remembers each list of threads the VM reaches as a state, and for each state and
-character the next state with the thread-steps it took. A test so pays the same `regex_step`s without running
-the threads. A program keeps at most 1024 such steps, starts over when they are used up, and goes back to the
-VM after 16 times. Patterns that look at lines stay with the VM.
+character the next state with the thread-steps it took. It so pays the same `regex_step`s without running
+the threads. A step also remembers which thread each of its threads came from and what it saved, and a search
+that has found its match goes back over its steps for the captures. A program keeps at most 1024 such steps, starts over when they are used up, and goes back to the
+VM after 16 times. Patterns that look at lines, searches between given places (SIMILAR's substring) and searches by programs with
+more than seven groups stay with the VM.
 
 ## Column programs
 

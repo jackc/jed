@@ -39,10 +39,12 @@ module NativeRegexTests
     end
     matches = TomlRB.load_file(File.join(ROOT, 'spec/regex/match_vectors.toml')).fetch('case')
     matches.each do |example|
-      compiled, meter = program(example), Meter.new(0)
-      result = compiled.search(compiled.input(example.fetch('input')), 0, context: meter)
-      captures = result ? (0..compiled.groups).map { |group| compiled.span(result, group) || [-1, -1] } : []
-      unless !result.nil? == example['matched'] && captures == example['caps'] && meter.cost == example['steps']
+      compiled = program(example)
+      input = compiled.input(example.fetch('input'))
+      threads, searched = Meter.new(0), Meter.new(0)
+      [[compiled.run_threads(input, 0, threads, nil, nil), threads], [compiled.search(input, 0, context: searched), searched]].each do |result, meter|
+        captures = result ? (0..compiled.groups).map { |group| compiled.span(result, group) || [-1, -1] } : []
+        next if !result.nil? == example['matched'] && captures == example['caps'] && meter.cost == example['steps']
         raise "regex match vector #{example['pattern'].inspect}: #{[captures, meter.cost].inspect} expected #{[example['caps'], example['steps']].inspect}"
       end
     end
@@ -55,8 +57,8 @@ module NativeRegexTests
   PIECES = ['a', 'b', '.', '\\d', '[a-c]', '[^b]', 'é', '(a|b)', '^', '$', '*', '+', '?', '{2}', '|', '*?', '(b|)*', '\\.'].freeze
   CHARACTERS = ['a', 'b', 'c', 'é', '1', "\n", 'A'].freeze
 
-  # A test without captures remembers what the search does. It has the same answer and cost, also after
-  # it had to forget.
+  # A test and a search remember what the threads of the VM do. They have the same answer and cost, also
+  # after they had to forget.
   def tests_agree_with_searches
     random = Random.new(1)
     compared = 0
@@ -73,10 +75,16 @@ module NativeRegexTests
   end
 
   def test_agrees(compiled, text, pattern)
-    searched, tested = Meter.new(0), Meter.new(0)
-    found = !compiled.search(compiled.input(text), 0, context: searched).nil?
-    return if compiled.match?(text, context: tested) == found && tested == searched
-    raise "regex #{pattern.inspect} on #{text.inspect}: a test and a search differ"
+    input = compiled.input(text)
+    (0..[text.length, 2].min).each do |start|
+      run, searched, tested = Meter.new(0), Meter.new(0), Meter.new(0)
+      threads = compiled.run_threads(input, start, run, nil, nil)
+      found = compiled.search(input, start, context: searched)
+      spans = [threads, found].map { |slots| slots && (0..compiled.groups).map { |group| compiled.span(slots, group) } }
+      raise "regex #{pattern.inspect} on #{text.inspect} from #{start}: a search differs" unless spans[0] == spans[1] && searched == run
+      next unless start.zero?
+      raise "regex #{pattern.inspect} on #{text.inspect}: a test differs" unless compiled.match?(text, context: tested) == !threads.nil? && tested == run
+    end
   end
 
   def sqlstate
