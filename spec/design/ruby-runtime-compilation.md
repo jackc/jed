@@ -357,14 +357,15 @@ later step reads it. A step finds the rows of its relation for a whole frame:
 
 ON clauses and the WHERE that is left run as filter programs over a frame. An ON clause that only repeats
 the integer equalities of the lookup is charged without being run. LEFT, RIGHT and FULL joins add their
-unmatched rows beside NULLs. The joined rows then fold or group, are projected, or become rows for a sort,
-window or DISTINCT. Every charge is a product of counts, except for the bytes of text keys. Relations that
+unmatched rows beside NULLs. The joined rows then fold or group, are projected, are sorted, or become rows for
+a window or DISTINCT. A LIMIT without an order projects only the rows it leaves, and one with an order uses the
+sort program of a scan, so a joined row is made only while it may be among the first. Every charge is a product of counts, except for the bytes of text keys. Relations that
 are not read by column, such as derived tables, come from the row lanes as rows.
 
 The row lanes keep joins with a query-memory limit, a LATERAL relation, or a hash key that is a decimal or
 float. The peak of a query-memory account is specified, and only they reserve and release in its order. In a
 file database a right side past work_mem goes to them as well, which hold it in scratch, and so do groups
-that would not fit. Joined rows for a sort or a window stay in memory while the most they could measure is
+that would not fit. Joined rows for a window, or for a sort without a LIMIT, stay in memory while the most they could measure is
 within work_mem, and move to scratch from there. Under a ceiling a join runs here if none of its conditions
 or grouping keys can raise an error and all its inputs are base tables: only then does the order in which
 joined rows are made stay hidden. After two runs in a row that came to nothing a join stays with the row lanes.

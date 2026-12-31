@@ -15,15 +15,17 @@ module JedNative
     # What a join compiles to, kept with its plan: the first conditions of each scan, the ON clauses, the
     # WHERE that is left, and what the block does with a joined row.
     class JoinPlan < PlanColumns::ColumnPlan
+      include ColumnSort::SortKeys
+
       attr_reader :role, :scans, :tests, :filter_test, :definitions
       # How many runs in a row left the join to the row lanes.
       attr_accessor :declined
 
-      # `role` is :fold, :project or :rows.
+      # `role` is :fold, :project, :sort or :rows.
       def initialize(engine, plan, role)
         @role, @declined = role, 0
         @definitions = JoinPlan.definitions(plan)
-        @block = JoinPlan.block(engine, plan)
+        @block = JoinPlan.block(engine, plan, role)
         @scans = plan.relations.each_index.map do |index|
           filter = engine.block_facts(plan).filters[index]
           ColumnScans::ScanPlan.new(engine, plan.relations[index].stored[:columns], filter) if filter && (plan.physical.probes[index] || engine.reads_columns?(plan, index))
@@ -40,16 +42,19 @@ module JedNative
       def self.definitions(plan) = plan.relations.flat_map { |relation| relation.base? ? relation.stored[:columns] : relation.columns }
 
       # Everything of the plan that a program was made from.
-      def self.block(engine, plan)
+      def self.block(engine, plan, role)
+        sort = [plan.order.map { |order| [order.slot, order.descending, order.nulls_first] }, plan.order_expressions, plan.physical.top_k.nil?] if role == :sort
         [plan.relations.map { |relation| relation.base? && relation.stored[:columns] }, plan.joins.each_index.map { |index| plan.join_on(index) },
-         engine.block_facts(plan).filters, *PlanColumns::ColumnPlan.parts(plan)]
+         engine.block_facts(plan).filters, *PlanColumns::ColumnPlan.parts(plan), sort]
       end
+
+      def self.priced?(engine, plan) = !plan.projections.all? { |expression| engine.uncollated(expression).kind == :column }
 
       def runs?(_plan) = false
 
       def serves?(engine, plan, role)
         return false unless role == @role
-        block = JoinPlan.block(engine, plan)
+        block = JoinPlan.block(engine, plan, role)
         block[0].length == @block[0].length && block[0].zip(@block[0]).all? { |left, right| left.equal?(right) } &&
           PlanColumns::ColumnPlan.same?(block.drop(1), @block.drop(1))
       end
@@ -72,9 +77,10 @@ module JedNative
         @openings = []
         case @role
         when :fold then describe_folds(engine, plan)
+        when :sort then describe_sort(engine, plan, plan.physical.top_k)
         when :project
           @outputs = plan.projections
-          @priced = !@outputs.all? { |expression| engine.uncollated(expression).kind == :column }
+          @priced = JoinPlan.priced?(engine, plan)
         end
       end
 
@@ -147,20 +153,104 @@ module JedNative
 
     # Projects a join whose rows leave as they are joined. True when it did.
     def project_join(plan, output)
-      return unless plan.relations.length > 1 && !plan.aggregate && plan.windows.empty? && !plan.distinct && !plan.distinct_on && !plan.sorted?
-      return if plan.limit || plan.offset
+      return unless plan.relations.length > 1 && !plan.aggregate && plan.windows.empty? && !plan.distinct && !plan.distinct_on
+      return sort_join(plan, output) if plan.sorted?
+      # Only the rows of a finished join can stop between two that are computed.
+      return if cost_limited? && JoinPlan.priced?(self, plan)
+      skip = plan.offset || 0
+      stop = skip + plan.limit if plan.limit
       projected = join_attempt(plan, :project) do |join, frames|
-        # Only a row lane stops between two rows of a computed projection.
-        JoinFrames.decline if join.priced? && cost_limited?
         inputs = column_inputs(join) or JoinFrames.decline
         absent = inputs.include?(nil)
         rows = @spilling ? scratch(HeldProjection) : ResidentProjection.new
-        frames.call { |frame| project_frame(join, frame, inputs, absent, rows) }
+        seen = 0
+        frames.call do |frame|
+          # The whole join runs, but only the rows that LIMIT and OFFSET leave are projected.
+          first, last = [skip - seen, 0].max, [stop ? stop - seen : frame.length, frame.length].min
+          seen += frame.length
+          project_frame(join, frame, first, last, inputs, absent, rows) if first < last
+        end
         rows
       end
       return unless projected
       projected.each_part { |rows, prices| prices ? output.stream(rows, prices) : output.pass_all(rows) }
       true
+    end
+
+    # Sorts the rows of a join. With a LIMIT it holds only those that may still be among the first. True
+    # when it did.
+    def sort_join(plan, output)
+      keep = plan.physical.top_k
+      # Without a LIMIT the rows may have to go to scratch.
+      return if !typed_operators? || plan.order.any?(&:collation) || @spilling && !keep
+      rows = projected = nil
+      done = join_attempt(plan, :sort) do |join, frames|
+        reader = JoinedRowReader.new(self, plan, join.definitions)
+        taken = ColumnSort::HeldRows.new(join, plan.order, keep)
+        order = catch(:wide) do
+          seen = sort_frames(join, frames, taken, order_units(keep) * CostSchedule::ORDER_WORK) do |frame, slots|
+            reader.read(frame, slots).tap { throw(:wide, :full) if @spilling && (taken.rows.length + slots.length) * reader.widest > work_mem }
+          end
+          @paths&.sort(keep, seen)
+          taken.sorted
+        end
+        JoinFrames.decline if order == :full
+        projected = reader.projected?
+        rows = KeyOrder.gather(taken.rows, row_window(plan, order))
+        true
+      end
+      return unless done
+      if projected then output.pass_all(rows)
+      else host_batch_rows(rows, plan.projections).each { |row| output.project(row) }
+      end
+      true
+    end
+
+    # Hands the rows of a join to a sort, and pays `width` for each and for its keys. Answers how many came.
+    def sort_frames(join, frames, taken, width)
+      inputs = column_inputs(join) or JoinFrames.decline
+      state = join.state
+      seen = 0
+      frames.call do |frame|
+        columns = join.layout(false).ordinals.map { |slot| frame.column(slot) }
+        dense = !inputs.include?(nil) && columns.all?(&:dense)
+        values = join.layout(dense).ordinals.map { |slot| frame.column(slot).values }
+        0.step(frame.length - 1, JoinSteps::FRAME_ROWS) do |first|
+          last = [first + JoinSteps::FRAME_ROWS, frame.length].min
+          join.kernel(dense).call(values, first, last, inputs, state, taken.cutoff, taken.output) or JoinFrames.decline
+          taken.take(frame) { |slots| yield frame, slots }
+        end
+        seen += frame.length
+      end
+      owed = state[ColumnProgram::FOLDING] + seen * width + taken.units
+      JoinFrames.decline if cost_limited? && owed >= cost_headroom
+      debit(owed)
+      seen
+    end
+
+    # The rows of a frame as a sort holds them: finished ones where every projection names a column.
+    class JoinedRowReader
+      # The most bytes a row of the frames read so far takes.
+      attr_reader :widest
+
+      def initialize(engine, plan, definitions)
+        @projected = plan.projections.map(&:value) if engine.bare_projections?(plan)
+        @slots = @projected || engine.flagged_columns(plan.touched.flatten(1))
+        @width = plan.input_width
+        forms = @slots.uniq.to_h { |slot| [slot, ColumnForms.of(definitions[slot])] }
+        @texts = forms.filter_map { |slot, form| slot if form == :text }
+        @widest = @fixed = forms.value?(nil) ? Float::INFINITY : PlanStreams::HEAP_ROW + (PlanStreams::HEAP_VALUE + JoinedRowSize::DECIMAL) * forms.length
+      end
+
+      def projected? = !@projected.nil?
+
+      def read(frame, slots)
+        @widest = [@widest, @fixed + @texts.sum { |slot| frame.column(slot).widest }].max
+        return @slots.map { |slot| frame.values(slot, slots) }.transpose if @projected
+        columns = Array.new(@width, Array.new(slots.length))
+        @slots.each { |slot| columns[slot] = frame.values(slot, slots) }
+        columns.transpose
+      end
     end
 
     # The projected rows of a join, which leave when it is complete, and what each of them owes if that is
@@ -563,12 +653,12 @@ module JedNative
 
     # Projections ---------------------------------------------------------------------
 
-    def project_frame(join, frame, inputs, absent, projected)
+    def project_frame(join, frame, from, to, inputs, absent, projected)
       columns = join.layout(false).ordinals.map { |slot| frame.column(slot) }
       dense = !absent && columns.all?(&:dense)
       values = join.layout(dense).ordinals.map { |slot| frame.column(slot).values }
-      0.step(frame.length - 1, JoinSteps::FRAME_ROWS) do |first|
-        last = [first + JoinSteps::FRAME_ROWS, frame.length].min
+      from.step(to - 1, JoinSteps::FRAME_ROWS) do |first|
+        last = [first + JoinSteps::FRAME_ROWS, to].min
         rows, spent = [], ([] if join.priced?)
         join.kernel(dense).call(values, first, last, inputs, [0, 0, 0], spent, rows) or JoinFrames.decline
         next projected.add(rows, nil) unless spent

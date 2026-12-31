@@ -10,14 +10,18 @@ module JedNative
     SLACK = 2
     LEAST_HELD = 64
 
-    # What the scan of a sort compiles to.
-    class SortPlan < PlanColumns::ColumnPlan
+    # The part of a program that hands rows to a sort.
+    module SortKeys
       # `late` are the keys no program has a form for, by their place in the order: decimals of any scale,
       # whose values are taken from the rows the program lets through. Every row pays for them.
       attr_reader :key_forms, :late
 
-      def initialize(engine, plan, keep)
-        prepare(engine, plan.relations.first.stored[:columns], plan.residual_filter, existence: ColumnLookups.existence(plan))
+      def bulk? = false
+      def cutoff? = @sort.cutoff
+
+      private
+
+      def describe_sort(engine, plan, keep)
         @openings, @folds = [], []
         keys = engine.sort_key_expressions(plan)
         @key_forms = keys.map { |key| ColumnForms.of_type(key.type) }
@@ -27,9 +31,16 @@ module JedNative
                                         cutoff: !keep.nil? && @late.empty? && %i[integer decimal text float].include?(@key_forms.first),
                                         descending: first.descending, equal: keys.length > 1)
       end
+    end
 
-      def bulk? = false
-      def cutoff? = @sort.cutoff
+    # What the scan of a sort compiles to.
+    class SortPlan < PlanColumns::ColumnPlan
+      include SortKeys
+
+      def initialize(engine, plan, keep)
+        prepare(engine, plan.relations.first.stored[:columns], plan.residual_filter, existence: ColumnLookups.existence(plan))
+        describe_sort(engine, plan, keep)
+      end
     end
 
     # The rows a sort holds, and their keys: in the order they came until `sorted` answers.

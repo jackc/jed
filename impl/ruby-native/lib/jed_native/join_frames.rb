@@ -47,11 +47,12 @@ module JedNative
         end
       end
 
-      # The engine's values of a column.
-      def values(slot)
+      # The engine's values of a column, of all rows or those `at` some positions.
+      def values(slot, at = nil)
         ordinal = slot - @offset
         JoinFrames.decline if @batch.column(ordinal)&.stored?
-        @batch.values(ordinal, @slots || (@first...@first + @length).to_a)
+        slots = @slots || (@first...@first + @length).to_a
+        @batch.values(ordinal, at ? slots.values_at(*at) : slots)
       end
 
       private
@@ -76,13 +77,12 @@ module JedNative
 
       def column(slot) = @columns[slot] ||= @range.cover?(slot) ? side_column(slot) : base_column(slot)
 
-      def values(slot)
+      def values(slot, at = nil)
         if @range.cover?(slot)
           values = @side.values(slot - @range.begin)
-          return values.values_at(*@positions)
+          return values.values_at(*(at ? @positions.values_at(*at) : @positions))
         end
-        values = @base.values(slot)
-        @picks ? values.values_at(*@picks) : values
+        @base.values(slot, at && @picks ? @picks.values_at(*at) : at || @picks)
       end
 
       private
@@ -123,9 +123,9 @@ module JedNative
                            end
       end
 
-      def values(slot)
-        return Array.new(@length) unless @range.cover?(slot)
-        @side.values(slot - @range.begin).values_at(*@positions)
+      def values(slot, at = nil)
+        return Array.new(at ? at.length : @length) unless @range.cover?(slot)
+        @side.values(slot - @range.begin).values_at(*(at ? @positions.values_at(*at) : @positions))
       end
     end
 

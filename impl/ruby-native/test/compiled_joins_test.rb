@@ -96,6 +96,10 @@ module NativeCompiledJoinsTests
     'SELECT t.id, sum(u.d) OVER (ORDER BY t.id, u.id) FROM t JOIN u ON t.a = u.a',
     'SELECT DISTINCT t.flag, u.c FROM t JOIN u ON t.a = u.id ORDER BY 1, 2',
     "SELECT t.id * 2, coalesce(u.c, 'none') FROM t LEFT JOIN u ON t.a = u.id",
+    # The rows that LIMIT and OFFSET leave.
+    'SELECT t.id, u.c, t.c FROM t LEFT JOIN u ON t.a = u.id LIMIT 30 OFFSET 250',
+    'SELECT t.id * 2, u.d FROM t LEFT JOIN u ON t.a = u.a ORDER BY t.c DESC NULLS LAST, u.d LIMIT 70',
+    'SELECT t.id, u.id FROM t JOIN u ON t.a = u.id ORDER BY t.free, u.d DESC, t.id LIMIT 5 OFFSET 3',
     # Values that raise, or that have no typed column.
     'SELECT sum(1000 / (t.a - 7)) FROM t JOIN u ON t.a = u.id',
     'SELECT count(*) FROM t JOIN u ON t.a = u.id AND 1000 / (t.a - 7) > 1',
@@ -192,7 +196,7 @@ module NativeCompiledJoinsTests
   # Which joins leave by which way, on the second run and with a ceiling.
   def joins_run_by_column
     stores do |database, store|
-      [[:fold, QUERIES[0]], [:fold, QUERIES[7]], [:fold, QUERIES[13]], [:project, QUERIES[4]], [:rows, QUERIES[16]]].each do |role, sql|
+      [[:fold, QUERIES[0]], [:fold, QUERIES[7]], [:fold, QUERIES[13]], [:project, QUERIES[4]], [:sort, QUERIES[16]], [:rows, QUERIES[17]], [:project, QUERIES[20]], [:sort, QUERIES[21]]].each do |role, sql|
         [{}, { max_cost: 10_000_000 }].each do |options|
           Observed::TALLY.clear
           outcome(database, sql, options, runs: 2)
@@ -212,7 +216,7 @@ module NativeCompiledJoinsTests
         end
       end
       Observed::TALLY.clear
-      outcome(database, QUERIES[20], On)
+      outcome(database, QUERIES[23], On)
       assert(Observed::TALLY[:declined] == 1, "#{store} did not hand a failing join to the row lanes")
     end
   end
@@ -222,7 +226,7 @@ module NativeCompiledJoinsTests
     JedNative.memory do |database|
       fill(database)
       Observed::TALLY.clear
-      outcome(database, QUERIES[20], On, runs: 5)
+      outcome(database, QUERIES[23], On, runs: 5)
       assert(Observed::TALLY[:declined] == JedNative::JoinColumns::MAX_DECLINES && Observed::TALLY[:rows].positive?, 'a failing fold was tried again and again')
     end
   end
