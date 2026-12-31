@@ -226,6 +226,17 @@ module NativeCompiledJoinsTests
     end
   end
 
+  # A fold of plain columns adds them up as a whole, without a program for the joined rows.
+  def columns_fold_whole
+    JedNative.memory do |database|
+      fill(database)
+      wholes = []
+      watch = TracePoint.new(:return) { |event| wholes << event.return_value if event.method_id == :bulk? && event.self.is_a?(JedNative::JoinColumns::JoinPlan) }
+      watch.enable { outcome(database, 'SELECT count(*), sum(t.b) FROM t JOIN u ON t.a = u.id', On) }
+      assert(wholes.any? && wholes.all?, 'a join did not fold whole columns')
+    end
+  end
+
   # A fold that keeps failing by column takes the joined rows instead.
   def declined_joins_are_given_up
     JedNative.memory do |database|
@@ -238,6 +249,7 @@ module NativeCompiledJoinsTests
 
   def run
     joins_run_by_column
+    columns_fold_whole
     declined_joins_are_given_up
     limits_fall_where_they_did
     puts 'ruby-native compiled joins: lanes, limits, spilling and fallback passed'

@@ -16,13 +16,12 @@ module JedNative
       # whose values are taken from the rows the program lets through. Every row pays for them.
       attr_reader :key_forms, :late
 
-      def bulk? = false
       def cutoff? = @sort.cutoff
 
       private
 
       def describe_sort(engine, plan, keep)
-        @openings, @folds = [], []
+        @openings, @folds, @bulk = [], [], false
         keys = engine.sort_key_expressions(plan)
         @key_forms = keys.map { |key| ColumnForms.of_type(key.type) }
         @late = keys.each_with_index.filter_map { |key, index| [index, key.value] if key.kind == :column && ColumnForms.free_decimal?(@definitions[key.value]) }.to_h
