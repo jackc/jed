@@ -10,14 +10,18 @@ module JedNative
     # Expressions ---------------------------------------------------------
 
     # The expression with each column node replaced by the block's result. A
-    # subquery's own body is not entered.
+    # subquery's own body is not entered. A constant regex pattern of the copy is a program of its own,
+    # which pays for its compilation where it runs first.
     def map_columns(node, &column)
       return node.map { |item| map_columns(item, &column) } if node.is_a?(Array)
       return node unless node.is_a?(Expression)
       return yield(node) if node.kind == :column
       return node if node.args.nil? || node.args.empty?
 
-      node.dup.tap { |copy| copy.args = map_columns(node.args, &column) }
+      node.dup.tap do |copy|
+        copy.args = map_columns(node.args, &column)
+        copy.extra = copy.extra.merge(charge_key: Object.new) if copy.extra.is_a?(Hash) && copy.extra[:charge_key]
+      end
     end
 
     def column_at(node, slot) = node.dup.tap { |copy| copy.value = slot }

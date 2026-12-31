@@ -56,12 +56,17 @@ module JedNative
       args.all? { |arg| non_trapping?(arg) }
     end
 
-    # Rounding to a numeric(p,s) can overflow. Neither reading the padding of a
-    # char(n) nor the output of a host type can fail.
+    # Rounding to a numeric(p,s) can overflow, and a conversion to a float that the statement does not
+    # write is not classified. Neither reading the padding of a char(n) nor the output of a host type
+    # can fail.
     def non_trapping_cast?(expression)
       return false if expression.type == 'decimal' && expression.extra.is_a?(Hash) && expression.extra[:type_mod]
       source, target = expression.args.first.type, expression.type
-      return true if %w[text bpchar].include?(target) && host_scalar_type?(source) || source == 'bpchar' && target == 'bpchar'
+      # A char(n) of another type is one of its text, but the written cast is what is classified.
+      rendered = expression.args.first if target == 'bpchar'
+      source = rendered.args.first.type if rendered&.kind == :cast && rendered.extra.nil?
+      return false if %w[f32 f64].include?(target) && expression.extra.nil?
+      return true if target == 'text' && host_scalar_type?(source) || source == 'bpchar' && target == 'bpchar' && expression.extra.nil?
       FunctionCatalog::SAFE_CASTS.include?([source, target])
     end
 

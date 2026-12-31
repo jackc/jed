@@ -39,10 +39,12 @@ module JedNative
     def resolve(node, scope) = @engine.send(:plan_compile, node, scope)
     def compile(node, scope) = fold(resolve(node, scope))
 
-    def compile_filter(node, scope)
+    def compile_filter(node, scope) = order_conjuncts(compile_predicate(node, scope))
+
+    def compile_predicate(node, scope)
       expression = compile(node, scope)
       raise @engine.boolean_argument_error(node, scope, 'predicate must be boolean') unless %w[boolean unknown null].include?(expression.type)
-      order_conjuncts(expression)
+      expression
     end
 
     def require_equality(expressions) = expressions.each { |expression| @engine.require_equality(expression.type, expression.instance_variable_get(:@record_fields)) }
@@ -734,8 +736,9 @@ module JedNative
       frame[:constant_keys] ? fold(lifted) : lifted
     end
 
+    # The conjuncts are ordered over the grouped row, where an aggregate is a value and no work.
     def plan_having(node, plan, frame)
-      condition = compile_filter(node, frame[:scope])
+      condition = compile_predicate(node, frame[:scope])
       condition = resolve(node, frame[:scope]) if frame[:constant_keys]
       order_conjuncts(lift_output(condition, plan, frame))
     end

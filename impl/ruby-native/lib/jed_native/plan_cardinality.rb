@@ -380,7 +380,8 @@ module JedNative
 
         left, right = shape.args.map { |argument| element_count(plan, argument) }
         EstimateMath.mul(rows, EstimateMath.add(EstimateMath.mul(4, EstimateMath.add(left, right)), EstimateMath.mul(left, right)))
-      when :and, :or, :in_list then chain_traversal(plan, flatten(expression, *(shape.kind == :and ? [:and] : %i[or in_list])), rows, shape.kind == :and)
+      # An IN list is priced only as a part of an OR.
+      when :and, :or then chain_traversal(plan, flatten(expression, *(shape.kind == :and ? [:and] : %i[or in_list])), rows, shape.kind == :and)
       when :compare then EstimateMath.add(traversal(plan, shape.lhs, rows), traversal(plan, shape.rhs, rows))
       else 0
       end

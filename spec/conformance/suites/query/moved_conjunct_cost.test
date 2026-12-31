@@ -1,0 +1,105 @@
+# What a conjunct costs where the planner runs it (spec/design/planner.md §3.0, §3.5, §3.6): which
+# casts keep a conjunct in the join, the compilation of a regular expression that each arm of a set
+# operation gets, and the order of the conjuncts of a HAVING. The rows match PostgreSQL; the cost
+# is jed's. Format: ../../../design/conformance.md.
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.order_by, query.where_eq, query.comparison_order, query.logical_connectives, query.is_null, query.join_inner, query.cross_join, query.derived_table, query.union, query.intersect, query.group_by, query.having, query.aggregates, expr.in_list, query.join_pushdown, query.where_pushdown, query.derived_pushdown, query.safe_conjunct_gate, query.filter_conjunct_order, query.explain, expr.arithmetic, expr.regex_match, func.regexp_like, func.array_containment, types.array, types.i16, types.i32, types.i64, types.f64, types.text, types.bpchar, types.date, cast.explicit, cast.scalar_text, resource.cost_metering
+
+statement ok
+CREATE TABLE a (id i32 PRIMARY KEY, g i32, s i16, t text, c char(3), d date, l i32[])
+
+statement ok
+CREATE TABLE b (id i32 PRIMARY KEY)
+
+statement ok
+INSERT INTO a VALUES (1, 0, 1, 'ab', 'ab', '2020-01-01', '{1,2}'), (2, 1, 2, 'bb', NULL, NULL, '{2}'), (3, 2, 2, 'ca', 'c', '2020-01-02', '{}')
+
+statement ok
+INSERT INTO b VALUES (1), (2)
+
+# --- casts --------------------------------------------------------------------------------------
+
+# A conversion to a float that the statement writes moves to the scan; one that it does not write stays.
+# cost: 35
+query I nosort
+SELECT a.id FROM a, b WHERE a.s::f64 = 1::f64 ORDER BY a.id
+----
+1
+1
+
+# cost: 49
+query I nosort
+SELECT a.id FROM a, b WHERE a.s = 1::f64 ORDER BY a.id
+----
+1
+1
+
+# A char(n) of a text moves, a char(n) of a date or of another char(n) stays.
+# cost: 13
+query I nosort
+SELECT a.id FROM a, b WHERE a.t::char(1) IS NULL
+----
+
+# cost: 39
+query I nosort
+SELECT a.id FROM a, b WHERE a.d::char(4) IS NULL
+----
+2
+2
+
+# cost: 33
+query I nosort
+SELECT a.id FROM a, b WHERE a.c::char(1) IS NULL
+----
+2
+2
+
+# --- regular expressions ------------------------------------------------------------------------
+
+# Each arm compiles the pattern of the conjunct that moved into it.
+# cost: 134
+query I nosort
+SELECT id FROM (SELECT id, t FROM a UNION ALL SELECT id, t FROM a) AS u WHERE t ~ '^a' ORDER BY id
+----
+1
+1
+
+# cost: 154
+query I nosort
+SELECT id FROM (SELECT id, t FROM a INTERSECT SELECT id, t FROM a) AS u WHERE regexp_like(t, 'b+') ORDER BY id
+----
+1
+2
+
+# --- HAVING -------------------------------------------------------------------------------------
+
+# An aggregate is a value of the group, so these conjuncts run as written.
+# cost: 73
+query II nosort
+SELECT g, count(*) FROM a GROUP BY g HAVING count(*) > 0 AND g > 0 ORDER BY g
+----
+1
+1
+2
+1
+
+query II nosort
+SELECT g, count(*) FROM a GROUP BY g HAVING sum(g) + max(g) <> 0 AND 10 / min(g) > 5 ORDER BY g
+----
+1
+1
+
+# --- estimates ----------------------------------------------------------------------------------
+
+query ITTII nosort
+EXPLAIN SELECT id FROM a WHERE (l @> '{1}') IN (l @> '{2}', l && '{1,2}')
+----
+0
+Filter
+conjuncts=1
+2
+27
+1
+Scan a
+Full scan; touched=2
+3
+4
