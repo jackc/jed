@@ -151,6 +151,7 @@ module JedNative
     def spilled? = @spool.spilled?
     def resident = @spool.resident
     def each(&) = @spool.each(&)
+    def each_slice(count, &) = @spool.each_slice(count, &)
 
     # The rows the block accepts.
     def keep

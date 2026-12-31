@@ -158,12 +158,40 @@ module NativeCompiledWorkBoundsTests
     end
   end
 
+  # Counts the grouping sets that were folded.
+  module FoldedSets
+    TALLY = Hash.new(0)
+    def set_rows(...) = super.tap { TALLY[:sets] += 1 }
+  end
+  JedNative::GroupedColumns::Grouping.prepend(FoldedSets)
+
+  def grouping_sets_look_at_the_limits
+    sql = 'SELECT count(*), sum(f) FROM u GROUP BY CUBE (id, g, name, id + 1, id + 2, g + 1, g + 2, g + 3)'
+    [[{ max_cost: 40_000 }, '54P01'], [{ max_query_memory_bytes: 2_000_000 }, '54P05']].each do |limits, state|
+      FoldedSets::TALLY.clear
+      result = database { |database| break session(database, limits) { |session| outcome(session, sql) } }
+      raise "#{limits}: #{result.inspect}, #{FoldedSets::TALLY}" unless result == state && FoldedSets::TALLY[:sets] < 60
+    end
+  end
+
+  # Rows in scratch are small in the account whatever their size.
+  def rows_leave_scratch_in_short_runs
+    file = JedNative::ScratchFile.new
+    300.times { |number| file.append([number, number < 200 ? 'a' : TEXT]) }
+    slices = file.each_slice(256).to_a
+    raise slices.map(&:length).inspect unless slices.first.length.between?(201, 206) && slices.drop(1).all? { |slice| slice.length <= 6 } && slices.flatten(1).map(&:first) == (0...300).to_a
+  ensure
+    file&.close
+  end
+
   def run
     a_ceiling_ends_a_run
     an_account_without_room_ends_a_run
     a_cursor_builds_few_values_ahead
     stored_values_are_read_late
     moving_frames_look_at_the_ceiling_first
+    grouping_sets_look_at_the_limits
+    rows_leave_scratch_in_short_runs
     puts 'ruby-native compiled work: bounds passed'
   end
 end

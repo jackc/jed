@@ -90,6 +90,21 @@ module JedNative
       end
     end
 
+    # Rows that are taken `count` at a time come back into memory together, so a run of large ones ends early.
+    def each_slice(count)
+      return enum_for(:each_slice, count) unless block_given?
+      position = first = 0
+      slice = []
+      @count.times do
+        row, position = read(position)
+        slice << row
+        next if slice.length < count && position - first < PlanColumns::RUN_VALUES
+        yield slice
+        slice, first = [], position
+      end
+      yield slice unless slice.empty?
+    end
+
     def close
       @file&.close!
       @file = nil
@@ -277,6 +292,7 @@ module JedNative
       return enum_for(:each) unless block
       @file ? @file.each(&block) : @rows.each(&block)
     end
+    def each_slice(count, &) = (@file || @rows).each_slice(count, &)
     def close
       release
       @file&.close

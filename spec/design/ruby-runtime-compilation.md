@@ -325,7 +325,8 @@ and the row lanes meet the limit row by row. Values built for a cursor are in no
 leaves, so a run may hold at most 4 MiB of them (`RUN_VALUES`), whether there is a limit or not. The rows of a
 joined projection may hold that and 64 bytes for each row. Past it the row lanes take over, which build one
 row at a time. The same bound holds for large values that a run would read from their own pages, for its
-output, its sort keys or the rows of a later stage. The row lanes read such a value as its row leaves.
+output, its sort keys or the rows of a later stage. The row lanes read such a value as its row leaves. Rows
+that come back from scratch 256 at a time are a run of the same kind, which ends after 4 MiB of records.
 
 **Rows for later stages** (`column_scans.rb`). A sort, window, DISTINCT, join or other stage that needs
 rows gets them from the same columns. A program answers the slots that pass the conditions of a WHERE, and
@@ -402,21 +403,22 @@ serves each group. Counts, sums, extremes, `string_agg`, `array_agg`, percentile
 their own; the rest feed the row operators' fold state one group after another. Decimals of several scales are
 added at the largest scale a group has met, as the row operators do. What is owed is computed beside the
 results and paid at the end. An error, or a sum that would reach a ceiling, puts the meter back and leaves the
-block to the row operators, and so do volatile expressions, subqueries and host code.
-DISTINCT over projections that no fold program has numbers its rows in the same way.
-Under a query-memory limit (`group_footprint.rb`) the entries of the groups, their DISTINCT values and their
-rows are added up set by set, in a statement that may spill with the running values as well, and the most that
-the row operators would have held is reserved at the end. What an aggregate keeps of its inputs is added to the
-group of each, and what it holds once more to finish a group, after a sort, counts when that group leaves. What
-would not fit or would move to scratch stays with the row operators, and in a statement that may spill so do
-`json_object_agg` and aggregates over arrays.
-In a statement that may spill, or under a limit, a fold over one table that no program has takes the rows its
-scan leaves in this way too, provided that all of them fit within work_mem and what is left of the memory limit.
-The account then gives the rows back and holds only the groups, since the row lanes fold each row as they read
-it. Otherwise the groups go to scratch as they grow.
-A running text or decimal can become shorter: a sum by a value of the other sign, the least or greatest value by
-one with fewer digits or characters. A pass over the rows then finds the most that the groups held. Over a scan
-each fold settles its own change, over rows in memory the folds of a row do so together (memory.md §6.6).
+block to the row operators, and so do volatile expressions, subqueries and host code. DISTINCT over
+projections that no fold program has numbers its rows in the same way. Under a query-memory limit
+(`group_footprint.rb`) the entries of the groups, their DISTINCT values and their rows are added up set by
+set, in a statement that may spill with the running values as well, and the most that the row operators would
+have held is reserved at the end. What an aggregate keeps of its inputs is added to the group of each, and
+what it holds once more to finish a group, after a sort, counts when that group leaves. What would not fit or
+would move to scratch stays with the row operators, and in a statement that may spill so do `json_object_agg`
+and aggregates over arrays. In a statement that may spill, or under a limit, a fold over one table that no
+program has takes the rows its scan leaves in this way too, provided that all of them fit within work_mem and
+what is left of the memory limit. The account then gives the rows back and holds only the groups, since the
+row lanes fold each row as they read it. Otherwise the groups go to scratch as they grow. A running text or
+decimal can become shorter: a sum by a value of the other sign, the least or greatest value by one with fewer
+digits or characters. A pass over the rows then finds the most that the groups held. Over a scan each fold
+settles its own change, over rows in memory the folds of a row do so together (memory.md §6.6). A CUBE can
+stand for thousands of sets, so what is owed and held is compared with the limits after each set and before
+each aggregate.
 
 A filter over such rows without a program of its own block, as over the rows of a CTE or a join, tests them in
 a program of its own. The subqueries that its first row asks for run before it.

@@ -170,7 +170,13 @@ module JedNative
         keys = @plan.group_keys.each_with_index.map { |slot, index| positions[index] ? kept[slot] : Array.new(firsts.length) }
         rows = [*keys, *results, *masks.map { |mask| Array.new(firsts.length, mask) }].transpose
         @footprint&.close(rows, @together)
+        test
         rows
+      end
+
+      # There may be thousands of sets, and as many aggregates, so none goes on once a limit is reached.
+      def test
+        raise Declined if @engine.cost_limited? && @owed >= @engine.cost_headroom || @footprint && !@footprint.fits?
       end
 
       # Input columns ------------------------------------------------------
@@ -265,6 +271,7 @@ module JedNative
         elsif operands.order then numbers = KeyOrder.gather(numbers, operands.order)
         end
         @owed += operands.units
+        test
         @totals = @packed = nil
         results = fold(call, values, numbers, count)
         @footprint&.states(call, values.first, @totals, results, rows: rows, packed: @packed)
