@@ -76,7 +76,7 @@ module NativeTypedOperatorsTests
     def limit = pick('', '', " LIMIT #{@random.rand(20)}", " LIMIT #{@random.rand(20)} OFFSET #{@random.rand(9)}")
 
     def condition(prefix = '')
-      case @random.rand(10)
+      case @random.rand(12)
       when 0, 1 then "#{prefix}a #{pick('<', '>', '=')} #{@random.rand(8) - 3}"
       when 2 then "#{prefix}c > 'b'"
       when 3 then "#{prefix}id BETWEEN #{@random.rand(100)} AND #{100 + @random.rand(400)}"
@@ -84,6 +84,9 @@ module NativeTypedOperatorsTests
       when 5 then "100 / (#{prefix}a + #{pick(1, 40)}) > 2"
       when 6 then "lower(#{prefix}c) <> 'a1'"
       when 7, 8 then pattern(prefix)
+      when 9, 10
+        free = "#{prefix}free #{pick('', '', '* 2', '- 0.75', "+ #{prefix}n", "* #{prefix}a", '/ 3')}"
+        "#{free} #{pick('<', '>=', '=', '<>')} #{pick('1', '2.5', '-3', "#{prefix}n", "#{prefix}a", "#{prefix}free")}#{pick('', " AND 100 / (#{prefix}a + #{pick(1, 40)}) > 2")}"
       else "#{prefix}b IS NOT NULL OR #{prefix}flag"
       end
     end

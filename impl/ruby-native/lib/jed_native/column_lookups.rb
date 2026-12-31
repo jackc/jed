@@ -85,6 +85,9 @@ module JedNative
 
       def value = ColumnForms.raw(@expression.type, @ran.first)
 
+      # The same as the evaluator has it.
+      def whole = @ran.first
+
       # What a decimal of scale `scale` is compared by: the Integer that twice its coefficient compares
       # with as the values do, the largest magnitude of a coefficient that has no more digit groups than
       # this value at their common scale, those groups less one, and the factor to that scale.

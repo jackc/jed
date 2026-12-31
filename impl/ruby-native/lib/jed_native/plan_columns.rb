@@ -12,7 +12,7 @@ module JedNative
 
       # `priced` is for a projection that streams (column_stream.rb).
       def initialize(engine, plan, priced: false)
-        prepare(engine, plan.relations.first.stored[:columns], plan.residual_filter, existence: ColumnLookups.existence(plan))
+        prepare(engine, plan.relations.first.stored[:columns], plan.residual_filter, existence: ColumnLookups.existence(plan), scales: true)
         @parts = ColumnPlan.parts(plan)
         if plan.aggregate
           describe_folds(engine, plan)
@@ -25,7 +25,7 @@ module JedNative
 
       # Whether `plan` has the block this was made for, and streams it or not as that one did.
       def runs?(plan, priced)
-        (plan.aggregate || priced == @priced) && plan.relations.first.stored[:columns].equal?(@definitions) && ColumnPlan.same?(@parts, ColumnPlan.parts(plan))
+        (plan.aggregate || priced == @priced) && plan.relations.first.stored[:columns].equal?(@stored) && ColumnPlan.same?(@parts, ColumnPlan.parts(plan))
       end
 
       # What a block computes, whichever way it reads its table.
@@ -139,9 +139,11 @@ module JedNative
 
       private
 
-      def prepare(engine, definitions, filter, existence: nil)
+      # With `scales` the program takes a decimal column that may have several of them as the evaluator reads it.
+      def prepare(engine, definitions, filter, existence: nil, scales: false)
         @types, @existence = engine.instance_variable_get(:@types), existence
-        @definitions, @filter = definitions, filter
+        @stored, @filter = definitions, filter
+        @definitions = scales ? definitions.map { |column| ColumnForms.free_decimal?(column) ? column.merge(plain: true) : column } : definitions
         @uses = 0
         @layouts, @kernels = {}, {}
       end

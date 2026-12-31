@@ -15,7 +15,7 @@ module JedNative
 
       # `existence` holds the hashed EXISTS nodes of a filter over the whole input row.
       def initialize(engine, definitions, filter, existence: nil)
-        prepare(engine, definitions, nil, existence: existence)
+        prepare(engine, definitions, nil, existence: existence, scales: true)
         @openings, @outputs = [], :slots
         steps = ScanPlan.steps(filter)
         count = tested(steps, engine)

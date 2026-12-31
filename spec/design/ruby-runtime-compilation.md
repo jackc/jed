@@ -264,9 +264,10 @@ A jsonb that stands whole in its leaf is read from its bytes straight to the eng
 (`stored_jsonb.rb`). A damaged, compressed or external one is left to the page codec. A json is kept as its text,
 which was checked when it was written, and parsed only where something asks for its value.
 
-A numeric column without a precision may have a scale for each value and has no form here. Its values are
-decoded in bulk to the engine's decimals, and kept with the leaf in the same way, for a sort or a stage that
-needs rows.
+A numeric column without a precision may have a scale for each value, so its values are the engine's decimals. They
+are decoded in bulk and kept with the leaf in the same way. A program compares, adds and multiplies them as they are,
+and works out the digit groups of each pair, which it knows beforehand only for a column of one scale. Joins and
+grouping keys leave such a column to the row operators.
 
 A program that groups by a float gives up at NaN and at negative zero, which a Ruby `Hash` does not group as
 SQL does. The row operators then run the block from the start, and only their work is charged.

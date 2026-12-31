@@ -26,7 +26,7 @@ module JedNative
     # The typed column of a batch, whose values must all be at hand.
     def typed(batch, ordinal)
       column = batch.column(ordinal)
-      decline if column.nil? || column.stored?
+      decline if column.nil? || column.form == :engine || column.stored?
       column
     end
 

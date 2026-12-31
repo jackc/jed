@@ -37,7 +37,7 @@ module JedNative
       include SortKeys
 
       def initialize(engine, plan, keep)
-        prepare(engine, plan.relations.first.stored[:columns], plan.residual_filter, existence: ColumnLookups.existence(plan))
+        prepare(engine, plan.relations.first.stored[:columns], plan.residual_filter, existence: ColumnLookups.existence(plan), scales: true)
         describe_sort(engine, plan, keep)
       end
     end

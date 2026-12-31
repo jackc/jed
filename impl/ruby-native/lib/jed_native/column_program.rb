@@ -522,7 +522,8 @@ module JedNative
 
     # A number beside a decimal of a scalar subquery, whose scale is known only once it has run.
     def scalar_comparison(operator, operand, expression)
-      raise Unsupported unless scalar?(expression) && (operand.form == :decimal || operand.form == :integer && operand.digits)
+      raise Unsupported unless scalar?(expression) && (%i[decimal engine].include?(operand.form) || operand.form == :integer && operand.digits)
+      return engine_comparison(operator, operand, expression) if operand.form == :engine
       index = lookup(expression) do |name, number|
         line("length#{number}, limit#{number}, groups#{number}, factor#{number} = #{name}.bounds(#{operand.scale})")
       end
@@ -532,6 +533,21 @@ module JedNative
       size = magnitude(operand.code)
       line("#{@work} += #{size} <= limit#{index} ? groups#{index} : ::JedNative::ColumnProgram.groups(#{size} * factor#{index}) - 1")
       line("#{name} = #{operand.code} + #{operand.code} #{COMPARISONS.fetch(operator)} length#{index}")
+      @indent -= 1
+      line('end')
+      Value.new(code: name, form: :boolean, nullable: true)
+    end
+
+    # The same for one of the engine's decimals.
+    def engine_comparison(operator, operand, expression)
+      raise Unsupported if @types.key?('decimal')
+      index = lookup(expression) { |name, number| line("length#{number} = #{name}.whole") }
+      name = local('nil')
+      line("unless #{operand.code}.nil? || length#{index}.nil?")
+      @indent += 1
+      whole_decimal(operand.code)
+      line("#{@work} += ::JedNative::ScalarWork.decimal_units('+', #{operand.code}, length#{index}) - 1")
+      line("#{name} = (#{operand.code} <=> length#{index}) #{COMPARISONS.fetch(operator)} 0")
       @indent -= 1
       line('end')
       Value.new(code: name, form: :boolean, nullable: true)
@@ -673,9 +689,10 @@ module JedNative
       return concatenate(expression, depth) if operator == '||' && expression.type == 'text'
       return datetime_arithmetic(expression, depth) if expression.args.any? { |argument| %w[date timestamp].include?(argument.type) } && !COMPARISONS.key?(operator)
       if FLIPPED.key?(operator) && (side = expression.args.index { |argument| argument.kind == :initplan && argument.type == 'decimal' })
-        return scalar_comparison(side == 1 ? operator : FLIPPED[operator], loaded(expression.args[1 - side], depth + 1), expression.args[side])
+        return scalar_comparison(side == 1 ? operator : FLIPPED[operator], loaded(expression.args[1 - side], depth + 1, leaving: expression.args[1 - side].type == 'decimal'), expression.args[side])
       end
-      left, right = expression.args.map { |argument| loaded(argument, depth + 1) }
+      left, right = expression.args.map { |argument| loaded(argument, depth + 1, leaving: argument.type == 'decimal') }
+      return engine_decimals(expression, left, right) if [left, right].any? { |operand| operand.form == :engine }
       if COMPARISONS.key?(operator)
         same_types!(*expression.args.map(&:type), left, right)
         name = strict(left, right) { |result| compare(result, operator, left, right) }
@@ -771,6 +788,25 @@ module JedNative
         assign(result, "#{a} #{operator} #{b}")
       end
       Value.new(code: name, form: :decimal, scale: scale, digits: digits, nullable: nullable?(left, right))
+    end
+
+    # The same, or a comparison, of the engine's decimals, whose scales may differ.
+    def engine_decimals(expression, left, right)
+      operator = expression.value
+      numbers = expression.args.all? { |argument| argument.type == 'decimal' || INTEGER_DIGITS.key?(argument.type) }
+      raise Unsupported unless numbers && !@types.key?('decimal') && (COMPARISONS.key?(operator) || %w[+ - *].include?(operator))
+      first, second = [left, right].zip(expression.args).map do |operand, argument|
+        next operand if operand.form == :engine
+        next operand.dup.tap { |copy| copy.code = constant(Decimal.parse(argument.value)) } if argument.kind == :literal
+        operand.dup.tap { |copy| copy.code = "::JedNative::Decimal.new(#{operand.code}, #{operand.scale}, check: false)" }
+      end
+      name = strict(left, right) do |result|
+        a, b = [first, second].map { |operand| operand.form == :engine || operand.code.start_with?('constant') ? operand.code : local(operand.code) }
+        [[a, first], [b, second]].each_with_index { |(code, operand), index| whole_decimal(code) if operand.form == :engine && expression.args[index].kind != :column }
+        line("#{@work} += ::JedNative::ScalarWork.decimal_units(#{operator == '*' ? "'*'" : "'+'"}, #{a}, #{b}) - 1")
+        assign(result, COMPARISONS.key?(operator) ? "(#{a} <=> #{b}) #{COMPARISONS.fetch(operator)} 0" : "#{a} #{operator} #{b}")
+      end
+      Value.new(code: name, form: COMPARISONS.key?(operator) ? :boolean : :engine, scale: 0, nullable: nullable?(left, right))
     end
 
     # The scale of a quotient depends on its operands, so it is the engine's value. `digits` bounds its
