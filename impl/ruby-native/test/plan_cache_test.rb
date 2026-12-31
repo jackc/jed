@@ -116,13 +116,18 @@ module NativePlanCacheTests
           [0, expected.last].uniq.each do |ceiling|
             limits = { max_query_memory_bytes: bytes, max_cost: ceiling }
             limits.each { |name, value| session.public_send("#{name}=", value) }
-            assert(outcome(session, :query_prepared, statement, sql, [key]) == fresh(database, sql, [key], **limits), "a read by key held otherwise with #{key.inspect} under #{limits}: #{sql}")
+            %i[query_prepared execute_prepared].each do |api|
+              assert(outcome(session, api, statement, sql, [key]) == fresh(database, sql, [key], api: api, **limits), "a read by key held otherwise with #{key.inspect} under #{limits}, #{api}: #{sql}")
+            end
           end
         end
         session.max_query_memory_bytes = session.max_cost = 0
       end
       cursor = session.query_prepared(statement, 1)
       assert(cursor.is_a?(JedNative::KeyedRows), "a read by key took the general cursor: #{sql}")
+      eager = session.send(:eager_cursor, statement, [1])
+      assert(eager.is_a?(JedNative::KeyedRows), "an eager read by key took the general executor: #{sql}")
+      eager.close
       expected = fresh(database, sql, [1])
       writer.execute('BEGIN')
       %w[pk_a pk_b pk_c].each { |table| writer.execute("DELETE FROM #{table}") }

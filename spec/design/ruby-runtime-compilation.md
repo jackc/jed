@@ -523,8 +523,8 @@ types are all immutable hands out the engine's values without copying them. The 
 column names, since Ruby keeps an instance variable of an Array outside the object at several times the cost
 of the row; at most 256 such classes are kept.
 
-**Reads by key.** A kept plan that can find only one row, a table read by its whole integer key and up to
-seven more joined by theirs, runs without the general cursor once the statement has run: no Fiber, and an
+**Reads by key.** A kept plan that can find only one row, a table read by its whole integer key and up to seven
+more joined by theirs, runs without the general cursor or executor once the statement has run: no Fiber, and an
 engine copy that shares the catalogs (`keyed_rows.rb`). It evaluates its expressions with the evaluator, takes
 the steps of the general lanes in their order, and so pays the same under every ceiling. Under a query-memory
 limit it reserves the bytes that those lanes would hold for its one row, stage by stage (`keyed_footprint.rb`).

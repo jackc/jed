@@ -14,12 +14,17 @@ module JedNative
     # `stages` answers keyed_stage with a cost ceiling and without.
     KeyedRead = Struct.new(:lookups, :width, :residual, :slots, :sort, :stages)
 
+    # Whether a kept plan of the statement may read by key.
+    def keyed_statement?(statement)
+      ast = @native_domain_routes&.[](statement)&.first
+      kept = ast && @native_execution_plans&.[](ast)
+      kept&.admitted && (kept.rested? || kept.plans.any? { |custom| keyed_program(custom.plan, ast) })
+    end
+
     # The read a kept plan of this statement makes, with the statement's names, types and parameters.
     def keyed_read(statement, params)
       return unless @outer.empty? && @ctes.empty?
-      ast = @native_domain_routes&.[](statement)&.first
-      kept = ast && @native_execution_plans&.[](ast)
-      return unless kept&.admitted && (kept.rested? || kept.plans.any? { |custom| keyed_program(custom.plan, ast) })
+      return unless keyed_statement?(statement)
       ast, binding, metadata = cursor_metadata(statement)
       return unless binding.reusable_bound_values?
       bound = binding.admit(params)
