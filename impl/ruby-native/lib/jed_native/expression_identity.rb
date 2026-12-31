@@ -43,7 +43,7 @@ module JedNative
       METADATA.fetch(left.kind, NO_METADATA).each do |name|
         return false unless same_part?(metadata_part(left, name), metadata_part(right, name), written)
       end
-      return false if written && left.kind == :cast && written_type(left) != written_type(right)
+      return false if written && written_form(left) != written_form(right)
 
       same_part?(left.args || NO_METADATA, right.args || NO_METADATA, written)
     end
@@ -51,7 +51,7 @@ module JedNative
     # The same rule as a hash key.
     def aggregate_expression_key(expression)
       metadata = METADATA.fetch(expression.kind, NO_METADATA).map { |name| part_key(metadata_part(expression, name)) }
-      metadata << written_type(expression) if expression.kind == :cast
+      metadata << written_form(expression)
       [expression.kind, expression.type, part_key(expression.value), metadata, part_key(expression.args || NO_METADATA)]
     end
 
@@ -61,7 +61,16 @@ module JedNative
         !!(left.extra&.dig(:native_body_type) || right.extra&.dig(:native_body_type))
     end
 
-    def written_type(cast) = cast.extra.is_a?(Hash) ? cast.extra[:type] : nil
+    # The name a cast gives its type, and whether a constant is a bare one: a cast of 'a' to text is the
+    # same constant written another way.
+    def written_form(expression)
+      return unless expression.extra.is_a?(Hash)
+
+      case expression.kind
+      when :cast then expression.extra[:type]
+      when :literal then !!expression.extra[:untyped]
+      end
+    end
 
     def metadata_part(expression, name)
       value = expression.extra.is_a?(Hash) ? expression.extra[name] : nil

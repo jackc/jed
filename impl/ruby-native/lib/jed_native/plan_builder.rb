@@ -569,7 +569,7 @@ module JedNative
       # A key the primary key implies compares nothing: the primary key tells its groups apart.
       own = @engine.send(:expand_grouping_sets, explicit).flatten(1).map { |node| compile(node, scope) }
       require_equality(own)
-      frame[:constant_keys] = frame[:keys].any? { |key| key.kind == :literal }
+      frame[:constant_keys] = frame[:keys].any? { |key| key.kind != :column && @engine.send(:expression_nodes, key).any? { |part| part.kind == :literal } }
       frame[:explicit_keys] = explicit.any? { |node| %i[rollup cube grouping_sets].include?(node[:kind]) } ? frame[:keys].length : explicit.map { |node| written_key(node, scope) }.uniq.length
     end
 
@@ -681,15 +681,15 @@ module JedNative
       copy
     end
 
-    # The grouping key an expression is, by what was written: folded, a constant key is any constant.
+    # The grouping key an expression is, by what was written: folded, 1 + 1 and 2 are one constant.
     def grouping_position(expression, frame)
       return frame[:identities].index(@engine.send(:aggregate_expression_key, expression)) if frame[:constant_keys]
 
       frame[:keys].index { |key| same_written?(key, expression) } unless expression.kind == :literal
     end
 
-    # Compiles an expression that is then lifted to the grouped row. A constant key is NULL where a
-    # grouping set leaves it out, so with one among the keys nothing folds before the keys are found.
+    # Compiles an expression that is then lifted to the grouped row. A key is NULL where a grouping set
+    # leaves it out, so with a constant in one nothing folds before the keys are found.
     def compile_output(node, frame) = frame[:constant_keys] ? resolve(node, frame[:scope]) : compile(node, frame[:scope])
 
     def lift_output(expression, plan, frame)

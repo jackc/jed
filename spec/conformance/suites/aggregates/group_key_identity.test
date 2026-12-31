@@ -1,7 +1,7 @@
 # What makes two expressions one key (spec/design/aggregates.md §15). A key's constants, quantifiers, subscripts,
 # modifiers and predicates' options are part of it, and parentheses are not. A grouped output
 # column that differs from every key in one of them is an ungrouped column (42803).
-# requires: ddl.create_table, ddl.primary_key, dml.insert, query.select, query.distinct, query.aggregates, query.aggregate_distinct, query.aggregate_order_by, query.group_by, query.group_by_expr, query.having, query.order_by, query.distinct_on, func.string_agg, expr.coalesce, expr.in_list, expr.is_json, func.array_quantified, cast.explicit, types.i32, types.text, types.decimal, types.array, types.jsonb
+# requires: ddl.create_table, ddl.primary_key, dml.insert, query.select, query.distinct, query.aggregates, query.aggregate_distinct, query.aggregate_order_by, query.group_by, query.group_by_expr, query.grouping_sets, query.having, query.order_by, query.distinct_on, func.string_agg, expr.coalesce, expr.in_list, expr.is_json, func.array_quantified, cast.explicit, types.i32, types.text, types.decimal, types.array, types.jsonb
 
 statement ok
 CREATE TABLE gk (id int PRIMARY KEY, n int, d numeric, tx text, a int[], j jsonb)
@@ -191,6 +191,52 @@ SELECT count(*) FROM gk GROUP BY d + 1.0 ORDER BY d + 1.00
 
 statement error 42803
 SELECT count(*) FROM gk GROUP BY coalesce(d, 0.0) HAVING coalesce(d, 0.00) > 1
+
+# --- a constant is the one that was written, not its value ----------------------------------------
+
+# A grouping set leaves out the other key, which computes the same value.
+query III rowsort
+SELECT n + 2, n + (1 + 1), count(*) FROM gk GROUP BY GROUPING SETS ((n + 2), (n + (1 + 1)))
+----
+3
+NULL
+2
+4
+NULL
+1
+NULL
+3
+2
+NULL
+4
+1
+
+# This output is computed from n, which the first set leaves out.
+query II rowsort
+SELECT n + (1 + 1), count(*) FROM gk GROUP BY GROUPING SETS ((n + 2), (n))
+----
+3
+2
+4
+1
+NULL
+1
+NULL
+2
+
+# The bare constant is no key, so it is never left out.
+query TTI rowsort
+SELECT 'a'::text, 'a', count(*) FROM gk GROUP BY GROUPING SETS (('a'::text), (n))
+----
+NULL
+a
+1
+NULL
+a
+2
+a
+a
+3
 
 statement ok
 DROP TABLE gk
