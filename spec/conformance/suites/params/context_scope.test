@@ -1,0 +1,129 @@
+# What does and does not give a bare parameter its type (spec/design/api.md §5): each comparison of an
+# IN list on its own, a string literal beside a parameter that is already typed, a dedicated
+# function's slot, and the assignments whose column types only the parameter itself. Each
+# `# params:` record binds host values (conformance.md §1.2).
+# Format + the `requires` directive: ../../../design/conformance.md.
+# requires: harness.params, ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, dml.insert_column_list, dml.insert_select, dml.update, query.select, query.select_no_from, query.where_eq, query.order_by, expr.in_list, expr.coalesce, expr.unary_minus, expr.date_trunc, expr.numeric_transcendental, types.i16, types.i32, types.i64, types.f64, types.decimal, types.text, types.boolean, types.bytea, types.uuid, types.timestamp, types.interval, types.array, types.jsonb, func.unknown_args, func.array_containment, func.jsonb_access, func.bool_and, func.corr, func.string_agg
+
+statement ok
+CREATE TABLE t (id i32 PRIMARY KEY, w i16, n numeric, s text, b bytea, a i32[], g text[], j jsonb)
+
+statement ok
+INSERT INTO t VALUES (1, 1, 1.5, 'a', '\x01', '{1,2}', '{x,y}', '{"k": 1}'), (2, 2, 2, 'b', '\x02', '{3}', '{z}', '[]')
+
+# --- Each element of an IN list is compared on its own ---
+
+# The other element is an i32, and $1 is still the i16 its own comparison makes it.
+# params: 100000
+statement error 22003
+SELECT id FROM t WHERE w IN ($1, id)
+
+# params: 2
+query I nosort
+SELECT id FROM t WHERE id IN ($1, n) ORDER BY id
+----
+2
+
+# --- A string literal beside a typed parameter reads as the parameter's type ---
+
+# params: '\x01'
+query B nosort
+SELECT $1::bytea = '\x01'
+----
+true
+
+# params: 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'
+query BB nosort
+SELECT $1::uuid = 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', $1::uuid IN ('b0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11')
+----
+true
+false
+
+# params: '1 day'
+query B nosort
+SELECT '24:00:00' < $1::interval
+----
+false
+
+# --- A constructor that only parameters fill is a text array ---
+
+# params: 'x'
+query I nosort
+SELECT id FROM t WHERE g @> ARRAY[$1]
+----
+1
+
+# params: 1
+statement error 42883
+SELECT id FROM t WHERE a @> ARRAY[$1]
+
+# --- Dedicated functions and operators type their own slots ---
+
+# params: 'month'
+query T nosort
+SELECT date_trunc($1, '2024-02-29 10:00:00'::timestamp)
+----
+2024-02-01 00:00:00
+
+# params: 1.5
+query D nosort
+SELECT log($1, 1::i32)
+----
+0.0000000000000000
+
+# params: true
+query B nosort
+SELECT bool_and($1)
+----
+true
+
+# params: 1, 2
+query R nosort
+SELECT corr($1, $2)
+----
+NULL
+
+# params: '-'
+query T nosort
+SELECT string_agg(s, $1) FROM t WHERE id = 1
+----
+a
+
+# params: 'k'
+query I nosort
+SELECT id FROM t WHERE j ? $1
+----
+1
+
+# --- A sign or NULL beside it types nothing, and a later occurrence does not reach back ---
+
+# params: 1
+statement error 42725
+SELECT -$1 FROM t WHERE id = $1
+
+# params: 1
+statement error 42725
+SELECT $1 + NULL, $1::i32
+
+# params: 5
+statement error 42725
+INSERT INTO t (id) SELECT -$1
+
+# --- A column types only the parameter assigned to it ---
+
+# params: 5
+statement error 42804
+INSERT INTO t (id) VALUES (coalesce($1, NULL))
+
+# params: 5
+statement error 42804
+INSERT INTO t (id) SELECT coalesce($1, NULL)
+
+# params: 5
+statement error 42804
+UPDATE t SET w = CASE WHEN id = 1 THEN $1 END
+
+# A VALUES row reads no column of the table.
+# params: 5
+statement error 42703
+INSERT INTO t (id, w) VALUES (5, w + $1)

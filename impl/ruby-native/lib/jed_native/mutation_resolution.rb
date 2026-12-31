@@ -34,7 +34,7 @@ module JedNative
       adapted = {}
       projections&.each_with_index do |projection, index|
         node = projection[:expr]
-        next unless index < indices.length && projection_string_adapts?(query, projection, index)
+        next unless index < indices.length && Types.untyped_string?(node) && untyped_item?(query, projection, index)
         next if overridden.include?(indices[index])
         target = stored[:columns][indices[index]][:type]
         next unless string_literal_adapts?(target)
@@ -90,9 +90,10 @@ module JedNative
       STRING_LITERAL_TARGETS.include?(target) || host_type?(target) || !enum_type(target).nil?
     end
 
-    def projection_string_adapts?(query, projection, ordinal)
+    # A bare string literal or parameter whose type the target column still decides: nothing else in the query reads the item.
+    def untyped_item?(query, projection, ordinal)
       node = projection[:expr]
-      return false unless Types.untyped_string?(node)
+      return false unless node[:kind] == :param || Types.untyped_string?(node)
       return false if query[:distinct]
       keys = (query[:group_by] || []) + (query[:order_by] || []).map { |order| order[:expr] }
       keys.none? do |key|

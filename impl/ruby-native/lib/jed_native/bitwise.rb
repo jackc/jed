@@ -94,6 +94,11 @@ module JedNative
       types = [expression(left, scope), expression(right, scope)]
       return super if types.any? { |type| known?(type) && !Types::INTEGER_BITS.key?(type) }
       lt, rt = types
+      # NULL gives a parameter no type.
+      if [left, right].any? { |arg| arg[:kind] == :param } && [left, right].any? { |arg| null_literal?(arg) } && !known?(lt) && !known?(rt)
+        raise Error.new('42725', "operator is not unique: unknown #{op} unknown") if @final
+        return ParameterBindings::UNKNOWN
+      end
       if Bitwise::SHIFTS.include?(op)
         if !known?(lt) && !known?(rt)
           raise Error.new('42725', "operator is not unique: unknown #{op} unknown") if @final

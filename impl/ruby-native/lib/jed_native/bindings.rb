@@ -45,8 +45,7 @@ module JedNative
       @clause_rank = previous
     end
 
-    # True when a parameter argument's known type was fixed only by an
-    # occurrence after this one.
+    # True when the known type of a parameter was fixed only by an occurrence after this one.
     def typed_later?(node)
       return false unless node[:kind] == :param
       first = @first_typed[node[:index] - 1]
@@ -293,8 +292,9 @@ module JedNative
       @metadata_depth = stack_depth + 1
       previous_depth = @scope_depth
       @scope_depth += 1
+      @position_seq += 1
       previous_position = [@position_path, @clause_rank, @position_seq]
-      @position_path = @position_path + [@clause_rank, @position_seq += 1]
+      @position_path += [@clause_rank, @position_seq]
       @clause_rank, @position_seq = 0, 0
       previous_ctes = @ctes.dup
       @engine.cte_planning_order(node).each do |cte|
@@ -316,7 +316,8 @@ module JedNative
         @clause_rank = 2
         output = (node[:columns] || []).each_with_index.flat_map do |projection, output_index|
           expr = star_expression(projection, scope, !(node[:group_by] || []).empty?)
-          assignment(expr, targets&.[](output_index), scope) if targets
+          # INSERT … SELECT types a bare item where it would adapt a string literal (grammar.md §24).
+          constrain(expr, targets[output_index][:type]) if targets&.[](output_index) && @engine.untyped_item?(node, projection, output_index)
           if expr[:kind] == :star
             star_columns(expr, scope)
           elsif expr[:kind] == :field_star
@@ -348,12 +349,12 @@ module JedNative
         raise Error.new('42601', 'VALUES lists must all be the same length') if rows.any? { |row| row.length != width }
         Array.new(width) do |i|
           nodes = rows.map { |row| row[i] }
-          { name: "column#{i + 1}", type: values_type(nodes, outer, targets&.[](i)&.dig(:type)), record_fields: unified_record_fields(nodes, outer) }
+          { name: "column#{i + 1}", type: values_type(nodes, outer), record_fields: unified_record_fields(nodes, outer) }
         end
       when :set_operation, :setop
         expression(node[:limit], outer, 'i64') if node[:limit].is_a?(Hash)
         expression(node[:offset], outer, 'i64') if node[:offset].is_a?(Hash)
-        left, right = statement(node[:left], outer, targets), statement(node[:right], outer, targets)
+        left, right = statement(node[:left], outer), statement(node[:right], outer)
         left.each_with_index.map do |column, i|
           column.merge(type: (right[i] && @engine.set_literal_column(node[:left], node[:right], i, column[:type], right[i][:type])&.first) || common(column[:type], right[i]&.dig(:type)), record_fields: common_record_fields([column[:record_fields], right[i]&.dig(:record_fields)]))
         rescue Error => error
@@ -365,9 +366,12 @@ module JedNative
         scope = @engine.table_columns(table, node[:alias] || node[:table]).map { |column| column.merge(binding_scope: @scope_depth) } + outer
         if node[:kind] == :insert
           columns = node[:columns] ? node[:columns].map { |name| table[:columns].find { |column| column[:name] == name } } : table[:columns]
+          # A VALUES row sees no column, not even those of the table it goes to.
+          named, @validate_names = @validate_names, true
           (node[:rows] || []).each do |row|
-            row.each_with_index { |value, i| assignment(value, columns[i], scope) if columns[i] }
+            row.each_with_index { |value, i| assignment(value, columns[i], outer) if columns[i] }
           end
+          @validate_names = named
           statement(node[:query], outer, columns) if node[:query]
           if (conflict = node[:on_conflict])
             conflict_scope = scope + @engine.table_columns(table, 'excluded')
@@ -406,11 +410,12 @@ module JedNative
       @metadata_depth = stack_depth
     end
 
+    # A column types the parameter assigned to it, bare, signed, in arithmetic or as an array element.
+    # Any other expression has the type it chooses itself (api.md §5).
     def assignment(node, column, scope)
       return unless column
-      constrain(node, column[:type])
       @assigned = node
-      expression(node, scope, column[:type])
+      expression(node, scope, %i[param binary array].include?(node[:kind]) || signed_param(node) ? column[:type] : nil)
     end
 
     def input_columns(node, outer)
@@ -557,25 +562,24 @@ module JedNative
       when :cast
         @engine.require_cast_type(node)
         type = @engine.domain_param_type(Types.normalize(node[:type]))
-        constrain(node[:expr], type)
-        converted(node[:expr], scope, type)
+        expression(node[:expr], scope, type)
         type
       when :binary then binary(node, scope, wanted)
       when :unary
         op = node[:op].to_s
         # A sign chooses its operator by its operand alone, so only a column it is assigned to gives a parameter its type.
-        if signed_param?(node)
+        if (signed = signed_param(node))
           assigned = node.equal?(@assigned) && op == '-'
           @assigned = node[:expr] || node[:operand] if assigned
           wanted = nil unless assigned
         end
         arg = expression(node[:expr] || node[:operand], scope, op == 'not' || Engine::BOOLEAN_TESTS.include?(op) ? 'boolean' : op.start_with?('is ') ? nil : wanted)
-        raise Error.new('42725', "operator is not unique: #{op} unknown") if @final && %w[- ~].include?(op) && !known?(arg)
+        raise Error.new('42725', "operator is not unique: #{op} unknown") if @final && %w[- ~].include?(op) && (!known?(arg) || signed && typed_later?(signed))
         op == 'not' || op.start_with?('is ') ? 'boolean' : arg
       when :call, :function, :srf then function(node, scope, wanted)
       when :json_value, :json_query, :json_exists
-        converted(node[:context], scope, 'jsonb')
-        converted(node[:path], scope, 'jsonpath')
+        expression(node[:context], scope, 'jsonb')
+        expression(node[:path], scope, 'jsonpath')
         (node[:passing] || []).each { |binding| expression(binding[:expr], scope) }
         Types.normalize(node[:returning] || (node[:kind] == :json_exists ? 'boolean' : node[:kind] == :json_query ? 'jsonb' : 'text'))
       when :json_constructor
@@ -595,15 +599,16 @@ module JedNative
           value
         end
         values.unshift(node[:else]) if node[:else] # CASE considers ELSE first (bpchar.md §5)
-        null_text(unify(values, scope, wanted, untyped: 'text'), values)
+        null_text(unify(values, scope, untyped: 'text'), values)
       when :in
-        nodes = [node[:expr] || node[:left]] + (node[:values] || node[:list] || [])
-        unify(nodes, scope, comparison: true, untyped: 'i64')
+        # A list is one comparison for each element (grammar.md §20), so an element says nothing about the type of another.
+        operand = node[:expr] || node[:left]
+        compare_each(operand, '=', node[:values] || node[:list] || [], scope)
         statement(node[:query], scope) if node[:query]
         'boolean'
       when :between
         # Two comparisons: one bound says nothing about the type of the other.
-        [node[:low] || node[:lower], node[:high] || node[:upper]].each { |bound| unify([node[:expr], bound], scope, comparison: true, untyped: 'i64') }
+        compare_each(node[:expr], '>=', [node[:low] || node[:lower], node[:high] || node[:upper]], scope)
         'boolean'
       when :quantified
         left = expression(node[:left], scope)
@@ -644,6 +649,11 @@ module JedNative
       end
     end
 
+    def compare_each(operand, op, elements, scope)
+      return [operand, *elements].each { |part| expression(part, scope) } if @count.zero?
+      elements.each { |element| binary({ kind: :binary, op: op, left: operand, right: element }, scope, nil) }
+    end
+
     def binary(node, scope, wanted)
       op = node[:op].to_s.downcase
       left, right = node.values_at(:left, :right)
@@ -657,13 +667,18 @@ module JedNative
         raise Error.new(target == 'text' ? '42883' : '42804', "#{op} requires #{target}") if types.any? { |type| known?(type) && type != target && !(target == 'text' && type == 'bpchar') }
         return 'boolean'
       end
-      lt, rt = expression(left, scope), expression(right, scope)
+      # A parameter resolves after the operand beside it (functions.md §9.1).
+      if left[:kind] == :param && !%i[param literal].include?(right[:kind])
+        rt, lt = expression(right, scope), expression(left, scope)
+      else
+        lt, rt = expression(left, scope), expression(right, scope)
+      end
       if %w[+ - * / %].include?(op) && [left, right].all? { |operand| Types.untyped_string?(operand) }
         raise Error.new('42725', "operator is not unique: unknown #{op} unknown")
       end
       if Types.untyped_string?(left)
         lt = rt if rt.end_with?('[]') || Types::RANGES.key?(rt)
-        lt = 'interval' if op == '+' && %w[timestamp timestamptz].include?(rt)
+        lt = op == '+' ? 'interval' : rt if %w[+ -].include?(op) && %w[timestamp timestamptz].include?(rt)
         lt = op == '+' ? 'interval' : 'time' if %w[+ -].include?(op) && rt == 'time'
         lt = 'jsonb' if %w[? ?| ?& #-].include?(op)
       end
@@ -675,6 +690,11 @@ module JedNative
         rt = lt if lt.end_with?('[]') || Types::RANGES.key?(lt)
         rt = op == '+' ? 'interval' : lt if %w[+ -].include?(op) && %w[timestamp timestamptz].include?(lt)
         rt = op == '+' ? 'interval' : 'time' if %w[+ -].include?(op) && lt == 'time'
+      end
+      # The operand types of a jsonb operator differ, so neither side types a parameter on the other.
+      if JsonOperations::JSON_ONLY_OPERATORS.include?(op) && [left, right].any? { |arg| arg[:kind] == :param }
+        expression(right, scope, 'text') if op == '?' && lt == 'jsonb'
+        return %w[? ?| ?&].include?(op) ? 'boolean' : %w[->> #>>].include?(op) ? 'text' : lt
       end
       # JSON deletion has heterogeneous operands; it does not use arithmetic's
       # common-type rule. Resolution still validates the operand in compile.
@@ -703,7 +723,7 @@ module JedNative
       end
       # A bare parameter next to NULL has no numeric anchor. Wait for the
       # other occurrences to constrain it before reporting ambiguity.
-      if %w[+ - * / %].include?(op) && !known?(lt) && !known?(rt) &&
+      if %w[+ - * / %].include?(op) && [[left, lt], [right, rt]].all? { |arg, type| !known?(type) || typed_later?(arg) } &&
          [left, right].any? { |arg| arg[:kind] == :param } && [left, right].any? { |arg| arg[:kind] == :literal }
         raise Error.new('42725', 'operator is not unique') if @final
         return UNKNOWN
@@ -714,18 +734,23 @@ module JedNative
         lt = expression(left, scope, 'i64')
         rt = expression(right, scope, 'i64')
       end
-      if %w[= <> != < <= > >=].include?(op)
+      if %w[= <> != < <= > >= is\ distinct\ from is\ not\ distinct\ from].include?(op)
         # Without an operand to type it, a parameter is an i64 (api.md §5).
         lt = rt = expression(left, scope, 'i64') if left[:kind] == :param && !known?(lt) && Types.untyped_string?(right)
         lt = rt = expression(right, scope, 'i64') if right[:kind] == :param && !known?(rt) && Types.untyped_string?(left)
       end
-      lt = expression(left, scope, rt) if @count.positive? && known?(rt) && rt != 'record' && %i[param array].include?(left[:kind])
-      rt = expression(right, scope, lt) if @count.positive? && known?(lt) && lt != 'record' && %i[param array].include?(right[:kind])
+      # The type of NULL says nothing about a parameter, and a literal adapts to it or has no operator.
+      lt = expression(left, scope, rt) if left[:kind] == :param && known?(rt) && !%w[record null].include?(rt) && !Types.untyped_string?(right)
+      rt = expression(right, scope, lt) if right[:kind] == :param && known?(lt) && !%w[record null].include?(lt) && !Types.untyped_string?(left)
+      # PostgreSQL reads a constructor that only parameters fill as text[], so its elements take a type beside a text[] alone.
+      expression(left, scope, rt) if left[:kind] == :array && rt == 'text[]'
+      expression(right, scope, lt) if right[:kind] == :array && lt == 'text[]'
+      return 'boolean' if COMPARISONS.include?(op) && [left, right].any? { |arg| null_literal?(arg) }
       unless known?(lt) || known?(rt)
         lt = expression(left, scope, wanted || 'i64')
         rt = expression(right, scope, wanted || 'i64')
       end
-      return 'boolean' if COMPARISONS.include?(op)
+      return 'boolean' if COMPARISONS.include?(op) || %w[? ?| ?&].include?(op)
       if %w[-> ->> #> #>>].include?(op) && known?(lt) && lt != 'null' && !%w[json jsonb].include?(lt) && !Types.untyped_string?(left)
         raise Error.new('42883', "operator does not exist: #{lt} #{op} #{rt}")
       end
@@ -739,14 +764,15 @@ module JedNative
       end
     end
 
+    def null_literal?(node) = node[:kind] == :literal && node[:value].nil?
+
     # Values that are all NULL are text, as PostgreSQL's select_common_type decides.
     def null_text(type, nodes)
       !known?(type) && nodes.all? { |node| node[:kind] == :literal } ? 'text' : type
     end
 
-    def values_type(nodes, scope, wanted)
-      type = unify(nodes, scope, wanted)
-      wanted ? type : null_text(type, nodes)
+    def values_type(nodes, scope)
+      null_text(unify(nodes, scope), nodes)
     rescue Error => error
       raise @engine.place_column_error(error, nodes, scope)
     end
@@ -786,21 +812,11 @@ module JedNative
       type
     end
 
-    def signed_param?(node)
+    # The parameter below the signs of `node`, if that is all there is.
+    def signed_param(node)
       operand = node
       operand = operand[:expr] || operand[:operand] while operand[:kind] == :unary && %w[- ~].include?(operand[:op].to_s)
-      !operand.equal?(node) && operand[:kind] == :param
-    end
-
-    # An operand of a conversion to `type`. Inputs that choose their own common
-    # type convert to it afterwards.
-    def converted(node, scope, type)
-      chosen = common_type_site?(node) && expression(node, scope)
-      expression(node, scope, type) unless chosen && known?(chosen)
-    end
-
-    def common_type_site?(node)
-      node[:kind] == :case || node[:kind] == :call && %w[coalesce greatest least].include?(node[:name].to_s.downcase)
+      operand if !operand.equal?(node) && operand[:kind] == :param
     end
 
     def container?(type)
@@ -832,7 +848,12 @@ module JedNative
         return type
       end
       if %w[coalesce greatest least].include?(name)
-        return unify(args, scope, wanted, untyped: 'text')
+        return unify(args, scope, untyped: 'text')
+      end
+      if %w[gcd lcm].include?(name) && args.length == 2 && args.any? { |arg| arg[:kind] == :param }
+        types = args.map { |arg| expression(arg, scope) }
+        2.times { |i| types[i] = expression(args[i], scope, known?(types[1 - i]) ? types[1 - i] : 'i64') if args[i][:kind] == :param && !known?(types[i]) }
+        return Functions.return_type(name, types)
       end
       return ScalarEdges.modulo(node) { |operation| expression(operation, scope, wanted) } if name == 'mod' && args.length == 2 && !node[:arg_names]
       return json_path_function(node, name, args, scope) if node[:arg_names]&.any? && JsonPathFunctions.function?(name)
@@ -843,9 +864,14 @@ module JedNative
          AggregateExecution::OVERLOADED_UNARY.include?(name)
         raise Error.new('42725', "function #{name}(unknown) is not unique")
       end
-      if (dedicated = DEDICATED_ARGUMENTS[name])
+      dedicated = name == 'string_agg' ? [types.include?('bytea') ? 'bytea' : 'text'] : DEDICATED_ARGUMENTS[name]
+      if dedicated
+        if name.start_with?('json')
+          fits = args.length <= dedicated.length && args.each_index.all? { |i| !known?(types[i]) || types[i] == 'null' || Types.untyped_string?(args[i]) || types[i] == dedicated[i] }
+          raise Error.new('42883', "function #{name} has no matching overload") unless fits
+        end
         args.each_with_index do |arg, index|
-          slot = dedicated[[index, dedicated.length - 1].min]
+          next unless (slot = dedicated[[index, dedicated.length - 1].min])
           types[index] = expression(arg, scope, slot) if arg[:kind] == :param && !known?(types[index])
           if Types.untyped_string?(arg)
             types[index] = slot
@@ -867,7 +893,9 @@ module JedNative
             !known?(type) || family_match?(family, type, promote, types) || name == 'div' && Functions.family(type) == 'integer'
           end
         end
-        if candidates.empty?
+        if candidates.empty? && (coerced = coerced_types(node, name, args, types, scope))
+          return Functions.return_type(name, coerced)
+        elsif candidates.empty?
           conflict = args.each_with_index.any? do |arg, index|
             arg[:kind] == :param && known?(types[index]) && signatures.none? do |signature|
               family = signature[0][[index, signature[0].length - 1].min]
@@ -904,6 +932,20 @@ module JedNative
       text_elements(Functions.return_type(name, types))
     end
 
+    # The argument types of a call that matches no row as written but does with converted arguments (arg-coercion.md §4).
+    def coerced_types(node, name, args, types, scope)
+      return unless ArgCoercion.eligible?(node)
+      sources = args.each_with_index.map { |arg, index| known?(types[index]) ? ArgCoercion.source(arg[:kind], arg[:untyped], types[index], arg[:value]) : [:unknown] }
+      return unless (candidate = ArgCoercion.select(name, sources, types))
+      types.each_with_index.map do |type, index|
+        target = candidate.targets[index]&.first
+        expression(args[index], scope, target) if target && args[index][:kind] == :param && !known?(type)
+        target || type
+      end
+    rescue Error => error
+      raise if @final || error.sqlstate != '42725'
+    end
+
     # The JSON path functions take named arguments, in any order.
     def json_path_function(node, name, args, scope)
       slots = DEDICATED_ARGUMENTS.fetch(name)
@@ -930,12 +972,15 @@ module JedNative
 
     # Dedicated resolvers' concrete slots (functions.md §9.1).
     DEDICATED_ARGUMENTS = {
+      'date_trunc' => ['text', nil, 'text'],
       'jsonb_set' => %w[jsonb text[] jsonb boolean],
       'jsonb_insert' => %w[jsonb text[] jsonb boolean],
       'jsonb_set_lax' => %w[jsonb text[] jsonb boolean text],
       'json_object' => %w[text[] text[]]
     }.merge(%w[jsonb_path_exists jsonb_path_match jsonb_path_query jsonb_path_query_array jsonb_path_query_first]
-      .flat_map { |name| [name, "#{name}_tz"] }.to_h { |name| [name, %w[jsonb jsonpath jsonb boolean]] }).freeze
+      .flat_map { |name| [name, "#{name}_tz"] }.to_h { |name| [name, %w[jsonb jsonpath jsonb boolean]] })
+      .merge(%w[bool_and bool_or every].to_h { |name| [name, %w[boolean]] })
+      .merge(AggregateExecution::PAIRS.to_h { |name| [name, %w[f64 f64]] }).freeze
 
     # A polymorphic slot takes the type the other arguments fix; with nothing
     # to fix it an anycompatible family is text and a strict one 42804.

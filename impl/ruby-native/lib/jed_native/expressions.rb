@@ -114,7 +114,9 @@ module JedNative
           next if Types::INTEGER_BITS.key?(constant.type) && Types::INTEGER_BITS.key?(other.type)
           next if %w[f32 f64].include?(other.type) && %w[i16 i32 i64 decimal].include?(constant.type)
         end
-        next if %i[literal param].include?(other.kind) || other.type == 'unknown'
+        next if other.kind == :literal || other.type == 'unknown'
+        # A bound value chooses no operator, but a string literal reads as the type of the parameter beside it.
+        next if other.kind == :param && !(constant.kind == :literal && constant.value.is_a?(String))
         # A composite reads no bare literal (composite.md §5).
         next if (other.type == 'record[]' || @types.key?(other.type)) && constant.kind == :literal
         numeric = %w[i16 i32 i64 f32 f64 decimal]
