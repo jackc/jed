@@ -16,6 +16,7 @@ module JedNative
 
     def explain_query(statement)
       inner = statement[:statement]
+      validate_cte_structure(inner, true)
       old_types, old_active = @native_binding_types, @native_binding_active
       binding = ParameterBindings.new(self, inner).resolve
       if statement[:analyze] || !@params.empty?

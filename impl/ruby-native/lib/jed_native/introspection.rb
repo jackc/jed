@@ -44,6 +44,10 @@ module JedNative
       Relation.new(columns: columns, rows: rows)
     end
 
+    def refuse_system_relation(name, action = 'modify')
+      raise Error.new('42809', "cannot #{action} system relation \"#{name}\"") if introspection_relation?(name)
+    end
+
     def dispatch(statement)
       kind = statement[:kind]
       targets = case kind
@@ -52,10 +56,8 @@ module JedNative
                 when :alter_table, :alter_view, :alter_matview, :refresh_matview then [statement[:name]]
                 else []
                 end
-      if (name = targets.find { |target| introspection_relation?(target) })
-        action = %i[drop_table drop_view drop_matview].include?(kind) ? 'drop' : 'modify'
-        raise Error.new('42809', "cannot #{action} system relation \"#{name}\"")
-      end
+      action = %i[drop_table drop_view drop_matview].include?(kind) ? 'drop' : 'modify'
+      targets.each { |target| refuse_system_relation(target, action) }
       if %i[create_table create_view create_matview create_index create_sequence create_type].include?(kind)
         table(statement[:table]) if kind == :create_index
         check_reserved_catalog_name(statement[:name], kind.to_s.delete_prefix('create_'))

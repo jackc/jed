@@ -147,6 +147,7 @@ module JedNative
 
     def plan_merge(original)
       @engine.send(:refuse_matview_write, original[:table])
+      @engine.send(:refuse_system_relation, original[:table])
       statement, view = @engine.send(:merge_target_statement, original)
       merge = @engine.send(:merge_prepare, statement, view)
       plan = plan_merge_loop(merge)

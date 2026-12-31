@@ -138,7 +138,7 @@ module JedNative
         function ||= kind.to_s if FunctionCatalog::SIGNATURES.key?(kind.to_s)
         if function
           require_privilege(function, :execute, function: true) if FunctionCatalog::SIGNATURES.key?(function) || Functions::AGGREGATES.include?(function) || Functions::WINDOWS.include?(function)
-          if @read_only && %w[nextval setval].include?(function)
+          if @read_only && !only_explained? && %w[nextval setval].include?(function)
             argument = node[:args]&.first
             name = argument && argument[:kind] == :literal && argument[:value]
             sequence = name.is_a?(String) && @sequences[sequence_name(name)]
@@ -151,6 +151,12 @@ module JedNative
           authorize_node(child, ctes, tables, seen_views)
         end
       end
+    end
+
+    # An EXPLAIN without ANALYZE runs nothing, so it is no write.
+    def only_explained?
+      running = @underway.running_statement
+      !running.nil? && running[:kind] == :explain && !running[:analyze]
     end
 
     # TRUNCATE is a write: DELETE on every table it empties (session.md §5.3).

@@ -1,0 +1,27 @@
+# skip: disk — a transaction spanning records cannot survive the disk-mode per-record reopen (spec/design/conformance.md §3).
+# EXPLAIN runs nothing, so a read-only transaction explains a write; with ANALYZE it is one.
+# requires: ddl.create_table, ddl.primary_key, ddl.sequence, func.sequence, txn.explicit, txn.read_only, query.explain, query.explain_analyze, dml.explain, dml.update, query.select, query.select_no_from, types.i32
+
+statement ok
+CREATE TABLE t (id i32 PRIMARY KEY, v i32)
+
+statement ok
+CREATE SEQUENCE s
+
+statement ok
+BEGIN READ ONLY
+
+statement ok
+EXPLAIN SELECT nextval('s')
+
+statement ok
+EXPLAIN SELECT id FROM t WHERE nextval('s') = 1
+
+statement ok
+EXPLAIN UPDATE t SET v = 1
+
+statement error 25006
+EXPLAIN ANALYZE SELECT nextval('s')
+
+statement ok
+ROLLBACK

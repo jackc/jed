@@ -1,0 +1,26 @@
+# EXPLAIN refuses a WITH list that the statement itself is refused for.
+# requires: ddl.create_table, ddl.primary_key, query.cte, query.cte_recursive, query.cte_data_modifying, dml.insert, dml.delete, dml.returning, query.explain, dml.explain, query.select, query.select_no_from, query.union, query.derived_table, query.limit, query.aggregates, types.i32
+
+statement ok
+CREATE TABLE t (id i32 PRIMARY KEY, v i32)
+
+statement error 42712
+EXPLAIN WITH q AS (SELECT 1), q AS (SELECT 2) SELECT 1
+
+statement error 42712
+EXPLAIN SELECT * FROM (WITH q AS (SELECT 1), q AS (SELECT 2) SELECT 1) s
+
+statement error 42712
+EXPLAIN WITH q AS (SELECT 1), q AS (SELECT 2) INSERT INTO t VALUES (1, 1)
+
+statement error 0A000
+EXPLAIN SELECT * FROM (WITH q AS (DELETE FROM t RETURNING id) SELECT * FROM q) s
+
+statement error 42P19
+EXPLAIN WITH RECURSIVE q AS (SELECT * FROM q) SELECT * FROM q
+
+statement error 42P19
+EXPLAIN WITH RECURSIVE q(n) AS (SELECT 1 UNION ALL SELECT sum(n) FROM q) SELECT * FROM q
+
+statement error 0A000
+EXPLAIN WITH RECURSIVE q(n) AS (SELECT 1 UNION ALL SELECT n FROM q LIMIT 1) SELECT * FROM q
