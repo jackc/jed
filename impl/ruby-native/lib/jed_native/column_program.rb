@@ -130,7 +130,7 @@ module JedNative
       open_segment('(last - first)')
       stages.each { |stage| emit_stage(stage) }
       filter.is_a?(Array) ? emit_steps(filter) : emit_filter(filter) if filter
-      kept = @segments.last
+      kept = @segment
       kept[:needed] = true
       if folds
         # The rows the filter kept, whose folds are counted apart from it.

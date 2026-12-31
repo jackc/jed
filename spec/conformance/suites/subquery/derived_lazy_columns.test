@@ -1,0 +1,38 @@
+# A derived table whose column is a coalesce or a CASE pays for each of its rows, whichever arm a row takes:
+# 1 page, 257 rows read, 257 evaluations and 257 rows handed on, then what the arm that a row takes and the
+# aggregates around it pay.
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_select, query.select, query.aggregates, query.group_by, query.order_by, query.derived_table, query.set_returning, expr.case, expr.coalesce, expr.arithmetic, types.i32, resource.cost_metering
+
+statement ok
+CREATE TABLE t (id i32 PRIMARY KEY, a i32, b i32)
+
+statement ok
+INSERT INTO t SELECT i, i, CASE WHEN i % 3 = 0 THEN i END FROM generate_series(1, 257) s(i)
+
+# names: count
+# cost: 1030
+query I nosort
+SELECT count(*) FROM (SELECT coalesce(b, a) AS w FROM t) q
+----
+257
+
+# names: count, count, sum
+# cost: 1544
+query III nosort
+SELECT count(w), count(*), sum(w) FROM (SELECT coalesce(b, a) AS w FROM t) q
+----
+257
+257
+33153
+
+# names: w, count
+# cost: 1521
+query II nosort
+SELECT w, count(*) FROM (SELECT CASE WHEN b IS NULL THEN a % 2 ELSE 5 END AS w FROM t) q GROUP BY w ORDER BY w
+----
+0
+86
+1
+86
+5
+85
