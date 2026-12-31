@@ -139,25 +139,34 @@ module JedNative
     # what one owner may hold before it moves to scratch, or nil where none does. An `untested` join leaves its
     # WHERE, and the copy which that makes, to the row lanes.
     def initialize(engine, plan, definitions, hashed, keeps_right, account, budget, untested: false)
-      @plan, @definitions, @hashed, @keeps_right, @budget = plan, definitions, hashed, keeps_right, budget
-      @account, @untested = account, untested
+      @plan, @definitions, @hashed, @keeps_right, @untested = plan, definitions, hashed, keeps_right, untested
       @order = plan.physical.relation_order || plan.relations.each_index.to_a
       @wide = !plan.physical.relation_order.nil? || !budget.nil?
       @touched = plan.relations.each_index.map { |index| engine.flagged_columns(plan.touched[index]) }
-      @scanned = plan.relations.each_index.to_h { |index| [index, 0] }
-      @tables = Array.new(@order.length - 1, 0)
-      @driver = 0
-      @kept = @left = 0
+      @payloads = {}
+      open(account, budget)
     end
 
-    attr_reader :stages, :kept
+    attr_reader :plan, :stages, :kept
+
+    # The same for another run of the join, which shares what only depends on the plan.
+    def again(account, budget) = dup.open(account, budget)
+
+    def open(account, budget)
+      @account, @budget = account, budget
+      @scanned = @plan.relations.each_index.to_h { |index| [index, 0] }
+      @tables = Array.new(@order.length - 1, 0)
+      @driver = @kept = @left = 0
+      self
+    end
+    protected :open
 
     # Begins the account of the join beside the `inputs` that are held already.
     def begin(inputs)
       @room = @account.limit - @account.used
       @computed = inputs.reject { |_, input| input.is_a?(JoinColumns::ReadInput) }
       @computed.each { |index, input| @scanned[index] = input.reserved }
-      @stages = @hashed.each_with_index.map { |keys, step| stage(step + 1, keys) }
+      @stages = @hashed.each_with_index.map { |keys, step| Stage.new(*(@payloads[step] ||= stage(step + 1, keys)), @room) }
     end
 
     # Gives back the inputs once all that the join held has found room, before its rows are held.
@@ -298,23 +307,24 @@ module JedNative
 
     def payload(index, offset)
       relation = @plan.relations[index]
-      (@payloads ||= {})[[index, offset]] ||= begin
+      @payloads[[index, offset]] ||= begin
         slots = @touched[index]
         definitions = @definitions[relation.range]
         Payload.new(Array.new(offset) + definitions, slots.map { |slot| slot + offset })
       end
     end
 
-    def whole = @whole ||= Payload.new(@definitions, slots(@order))
+    def whole = @payloads[:whole] ||= Payload.new(@definitions, slots(@order))
 
     def slots(relations) = relations.flat_map { |index| @touched[index].map { |slot| slot + @plan.relations[index].offset } }
 
+    # What a stage is made from.
     def stage(step, hashed)
       index = @order[step]
       relation = @plan.relations[index]
       found = row(relation.width) if @plan.physical.probes[index] || @budget && hashed
       mark = @budget && @keeps_right[step - 1] ? MemorySchedule::ENTRY + LogicalMemory.value_bytes(0) : 0
-      Stage.new(row(width(index)), Payload.new(@definitions, slots(@order.first(step + 1))), found, payload(index, 0), mark, @room)
+      [row(width(index)), Payload.new(@definitions, slots(@order.first(step + 1))), found, payload(index, 0), mark]
     end
   end
 end

@@ -20,11 +20,14 @@ module JedNative
       attr_reader :role, :scans, :tests, :loops, :filter_test, :definitions
       # How many runs in a row left the join to the row lanes.
       attr_accessor :declined
+      # What was found out for the last plan and its parameters, and for a statement that may spill or not.
+      attr_accessor :order_hidden
+      attr_reader :footprints
 
       # `role` is :fold, :project, :sort, :rows, :untested for rows that leave before the WHERE, or :measured
       # for a fold that gets only the rows that pass it, which are accounted for.
       def initialize(engine, plan, role)
-        @role, @declined = role, 0
+        @role, @declined, @footprints = role, 0, {}
         @definitions = JoinPlan.definitions(plan)
         @block = JoinPlan.block(engine, plan, role)
         @scans = plan.relations.each_index.map do |index|
@@ -561,10 +564,14 @@ module JedNative
     private
 
     # Whether a ceiling stops a join alike in whichever order its rows are made. A condition that can fail
-    # may do so before the ceiling or after it.
-    def join_order_hidden?(plan, join, untested = false)
-      [*block_facts(plan).filters, *join.on_steps(plan)].compact.all? { |condition| trap_free?(condition, subqueries: true) } &&
-        (untested || plan.residual_filter.nil? || trap_free?(plan.residual_filter, subqueries: true))
+    # may do so before the ceiling or after it. The body of a subquery asks again with the same parameters.
+    def join_order_hidden?(plan, join)
+      hidden, asked, params = join.order_hidden
+      return hidden if asked.equal?(plan) && params.equal?(@params)
+      conditions = [*block_facts(plan).filters, *join.on_steps(plan), (plan.residual_filter unless join.untested?)].compact
+      hidden = conditions.all? { |condition| trap_free?(condition, subqueries: true) }
+      join.order_hidden = [hidden, plan, @params]
+      hidden
     end
 
     # Runs a block over the frames of a join, or answers nil with nothing charged.
@@ -572,8 +579,8 @@ module JedNative
       return if @underway.held_inputs&.key?(plan)
       join = join_plan(plan, role) or return
       return if role != :untested && filter_waits?(plan) && !tests_whole_join?(plan)
-      return if join.declined >= MAX_DECLINES || cost_limited? && !join_order_hidden?(plan, join, join.untested?)
-      return if @query_memory && !(join_order_hidden?(plan, join, join.untested?) && measured_join?(plan))
+      return if join.declined >= MAX_DECLINES || cost_limited? && !join_order_hidden?(plan, join)
+      return if @query_memory && !(join_order_hidden?(plan, join) && measured_join?(plan))
       footprint = join_footprint(plan, join) if @query_memory
       inputs = computed_inputs(plan, join, footprint)
       return hold_inputs(plan, inputs) if inputs.value?(nil)
@@ -618,10 +625,15 @@ module JedNative
         relation = plan.relations[join_order(plan).first]
         return GroupedJoinFootprint.new(self, plan, join.definitions, @query_memory, work_mem, probes, waiting_keys(plan, relation, probes))
       end
+      budget = work_mem if @spilling
+      known = join.footprints[budget.nil?]
+      return known.again(@query_memory, budget) if known&.plan.equal?(plan)
       steps = join_order(plan).drop(1).each_with_index.map { |index, step| [join_shape(plan, step, index), plan.physical.probes[index]] }
       hashed = steps.map { |shape, probe| !shape.hash_keys.nil? && probe.nil? }
       keeps_right = steps.map { |shape, probe| %i[right full].include?(shape.kind) && probe.nil? }
-      JoinFootprint.new(self, plan, join.definitions, hashed, keeps_right, @query_memory, (work_mem if @spilling), untested: join.untested?)
+      made = JoinFootprint.new(self, plan, join.definitions, hashed, keeps_right, nil, budget, untested: join.untested?)
+      join.footprints[budget.nil?] = made
+      made.again(@query_memory, budget)
     end
 
     def join_plan(plan, role)
