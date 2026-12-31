@@ -67,7 +67,6 @@ module JedNative
   end
 
   module BpcharTypes
-    LENGTH_MAX = 10_485_760
 
     def infer(value)
       return 'bpchar' if value.is_a?(Bpchar)

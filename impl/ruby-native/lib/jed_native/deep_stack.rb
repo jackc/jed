@@ -6,10 +6,6 @@ module JedNative
   # on another VM stack while retaining the exact recursive evaluation order.
   module DeepStack
     STACK_SLICE = 12
-    # Relation wrappers consume more frames than scalar nodes. Only slice the
-    # materializing source boundary: the root SELECT must yield directly to
-    # its cursor's Fiber, and is deliberately not moved onto another stack.
-    SOURCE_STACK_SLICE = 4
 
     # Whether evaluating it nests deeper than one slice of a stack. A long run of ORs does not
     # (value_lists.rb).

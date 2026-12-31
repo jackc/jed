@@ -249,3 +249,23 @@ SELECT max(length(substring(s from 'w.+'))), min(id) FROM words
 # max_cost: 12494
 statement error 54P01
 SELECT max(length(substring(s from 'w.+'))), min(id) FROM words
+
+statement ok
+CREATE TABLE word_groups (id i32 PRIMARY KEY, k i32, s text)
+
+statement ok
+INSERT INTO word_groups SELECT id, id % 2, 'w' || id FROM probes
+
+statement ok
+CREATE TABLE word_reads (id i32 PRIMARY KEY, k i32)
+
+statement ok
+INSERT INTO word_reads SELECT id, id % 2 FROM probes
+
+# The program is owed for the first run of the subquery only, also where outer rows repeat a value.
+# cost: 5791
+query II nosort
+SELECT count(*), sum(n) FROM (SELECT (SELECT max(length(substring(g.s from 'w.+'))) FROM word_groups g WHERE g.k = r.k) AS n FROM word_reads r) x
+----
+20
+60

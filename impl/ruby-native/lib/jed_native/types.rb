@@ -1229,7 +1229,6 @@ end
 
 module JedNative
   module Types
-    PG_EPOCH_DAYS = 10_957
     module_function
     def storage_value(type, value, composites = {})
       return nil if value.nil?

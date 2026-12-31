@@ -543,7 +543,7 @@ module JedNative
       if key && (rows, held = recall.rows(self, key))
         return body_result(plan, rows, held)
       end
-      spent, lifetime, allocated, mark = @cost, @session_cost.total, @scalar_bytes, values_mark
+      spent, lifetime, mark = @cost, @session_cost.total, values_mark
       rows = catch(JoinFrames::DECLINED) { body.rows(self) }
       # What bounds cost to evaluate is charged as they are.
       unless rows
@@ -552,7 +552,8 @@ module JedNative
       end
       body.ran(!rows.nil?)
       return unless rows
-      recall.keep(key, rows, @cost - spent, body.held, body.exact?) if key && @scalar_bytes == allocated
+      # What it allocated, or paid for a pattern, is not owed again in the same way.
+      recall.keep(key, rows, @cost - spent, body.held, body.exact?) if key && values_mark == mark
       body_result(plan, rows, body.held)
     end
 
