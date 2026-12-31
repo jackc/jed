@@ -8,7 +8,7 @@ module JedNative
   module PointCursorPlanning
     PointRead = Struct.new(:expression, :index, :minimum, :maximum, :pages, keyword_init: true)
     PointCursorPlan = Struct.new(:table, :binding, :filter, :point, :scan_columns, :names, :types, :ordinals,
-      :labels, :schema_types, :environment, :timezone, :collation, keyword_init: true) do
+      :schema_types, :environment, :timezone, :collation, keyword_init: true) do
       # What a plan for another version of its table can start from. An open cursor may still read this one.
       def without_rows = dup.tap { |plan| plan.table, plan.point = table.slice(:columns, :constraints), nil }
     end
@@ -57,7 +57,6 @@ module JedNative
           plan.names = names.map { |name| name.dup.freeze }.freeze
           plan.types = (metadata ? metadata.map { |column| column[:type] } : expressions.map(&:type)).map { |type| type.dup.freeze }.freeze
           plan.ordinals = expressions.map(&:value).freeze
-          plan.labels = expressions.map { |expression| expression.instance_variable_get(:@native_collation) }.freeze
         end
       end
       StatementMemory.make_room(@kept.point_cursor_plans, statement)
@@ -216,8 +215,7 @@ module JedNative
       charge_checked(1) # row_produced, before projection/decode
       observed(1, 1)
       values = Array.new(@plan.ordinals.length) do |index|
-        column = @plan.ordinals[index]
-        HostValues.copy(CollationRules.wrap(row[column], @plan.labels[index]))
+        HostValues.copy(row[@plan.ordinals[index]])
       end
       refuse_memory if @account && @collecting && !@account.reserve(LogicalMemory.row_bytes(values))
       Row.of(@plan.names)[*values]

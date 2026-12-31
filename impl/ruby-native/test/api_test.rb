@@ -21,6 +21,21 @@ module NativeApiTests
     raise "expected #{code}, got success"
   end
 
+  # A value that a statement returns can be given back, whatever the engine attached to it.
+  def returned_values_are_parameters(db)
+    db.execute('CREATE TABLE texts (id i32 PRIMARY KEY, t text, c char(4), a text[], b char(4)[])')
+    db.execute("INSERT INTO texts VALUES (1, 'x' COLLATE \"C\", 'x', '{x}', '{x}')")
+    %w[t c a b].each do |column|
+      ["#{column} FROM texts WHERE id = 1", "#{column} FROM texts", "#{column} COLLATE \"C\" FROM texts", "(SELECT max(#{column}) FROM texts)"].each do |query|
+        %i[query execute].each do |read|
+          value = db.public_send(read, "SELECT #{query}").to_a[0][0]
+          found = db.query("SELECT id FROM texts WHERE #{column} = $1", value).to_a
+          assert(found == [[1]], "#{query} by #{read} returned #{value.class}")
+        end
+      end
+    end
+  end
+
   def run
     JedNative.memory do |db|
       db = db.session
@@ -80,6 +95,7 @@ module NativeApiTests
       assert(db.query_prepared(filtered, true).rows == [[nil]], 'a parameter in the FILTER of an ordered-set aggregate')
       no_nulls = db.prepare('UPDATE empty_bindings SET id = $1')
       error('22003') { db.query_prepared(no_nulls, 32768) }
+      returned_values_are_parameters(db)
     end
     puts 'ruby-native API: prepared reuse, binding, schema replacement, transaction and script rollback passed'
   end

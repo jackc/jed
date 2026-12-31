@@ -55,7 +55,6 @@ module NativeCursorColumnarTests
     when JedNative::ArrayValue
       [value.class, value.element_type, value.dimensions, value.lower_bounds, value.map { |item| metadata(item) }]
     when Array then value.map { |item| metadata(item) }
-    when JedNative::CollatedText then [value.class, String.new(value), value.collation_label.to_h]
     when String then [value.class, String.new(value)]
     else value
     end
@@ -80,7 +79,9 @@ module NativeCursorColumnarTests
                 JedNative::ArrayValue.new(['z', nil], element_type: 'text')]
       engine.instance_variable_set(:@tables, tables.merge('labels' => stored.merge(rows: [values, [2, nil, nil, nil]])))
       first, second = metadata(cursor.each.to_a)
-      assert(first[0][2][:name] == 'unicode' && first[1][2][:name] == 'C', 'gathered text lost its declared collation')
+      text = [String, 'z']
+      list = first[2]
+      assert(first.values_at(0, 1, 3) == [[String, 'ä'], text, [String, 'ä']] && list.last == [text, nil], 'a returned text carries a collation label')
       assert(second == [nil] * 4, 'gathered NULLs changed')
     ensure
       cursor&.close

@@ -26,7 +26,8 @@ module JedNative
     def copy(value, validate: true)
       case value
       when String
-        copy = value.dup
+        # A collation label belongs to one statement's expressions.
+        copy = value.instance_of?(CollatedText) ? String.new(value) : value.dup
         encoding = value.encoding
         unless value.is_a?(Bytea) || encoding == Encoding::BINARY || !validate
           # Naming an encoding makes Ruby forget that it has read the bytes, and it would read them again.
@@ -40,6 +41,7 @@ module JedNative
       when CompositeValue
         CompositeValue.new(value.map { |element| copy(element, validate: validate) }, type_name: value.type_name.dup,
                            field_names: value.field_names&.map(&:dup), field_types: value.field_types&.map(&:dup))
+      when CollatedBpchar then Bpchar.new(value.text)
       when Array then value.map { |element| copy(element, validate: validate) }
       when Hash then value.to_h { |key, element| [copy(key, validate: validate), copy(element, validate: validate)] }
       when JsonValue

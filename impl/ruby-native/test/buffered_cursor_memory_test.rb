@@ -57,10 +57,10 @@ module NativeBufferedCursorMemoryTests
       session.execute('CREATE TABLE labeled_t(id i32 PRIMARY KEY, v text COLLATE "unicode", pad text)')
       session.execute("INSERT INTO labeled_t VALUES (1, 'a', 'xxxxxxxxxx'), (2, 'bb', 'yyyyyyyyyy'), (3, NULL, 'zzzzzzzzzz')")
       cases = [
-        ["VALUES ('ä' COLLATE \"unicode\"), ('z' COLLATE \"unicode\")", 131, [['ä'], ['z']], [131, 131], 0],
-        ['WITH c AS MATERIALIZED (SELECT id, v FROM labeled_t) SELECT * FROM c', 873, [[1, 'a'], [2, 'bb'], [3, nil]], [194, 96, 0], 1]
+        ["VALUES ('ä' COLLATE \"unicode\"), ('z' COLLATE \"unicode\")", 131, [['ä'], ['z']], [131, 131]],
+        ['WITH c AS MATERIALIZED (SELECT id, v FROM labeled_t) SELECT * FROM c', 873, [[1, 'a'], [2, 'bb'], [3, nil]], [194, 96, 0]]
       ]
-      cases.each do |sql, allowance, expected, remaining, text_index|
+      cases.each_with_index do |(sql, allowance, expected, remaining), place|
         session.max_query_memory_bytes = allowance
         cursor = session.query(sql)
         execution = cursor.instance_variable_get(:@engine)
@@ -69,13 +69,11 @@ module NativeBufferedCursorMemoryTests
           actual = cursor.next
           account ||= execution.instance_variable_get(:@query_memory)
           assert(actual == row && account && held(cursor, account) == remaining[index], 'collation decoration lost a suspended buffered owner')
-          text = actual[text_index]
-          assert(!text || (text.is_a?(JedNative::CollatedText) && text.collation_label.name == 'unicode' && text.collation_label.table.equal?(environment.collations['unicode'])), 'buffered transfer changed loaded collation metadata')
         end
         assert(account.peak == allowance, 'loaded collation changed the exact buffer peak')
         cursor.close
         assert(account.used.zero? && database.instance_variable_get(:@pins).empty?, 'decorated buffer retained an account or snapshot')
-        session.max_query_memory_bytes = 2 * allowance if text_index.zero?
+        session.max_query_memory_bytes = 2 * allowance if place.zero?
         assert(session.query(sql).rows == expected, 'loaded collation collector double-counted transferred rows')
         cursor = session.query(sql)
         execution = cursor.instance_variable_get(:@engine)

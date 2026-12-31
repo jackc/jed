@@ -59,8 +59,7 @@ module NativePointCursorTests
     cursor.column_types[1].replace('changed')
     row = cursor.next
     assert(row['label'] == 'minimum' && row['id'] == -32768, 'public metadata changed row-name lookup')
-    assert(row[1].is_a?(JedNative::CollatedText), 'direct text projection lost its collation label')
-    assert(row[2][0].is_a?(JedNative::CollatedText), 'direct text-array projection lost element collation labels')
+    assert(row[1].instance_of?(String) && row[2][0].instance_of?(String), 'a returned text carries what the engine attached to it')
     assert(cursor.cost == expected[1], 'early close would lose point cost')
     row[1].replace('mutated')
     row[2][0].replace('mutated')
