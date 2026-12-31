@@ -595,9 +595,9 @@ module JedNative
         # change session budgets. Their original executor keeps those effects;
         # the lazy API independently retains its captured cursor semantics.
         return unless @engine.send(:scalar_cursor_syntax?, ast, host: false)
-      elsif !@engine.send(:point_cursor_syntax?, ast)
-        return if @engine.capture_plan || @engine.capture_paths || !@engine.keyed_statement?(ast)
-        keyed = true
+      else
+        point, keyed = @engine.send(:point_cursor_syntax?, ast), !@engine.capture_plan && !@engine.capture_paths
+        return unless point || keyed && @engine.keyed_statement?(ast)
       end
       @database.shared_open!
       transient_pin = !@engine.transaction_open? && !@pinned
@@ -607,8 +607,8 @@ module JedNative
       @engine.check_service_roles
       copied = params.map { |value| HostValues.copy(value) }
       begin
-        if keyed then KeyedRows.build(self, statement, copied)
-        else ScalarRows.build(self, statement, copied) || PointRows.build(self, statement, copied)
+        if point.nil? then ScalarRows.build(self, statement, copied)
+        else (PointRows.build(self, statement, copied) if point) || (KeyedRows.build(self, statement, copied) if keyed)
         end
       rescue Error
         # No kernel or SQL work has run. The eager path owns the precedence of

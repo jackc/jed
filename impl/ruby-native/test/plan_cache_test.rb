@@ -38,6 +38,17 @@ module NativePlanCacheTests
     'SELECT a.k, c.w, d.w FROM pk_a a LEFT JOIN pk_b b ON b.id = a.k AND b.v > 10 LEFT JOIN pk_c c ON c.id = b.k JOIN pk_c d ON d.id = a.id WHERE a.id = $1'
   ].freeze
 
+  # The same by keys of other types and of several columns.
+  TUPLES = {
+    'SELECT v, w FROM pt_t WHERE k = $1' => %w[k1 k2 k9 k250 zz],
+    'SELECT upper(w), k FROM pt_t WHERE k = $1 AND v > 1 ORDER BY v' => %w[k1 k2 k250 zz],
+    'SELECT * FROM pt_c WHERE a = $1 AND b = 2' => [1, 2, 7, 999, 2**31 - 1],
+    'SELECT w FROM pt_c WHERE b = 1 AND a = $1 AND w <> \'w3\' LIMIT 1' => [1, 2, 3, 999],
+    'SELECT c.w, t.v, t.w FROM pt_c c LEFT JOIN pt_t t ON t.k = c.w AND t.v < 90 WHERE c.a = $1 AND c.b = 1' => [1, 2, 3, 99, 999],
+    'SELECT d.v FROM pt_d d WHERE d.k = $1' => [1, 2, JedNative::Decimal.parse('2.50'), JedNative::Decimal.parse('9.1')],
+    'SELECT u.v, c.w FROM pt_u u JOIN pt_c c ON c.a = u.v AND c.b = 1 WHERE u.k = $1' => %w[00000000-0000-4000-8000-000000000001 00000000-0000-4000-8000-000000000003 10000000-0000-4000-8000-000000000003]
+  }.freeze
+
   def assert(value, message) = (raise(message) unless value)
 
   def setup(database)
@@ -99,11 +110,29 @@ module NativePlanCacheTests
       INSERT INTO pk_b SELECT g, g % 4, g * 10 FROM generate_series(1, 300) g;
       INSERT INTO pk_c SELECT g, 'w' || g::text FROM generate_series(2, 300) g;
     SQL
+    keyed_reads(database, KEYED.to_h { |sql| [sql, [1, 2, 3, 4, 5, 7, 8, nil, 99, 2**31 - 1]] }, %w[pk_a pk_b pk_c])
+  end
+
+  def tuples(database)
+    database.execute_script(<<~SQL)
+      CREATE TABLE pt_t(k text PRIMARY KEY, v i32, w text);
+      CREATE TABLE pt_c(a i32, b i16, w text, PRIMARY KEY (a, b));
+      CREATE TABLE pt_d(k numeric PRIMARY KEY, v i32);
+      CREATE TABLE pt_u(k uuid PRIMARY KEY, v i32);
+      INSERT INTO pt_t SELECT 'k' || g::text, g, repeat('w', g % 50) FROM generate_series(1, 300) g;
+      INSERT INTO pt_c SELECT g / 2, g % 2 + 1, 'k' || (g / 4)::text FROM generate_series(2, 301) g;
+      INSERT INTO pt_d SELECT g / 2.0, g FROM generate_series(1, 300) g;
+      INSERT INTO pt_u SELECT ('00000000-0000-4000-8000-' || lpad(g::text, 12, '0'))::uuid, g FROM generate_series(1, 300) g;
+    SQL
+    keyed_reads(database, TUPLES.transform_values { |keys| [*keys, nil] }, %w[pt_t pt_c pt_d pt_u])
+  end
+
+  def keyed_reads(database, queries, tables)
     session, writer = database.session, database.session
-    KEYED.each do |sql|
-      statement = session.prepare(sql)
-      assert(!session.query_prepared(statement, 1).tap(&:to_a).is_a?(JedNative::KeyedRows), "a statement that had not run was read by key: #{sql}")
-      [1, 2, 3, 4, 5, 7, 8, nil, 99, 2**31 - 1].each do |key|
+    queries.each do |sql, keys|
+      statement, one = session.prepare(sql), keys.first
+      assert(!session.query_prepared(statement, one).tap(&:to_a).is_a?(JedNative::KeyedRows), "a statement that had not run was read by key: #{sql}")
+      keys.each do |key|
         expected = fresh(database, sql, [key])
         assert(outcome(session, :query_prepared, statement, sql, [key]) == expected, "a read by key changed #{key.inspect}: #{sql}")
         (1..(expected.last + 1)).each do |ceiling|
@@ -112,7 +141,7 @@ module NativePlanCacheTests
           session.max_cost = 0
         end
         # The least limit that lets a statement pass is the peak of its account.
-        [*key.to_i.step(1000, 113), 1 << 20].each do |bytes|
+        [*(key.to_s.sum % 113).step(1000, 113), 1 << 20].each do |bytes|
           [0, expected.last].uniq.each do |ceiling|
             limits = { max_query_memory_bytes: bytes, max_cost: ceiling }
             limits.each { |name, value| session.public_send("#{name}=", value) }
@@ -123,17 +152,17 @@ module NativePlanCacheTests
         end
         session.max_query_memory_bytes = session.max_cost = 0
       end
-      cursor = session.query_prepared(statement, 1)
+      cursor = session.query_prepared(statement, one)
       assert(cursor.is_a?(JedNative::KeyedRows), "a read by key took the general cursor: #{sql}")
-      eager = session.send(:eager_cursor, statement, [1])
+      eager = session.send(:eager_cursor, statement, [one])
       assert(eager.is_a?(JedNative::KeyedRows), "an eager read by key took the general executor: #{sql}")
       eager.close
-      expected = fresh(database, sql, [1])
+      expected = fresh(database, sql, [one])
       writer.execute('BEGIN')
-      %w[pk_a pk_b pk_c].each { |table| writer.execute("DELETE FROM #{table}") }
+      tables.each { |table| writer.execute("DELETE FROM #{table}") }
       assert(cursor.map(&:to_a) == expected.first, "a write reached a read by key: #{sql}")
       writer.execute('ROLLBACK')
-      session.query_prepared(statement, 1).close
+      session.query_prepared(statement, one).close
     end
   ensure
     session&.close
@@ -404,6 +433,7 @@ module NativePlanCacheTests
     members(database)
     unrelated(database)
     keyed(database)
+    tuples(database)
     keyed_in_blocks(database)
     renewals(database)
     absent_limit(database)

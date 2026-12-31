@@ -1,13 +1,14 @@
 # frozen_string_literal: true
 
 module JedNative
-  # A SELECT whose plan can find only one row: a table read by its whole integer key, and any others
-  # joined by theirs. Once such a statement has run (CachedPlans#admitted), a cursor runs its plan here,
+  # A SELECT whose plan can find only one row: a table read by its whole key, and any others joined by
+  # theirs. Once such a statement has run (CachedPlans#admitted), a cursor runs its plan here,
   # on a copy of the engine that shares the catalogs and has no Fiber. It pays what the general lanes pay,
   # in their order.
   module KeyedReads
     # One table read by key. `source` is a parameter's or a slot's number or the key itself, as `kind`
-    # says. `filter` is what the read tests, over the table's own columns, and `tests` the conditions of
+    # says. A key of another type or of several columns is a `:tuple`, encoded from its access, the `source`.
+    # `filter` is what the read tests, over the table's own columns, and `tests` the conditions of
     # its join, over the joined row. A test that only repeats the key is `true`: it holds, at the price of
     # its one operator. `sized` are the columns whose values may hold bytes beside their slots.
     Lookup = Struct.new(:stored, :index, :kind, :source, :minimum, :maximum, :pages, :columns, :sized, :offset, :filter, :tests, :outer, keyword_init: true)
@@ -114,7 +115,7 @@ module JedNative
       read = plan.keyed
       lookup = read.lookups.first
       key = keyed_key(lookup, nil, params) or return
-      row = lookup.index[key]
+      row = keyed_point(lookup, key)
       return debit(lookup.pages) && nil unless row
       guard
       kept = [lookup.filter, read.residual].all? { |test| test.nil? || keyed_test(test, row) }
@@ -126,6 +127,7 @@ module JedNative
 
     # The key that a lookup looks for, or nil when the table can have no such row.
     def keyed_key(lookup, left, params)
+      return primary_ranges(lookup.stored, lookup.source, left).first&.low if lookup.kind == :tuple
       key = case lookup.kind
             when :param then params[lookup.source]
             when :slot then left[lookup.source]
@@ -134,13 +136,15 @@ module JedNative
       key unless key.nil? || !key.between?(lookup.minimum, lookup.maximum)
     end
 
+    def keyed_point(lookup, key) = lookup.kind == :tuple ? stored_point(lookup.stored, key) : lookup.index[key]
+
     # The row a lookup finds and its filter accepts, or nil.
     def keyed_row(lookup, left, params)
       # A join opens a read for the row on its left even when it finds nothing in it (plan_relations.rb).
       guard if left
       key = keyed_key(lookup, left, params) or return
       debit(lookup.pages)
-      row = lookup.index[key] or return
+      row = keyed_point(lookup, key) or return
       debit(primary_scan_units(lookup.stored, [row], lookup.columns).sum)
       lookup.filter ? charge_checked : charge
       row if lookup.filter.nil? || keyed_test(lookup.filter, row)
@@ -200,29 +204,38 @@ module JedNative
     end
 
     def keyed_lookup(plan, index, access)
-      return unless access&.point? && access.key_count == 1
-      equality = access.equalities.first
-      source = equality.sources.first.expression
       stored = plan.relations[index].stored
-      return unless equality.sources.length == 1 && equality.ranges.empty? && equality.column == stored[:native_primary_ordinal] && stored[:native_primary_index]
-      bits = Types::INTEGER_BITS[equality.type]
-      return unless bits && Types::INTEGER_BITS.key?(source.type)
-      kind, value = case source.kind
-                    when :param then [:param, source.value]
-                    when :literal then [:literal, source.value]
-                    when :outer then [:slot, source.value[1]] if source.extra.is_a?(Hash) && source.extra[:native_sibling]
-                    end
-      return unless kind && (kind != :literal || value.nil? || value.is_a?(Integer))
+      kind, value, bits = keyed_source(access, stored) if access&.point?
+      return unless kind
       columns = touched_ordinals(plan, index)
-      Lookup.new(stored: stored, index: stored[:native_primary_index], kind: kind, source: value, minimum: -(1 << (bits - 1)), maximum: (1 << (bits - 1)) - 1,
+      Lookup.new(stored: stored, index: stored[:native_primary_index], kind: kind, source: value, minimum: bits && -(1 << (bits - 1)), maximum: bits && (1 << (bits - 1)) - 1,
                  pages: stored[:rows].empty? ? 0 : (stored[:native_primary_metadata][:height] || 1) + primary_point_fetch(stored),
                  columns: columns, sized: columns.reject { |column| JoinFootprint::SIZELESS.include?(plan.relations[index].columns[column][:type]) },
                  offset: plan.relations[index].offset)
     end
 
+    # Where the key of an access comes from, and the width of a lone integer key.
+    def keyed_source(access, stored)
+      return if access.equalities.any? do |equality|
+        PlanFacts::FLOAT_TYPES.include?(equality.type) || !equality.ranges.empty? || equality.sources.length != 1 || !keyed_operand?(equality.sources.first.expression)
+      end
+      source = access.equalities.first.sources.first.expression
+      bits = Types::INTEGER_BITS[access.equalities.first.type]
+      return [:tuple, access] unless access.key_count == 1 && bits && Types::INTEGER_BITS.key?(source.type) && stored[:native_primary_index]
+      case source.kind
+      when :param then [:param, source.value, bits]
+      when :outer then [:slot, source.value[1], bits]
+      else [:literal, source.value, bits] if source.value.nil? || source.value.is_a?(Integer)
+      end
+    end
+
+    def keyed_operand?(source)
+      %i[param literal].include?(source.kind) || source.kind == :outer && source.extra.is_a?(Hash) && source.extra[:native_sibling] ? true : false
+    end
+
     # Whether a predicate only says that the key, at `offset` in its row, is the value it was found by.
     def keyed_repeat?(predicate, lookup, offset)
-      return false unless predicate.kind == :binary && predicate.value == '=' && predicate.type == 'boolean'
+      return false unless lookup.kind != :tuple && predicate.kind == :binary && predicate.value == '=' && predicate.type == 'boolean'
       key, other = predicate.args
       ordinal = offset + lookup.stored[:native_primary_ordinal]
       key, other = other, key unless key.kind == :column && key.value == ordinal
