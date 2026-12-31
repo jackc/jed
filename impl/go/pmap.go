@@ -1257,16 +1257,20 @@ func (b keyBound) entryWindow(n *pnode) (int, int) {
 			first++
 		}
 	}
+	return first, b.endSlot(n, first)
+}
+
+func (b keyBound) endSlot(n *pnode, first int) int {
 	last := n.keyLen()
 	if b.hi != nil {
-		// Empty and single-hit probes need no second binary search.
-		for i := first; i < min(first+2, last); i++ {
+		// Short runs need no second binary search.
+		for i := first; i < min(first+4, last); i++ {
 			c := n.compareKeyAt(i, b.hi)
 			if c > 0 || c == 0 && !b.hiInc {
-				return first, i
+				return i
 			}
 		}
-		if last-first > 2 {
+		if last-first > 4 {
 			var equal bool
 			last, equal = n.search(b.hi)
 			if equal && b.hiInc {
@@ -1274,7 +1278,7 @@ func (b keyBound) entryWindow(n *pnode) (int, int) {
 			}
 		}
 	}
-	return first, last
+	return last
 }
 
 // rangeEntries returns the (key, row) pairs whose key lies within the bound, in ascending key

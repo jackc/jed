@@ -97,24 +97,9 @@ function bindOn(
 }
 
 // One dynamic scan contributes its own work even when it has no hits.
-// Both staged and depth-first probes use the same bound readers.
-function* probeSteps(
-  stats: JoinCounts,
-  ordinal: number,
-  probe: IndexProbe,
-  input: Input,
-  slot: number,
-  pos: number,
-  hits: Input,
-  running: number,
-  joined: number,
-  prefix?: (c: number) => number,
-) {
-  const before = stats.meter.accrued;
-  if (!(yield* probe.seek(input, slot, pos, hits, running, joined, prefix))) return false;
+function recordProbe(stats: JoinCounts, ordinal: number, before: bigint, hits: Input) {
   stats.scans[ordinal]! += stats.meter.accrued - before;
   stats.emitted[ordinal]! += hits.n;
-  return true;
 }
 
 function* indexedPositions(
@@ -169,7 +154,8 @@ function* indexedPositions(
     if (at[r]! >= active.n) {
       stats.prior -= active.bytes;
       at[r] = -1;
-      active.truncate();
+      if (depth) active.resetProbe();
+      else active.truncate();
       depth--;
       continue;
     }
@@ -196,21 +182,10 @@ function* indexedPositions(
     const probe = probes[inner]!;
     const src = slots[probe.from]!;
     const hits = inputs[inner]!;
-    if (
-      !(yield* probeSteps(
-        stats,
-        inner,
-        probe,
-        inputs[src.r]!,
-        src.c,
-        at[src.r]!,
-        hits,
-        0,
-        output.bytes,
-        prefix,
-      ))
-    )
+    const before = m.accrued;
+    if (!(yield* probe.seek(inputs[src.r]!, src.c, at[src.r]!, hits, 0, output.bytes, prefix)))
       return null;
+    recordProbe(stats, inner, before, hits);
     stats.prior += hits.bytes;
   }
   let through = stats.scans[driver]!;
@@ -370,20 +345,12 @@ function* stagedPositions(
           if (!stats.phase(running, retained, candidates, next.n * row + next.payload)) return null;
         }
       } else if (probe) {
+        const start = m.accrued;
         if (
-          !(yield* probeSteps(
-            stats,
-            ordinal,
-            probe,
-            current,
-            probe.from,
-            i,
-            inner,
-            running,
-            next.n * row + next.payload,
-          ))
+          !(yield* probe.seek(current, probe.from, i, inner, running, next.n * row + next.payload))
         )
           return null;
+        recordProbe(stats, ordinal, start, inner);
         candidates = inner.bytes;
       }
       const size = table ? (bucket?.length ?? 0) : inner.n;
@@ -399,7 +366,7 @@ function* stagedPositions(
         if (on(i, j) && !emit(i, j, candidates)) return null;
       }
       if (outer && next.n === before && !emit(i, -1, candidates)) return null;
-      if (probe) inner.truncate();
+      if (probe) inner.resetProbe();
     }
     if (bound && !table) stats.prior -= inner.bytes;
     inner.cols = [];

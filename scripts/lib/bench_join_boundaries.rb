@@ -102,6 +102,12 @@ module BenchJoinInputs
                steps: strategies.zip(sizes, sizes.drop(1)), access: access_path(source, true), hits: hits)
     end
 
+    # Same hit and miss counts over two driver blocks. Shift the pairs
+    # by one so the key at rows 256 and 257 straddles a block boundary.
+    probe_boundary(result, "adjacent", "(g%512)/2+1") { |id| (id % 512) / 2 + 1 }
+    probe_boundary(result, "spaced", "(g-1)%256+1") { |id| (id - 1) % 256 + 1 }
+    probe_boundary(result, "unique", "g") { |id| id }
+
     # With a duplicate the second candidate can rescue a rejected
     # first. With a singleton the comparison changes 48 decisions.
     single = fixture("large", 4096, true, type: "text", extra_columns: true, target_rows: 48)
@@ -120,6 +126,29 @@ module BenchJoinInputs
                  method: "#{strategy.capitalize} #{kind.capitalize} Join", arg: "s.v+1")
       end
     end
+  end
+
+  # One in four keys misses both indexes. Every other secondary probe
+  # yields two siblings with the same subsequent point lookup. The ON
+  # predicate rejects the first and accepts the second, so only the raw
+  # probe result can be shared. Keep evaluating the current driver's v.
+  def probe_boundary(result, name, key)
+    setup = [
+      "CREATE TABLE s(id i32 PRIMARY KEY,k i32,v i64)",
+      "INSERT INTO s SELECT g,#{key},CASE WHEN g%7<>0 THEN (g-42)::i64 END FROM generate_series(1,512) g",
+      "CREATE TABLE d(id i32 PRIMARY KEY,k i32,w i64)",
+      "INSERT INTO d SELECT g,CASE WHEN g<=1024 THEN (g-1)%512+1 ELSE g END," \
+        "CASE WHEN g%11<>0 THEN (g-7)::i64 END FROM generate_series(1,16384) g WHERE g>1024 OR g%4<>0",
+      "CREATE INDEX dest ON d(k)", "ANALYZE s", "ANALYZE d"
+    ]
+    rows = (1..512).flat_map do |id|
+      k = yield id
+      ids = k % 4 == 0 ? [nil] : [k, k + 512]
+      ids.map { |d| match(id, [d, d && d != k ? k : nil], false) }
+    end
+    from = "s LEFT JOIN d ON d.k=s.k LEFT JOIN d e ON e.id=s.k AND e.id<>d.id"
+    boundary(result, "probe_#{name}", setup, from, rows, arg: "s.v+d.w+e.w", access: "scan/index", hits: 768,
+             steps: [["index", 512, 896], ["index", 896, 896]])
   end
 
   def boundary(result, name, setup, from, rows, probes: 4096, method: "Hash Join", strategy: "hash",

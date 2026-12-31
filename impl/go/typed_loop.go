@@ -6,21 +6,22 @@ import "slices"
 // own packed columns. A dynamic probe reuses one block of inner slots.
 type typedLoop struct {
 	*typedMatches
-	plan        *selectPlan
-	env         *evalEnv
-	base, inner int
-	onIndices   []int
-	emitLeft    bool
-	eager       bool
-	out         *rowSpool
-	index       *indexBoundPlan
-	pk          *pkBoundPlan
-	pointTable  *tableStore
-	pointSource leafSource
-	slots       []int
-	key         storedRow
-	dst         indexColumns
-	hits        typedReader
+	plan         *selectPlan
+	env          *evalEnv
+	base, inner  int
+	onIndices    []int
+	emitLeft     bool
+	eager        bool
+	out          *rowSpool
+	index        *indexBoundPlan
+	pk           *pkBoundPlan
+	pointTable   *tableStore
+	pointSource  leafSource
+	pointFetches int
+	slots        []int
+	key          storedRow
+	dst          indexColumns
+	hits         typedReader
 
 	// A streaming index chain forwards a successful candidate to its
 	// child immediately. Keep the interleaved counters local to the edge.
@@ -87,6 +88,7 @@ func (db *engine) bindLoopStep(p *selectPlan, env *evalEnv, types []colType, bas
 		if x.pk != nil {
 			x.pointTable = db.lkpStoreScoped(r.db, r.tableName)
 			x.pointSource = x.pointTable.leafSrc()
+			x.pointFetches = x.pointTable.descentFetches()
 		}
 		probe := newRowSpool(db)
 		if !x.dst.bind(p, inner, env, types[r.offset:r.offset+r.colCount], probe, &x.hits) {
@@ -170,7 +172,7 @@ func (x *typedLoop) point(m *costMeter) error {
 	if empty {
 		return m.Guard()
 	}
-	node, slot, pages, err := store.rows.pointSlot(key, x.pointSource)
+	node, slot, pages, err := x.dst.gather.window.point(&store.rows, x.pointSource, key)
 	if err != nil {
 		return err
 	}
@@ -181,7 +183,7 @@ func (x *typedLoop) point(m *costMeter) error {
 		pages += external
 		slabs = compressed
 	}
-	m.Charge(int64(store.descentFetches())*costs.IndexFetch + int64(slabs)*costs.ValueDecompress)
+	m.Charge(int64(x.pointFetches)*costs.IndexFetch + int64(slabs)*costs.ValueDecompress)
 	if err := m.Guard(); err != nil {
 		return err
 	}
@@ -228,14 +230,8 @@ func (x *typedLoop) point(m *costMeter) error {
 	}
 	cols, at := dst.appendSlot()
 	dst.storePayload(cols, at)
-	for j, used := range mask {
-		if used && cols[j].class != layoutVarbytes && cols[j].class != layoutDecimal {
-			v, err := node.colAtResolved(slot, j)
-			if err != nil {
-				return err
-			}
-			cols[j].put(at, v)
-		}
+	if err := node.gatherFixed(slot, mask, cols, at); err != nil {
+		return err
 	}
 	db.paths.add("scan/column", 1, 0, -1)
 	return nil

@@ -5874,3 +5874,11 @@ probe does not keep earlier match lists alive. A missing inner position
 reads as NULL. Keep the source blocks valid for ordered evaluation and
 ordinary spill handover. Gather consumer columns at the end of the chain
 and preserve complete rows whenever the remaining work can spill them.
+
+A bound point or secondary probe may borrow one routed leaf and the
+separators that delimit it, including those inherited from ancestors.
+Keep a bounded private copy of a short encoded equality key for exact
+repeats. For a neighboring interval verify the previous end slot against
+both adjacent keys before using it as a lower bound. Use the ordinary
+range walker for probes spanning multiple leaves. Primary hits and
+secondary fetches share the fixed-column reader.

@@ -212,34 +212,106 @@ pub(crate) struct IndexSlots<'a> {
     rows: &'a PMap,
     src: Option<PagedSource<'a>>,
     leaf: Option<Arc<Node>>,
+    base: isize,
     misses: u8,
 }
 
 impl IndexSlots<'_> {
     pub(crate) fn locate(&mut self, key: &[u8]) -> Result<(&Node, usize)> {
+        self.lookup(key)?.ok_or_else(|| {
+            crate::error::EngineError::data_corrupted("an index entry references a stored row")
+        })
+    }
+
+    /// A primary key join can miss. A secondary fetch cannot. Both
+    /// can keep a leaf pinned and test a predicted slot for local keys.
+    pub(crate) fn lookup(&mut self, key: &[u8]) -> Result<Option<(&Node, usize)>> {
+        // Low bytes only suggest a position. Always verify the entire
+        // encoded key, including for repeated or variable-width probes.
+        let end = key.len();
+        let word = if end >= 2 {
+            u16::from_be_bytes([key[end - 2], key[end - 1]]) as isize
+        } else {
+            key.first().copied().unwrap_or_default() as isize
+        };
         // Scattered keys should not pay two searches on every lookup.
         // After two misses sample only the next 32-entry window.
         if self.misses < 2
-            && let Some(i) = self.leaf.as_ref().and_then(|leaf| leaf.search(key).ok())
+            && let Some(leaf) = self.leaf.as_deref()
         {
-            self.misses = 0;
-            return Ok((self.leaf.as_deref().unwrap(), i));
+            let guess = (word - self.base) as usize;
+            let hit = if guess < leaf.len() && leaf.cmp_key_at(guess, key).is_eq() {
+                Some(guess)
+            } else {
+                leaf.search(key).ok()
+            };
+            if let Some(i) = hit {
+                self.base = word - i as isize;
+                self.misses = 0;
+                return Ok(Some((self.leaf.as_deref().unwrap(), i)));
+            }
         }
         self.misses = (self.misses + 1) % 32;
-        self.descend(key, "an index entry references a stored row")
-    }
-
-    /// A primary key join can miss. Keep its leaf pinned like an index
-    /// lookup, but preserve a miss as an empty candidate list.
-    pub(crate) fn lookup(&mut self, key: &[u8]) -> Result<Option<(&Node, usize)>> {
         let src = self.src.as_ref().map(|s| s as &dyn LeafSource);
         let (slot, _) = self.rows.point_slot(key, src)?;
-        Ok(slot.map(|(leaf, i)| (&**self.leaf.insert(leaf), i)))
+        Ok(slot.map(|(leaf, i)| {
+            self.base = word - i as isize;
+            (&**self.leaf.insert(leaf), i)
+        }))
     }
 
     fn descend(&mut self, key: &[u8], missing: &'static str) -> Result<(&Node, usize)> {
-        self.lookup(key)?
+        let src = self.src.as_ref().map(|s| s as &dyn LeafSource);
+        let (slot, _) = self.rows.point_slot(key, src)?;
+        slot.map(|(leaf, i)| (&**self.leaf.insert(leaf), i))
             .ok_or_else(|| crate::error::EngineError::data_corrupted(missing))
+    }
+}
+
+/// A join edge borrows one immutable index and holds at most one
+/// verified leaf, independent of the number or fanout of its probes.
+pub(crate) struct IndexProbes<'a> {
+    store: &'a TableStore,
+    height: usize,
+    last: Option<(crate::pmap::LeafRoute<'a>, Arc<Node>, (usize, usize))>,
+}
+
+impl IndexProbes<'_> {
+    pub(crate) fn fold(
+        &mut self,
+        bound: &mut KeyBound,
+        width: usize,
+        m: &mut Meter,
+        visit: &mut dyn FnMut(&Node, std::ops::Range<usize>, &mut Meter) -> Result<bool>,
+    ) -> Result<()> {
+        let store = self.store;
+        if !self
+            .last
+            .as_ref()
+            .is_some_and(|(route, _, _)| route.contains(bound))
+        {
+            let Some(route) = store.rows.single_leaf(bound) else {
+                m.charge_block(store.overlap_node_count(bound), 0);
+                return store
+                    .store_scan(std::mem::take(bound), false)
+                    .fold_prefix(width, &mut |leaf, span| visit(leaf, span, m));
+            };
+            m.charge_block(self.height, 0);
+            let src = make_src(&store.paging, &store.shape);
+            let leaf = route.load(src.as_ref().map(|s| s as &dyn LeafSource))?;
+            self.last = Some((route, leaf, (0, 0)));
+        } else {
+            m.charge_block(self.height, 0);
+        }
+        let (_, leaf, span) = self.last.as_mut().unwrap();
+        *span = bound.probe_window(leaf, *span);
+        let (start, end) = *span;
+        for i in (start..end).step_by(width) {
+            if !visit(leaf, i..end.min(i + width), m)? {
+                break;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1063,7 +1135,16 @@ impl TableStore {
             rows: &self.rows,
             src: make_src(&self.paging, &self.shape),
             leaf: None,
+            base: 0,
             misses: 0,
+        }
+    }
+
+    pub(crate) fn index_probes(&self) -> IndexProbes<'_> {
+        IndexProbes {
+            store: self,
+            height: self.height(),
+            last: None,
         }
     }
 

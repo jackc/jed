@@ -1090,6 +1090,12 @@ UNIQUE/EXCLUDE checks, a keyed referential action's prefix probe of the child's 
 prefix range), a provably empty bound (it reads nothing), or a candidate or interval a LIMIT never
 reaches.
 
+For [repeated indexed joins](layout-classes.md#common-aggregate-consumer),
+count logical descents even when an execution reuses a verified leaf
+or position. The same applies to the index interval's overlapping
+pages and each admitted row. Physical reuse changes neither the cost
+schedule nor the reported probe count.
+
 **Why a separate unit.** `page_read` and `storage_row_read` price a row read by a full or PK-range
 scan and a row point-fetched through an index almost alike (1 + its share of a leaf, versus 1 +
 `table_height`), but the wall-clock cost is not alike: a scan amortizes one leaf decode over every

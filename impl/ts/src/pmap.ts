@@ -1107,6 +1107,90 @@ function childSlot(n: PNode, key: Uint8Array): number {
   return lowerBoundGT(n.keys, key);
 }
 
+function withinUpper(hi: Uint8Array | null, inclusive: boolean, separator: Uint8Array) {
+  if (!hi) return false;
+  const cmp = compareBytes(hi, separator);
+  return cmp < 0 || (cmp === 0 && !inclusive);
+}
+
+// One immutable snapshot and one routed leaf per bound reader. Keep
+// the actual separator limits, including any inherited from ancestors.
+// This proves misses in gaps and works even for an empty leaf window.
+export class LeafProbe {
+  private readonly root: PNode | null;
+  private readonly source: LeafSource | null;
+  private lower: Uint8Array | undefined;
+  private upper: Uint8Array | undefined;
+  private pending: Child | undefined;
+  private previous = -1;
+  leaf: PNode | null = null;
+
+  constructor(tree: PMap, source: LeafSource | null) {
+    tree.freezeMutationGeneration();
+    this.root = tree.rootNode();
+    this.source = source;
+  }
+
+  // No I/O here. Only a range wholly inside one child at every level
+  // can take the point descent's logical page count. A low endpoint
+  // equal to a separator routes right, regardless of its inclusivity.
+  route(lo: Uint8Array, hi: Uint8Array | null = lo, hiInc = true): boolean {
+    if (
+      this.leaf &&
+      (!this.lower || compareBytes(lo, this.lower) >= 0) &&
+      (!this.upper || withinUpper(hi, hiInc, this.upper))
+    )
+      return true;
+    let n = this.root;
+    if (!n) return false;
+    let lower: Uint8Array | undefined;
+    let upper: Uint8Array | undefined;
+    let pending: Child | undefined;
+    while (n && !isLeaf(n)) {
+      const i = childSlot(n, lo);
+      if (i) lower = n.keys[i - 1];
+      if (i < n.keys.length) {
+        upper = n.keys[i]!;
+        if (!withinUpper(hi, hiInc, upper)) return false;
+      }
+      const child: Child = n.children[i]!;
+      if (!child.node) pending = child;
+      n = child.node;
+    }
+    this.lower = lower;
+    this.upper = upper;
+    this.pending = pending;
+    this.leaf = n;
+    this.previous = -1;
+    return true;
+  }
+
+  *loadSteps(): Steps<void> {
+    this.leaf = yield* resolveChildSteps(this.pending!, this.source);
+    this.pending = undefined;
+  }
+
+  slot(key: Uint8Array): number {
+    const leaf = this.leaf!;
+    const prev = this.previous;
+    if (prev >= 0) {
+      const cmp = compareKeyAt(leaf, prev, key);
+      if (cmp === 0) return prev;
+      if (cmp < 0 && prev + 1 < nodeLen(leaf) && compareKeyAt(leaf, prev + 1, key) === 0)
+        return ++this.previous;
+    }
+    const hit = search(leaf, key);
+    this.previous = hit.found ? hit.index : -1;
+    return this.previous;
+  }
+
+  window(bound: KeyBound) {
+    const node = this.leaf!;
+    const [first, end] = entryWindow(bound, node);
+    return { node, first, last: end - 1 };
+  }
+}
+
 // newLeaf / newInterior build a fresh DIRTY node (page 0) — every copy-on-write rebuild goes
 // through here. An interior node carries no records (empty vals/weights, v24).
 function newLeaf(

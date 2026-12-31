@@ -7,8 +7,8 @@ import { scalarColType, type ColType } from "./catalog.ts";
 import type { Meter } from "./cost.ts";
 import { COSTS, MEMORY_ENTRY, MEMORY_VALUE } from "./costs.ts";
 import {
-  encodeInt,
-  encodeTerminated,
+  encodeIntInto,
+  encodeTerminatedInto,
   keyOrderPresentSlot,
   prefixSuccessor,
   terminatedWidth,
@@ -46,7 +46,15 @@ import { bindJoinSource, type JoinProducer } from "./join_source.ts";
 import { hashJoinWork } from "./key_meter.ts";
 import { hostValueOf, intEntryValue } from "./host_type.ts";
 import { intValue, nullValue, textValue, type Value } from "./value.ts";
-import { colIsNull, keyChunker, storedLeaf, unboundedBound, type PNode } from "./pmap.ts";
+import {
+  colIsNull,
+  compareBytes,
+  keyChunker,
+  storedLeaf,
+  unboundedBound,
+  type KeyBound,
+  type PNode,
+} from "./pmap.ts";
 import {
   bodyReader,
   Budget,
@@ -64,9 +72,10 @@ import {
 import { joinOn, postJoinFilter, pushedFilter, whereContradiction } from "./rewrite.ts";
 import { callsHostKernel } from "./session.ts";
 import type { Snapshot } from "./snapshot.ts";
+import type { TableStore } from "./storage.ts";
 import { TextSlot } from "./pipeline_text.ts";
 import { ByteGroupSlot } from "./typed_group_keys.ts";
-import { inRange, isInteger, isText, isVarbytesCarrier } from "./types.ts";
+import { inRange, isInteger, isText, isVarbytesCarrier, widthBytes } from "./types.ts";
 
 type Context = Pick<EvalEnv, "ctes" | "outer" | "params" | "existenceSets"> & { env?: EvalEnv };
 type Lookup = (rel: PlanRel) => Snapshot;
@@ -95,19 +104,61 @@ export type JoinedColumns = {
 // its bare body and secondary probes wrap it with the index slot order.
 function indexKey(eq: IndexEqCol | PkEqCol, from: ColType) {
   if (eq.host || eq.coll) return null;
-  if (isInteger(eq.colType) && integerColumn(from))
+  if (isInteger(eq.colType) && integerColumn(from)) {
+    const key = new Uint8Array(widthBytes(eq.colType));
     return (input: Input, c: number, i: number) => {
       const x = input.get(c, i);
       if (x === NULL_INTEGER) return null;
       const v = BigInt(x);
-      return inRange(eq.colType, v) ? encodeInt(eq.colType, v) : null;
+      if (!inRange(eq.colType, v)) return null;
+      encodeIntInto(key, 0, eq.colType, v);
+      return key;
     };
-  if ((isText(eq.colType) || isVarbytesCarrier(eq.colType)) && joinBodyKey(from))
+  }
+  if ((isText(eq.colType) || isVarbytesCarrier(eq.colType)) && joinBodyKey(from)) {
+    let key = new Uint8Array();
     return (input: Input, c: number, i: number) => {
       const body = input.bodies[c]?.[i];
-      return body ? encodeTerminated(body.bytes) : null;
+      if (!body) return null;
+      const size = terminatedWidth(body.bytes);
+      if (key.length !== size) key = new Uint8Array(size);
+      encodeTerminatedInto(key, 0, body.bytes);
+      return key;
     };
+  }
   return null;
+}
+
+// One secondary equality reader owns its endpoint buffers. The body
+// uniquely determines both endpoints under the bound slot order. Keep a
+// separate short copy for exact repeats, never a mutable scratch view.
+function secondaryProbe(index: TableStore, eq: IndexEqCol) {
+  const probe = index.leafProbe();
+  const range: KeyBound = { lo: null, loInc: true, hi: null, hiInc: false };
+  let saved: Uint8Array | undefined;
+  let cached: ReturnType<typeof probe.window> | undefined;
+  return {
+    range,
+    probe,
+    pages: BigInt(index.height()) * COSTS.pageRead,
+    route(body: Uint8Array) {
+      if (cached && saved && compareBytes(body, saved) === 0) return true;
+      cached = undefined;
+      range.lo = keyOrderPresentSlot(eq.order, body, range.lo);
+      range.hi = prefixSuccessor(range.lo, range.hi);
+      if (!probe.route(range.lo, range.hi, false)) return false;
+      if (body.length > 256) saved = undefined;
+      else {
+        if (saved?.length !== body.length) saved = new Uint8Array(body.length);
+        saved.set(body);
+      }
+      return true;
+    },
+    span() {
+      cached ??= probe.window(range);
+      return cached;
+    },
+  };
 }
 
 function indexReader(
@@ -179,11 +230,15 @@ function indexReader(
     );
   if (filter && !test) return null;
   const size = store.leafKeyLen();
-  const fetch = index && !cover ? store.indexSlots() : undefined;
+  const primary = pk ? store.leafProbe() : undefined;
+  const secondary = dynamic && index ? secondaryProbe(index, ib!.eqCols[0]!) : undefined;
+  const fetch = index && !cover ? store.leafProbe() : undefined;
   const key = keyChunker(false);
   const m = stats.meter;
   const row = width(rel.colCount);
-  const descent = pk ? BigInt(store.descentFetches()) * COSTS.indexFetch : 0n;
+  const descent = pk
+    ? BigInt(store.height()) * COSTS.pageRead + BigInt(store.descentFetches()) * COSTS.indexFetch
+    : 0n;
   const unit =
     COSTS.storageRowRead +
     (cover ? COSTS.indexCover : BigInt(store.height()) * COSTS.pageRead + COSTS.indexFetch);
@@ -256,30 +311,32 @@ function indexReader(
     if (!interval && !encoded) return true;
     // Only this probe's new candidates occupy its spool.
     const start = hits.bytes;
-    if (pk) {
+    if (primary) {
       if (!encoded) return false;
-      const hit = yield* store.pointSlotSteps(encoded);
-      m.charge(BigInt(hit.nodes) * COSTS.pageRead + descent);
-      if (!hit.leaf) return true;
+      if (!primary.route(encoded)) return true;
+      if (!primary.leaf) yield* primary.loadSteps();
+      const at = primary.slot(encoded);
+      m.charge(descent);
+      if (at < 0) return true;
       m.guard();
       m.charge(COSTS.storageRowRead);
       return bodies
-        ? yield* fetched(hits, hit.leaf, hit.index, running, joined, start)
-        : append(hits, hit.leaf, hit.index, running, joined, start, 0);
+        ? yield* fetched(hits, primary.leaf!, at, running, joined, start)
+        : append(hits, primary.leaf!, at, running, joined, start, 0);
     }
-    const prefix = encoded ? keyOrderPresentSlot(ib!.eqCols[0]!.order, encoded) : null;
-    const range = interval
-      ? interval.bound
-      : { lo: prefix!, loInc: true, hi: prefixSuccessor(prefix!), hiInc: false };
-    const prefixLen = interval ? interval.prefixLen : prefix!.length;
-    m.charge(BigInt(index!.overlapNodeCount(range)) * COSTS.pageRead);
+    const single = secondary?.route(encoded!);
+    const range = interval ? interval.bound : secondary!.range;
+    const prefixLen = interval ? interval.prefixLen : range.lo!.length;
+    m.charge(single ? secondary!.pages : BigInt(index!.overlapNodeCount(range)) * COSTS.pageRead);
     const minimum = prefixLen + ib!.suffix.length + size;
-    const cursor = index!.scanRowsStepsIter(range, false);
+    const cursor = single ? null : index!.scanRowsStepsIter(range, false);
+    if (!cursor && !secondary!.probe.leaf) yield* secondary!.probe.loadSteps();
     try {
-      for (;;) {
-        const span = yield* cursor.nextLeafSteps();
+      do {
+        const span = cursor ? yield* cursor.nextLeafSteps() : secondary!.span();
         if (!span) return true;
         const { node, first, last } = span;
+        if (!cursor && last >= first && shouldCooperate(last - first + 1)) yield COOPERATE;
         for (let j = first; j <= last; j++) {
           if (shouldCooperate()) yield COOPERATE;
           m.guard();
@@ -289,17 +346,19 @@ function indexReader(
               node.packed?.indexSuffix?.(j, size, minimum) ??
               gatherKey(key(node, j), prefixLen, ib!.suffix, size);
             if (!suffix) throw engineError("data_corrupted", "invalid index entry");
-            const found = yield* fetch(suffix);
+            if (fetch.route(suffix) && !fetch.leaf) yield* fetch.loadSteps();
+            const at = fetch.leaf ? fetch.slot(suffix) : -1;
+            if (at < 0)
+              throw engineError("data_corrupted", "an index entry references a stored row");
             if (bodies) {
-              if (!(yield* fetched(hits, found.leaf, found.index, running, joined, start)))
-                return false;
-            } else if (!append(hits, found.leaf, found.index, running, joined, start, 0))
-              return false;
+              if (!(yield* fetched(hits, fetch.leaf!, at, running, joined, start))) return false;
+            } else if (!append(hits, fetch.leaf!, at, running, joined, start, 0)) return false;
           } else if (!append(hits, node, j, running, joined, start, 0)) return false;
         }
-      }
+      } while (cursor);
+      return true;
     } finally {
-      yield* cursor.returnSteps();
+      if (cursor) yield* cursor.returnSteps();
     }
   }
   return {
@@ -396,7 +455,7 @@ function* loopPositions(
       left.push(driver ? position : i);
       right.push(driver ? i : position);
     }
-    if (discard && hits.n) hits.truncate();
+    if (discard && hits.n) hits.resetProbe();
     else if (seek && kept !== hits.n) hits.truncate(kept, hits.payload - rejected);
     if (outer && start === left.length) {
       joined += matched;
@@ -567,6 +626,8 @@ function* existencePositions(
   const row = width(base.colCount);
   const seen = !frame && join.kind === "hash" ? new SpillSet(0, null, m.stateCharge()) : null;
   const tree = join.kind === "index" ? lookup(rel).indexStore(join.index.nameKey) : null;
+  const secondary =
+    !frame && join.kind === "index" ? secondaryProbe(tree!, join.index.eqCols[0]!) : null;
   if (seen && join.kind === "hash") {
     if (!ctx.existenceSets || ctx.existenceSets[join.slot]) return null;
     ctx.existenceSets[join.slot] = seen;
@@ -584,19 +645,24 @@ function* existencePositions(
     } else if (join.kind === "index") {
       const body = encode!(input, join.outerKey, i);
       if (body) {
-        const prefix = keyOrderPresentSlot(join.index.eqCols[0]!.order, body);
-        const range = { lo: prefix, loInc: true, hi: prefixSuccessor(prefix), hiInc: false };
-        m.charge(BigInt(tree!.height()) * COSTS.pageRead);
-        const cursor = tree!.scanRowsStepsIter(range, false);
-        try {
-          if (yield* cursor.nextLeafSteps()) {
-            m.guard();
-            m.charge(COSTS.storageRowRead);
-            stats.buildRows++;
-            found = true;
+        m.charge(secondary!.pages);
+        if (secondary!.route(body)) {
+          if (!secondary!.probe.leaf) yield* secondary!.probe.loadSteps();
+          const { first, last } = secondary!.span();
+          found = last >= first;
+          if (found && shouldCooperate(last - first + 1)) yield COOPERATE;
+        } else {
+          const cursor = tree!.scanRowsStepsIter(secondary!.range, false);
+          try {
+            found = !!(yield* cursor.nextLeafSteps());
+          } finally {
+            yield* cursor.returnSteps();
           }
-        } finally {
-          yield* cursor.returnSteps();
+        }
+        if (found) {
+          m.guard();
+          m.charge(COSTS.storageRowRead);
+          stats.buildRows++;
         }
       }
     } else {

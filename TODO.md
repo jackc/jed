@@ -698,6 +698,9 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     across the cores. Keep source positions or carry columns through
     their last physical use. Preserve logical payload charges and
     exercise late keys and narrow consumers in the 2,584-case matrix.
+  - [x] Reuse verified leaf positions across [indexed probes](spec/design/layout-classes.md#common-aggregate-consumer).
+    Check adjacent, spaced and unique keys, hit multiplicity, misses
+    and changing sibling predicates in the 2,590-case join matrix.
   - [ ] _follow-on:_ remaining index-driven streaming scans, streaming joins and join conditions,
     filters evaluated inside tree walks, filtered operands without a ready selection,
     spilled aggregate operands, remaining

@@ -370,6 +370,13 @@ a hybrid with a late comparison, indexed fetches and a preserved
 driver whose key is needed after NULL extension. These eight cases
 separate the cost of finding matches from carrying earlier columns.
 
+Exercise repeated secondary probes with three more SQL and callback
+pairs. Compare adjacent duplicates, keys repeated 256 rows apart
+and unique keys. All three use 512 driver rows, 768 secondary hits
+and 896 subsequent primary-key probes, including NULL extensions.
+The same point lookup passes for one sibling and fails for another.
+Check the residual, visited hits and ordinary logical probe counts.
+
 Finally generate the medium issue-tracker fixture locally and run the
 eight reads aggregating join output. Use unchanged workload SQL, seeds
 and bindings, raising the iteration ceiling for calibration. Check the
@@ -392,7 +399,7 @@ Use a temporary database and retain only the ordinary benchmark
 manifests, timings and profiles. `mise run bench:join_pairs --tracker-only`
 runs just these eight reads. For queries with several sampled bindings
 the TSV lists estimates, costs, driver counts and final matches in
-execution order, separated by commas. The full matrix has **2,584
+execution order, separated by commas. The full matrix has **2,590
 cases per core**. Exercise long duplicate runs, resource errors, fresh
 executions and forced spill in the shared corpus.
 

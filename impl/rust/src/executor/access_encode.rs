@@ -630,29 +630,43 @@ impl ColumnKey<'_> {
         ty.is_integer() || ty.is_text() || ty.is_varbytes_carrier()
     }
 
-    pub(super) fn encode(self, ty: ScalarType) -> Option<Vec<u8>> {
+    pub(super) fn encode_into(self, ty: ScalarType, out: &mut Vec<u8>) -> Option<()> {
+        out.clear();
         match self {
-            Self::Word(x) if ty.is_integer() && ty.in_range(x) => Some(encode_int(ty, x)),
-            Self::Body(bytes) if ty.is_text() || ty.is_varbytes_carrier() => {
-                Some(crate::encoding::encode_terminated(bytes))
+            Self::Word(x) if ty.is_integer() && ty.in_range(x) => {
+                crate::encoding::append_int(out, ty, x)
             }
-            _ => None,
+            Self::Body(bytes) if ty.is_text() || ty.is_varbytes_carrier() => {
+                crate::encoding::append_terminated(out, bytes)
+            }
+            _ => return None,
         }
+        Some(())
     }
 }
 
 impl IndexEqCol {
     /// Same single-component prefix as build_index_bound, without a tuple.
     pub(super) fn column_prefix(&self, key: ColumnKey<'_>) -> Option<KeyBound> {
-        let bytes = key.encode(self.col_type)?;
-        let mut prefix = Vec::with_capacity(1 + bytes.len());
-        self.order.push_present(&mut prefix, &bytes);
-        Some(KeyBound {
-            hi: prefix_successor(&prefix),
-            hi_inc: false,
-            lo: Some(prefix),
-            lo_inc: true,
-        })
+        let mut bound = KeyBound::default();
+        self.column_prefix_into(key, &mut Vec::new(), &mut bound)?;
+        Some(bound)
+    }
+
+    pub(super) fn column_prefix_into(
+        &self,
+        key: ColumnKey<'_>,
+        scratch: &mut Vec<u8>,
+        bound: &mut KeyBound,
+    ) -> Option<usize> {
+        key.encode_into(self.col_type, scratch)?;
+        let prefix = bound.lo.get_or_insert_default();
+        prefix.clear();
+        self.order.push_present(prefix, scratch);
+        bound.lo_inc = true;
+        bound.hi_inc = false;
+        prefix_successor_into(prefix, &mut bound.hi);
+        Some(prefix.len())
     }
 }
 
@@ -7297,16 +7311,20 @@ pub(crate) fn unique_probe_bound(prefix: &[u8]) -> KeyBound {
 /// extends `p`. Increment the last non-0xFF byte and truncate after it; an all-0xFF prefix
 /// has no successor (`None` ⇒ unbounded high end).
 pub(crate) fn prefix_successor(p: &[u8]) -> Option<Vec<u8>> {
-    let mut s = p.to_vec();
-    while let Some(last) = s.last_mut() {
-        if *last == 0xFF {
-            s.pop();
-        } else {
-            *last += 1;
-            return Some(s);
-        }
-    }
-    None
+    let mut out = None;
+    prefix_successor_into(p, &mut out);
+    out
+}
+
+fn prefix_successor_into(p: &[u8], out: &mut Option<Vec<u8>>) {
+    let Some(i) = p.iter().rposition(|&b| b != 0xff) else {
+        *out = None;
+        return;
+    };
+    let s = out.get_or_insert_default();
+    s.clear();
+    s.extend_from_slice(&p[..=i]);
+    s[i] += 1;
 }
 
 /// The order-preserving key bytes for one keyable value (encoding.md §2), matching the PK / index

@@ -6,7 +6,7 @@
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { PMap, leafOverhead, unboundedBound } from "../src/pmap.ts";
+import { LeafProbe, PMap, leafOverhead, unboundedBound } from "../src/pmap.ts";
 import { leafPrefixSaving } from "../src/leaf_compact.ts";
 import type { KeyBound, LeafShape, PNode } from "../src/pmap.ts";
 import type { Cap } from "../src/cap.ts";
@@ -417,6 +417,35 @@ test("pmap: bounded scans and cursor agree", () => {
   assert.deepEqual(got.keys[0], key(501));
   assert.deepEqual(got.keys[got.keys.length - 1], key(1500));
   assert.equal(got.keys.length, 1000);
+});
+
+test("a repeated probe recognizes exactly the single-leaf ranges", () => {
+  const tree = new PMap();
+  const probe = new LeafProbe(tree, null);
+  assert.equal(probe.route(key(0)), false);
+  const limit = 4000;
+  for (let n = 0; n < limit; n += 2) tree.insert(key(n), row(n), W, CAP, SHAPE, null);
+  assert.ok(tree.height() >= 3);
+  const reader = new LeafProbe(tree, null);
+  // Alternate hits and gaps. The same endpoint can fall on either side
+  // of a separator depending on its inclusivity, even at the root.
+  for (let n = 0; n <= limit; n++) {
+    const lo = key(n);
+    assert.ok(reader.route(lo));
+    const slot = reader.slot(lo);
+    assert.equal(slot >= 0, n < limit && n % 2 === 0);
+    if (slot >= 0) assert.deepEqual(reader.leaf!.keys[slot], lo);
+    for (const hi of [key(n + 1), key(n + 2), null]) {
+      for (const hiInc of [false, true]) {
+        const b = { lo, loInc: n % 4 === 0, hi, hiInc };
+        const single = reader.route(lo, hi, hiInc);
+        assert.equal(single, tree.overlapNodeCount(b) === tree.height());
+        if (!single) continue;
+        const { node, first, last } = reader.window(b);
+        assert.deepEqual(node.keys.slice(first, last + 1), tree.rangeEntries(b, null).keys);
+      }
+    }
+  }
 });
 
 test("pmap: reverse scan is the forward scan reversed", () => {

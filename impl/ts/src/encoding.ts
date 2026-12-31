@@ -13,11 +13,11 @@ import { type ScalarType, widthBytes } from "./types.ts";
 
 // The smallest byte string greater than every extension of a prefix.
 // An all-0xff prefix has no successor (an unbounded high end).
-export function prefixSuccessor(p: Uint8Array): Uint8Array | null {
+export function prefixSuccessor(p: Uint8Array, scratch?: Uint8Array | null): Uint8Array | null {
   let end = p.length;
   while (end > 0 && p[end - 1] === 0xff) end--;
   if (end === 0) return null;
-  const s = new Uint8Array(end);
+  const s = scratch?.length === end ? scratch : new Uint8Array(end);
   s.set(end === p.length ? p : p.subarray(0, end));
   s[end - 1]!++;
   return s;
@@ -206,9 +206,13 @@ export function keyOrderPushSlot(parts: Uint8Array[], o: KeyOrder, body: Uint8Ar
   else keyOrderPushPresent(parts, o, body);
 }
 
-// keyOrderPresentSlot is the present slot for body as a fresh array.
-export function keyOrderPresentSlot(o: KeyOrder, body: Uint8Array): Uint8Array {
-  const out = new Uint8Array(body.length + 1);
+// A probe can supply private scratch for the lifetime of an interval.
+export function keyOrderPresentSlot(
+  o: KeyOrder,
+  body: Uint8Array,
+  scratch?: Uint8Array | null,
+): Uint8Array {
+  const out = scratch?.length === body.length + 1 ? scratch : new Uint8Array(body.length + 1);
   out[0] = keyOrderPresentTag(o);
   if (o.desc) for (let i = 0; i < body.length; i++) out[i + 1] = body[i]! ^ 0xff;
   else out.set(body, 1);

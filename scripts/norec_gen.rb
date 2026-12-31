@@ -10046,6 +10046,28 @@ def host_payload_join(out, packets, rng)
     out << "# max_cost: 2000000" << "# max_query_memory_bytes: 4194304"
     q(out, "IT", sql, expected)
   end
+
+  # Adjacent probes can share raw hits or misses. Both ON predicates
+  # still depend on this driver and the point result on this sibling.
+  # Key 145 misses only tags, 600 misses both, and NULL probes neither.
+  stmt(out, "CREATE TABLE repeat_keys(id i32 PRIMARY KEY,k i32,skip_a i32,skip_b i32)")
+  keys = [[144, 180, 181], [144, 181, 182], [145, 182, 180], [145, 180, 182],
+          [nil, 181, 182], [600, 180, 182], [600, 180, 181], [144, 182, 180], [144, 183, 181]]
+  values = keys.each_with_index.map { |(k, a, b), id| "(#{id},#{k || 'NULL'},#{a},#{b})" }
+  stmt(out, "INSERT INTO repeat_keys VALUES #{values.join(',')}")
+  expected = keys.each_with_index.flat_map do |(k, a, b), id|
+    hits = by_key.fetch(k, []).reject { |tag| tag.first == a }
+    terms = hits.filter_map { |tag| (packets.fetch(k)[1] + tag.first) * 3 if tag.first != b }
+    [id, [hits.size, 1].max, hits.count { |tag| tag[3] }, terms.size, terms.empty? ? "NULL" : terms.sum]
+  end.map(&:to_s)
+  [["t.k", "p.id", "lane_scale(p.v+t.id,3)", ""],
+   ["t.k+0+0", "p.id+0+0", "(p.v+t.id)*3", ROW_FOLD_FILTER]].each do |secondary, pk, value, filter|
+    sql = "SELECT r.id,count(*)#{filter},count(t.s),count(p.id),sum(#{value}) FROM repeat_keys r " \
+          "LEFT JOIN tags t ON #{secondary}=r.k AND t.id<>r.skip_a " \
+          "LEFT JOIN packets p ON #{pk}=r.k AND t.id<>r.skip_b GROUP BY r.id ORDER BY r.id"
+    out << "# max_cost: 2000000" << "# max_query_memory_bytes: 4194304"
+    q(out, "IIIIT", sql, expected)
+  end
 end
 
 def host_join_fold(out, probes, by_key, step)

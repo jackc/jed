@@ -630,6 +630,23 @@ of each position](memory.md#resident-hash-aggregation-and-indexed-join-chains)
 independent of the chosen representation. Apply the same rule with
 both cost ceilings, cancellation and operator profiling enabled.
 
+**Repeated indexed probes.** A bound join edge can reuse encoding
+scratch and a bounded hint into the same immutable tree for the
+duration of that execution. Verify a point against its complete
+encoded key. Reuse a range only when the tree's separators or the
+leaf's own keys prove containment of the entire interval, including
+both endpoints and their inclusivity. An exact repeated interval can
+reuse its slot limits, including a verified empty range. An unproven
+miss or a range crossing a leaf boundary needs the ordinary search.
+Never keep a mutable endpoint as a saved key.
+
+This reuse is physical. Each bound still considers every sibling
+constraint and NULL. Each probe owes its ordinary logical descent,
+fetches, visits, payload work and memory admissions. Check residuals
+against the current outer row, even for identical keys. Preserve
+cancellation, errors, probe order, independent pending siblings and
+NULL extension. Keep no unbounded list of keys, hits or pinned pages.
+
 **Variable-width join payloads.** The equality and lookup capabilities
 of a join key constrain that key. Bind non-key columns independently.
 An integer probe can carry text and arbitrary byte bodies from either

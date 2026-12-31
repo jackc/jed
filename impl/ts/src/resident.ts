@@ -136,6 +136,13 @@ export class Input {
     this.bodies[c] ??= [];
     this.bodies[c]![this.n] = body;
   }
+  // A dynamic scan overwrites every demanded numeric slot and every
+  // size in [0,n). A NULL body leaves a hole, so always clear references.
+  resetProbe() {
+    this.n = 0;
+    this.payload = 0;
+    for (const col of this.bodies) if (col) col.length = 0;
+  }
   truncate(n = 0, payload = 0) {
     this.n = n;
     this.payload = payload;

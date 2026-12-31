@@ -197,6 +197,40 @@ func (n *pnode) indexInteger(i, c int) (int64, bool) {
 	return v.num, !v.IsNull()
 }
 
+// Primary probes and secondary fetches consume the same physical slots.
+// Payloads have already been staged for admission. Integer layouts can
+// transfer their words directly, including registered integer carriers.
+func (n *pnode) gatherFixed(slot int, touched []bool, cols []batchColumn, at int) error {
+	for j, want := range touched {
+		if !want {
+			continue
+		}
+		c := &cols[j]
+		switch c.class {
+		case layoutVarbytes, layoutDecimal:
+			continue
+		case layoutInt16, layoutInt32, layoutInt64:
+			word, present := n.indexInteger(slot, j)
+			if !present {
+				c.nulls[at/8] |= 0x80 >> (at % 8)
+			} else if c.class == layoutInt16 {
+				c.i16[at] = int16(word)
+			} else if c.class == layoutInt32 {
+				c.i32[at] = int32(word)
+			} else {
+				c.i64[at] = word
+			}
+		default:
+			v, err := n.colAtResolved(slot, j)
+			if err != nil {
+				return err
+			}
+			c.put(at, v)
+		}
+	}
+	return nil
+}
+
 // All non-star arguments name the same integer column. Keep one transition
 // per requested operation, even if HAVING repeats an aggregate.
 type indexIntegerFold struct {
@@ -944,6 +978,7 @@ func (l *indexTableLookup) hit(key []byte) (*pnode, int, int64, error) {
 // sources and exact-key lookup hint local to that edge. Only the bounds
 // and the logical descent charges are repeated for each sibling.
 type indexGather struct {
+	window       probeWindow
 	seek         seekBuffers
 	index, table *tableStore
 	source       leafSource
@@ -954,20 +989,43 @@ type indexGather struct {
 
 // The visitor decodes or looks up the key before returning. Unlike a
 // general range reader this needs just one transient reconstructed key.
-func (g *indexGather) scan(b keyBound, visit func([]byte) error) error {
-	if g.index.gist != nil {
-		return g.index.ScanRange(b, func(key []byte, _ storedRow) (bool, error) {
-			return true, visit(key)
-		})
-	}
-	_, _, err := g.index.rows.foldScan(b, g.source, func(n *pnode, i int) error {
+func (g *indexGather) scan(b keyBound, dynamic, equality bool, m *costMeter, visit func([]byte) error) error {
+	entry := func(n *pnode, i int) error {
 		if pk, at := n.stored(i); pk != nil && pk.dirs.keyPrefix != nil {
 			g.key = append(g.key[:0], pk.dirs.keyPrefix...)
 			g.key = append(g.key, pk.dirs.suffix(at)...)
 			return visit(g.key)
 		}
 		return visit(n.keyAt(i))
-	})
+	}
+	if dynamic && g.index.gist == nil {
+		w := &g.window
+		previous := w.leaf
+		pages, err := w.locate(&g.index.rows, g.source, b)
+		if pages > 0 {
+			m.Charge(int64(pages) * costs.PageRead)
+			if err != nil {
+				return err
+			}
+			if previous != w.leaf {
+				w.length = 0
+			}
+			first, last := w.entries(b, equality)
+			for i := first; i < last; i++ {
+				if err := entry(w.leaf, i); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+	}
+	m.Charge(int64(g.index.OverlapNodeCount(b)) * costs.PageRead)
+	if g.index.gist != nil {
+		return g.index.ScanRange(b, func(key []byte, _ storedRow) (bool, error) {
+			return true, visit(key)
+		})
+	}
+	_, _, err := g.index.rows.foldScan(b, g.source, entry)
 	return err
 }
 
@@ -1001,11 +1059,10 @@ func (db *engine) gatherIndex(plan *selectPlan, ri int, ib *indexBoundPlan, left
 		}
 	}
 	table, parts := g.table, g.parts
-	m.Charge(int64(g.index.OverlapNodeCount(b)) * costs.PageRead)
 	var rejected, visited, materialized int64
 	var scratch storedRow
 	direct := len(plan.rels) > 1 && buffer == nil
-	err := g.scan(b, func(key []byte) error {
+	err := g.scan(b, dst != nil && len(plan.rels) > 1, ib.rangeTerms == nil && ib.endpoint == nil, m, func(key []byte) error {
 		if err := m.Step(); err != nil {
 			return err
 		}
@@ -1074,23 +1131,8 @@ func (db *engine) gatherIndex(plan *selectPlan, ri int, ib *indexBoundPlan, left
 			var err error
 			if cols != nil {
 				dst.storePayload(cols, at)
-				for c, want := range touched {
-					if !want || cols[c].class == layoutVarbytes || cols[c].class == layoutDecimal {
-						continue
-					}
-					if layoutClasses[cols[c].class].integer {
-						v := NullValue()
-						if word, ok := node.indexInteger(slot, c); ok {
-							v = IntValue(word)
-						}
-						cols[c].put(at, v)
-					} else {
-						v, err := node.colAtResolved(slot, c)
-						if err != nil {
-							return err
-						}
-						cols[c].put(at, v)
-					}
+				if err := node.gatherFixed(slot, touched, cols, at); err != nil {
+					return err
 				}
 			} else if direct {
 				// Decode touched bodies straight into a private row. A rejected

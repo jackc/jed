@@ -2205,6 +2205,35 @@ pub(crate) struct KeyBound {
     pub(crate) hi_inc: bool,
 }
 
+/// A route proven to visit exactly one leaf. Its fences borrow the
+/// immutable interior directory, including ancestor separators when
+/// the chosen child is first or last. Resolving the leaf is separate
+/// so the caller can charge the descent before a possible page fault.
+pub(crate) struct LeafRoute<'a> {
+    low: Option<&'a [u8]>,
+    high: Option<&'a [u8]>,
+    node: &'a Arc<Node>,
+    slot: Option<usize>,
+}
+
+impl LeafRoute<'_> {
+    pub(crate) fn contains(&self, b: &KeyBound) -> bool {
+        self.low
+            .is_none_or(|lo| b.lo.as_deref().is_some_and(|x| x >= lo))
+            && self.high.is_none_or(|hi| {
+                b.hi.as_deref()
+                    .is_some_and(|x| x < hi || (!b.hi_inc && x == hi))
+            })
+    }
+
+    pub(crate) fn load(&self, src: Option<&dyn LeafSource>) -> Result<Arc<Node>> {
+        match self.slot {
+            Some(i) => child(self.node, i, src),
+            None => Ok(self.node.clone()),
+        }
+    }
+}
+
 impl KeyBound {
     /// The full-table bound (−∞..+∞): every node overlaps it, reproducing the full scan exactly.
     pub(crate) fn unbounded() -> Self {
@@ -2255,20 +2284,57 @@ impl KeyBound {
             Err(i) => i,
         };
         let first = self.lo.as_ref().map_or(0, |lo| edge(lo, !self.lo_inc));
+        self.end_from(node, first)
+    }
+
+    /// Neighboring intervals often start where the previous one ended.
+    /// Repeated intervals can instead reuse both cuts, even on a miss.
+    /// Verify the adjacent keys on both sides of every reused cut.
+    pub(crate) fn probe_window(&self, node: &Node, prev: (usize, usize)) -> (usize, usize) {
+        let Some(lo) = &self.lo else {
+            return self.entry_window(node);
+        };
+        let cut = |i: usize, key: &[u8], after: bool| {
+            let before = |j| {
+                let cmp = node.cmp_key_at(j, key);
+                cmp.is_lt() || (after && cmp.is_eq())
+            };
+            (i == 0 || before(i - 1)) && (i == node.len() || !before(i))
+        };
+        if cut(prev.1, lo, !self.lo_inc) {
+            return self.end_from(node, prev.1);
+        }
+        if prev.0 != prev.1 && cut(prev.0, lo, !self.lo_inc) {
+            if self
+                .hi
+                .as_ref()
+                .is_some_and(|hi| cut(prev.1, hi, self.hi_inc))
+            {
+                return prev;
+            }
+            return self.end_from(node, prev.0);
+        }
+        self.entry_window(node)
+    }
+
+    fn end_from(&self, node: &Node, first: usize) -> (usize, usize) {
         let Some(hi) = &self.hi else {
             return (first, node.len());
         };
-        // A miss or single hit needs no second binary search.
-        for i in first..node.len().min(first + 2) {
+        // A miss or short run needs no second binary search.
+        for i in first..node.len().min(first + 3) {
             let cmp = node.cmp_key_at(i, hi);
             if !cmp.is_lt() {
                 return (first, i + usize::from(cmp.is_eq() && self.hi_inc));
             }
         }
-        let last = if first + 2 >= node.len() {
+        let last = if first + 3 >= node.len() {
             node.len()
         } else {
-            edge(hi, self.hi_inc)
+            match node.search(hi) {
+                Ok(i) => i + usize::from(self.hi_inc),
+                Err(i) => i,
+            }
         };
         (first, last)
     }
@@ -2860,6 +2926,37 @@ impl PMap {
             total
         }
         self.root.as_deref().map(|r| count(r, b)).unwrap_or(0)
+    }
+
+    /// Any split in the ordinary overlap traversal needs the full cursor.
+    pub(crate) fn single_leaf(&self, b: &KeyBound) -> Option<LeafRoute<'_>> {
+        let mut node = self.root.as_ref()?;
+        let (mut low, mut high) = (None, None);
+        let slot = loop {
+            if node.is_leaf() {
+                break None;
+            }
+            let (i, last) = b.child_window(node);
+            if i != last {
+                return None;
+            }
+            if i > 0 {
+                low = Some(node.keys[i - 1].as_slice());
+            }
+            if i < node.keys.len() {
+                high = Some(node.keys[i].as_slice());
+            }
+            match &node.children[i] {
+                Child::OnDisk(_) => break Some(i),
+                Child::Resident(next) => node = next,
+            }
+        };
+        Some(LeafRoute {
+            low,
+            high,
+            node,
+            slot,
+        })
     }
 
     /// Visit the `(key, row)` pairs within the bound, in ascending key order, calling `visit` per
@@ -4843,6 +4940,56 @@ mod tests {
         assert_eq!(miss, None);
         assert_eq!(miss_nodes, pm.height(), "a miss still descends once");
         assert_eq!(miss_rows, 0, "a miss reconstructs no row");
+    }
+
+    #[test]
+    fn probe_windows_agree_at_leaf_boundaries() {
+        let mut pm = PMap::new();
+        for k in shuffled(2000) {
+            pm.insert(key(2 * k), row(k as i64), W, CAP, &SHAPE_CELL, None)
+                .unwrap();
+        }
+        assert!(pm.height() > 2, "exercise ancestor separators");
+        let mut prev: Option<(LeafRoute<'_>, Arc<Node>, (usize, usize))> = None;
+        for i in 0..4002 {
+            // Include gaps, repeats, short runs and crossings of both
+            // inclusive and exclusive upper endpoints.
+            for (len, lo_inc, hi_inc) in [
+                (1, true, false),
+                (1, true, false),
+                (1, false, true),
+                (6, true, true),
+            ] {
+                let bound = KeyBound {
+                    lo: Some(key(i)),
+                    lo_inc,
+                    hi: Some(key(i + len)),
+                    hi_inc,
+                };
+                let single = pm.single_leaf(&bound);
+                assert_eq!(
+                    single.is_some(),
+                    pm.overlap_node_count(&bound) == pm.height()
+                );
+                if let Some((route, leaf, _)) = &prev {
+                    assert_eq!(
+                        route.contains(&bound),
+                        single
+                            .as_ref()
+                            .is_some_and(|r| Arc::ptr_eq(leaf, &r.load(None).unwrap()))
+                    );
+                }
+                let Some(route) = single else { continue };
+                let leaf = route.load(None).unwrap();
+                let hint = prev
+                    .as_ref()
+                    .filter(|(_, old, _)| Arc::ptr_eq(&leaf, old))
+                    .map_or((0, 0), |(_, _, span)| *span);
+                let span = bound.probe_window(&leaf, hint);
+                assert_eq!(span, bound.entry_window(&leaf));
+                prev = Some((route, leaf, span));
+            }
+        }
     }
 
     /// The bounded scan yields exactly the in-bound rows, in order, and the counted nodes match

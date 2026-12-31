@@ -34,6 +34,7 @@ import {
   nodeLen,
   search,
   isPointBound,
+  LeafProbe,
   PMap,
   pmapFromSkeleton,
   storedIndex,
@@ -634,6 +635,10 @@ export class TableStore {
   // A read-only gather can reconstruct and meter just the touched columns.
   pointSlotSteps(key: Uint8Array) {
     return this.rows.pointSlotSteps(key, this.leafSrc());
+  }
+
+  leafProbe() {
+    return new LeafProbe(this.rows, this.leafSrc());
   }
 
   // iterInKeyOrder returns the rows in primary-key (encoded byte) order. Eager: leaves fault through

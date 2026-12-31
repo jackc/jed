@@ -167,8 +167,12 @@ pub(super) struct Lookup<'a> {
     seek: Seek<'a>,
     filter: Tests,
     table: &'a TableStore,
+    height: usize,
+    descent_fetches: usize,
     mask: &'a [bool],
-    index: Option<&'a TableStore>,
+    index: Option<crate::storage::IndexProbes<'a>>,
+    bound: KeyBound,
+    scratch: Vec<u8>,
     slots: crate::storage::IndexSlots<'a>,
     columns: Vec<(usize, ScalarType)>,
     bodies: Vec<(usize, Payload)>,
@@ -288,7 +292,9 @@ impl<'a> Lookup<'a> {
             }
         }
         let index = match seek {
-            Seek::Secondary(ib) | Seek::Range(ib, _) => Some(snapshot.index_store(&ib.name_key)),
+            Seek::Secondary(ib) | Seek::Range(ib, _) => {
+                Some(snapshot.index_store(&ib.name_key).index_probes())
+            }
             _ => None,
         };
         let present = usize::from(matches!(seek, Seek::Secondary(_)));
@@ -308,8 +314,12 @@ impl<'a> Lookup<'a> {
                 env.params,
             )?,
             table,
+            height: table.height(),
+            descent_fetches: table.descent_fetches(),
             mask,
             index,
+            bound: KeyBound::default(),
+            scratch: Vec::new(),
             columns,
             bodies,
             slots: table.index_slots(),
@@ -337,6 +347,7 @@ impl<'a> Lookup<'a> {
         let seek = &mut self.seek;
         let table = self.table;
         let slots = &mut self.slots;
+        let scratch = &mut self.scratch;
         let columns = &self.columns;
         let operands = &self.operands;
         let inner_width = width(right.cols.len());
@@ -383,9 +394,9 @@ impl<'a> Lookup<'a> {
         };
         match seek {
             Seek::Primary(ty) => {
-                if let Some(key) = x.encode(*ty) {
-                    let hit = slots.lookup(&key)?;
-                    m.charge_fetch_block(table.height(), 0, table.descent_fetches());
+                if x.encode_into(*ty, scratch).is_some() {
+                    let hit = slots.lookup(scratch)?;
+                    m.charge_fetch_block(self.height, 0, self.descent_fetches);
                     if let Some((node, at)) = hit {
                         add(m, node, at)?;
                     }
@@ -393,47 +404,53 @@ impl<'a> Lookup<'a> {
             }
             Seek::Secondary(ib) | Seek::Range(ib, _) => {
                 let ib = *ib;
-                let interval = if let Seek::Range(_, range) = seek {
-                    range.take()
-                } else {
-                    ib.eq_cols[0].column_prefix(x).map(|bound| {
-                        let prefix = bound.lo.as_ref().unwrap().len();
-                        (bound, prefix)
+                let prefix = if let Seek::Range(_, range) = seek {
+                    range.take().map(|(bound, prefix)| {
+                        self.bound = bound;
+                        prefix
                     })
+                } else {
+                    ib.eq_cols[0].column_prefix_into(x, scratch, &mut self.bound)
                 };
-                if let Some((bound, prefix)) = interval {
-                    let index = self.index.unwrap();
-                    let mut key = Vec::new();
-                    m.charge_block(index.overlap_node_count(&bound), 0);
-                    index.store_scan(bound, false).fold_prefix(
-                        INTEGER_BATCH,
-                        &mut |leaf, span| {
-                            for at in span {
-                                m.checkpoint()?;
-                                if operands.is_some() {
-                                    if !add(m, leaf, at)? {
-                                        return Ok(false);
-                                    }
-                                } else {
-                                    let pk = ib.gather_key(
-                                        leaf.key_into(at, &mut key),
-                                        prefix,
-                                        table.shape().key_len,
-                                    );
-                                    let (node, slot) = slots.locate(pk)?;
-                                    m.charge_fetch_block(table.height(), 0, 1);
-                                    if !add(m, node, slot)? {
-                                        return Ok(false);
-                                    }
+                if let Some(prefix) = prefix {
+                    let index = self.index.as_mut().unwrap();
+                    index.fold(&mut self.bound, INTEGER_BATCH, m, &mut |leaf, span, m| {
+                        for at in span {
+                            m.checkpoint()?;
+                            if operands.is_some() {
+                                if !add(m, leaf, at)? {
+                                    return Ok(false);
+                                }
+                            } else {
+                                let pk = ib.gather_key(
+                                    leaf.key_into(at, scratch),
+                                    prefix,
+                                    table.shape().key_len,
+                                );
+                                let (node, slot) = slots.locate(pk)?;
+                                m.charge_fetch_block(self.height, 0, 1);
+                                if !add(m, node, slot)? {
+                                    return Ok(false);
                                 }
                             }
-                            Ok(true)
-                        },
-                    )?;
+                        }
+                        Ok(true)
+                    })?;
                 }
             }
         }
 
+        // A transient oversized probe can be much larger than any
+        // stored key. Do not retain its allocation for the whole edge.
+        let limit = table.cap().c;
+        if scratch.capacity() > limit {
+            *scratch = Vec::new();
+        }
+        if self.bound.lo.as_ref().is_some_and(|v| v.capacity() > limit)
+            || self.bound.hi.as_ref().is_some_and(|v| v.capacity() > limit)
+        {
+            self.bound = KeyBound::default();
+        }
         Ok(!failed)
     }
 }
