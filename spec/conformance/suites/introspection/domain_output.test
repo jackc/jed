@@ -1,5 +1,5 @@
 # Domain identity on projected columns, computed values and array elements.
-# requires: introspect.columns, types.domain, types.array, types.i32, types.decimal, ddl.create_table, ddl.create_table_as, ddl.view, query.select, query.where_eq, query.order_by, query.select_star, cast.operator, expr.arithmetic
+# requires: introspect.columns, types.domain, types.array, types.i32, types.decimal, ddl.create_table, ddl.create_table_as, ddl.view, query.select, query.where_eq, query.order_by, query.select_star, cast.operator, expr.arithmetic, expr.coalesce, expr.case, query.values_query, types.varchar_length, types.text
 
 statement ok
 CREATE DOMAIN amount AS decimal(4,1)
@@ -32,3 +32,22 @@ v
 amount
 v
 decimal
+
+# A cast to a domain that is an output has the domain's modifier. Within an expression it has none.
+statement ok
+CREATE DOMAIN code AS varchar(4)
+
+statement ok
+CREATE TABLE codes AS SELECT 'ab'::code AS a, coalesce('ab'::code, 'cd'::code) AS b, CASE WHEN true THEN 'ab'::code END AS c, ('ab'::code) COLLATE "C" AS d WITH NO DATA
+
+query TT nosort
+SELECT name, type FROM jed_columns WHERE table_name = 'codes' ORDER BY ordinal
+----
+a
+code
+b
+text
+c
+text
+d
+code

@@ -85,7 +85,7 @@ module JedNative
         end
       when :values
         columns.each_with_index.map do |column, index|
-          mods = body[:rows].map { |row| query_expression_modifier(row[index], outer, ctes, analyzer) }
+          mods = body[:rows].map { |row| query_output_modifier(row[index], outer, ctes, analyzer) }
           domains = body[:rows].map { |row| query_expression_domain(row[index], outer, analyzer) }
           column.merge(type_mod: common_query_modifier(mods), domain: common_query_modifier(domains))
         end
@@ -108,7 +108,7 @@ module JedNative
         end
         columns.each_with_index.map do |column, index|
           item = expanded[index]
-          modifier = item && (item.key?(:modifier) ? item[:modifier] : query_expression_modifier(item[:expr], scope, ctes, analyzer))
+          modifier = item && (item.key?(:modifier) ? item[:modifier] : query_output_modifier(item[:expr], scope, ctes, analyzer))
           domain = item && (item.key?(:domain) ? item[:domain] : query_expression_domain(item[:expr], scope, analyzer))
           column.merge(type_mod: modifier, domain: domain)
         end
@@ -229,10 +229,18 @@ module JedNative
       when :column
         scope.find { |column| column[:name] == expression[:name] && (expression[:table] ? column[:table] == expression[:table] : !column[:qualified_only]) }&.dig(:domain)
       when :cast then domain_erase(expression[:type])&.at(2)
+      when :collate then query_expression_domain(expression[:expr], scope, analyzer)
       when :field
         type = analyzer.send(:expression, expression[:expr], scope)
         @types[type]&.find { |field| field[:name] == expression[:name] }&.dig(:domain)
       end
+    end
+
+    # An output that is a cast to a domain has its base modifier; within an expression the cast has none.
+    def query_output_modifier(expression, scope, ctes, analyzer)
+      expression = expression[:expr] while expression && expression[:kind] == :collate
+      base = expression && expression[:kind] == :cast && domain_erase(expression[:type])
+      base ? base[1] : query_expression_modifier(expression, scope, ctes, analyzer)
     end
 
     def query_expression_modifier(expression, scope, ctes, analyzer)
@@ -240,7 +248,7 @@ module JedNative
       case expression[:kind]
       when :column
         scope.find { |column| column[:name] == expression[:name] && (expression[:table] ? column[:table] == expression[:table] : !column[:qualified_only]) }&.dig(:type_mod)
-      when :cast then domain_erase(expression[:type])&.at(1) || expression[:type_mod]
+      when :cast then expression[:type_mod]
       when :collate, :subscript then query_expression_modifier(expression[:expr], scope, ctes, analyzer)
       when :array
         args = expression[:args] || []
