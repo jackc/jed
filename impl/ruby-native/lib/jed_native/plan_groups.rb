@@ -135,14 +135,15 @@ module JedNative
     end
 
     def plan_folds_columns?(plan)
-      plan.windows.empty? && !plan.distinct && !plan.distinct_on && folds_one_scan?(plan)
+      plan.windows.empty? && !plan.distinct && !plan.distinct_on && scans_range?(plan) && folds_one_scan?(plan)
     end
+
+    def scans_range?(plan) = %i[full primary].include?((plan.physical.accesses.first || PlanAccess::FULL).kind)
 
     def folds_one_scan?(plan, aggregates = plan.aggregates)
       return false unless plan.aggregate && plan.relations.length == 1 && plan.relations.first.base?
       return false if plan.aggregates.empty? || plan.group_sets.length != 1 || !plan.groupings.empty?
       return false unless plan.group_sets.first == plan.group_keys && aggregates.all? { |call| lane_aggregate?(call) }
-      return false unless %i[full primary].include?((plan.physical.accesses.first || PlanAccess::FULL).kind)
       types = plan.relations.first.columns.map { |column| column[:type] } + plan.group_expressions.map(&:type)
       plan.group_keys.all? { |slot| lane_key_type?(types[slot]) } && plan.group_expressions.all? { |key| discard_safe?(key) }
     end
@@ -152,16 +153,24 @@ module JedNative
     # they report what stops them where it is. So does a fold under a ceiling whose HAVING or order may not be
     # given up half way (cost.md §6.1).
     def staged_groups(plan)
-      return if plan.contradiction? || !folds_one_scan?(plan)
+      return if plan.contradiction? || !folds_one_scan?(plan) || !scans_range?(plan) && !reads_index?(plan)
       columnar = column_plan(plan) or return
       if @query_memory
         input = scanned_input(plan) or return
         tracked = :rows if @spilling && columnar.shrinks?
         columnar = columnar.variant(slots: !input.slots.nil?, tracked: tracked) || return if input.slots || tracked
       end
+      staged_columns(plan, columnar, input, before: :scan)
+    end
+
+    def staged_columns(plan, columnar, input, before: nil)
       attempt = meter_mark
-      run, groups = column_run(plan, columnar, width: fold_width(plan.aggregates), before: :scan, input: input)
-      rows = fold_columns(plan, columnar, run, groups, attempt, input: input) { discard_column_run(attempt) }
+      finished = catch(JoinFrames::DECLINED) do
+        run, groups = column_run(plan, columnar, width: fold_width(plan.aggregates), before: before, input: input)
+        [fold_columns(plan, columnar, run, groups, attempt, input: input) { discard_column_run(attempt) }]
+      end
+      return discard_column_run(attempt) unless finished
+      rows, = finished
       # At the ceiling it depends on the order of the work whether the block can go on.
       return rows if rows.nil? || !(cost_limited? && cost_headroom <= 0)
       discard(rows) if rows.is_a?(SpooledRows)
@@ -170,6 +179,9 @@ module JedNative
       raise if attempt.nil? || error.sqlstate == '57014'
       discard_column_run(attempt)
     end
+
+    # Whether the rows come from one range of an ordered index that a pass can read.
+    def reads_index?(plan) = !@paths && IndexReader.reads?(plan.relations.first.stored, plan.physical.accesses.first)
 
     # A run that evaluates an expression or a FILTER, or runs under a ceiling, may be
     # discarded, so everything it evaluates must be safe to run again.

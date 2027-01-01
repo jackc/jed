@@ -344,6 +344,12 @@ query-memory limit it adds up what the row operators would hold of them (`InputF
 beside its groups when it ends. Where the columns it reads have a payload, another variant of the program also
 tells which rows pass the filter.
 
+**Ranges of an index** (`IndexSource`). A fold or a projection of bare columns over one range of an ordered index
+runs the same programs over the rows that the index finds, about 1,024 at a time, and adds up what finding them
+costs as it goes. Under a query-memory limit the row operators hold all of them, so there they are found first,
+and the lane declines once they are more than the room left or a ceiling allows. A sum that reads nothing but
+its range holds no rows in the row operators either, and none here. A pass that stops early is discarded whole.
+
 **Streamed blocks** (`column_stream.rb`). A computed projection or a LIMIT owes for each row as it leaves.
 Its program also records what was owed at each output row, so a cursor pays for exactly the rows it has
 passed. A run is prepared ahead and committed only if all of it fits: at a trap or a ceiling the rows of
@@ -399,7 +405,7 @@ whose start moves, and leaves infinity, NaN and an overflow to the entries. Deci
 added in that order as well, at the largest scale so far, where the frame starts with the partition.
 
 **Groups by column** (`grouped_columns.rb`). The fold programs leave several grouping sets, and aggregates
-that filter, order or collect their inputs, to rows. When those rows are in memory, each key and argument is
+that order or collect their inputs, to rows. When those rows are in memory, each key and argument is
 taken as one column and evaluated once for all sets. A `Hash` numbers the values of a key as they appear, the
 numbers of a set's keys together give each row the number of its group, and an aggregate is one pass over its
 values beside those numbers. The ORDER BY of an aggregate sorts all rows once by Integer, and that order

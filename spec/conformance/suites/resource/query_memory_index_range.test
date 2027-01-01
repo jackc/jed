@@ -1,0 +1,66 @@
+# What a block over one range of a secondary index holds (memory.md §5.4). An ungrouped sum that
+# reads nothing but its range takes each entry as it comes. A grouped fold and a projection hold
+# the rows of the range first, here those of several index leaves.
+# skip: disk — a statement that may spill copies the rows it holds
+# requires: ddl.create_table, ddl.primary_key, ddl.secondary_index, dml.insert_select, query.select, query.set_returning, query.where_eq, query.comparison_order, query.logical_connectives, query.aggregates, query.group_by, query.order_by, expr.arithmetic, expr.case, expr.between, types.i32, types.text, resource.query_memory
+
+statement ok
+CREATE TABLE index_folds (id i32 PRIMARY KEY, c i32, q i32, s text)
+
+statement ok
+INSERT INTO index_folds SELECT g, g % 50, CASE WHEN g % 7 = 0 THEN NULL ELSE g % 30 END, 's' || g % 4 FROM generate_series(1, 6000) g
+
+statement ok
+CREATE INDEX index_folds_c ON index_folds (c)
+
+# max_query_memory_bytes: 64
+query I nosort
+SELECT sum(q) FROM index_folds WHERE c BETWEEN 3 AND 14
+----
+17685
+
+# max_query_memory_bytes: 63
+statement error 54P05
+SELECT sum(q) FROM index_folds WHERE c BETWEEN 3 AND 14
+
+# max_query_memory_bytes: 233280
+query TIII nosort
+SELECT s, count(*), sum(q), max(c) FROM index_folds WHERE c >= 3 AND c < 15 AND q > 4 GROUP BY s ORDER BY s
+----
+s0
+240
+4138
+14
+s1
+257
+4411
+13
+s2
+240
+4138
+14
+s3
+257
+4415
+13
+
+# max_query_memory_bytes: 233279
+statement error 54P05
+SELECT s, count(*), sum(q), max(c) FROM index_folds WHERE c >= 3 AND c < 15 AND q > 4 GROUP BY s ORDER BY s
+
+# max_query_memory_bytes: 19440
+query IT rowsort
+SELECT id, s FROM index_folds WHERE c = 7 AND q = 27 AND id < 700
+----
+57
+s1
+207
+s3
+507
+s3
+657
+s1
+
+# max_query_memory_bytes: 19439
+statement error 54P05
+SELECT id, s FROM index_folds WHERE c = 7 AND q = 27

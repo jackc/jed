@@ -269,13 +269,13 @@ module JedNative
     # One pass of a plan's programs over a source. `visited` rows were consumed; the state holds what
     # they left.
     class ColumnRun
-      attr_reader :visited, :state, :folding, :source, :units
+      attr_reader :visited, :state, :folding, :source
       # What a sort keeps a row by (column_sort.rb), in the place of the groups.
       attr_writer :groups
 
-      # `units` are the pages and large values of the scan. `width` is what each kept row owes, and `read`
-      # what each row of the source does. A run that has `begun` was tested before its first row, whose
-      # subqueries have been paid since.
+      # `units` are the pages and large values of the scan, or nil where the source tells them as it goes.
+      # `width` is what each kept row owes, and `read` what each row of the source does. A run that has
+      # `begun` was tested before its first row, whose subqueries have been paid since.
       def initialize(engine, columnar, source, inputs, state:, units:, width: 0, read: 1, groups: nil, begun: false)
         @begun = begun
         @engine, @columnar, @source, @inputs = engine, columnar, source, inputs
@@ -285,6 +285,7 @@ module JedNative
         @visited = @folding = 0
       end
 
+      def units = @units || @source.units
       def folded = @state[ColumnProgram::KEPT]
 
       # How much more the groups held at some time than they do now, of a `tracked` program.
@@ -295,7 +296,7 @@ module JedNative
 
       # What the scan and the folds owe by the row, settled at the end. A projection owes its pages only
       # then: they do not count at its checkpoints.
-      def owed = (@columnar.folds ? @units : 0) + @visited * @read + folded * @width
+      def owed = (@columnar.folds ? units : 0) + @visited * @read + folded * @width
 
       # Runs over the source, and pays for the filter and the values of each run of rows. `output` takes
       # the projected rows, and the block hands them on. `fits` says whether so many more rows of a batch
@@ -365,7 +366,7 @@ module JedNative
       # as read. A batch folded whole passes several.
       def overdrawn?(count)
         reached = (@visited + count - 1) / FoldOrder::CHECKPOINT_ROWS * FoldOrder::CHECKPOINT_ROWS
-        return false if reached < @visited || @units + reached * (@read + @width) < @engine.cost_headroom
+        return false if reached < @visited || units + reached * (@read + @width) < @engine.cost_headroom
         @visited = @state[ColumnProgram::KEPT] = reached
         true
       end
@@ -494,7 +495,7 @@ module JedNative
       return false if stored[:rows].length < FIRST_RUN_ROWS
       return false if plan.limit && !plan.aggregate && plan.windows.empty? && !plan.distinct && !plan.sorted? && plan.limit + (plan.offset || 0) < FIRST_RUN_ROWS
       access = plan.physical.accesses[index] || PlanAccess::FULL
-      access.full? || !!ColumnSource.open(stored, primary_ranges(stored, access))&.reaches?(FIRST_RUN_ROWS)
+      access.full? || access.kind != :secondary && !!ColumnSource.open(stored, primary_ranges(stored, access))&.reaches?(FIRST_RUN_ROWS)
     end
 
     # Whether a program may leave parts of a block to the evaluator: a pass that is discarded leaves nothing
@@ -595,15 +596,29 @@ module JedNative
     # scan, or :scan where they have read all of it. Under a memory limit `input` then measures that.
     def column_run(plan, columnar, width: 0, index: 0, before: nil, input: nil)
       stored = plan.relations[index].stored
-      ranges = primary_ranges(stored, plan.physical.accesses[index] || PlanAccess::FULL)
-      source = ColumnSource.open(stored, columnar.reverse? ? ranges.reverse : ranges, reverse: columnar.reverse?) or return
       columns = touched_ordinals(plan, index)
-      # A projection under a ceiling tests the large values of the rows it has reached.
-      return if !plan.aggregate && cost_limited? && !primary_scan_units(stored, nil, columns).sum.zero?
-      units = ranges.sum { |range| primary_range_units(stored, range, columns) }
+      access = plan.physical.accesses[index] || PlanAccess::FULL
+      if access.kind == :secondary
+        reader = IndexReader.open(self, stored, access, plan.touched[index]) or return
+        source = IndexSource.new(self, reader)
+        # The rows of a statement that holds its input are found first. Only so is it known what they cost
+        # before a subquery that the first of them asks for.
+        if before == :scan && @query_memory
+          most = [query_memory_room, *(work_mem if @spilling)].min / slots_bytes(plan, index)
+          return unless source.hold([most, *(cost_headroom if cost_limited?)].min)
+        elsif cost_limited? && !columnar.bulk? && waiting_subqueries(plan, columnar).any?
+          return
+        end
+      else
+        ranges = primary_ranges(stored, access)
+        source = ColumnSource.open(stored, columnar.reverse? ? ranges.reverse : ranges, reverse: columnar.reverse?) or return
+        units = ranges.sum { |range| primary_range_units(stored, range, columns) }
+        # A projection under a ceiling tests the large values of the rows it has reached.
+        return if !plan.aggregate && cost_limited? && !primary_scan_units(stored, nil, columns).sum.zero?
+      end
       return if before == :scan && @query_memory && !(input ||= InputFootprint.new(self, plan, @spilling)).open(source)
       if before && (cost_limited? || @query_memory) && !columnar.bulk? && (subqueries = waiting_subqueries(plan, columnar)).any? && source.length.positive?
-        spent, held = before == :scan ? [units + source.length, input&.scanned] : before.call(units)
+        spent, held = before == :scan ? [(units || source.units) + source.length, input&.scanned] : before.call(units)
         return unless held || !@query_memory
         run_first_subqueries(plan.residual_filter, subqueries, source.rows(0), spent, held.to_i, input) or return
         input&.begun
@@ -898,12 +913,14 @@ module JedNative
       input = InputFootprint.new(self, plan, @spilling) if @query_memory
       return unless input.nil? || input.shown?(slots)
       attempt = meter_mark
-      run, = column_run(plan, columnar, before: :scan, input: input)
-      return unless run
       rows = []
-      outcome = run.call(output: rows) { break if run.state[ColumnProgram::HELD] > RUN_VALUES }
-      owed = run.units + run.visited
-      return discard_column_run(attempt) if outcome != :done || owed >= cost_headroom
+      run = outcome = nil
+      catch(JoinFrames::DECLINED) do
+        run, = column_run(plan, columnar, before: :scan, input: input)
+        return unless run
+        outcome = run.call(output: rows) { break if run.state[ColumnProgram::HELD] > RUN_VALUES }
+      end
+      return discard_column_run(attempt) if outcome != :done || (owed = run.units + run.visited) >= cost_headroom
       owner = input.hold(input.kept(rows.length) + input.shown(rows, slots)) || (return discard_column_run(attempt)) if input
       debit(owed)
       output.pass_all(rows)

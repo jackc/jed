@@ -176,10 +176,12 @@ module JedNative
       projects_scan?(plan) && (!cost_limited? || plan.filter.nil? || discard_safe?(plan.filter))
     end
 
-    def projects_scan?(plan)
+    def projects_scan?(plan) = scans_range?(plan) && projects_slots?(plan)
+
+    # The same of a block that reads its table in any way.
+    def projects_slots?(plan)
       return false if plan.aggregate || plan.sorted? || plan.distinct || plan.limit || plan.offset || !plan.windows.empty?
-      return false unless plan.relations.length == 1 && plan.relations.first.base? && plan.projections.all? { |expression| uncollated(expression).kind == :column }
-      %i[full primary].include?((plan.physical.accesses.first || PlanAccess::FULL).kind)
+      plan.relations.length == 1 && plan.relations.first.base? && plan.projections.all? { |expression| uncollated(expression).kind == :column }
     end
 
     # COLLATE names the comparison of a value it leaves alone.

@@ -39,7 +39,15 @@ module JedNative
         index_counts(plan, 0, 0)
         return fold_whole(plan) { nil }
       end
-      access.count_only ? counted_entries(plan, stored, access, range) : fold_entries(plan, stored, access, range)
+      return counted_entries(plan, stored, access, range) if access.count_only
+      entry_columns(plan) || fold_entries(plan, stored, access, range)
+    end
+
+    # The same fold by column. The range stands for the whole WHERE, which then owes nothing.
+    def entry_columns(plan)
+      return unless reads_index?(plan) && folds_one_scan?(plan)
+      fold = plan.entry_fold ||= plan.unread.tap { |copy| copy.filter = copy.pushdown = nil }
+      columnar = column_plan(fold) and staged_columns(fold, columnar, nil)
     end
 
     # The pages of the walk, paid once it has ended and before the group is finished.

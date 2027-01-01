@@ -511,7 +511,7 @@ module JedNative
       elsif plan.physical.join_primary_order then stream_join(plan, output)
       elsif streaming_windows?(plan) then stream_windows(plan, output)
       elsif projects_columns?(plan) then project_columns(plan, output)
-      elsif projects_scan?(plan) then project_scan(plan, output)
+      elsif projects_scan?(plan) || projects_slots?(plan) && reads_index?(plan) then project_scan(plan, output)
       elsif sorts_scan?(plan) then column_sort(plan, output)
       elsif distinct_scan?(plan) then column_distinct(plan, output)
       else stream_pipeline(plan, output)

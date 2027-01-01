@@ -73,13 +73,13 @@ module JedNative
       attr_accessor :statement, :relations, :joins, :filter, :aggregate, :group_keys, :group_expressions,
                     :group_sets, :groupings, :aggregates, :windows, :window_keys, :having, :order,
                     :order_expressions, :projections, :columns, :distinct, :distinct_on, :limit, :offset,
-                    :touched, :pushdown, :physical, :join_group, :group_columns, :group_before_join, :execution, :streams, :columnar, :pipelined, :sources, :programs, :keyed
+                    :touched, :pushdown, :physical, :join_group, :group_columns, :group_before_join, :execution, :streams, :columnar, :pipelined, :sources, :programs, :keyed, :entry_fold
 
       # The plan as it was chosen, with relations of its own and without what execution derived.
       def unread
         dup.tap do |plan|
           plan.relations = relations.map(&:dup)
-          plan.execution = plan.streams = plan.columnar = plan.pipelined = plan.sources = plan.keyed = nil
+          plan.execution = plan.streams = plan.columnar = plan.pipelined = plan.sources = plan.keyed = plan.entry_fold = nil
           plan.remove_instance_variable(:@native_join_plans) if plan.instance_variable_defined?(:@native_join_plans)
         end
       end
