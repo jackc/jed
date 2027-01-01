@@ -23,6 +23,9 @@ failing test the day it is written. Everything below follows from taking that li
 
 ## 1. The principle: a core only earns its place if it can *disagree*
 
+The Ruby experiment was refreshed again on December 31, 2026, to `3387b062d` (file format v95).
+Its [report](../../impl/ruby-native/PARITY_UPDATE_2026-12-31.md) supersedes the one named next.
+
 The requested December 12, 2026 refresh targets `d2ba131fb` (file format v91).
 The verification reports for [Ruby](../../impl/ruby-native/PARITY_UPDATE_2026-12-12.md),
 [Swift](../../impl/swift-native/VERIFICATION.md), [C#](../../impl/csharp-native/VERIFICATION.md)

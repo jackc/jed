@@ -7,8 +7,11 @@ dependencies; all database algorithms remain Ruby. The existing `impl/ruby` pack
 remains the Rust binding.
 
 **This frozen experiment is not a supported core.** The
-[December 12 refresh](PARITY_UPDATE_2026-12-12.md) targets `d2ba131fb` and format
-v91 and records the current SQL and host verification. The [experiment report](REPORT.md)
+[December 31 refresh](PARITY_UPDATE_2026-12-31.md) targets `3387b062d` and format
+v95. It records the current SQL and host verification, the defects that were fixed and the
+differences that remain. The [optimization report](OPTIMIZATION_REPORT_2026-12-31.md) of the
+same day records what was made faster, what was rejected and what is left. The core runs on
+Ruby 4.1.0. The [experiment report](REPORT.md)
 records conformance, interoperability, resource limits and benchmark measurements.
 The [final benchmark summary](FINAL_BENCHMARKS.md) records the experiment's endpoint.
 Raw evidence and run-specific drivers remain on the [original archive branch](../../bench/ruby-native/ARCHIVE.md);
@@ -75,7 +78,10 @@ larger JOINs to retain more resolved expressions.
 The [ordering follow-up](ORDERING_FOLLOWUP.md) specializes typed ORDER BY
 comparators and measures whole-query gains with interpreter/YJIT/ZJIT controls.
 [Runtime instructions](../../bench/ruby-native/RUNTIMES.md)
-describe the separate opt-in build; the repository's normal Ruby version is unchanged.
+say how Ruby 4.1.0, the version that `mise.toml` pins, is built with both JITs. They also keep
+the instructions for the earlier preview build.
+The [December 12 parity update](PARITY_UPDATE_2026-12-12.md) records format v91, and the
+[December 8 parity update](PARITY_UPDATE_2026-12-08.md) format v75.
 The [December 1 parity update](PARITY_UPDATE_2026-12-01.md) refreshes the experiment
 against source revision `637bd3e7a`, including format v56 (the catalog tree), stored
 generated columns and plan-time constant folding. The
@@ -143,20 +149,28 @@ never cached. `EXPLAIN` and larger statements bypass this cache. Public `prepare
 still returns an independently owned statement. Reusing an explicit session also
 retains its resolved plans; database convenience methods still use fresh sessions.
 
-Reused plans can compile supported integer and boolean expressions into bounded
-Ruby methods after their first execution. This also applies to ordinary repeated
-SQL in a session. Unsupported expressions keep the existing evaluator, with the
-same SQL coverage and costs. No SQL text or literal is evaluated as Ruby source.
-Enable YJIT or ZJIT on the Ruby command line to let the runtime optimize these
-methods; the library does not change JIT settings. Short-lived queries may not
-amortize compilation. See the [design](../../spec/design/ruby-runtime-compilation.md)
-for admission, cache limits, and semantic boundaries.
+Plans compile into bounded Ruby methods when they run a second time. This also applies to
+ordinary repeated SQL in a session. Where a scan, a join or the rows in hand come to 128 rows
+or more, a column program is made already in the first run. No SQL text or literal is evaluated
+as Ruby source. Enable YJIT or ZJIT on the Ruby command line to let the runtime optimize these
+methods; the library does not change JIT settings. Short-lived queries may not amortize
+compilation. See the [design](../../spec/design/ruby-runtime-compilation.md) for admission,
+cache limits, and semantic boundaries.
 
-Eligible single-table queries fuse the row loop, predicate, and projections into
-one generated method. Ordered scans can retain streaming OFFSET/LIMIT and cursor
-pull behavior. Exact-point/scalar paths, host callbacks, DISTINCT, blocking sorts,
-profiling, and finite query-memory accounting retain their existing executors.
-Pipeline methods share the plan's 64 KiB source allowance with expression kernels.
+Most queries run as programs over typed columns, 256 rows at a time, in memory and on files,
+with and without limits. That covers filters, folds, groups, sorts, DISTINCT, windows, joins,
+most subqueries, derived tables and set operations. An expression without a compiled form is
+evaluated inside the program. A run that meets an error or a limit is given back, and the row
+lanes run it, so results, errors and costs do not depend on compilation. `EXPLAIN ANALYZE`
+keeps the row lanes. A program calls host functions only in a fold, and only those that are not
+volatile.
+
+The methods described next work row by row. They serve the blocks that no column program takes.
+Eligible single-table queries fuse the row loop, predicate, and projections into one generated
+method. Ordered scans can retain streaming OFFSET/LIMIT and cursor pull behavior.
+Exact-point/scalar paths, DISTINCT, blocking sorts, profiling, and finite query-memory
+accounting do not use this fused loop. Pipeline methods share the plan's 64 KiB source
+allowance with expression kernels.
 
 Blocking single-table sorts can also compile comparisons of integer and boolean
 keys, including direction, NULL placement, and stable ties. Key evaluation and
@@ -164,11 +178,11 @@ the existing heap, full-sort, and spill algorithms keep their original execution
 and resource checkpoints. Other key types use the existing comparator. Ordering
 methods share the same plan source limit and compile only after reuse.
 
-On memory hosts, reused integer and boolean aggregates can compile their input
-and reduction loops too. Input evaluation still finishes before reduction, so
-errors and cost-limit failures retain their original order. DISTINCT, ordered
-aggregates, unsupported types, and file-host aggregation use their existing
-execution. See the [aggregate follow-up](AGGREGATE_FOLLOWUP.md) for measurements.
+On memory hosts, reused integer and boolean aggregates over a held group can compile to one
+loop. Each row is reduced before the next is read, as in the evaluator, so an overflow over the
+first rows comes before the error of a later one. DISTINCT, ordered aggregates, other types and
+file hosts use the evaluator's fold here. See the [aggregate follow-up](AGGREGATE_FOLLOWUP.md)
+for measurements.
 
 The general memory executor also compiles reused materialized WHERE filters and
 complete integer/boolean grouping-key vectors. It preserves the separate filter
@@ -329,10 +343,14 @@ mixed query-memory routing is rejected. `Rows#rows` remains an engine-owned,
 budgeted collector with separate host tests. The
 [cursor conformance correction](CURSOR_CONFORMANCE_FIX.md) records the adapter
 fix and the buffered-result and gathered-column accounting defects it exposed.
-Each corpus file runs in a separate child, sequentially, with a 1 GiB sampled
+Each corpus file runs in a separate child with a 1 GiB sampled
 process-group RSS ceiling (512 MiB until the December 1 refresh, raised because
 `query/statistics_estimates_p9.test` builds a 100,000-row table and peaks near
-700 MB), a hard address-space ceiling of twice that, and a 10-second deadline. The larger address-space ceiling accommodates Ruby's unused virtual
+700 MB), a hard address-space ceiling of twice that, and a 10-second deadline. The task takes
+one file after another. `ruby impl/ruby-native/tools/run_parallel.rb conformance [filter]` and
+`run_parallel.rb tests` divide the corpus or the host tests among `JED_JOBS` workers, by default
+up to eight. With several workers some files need a longer deadline, such as
+`JED_NATIVE_FILE_TIMEOUT=120`. The larger address-space ceiling accommodates Ruby's unused virtual
 reservations. `JED_NATIVE_MEMORY_BYTES`, `JED_NATIVE_ADDRESS_SPACE_BYTES`, and
 `JED_NATIVE_FILE_TIMEOUT` explicitly override those positive limits;
 `RUBY_NATIVE_ADDRESS_SPACE_BYTES` is also accepted for benchmark tooling. Timeouts,

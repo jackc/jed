@@ -83,6 +83,18 @@ Go. The report records the source revisions, focused reruns, all 81 host
 test files and the three-core process matrix. The experiment remains frozen
 and the previous measurements are historical.
 
+The [December 31 refresh](../../impl/ruby-native/PARITY_UPDATE_2026-12-31.md)
+targets `3387b062d` and format v95, on Ruby 4.1.0. It brings the cost schedule and the
+meter, formats v92 to v95, tree edits while a statement runs, in-memory reclamation,
+online backup, shared durable commits, the newer SQL and the error positions up to date.
+One planner now chooses every plan and every statement runs its plan. Column programs
+([ruby-runtime-compilation.md](ruby-runtime-compilation.md#column-programs)) run most of them.
+The refresh also fixes serious defects, among them one that lost large text values when a file was
+compacted. The report lists them, the differences that remain and what was checked.
+The [optimization report](../../impl/ruby-native/OPTIMIZATION_REPORT_2026-12-31.md)
+has the measurements, the rejected attempts and the work that is left. The
+experiment stays frozen and opt-in.
+
 The cleaned integration history retains the implementation, opt-in tooling and
 readable reports. Generated evidence and run-specific drivers remain on the
 [original experiment branch](../../bench/ruby-native/ARCHIVE.md); both Ruby result
@@ -98,12 +110,12 @@ before optimizations. JIT settings belong to the benchmark launcher, never the l
 The separately requested runtime compilation experiment is described in
 [`ruby-runtime-compilation.md`](ruby-runtime-compilation.md). It permits a bounded,
 handwritten emitter for resolved expressions, eligible single-table row loops,
-typed ORDER BY comparators, primitive aggregate input/reduction loops, and
-materialized WHERE and grouping-key loops;
+typed ORDER BY comparators, primitive aggregate input/reduction loops,
+materialized WHERE and grouping-key loops, and programs over typed columns;
 it does not permit evaluating SQL text as Ruby or introducing a native engine dependency.
 The scalar emitter's C-text comparison extension preserves collation metadata
-and string-work charges; linguistic collation and general string functions keep
-their ordinary execution. The [literal LIKE extension](../../impl/ruby-native/LIKE_FOLLOWUP.md)
+and string-work charges; in that emitter linguistic collation and general string functions keep
+their ordinary execution. Column programs compile the common text functions. The [literal LIKE extension](../../impl/ruby-native/LIKE_FOLLOWUP.md)
 admits bounded exact, prefix, suffix and contains predicates under static C labels;
 the [broader literal extension](../../impl/ruby-native/LITERAL_LIKE_FOLLOWUP.md)
 adds fixed-position `_` with optional final `%`, and interior `%` without `_`.

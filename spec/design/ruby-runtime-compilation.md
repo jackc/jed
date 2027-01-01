@@ -6,21 +6,24 @@ narrow exception to the prohibition on generated engine implementations: the
 compiler and its semantics are handwritten Ruby, operating on already resolved
 expressions, eligible single-table scan/filter/projection plans, typed ORDER BY
 comparators, primitive aggregate input/reduction loops, materialized WHERE
-and grouping-key loops, and complete JOIN predicates. The Ruby core
+and grouping-key loops, complete JOIN predicates, and programs over typed columns. The Ruby core
 remains frozen, experimental, and explicitly selected for every test, benchmark,
 and feature update.
 
 ## Execution boundary
+
+Six tiers generate code. The first five work row by row. The sixth runs over typed columns, and has a
+[section of its own](#column-programs). A block asks it first, and the row tiers run what it does not take.
 
 The expression tier specializes kernels inside existing query plans. A second
 tier fuses eligible single-table scan/filter/projection loops, including streaming
 OFFSET/LIMIT. A third tier specializes comparisons of precomputed ORDER BY keys.
 A fourth tier specializes primitive aggregate input collection and reduction.
 A fifth tier specializes materialized relation filtering and grouping-key evaluation.
-Complete JOIN ON predicates and join-window filters reuse the expression tier
-at their existing evaluation sites in the general and spill executors.
+Complete JOIN ON predicates and the tests of one relation's rows reuse the expression tier
+where the row lanes evaluate them, in statements that may spill as well.
 The planner, access paths, row sources, grouping and spill algorithms,
-storage, and host API remain the existing engine. A resolved expression can emit a
+storage, and host API are the handwritten engine. A resolved expression can emit a
 Ruby method containing straight-line locals and branches instead of recursively
 dispatching through expression objects. Ruby's JIT may compile this method after
 its normal warmup; the library does not enable or configure a JIT.
@@ -37,6 +40,8 @@ kernel receives the materialized row array and, when needed, the current memory
 owner, columns, and mask. None captures an engine,
 session, row source, output sink, or parameter binding. `class_eval` defines the
 method once, outside the row loop.
+
+What follows up to [Column programs](#column-programs) is about the row tiers.
 
 Admission starts with plain integers and booleans: arithmetic and comparisons,
 integer casts, unary operations, three-valued boolean control flow, searched CASE,
@@ -68,47 +73,44 @@ A collation label travels on values only when another collation is loaded, becau
 only then can a value meet a different one. The label of a node stays, for the
 checks and the host calls that read it.
 
-Pipeline admission requires complete supported expression trees, including trivial
-column/literal projections. It has no expression fallback inside its generated
-loop. Specialized point and scalar paths retain their existing execution; DISTINCT,
-blocking ordering, profiling, and finite query-memory accounting keep the existing
-operators. A streaming plan may consume an index-ordered input without generating
-a sort. Host callbacks and unsupported types select the existing operator and
-expression tier. Array execution preserves its indexed `while`; streaming uses
-the existing source's internal `each` so it introduces no Enumerator Fiber per row.
+Pipeline admission requires complete supported expression trees, including trivial column/literal
+projections. It has no expression fallback inside its generated loop. Specialized point and scalar
+paths retain their existing execution. DISTINCT, blocking ordering, profiling, and finite
+query-memory accounting do not use this tier. Most of them have column programs instead. A streaming
+plan may consume an index-ordered input without generating a sort. Host callbacks and unsupported
+types select the existing operator and expression tier. Array execution preserves its indexed
+`while`; streaming uses the existing source's internal `each` so it introduces no Enumerator Fiber
+per row.
 
-Ordering admission requires a complete key vector of plain integers, booleans,
-or proven NULL literals. Validated direction and NULL placement select fixed
-branches at compilation. Non-NULL integers compare directly; booleans retain
-FALSE-before-TRUE ordering. Complete ties compare the original input ordinals.
-Unsupported, nominal, and collatable keys retain the original comparator. The
-kernel's cached method Proc retains only the kernel itself. Blocking single-table
-sorting uses it with the existing bounded heap, full sort, or external sorter;
-other operators keep their existing comparisons.
+Ordering admission requires a complete key vector of plain integers, booleans, or proven NULL
+literals. Validated direction and NULL placement select fixed branches at compilation. Non-NULL
+integers compare directly; booleans retain FALSE-before-TRUE ordering. Complete ties compare the
+original input ordinals. Unsupported, nominal, and collatable keys retain the original comparator.
+The kernel's cached method Proc retains only the kernel itself. The row lane that sorts one base
+table by its columns uses it, with the bounded heap, the full sort or the external sorter. Other
+operators keep their own comparisons.
 
-Aggregate admission specializes the memory host's general executor in its existing
-two phases: first evaluate FILTER and arguments for every input, then reduce the
-collected non-NULL scalars. It supports count, i16/i32 sum widened to i64,
-integer/boolean min/max, boolean folds, and integer bit folds. Arguments and FILTER
-must be complete supported expression trees. DISTINCT, aggregate ordering,
-ordered sets, windows, host calls, named/collatable types, decimal, and float reductions
-retain the ordinary executor. File hosts retain their existing aggregation.
+Aggregate admission specializes one aggregate over the rows of a group that a memory host holds. One
+loop tests FILTER, pays, evaluates the argument and reduces the value, row by row. It supports
+count, i16/i32 sum widened to i64, integer/boolean min/max, boolean folds, and integer bit folds.
+Arguments and FILTER must be complete supported expression trees. DISTINCT, aggregate ordering,
+ordered sets, windows, host calls, named/collatable types, decimal, and float reductions retain the
+ordinary executor, and so do file hosts. There only the arguments of an aggregate are compiled, in
+the expression tier.
 
-Materialized-relation admission specializes the memory host's final residual
-WHERE filter and the complete grouping-key matrix. It requires fully supported
-expression trees, including the admitted C-text surface. Filtering returns the original accepted row
-objects in input order. Key evaluation remains row-major and left-to-right
-within each key vector; grouping-set construction and hash grouping stay in the
-ordinary executor. File hosts, unsupported predicates, and unsupported complete
-key vectors retain their existing loops. Non-array row sequences also retain
-their original iterators. Neither path captures a resolved
-expression or silently delegates an unsupported subtree.
+Materialized-relation admission specializes, on a memory host, the WHERE filter over rows that a
+stage holds and the complete grouping-key matrix. The matrix has a method only without a
+query-memory limit. It requires fully supported expression trees, including the admitted C-text
+surface. Filtering returns the original accepted row objects in input order. Key evaluation remains
+row-major and left-to-right within each key vector; grouping-set construction and hash grouping stay
+in the ordinary executor. File hosts, unsupported predicates, and unsupported complete key vectors
+retain their existing loops. Non-array row sequences also retain their original iterators. Neither
+path captures a resolved expression or silently delegates an unsupported subtree.
 
-JOIN admission requires a complete supported predicate. Separate ON trees
-retain their own evaluation and short-circuit positions; compilation does not
-combine them or add an AND charge. Join-window filtering follows those trees.
-Candidate generation, row construction, matching, NULL extension, memory
-accounting and spill replay retain their existing loops and order.
+JOIN admission requires a complete supported predicate. Separate ON trees retain their own
+evaluation and short-circuit positions; compilation does not combine them or add an AND charge.
+Candidate generation, row construction, matching, NULL extension, memory accounting and spill replay
+retain their existing loops and order.
 
 ## Semantic obligations
 
@@ -195,14 +197,13 @@ pattern plus packed program or decoded literal bytes count toward the cumulative
 the program. SQL values, errors, costs, collation labels and runtime fallback
 remain those of the unchanged handwritten matcher.
 
-Array pipelines preserve the existing bulk scan charge before the loop and bulk
-output charge after successful completion. Streaming pipelines preserve source
-pull, scan-row charge, predicate, accepted-row OFFSET, projection, output charge,
-sink append/suspension, then LIMIT termination in that order. OFFSET rows do not
-evaluate projections. LIMIT 0 does not enter the source iterator, while scan
-preparation remains at its original site. Closing a suspended cursor unwinds the
-same scanner and engine cleanup scopes. Charges are never summed or hoisted across
-these boundaries, including when statement/lifetime budgets are enabled.
+Array pipelines preserve the existing bulk scan charge before the loop and bulk output charge after
+successful completion. Streaming pipelines preserve source pull, scan-row charge, predicate,
+accepted-row OFFSET, output charge, projection, sink append/suspension, then LIMIT termination in
+that order. OFFSET rows do not evaluate projections. LIMIT 0 does not enter the source iterator,
+while scan preparation remains at its original site. Closing a suspended cursor unwinds the same
+scanner and engine cleanup scopes. Charges are never summed or hoisted across these boundaries,
+including when statement/lifetime budgets are enabled.
 
 Plain integer/boolean ordering comparisons accrue no cost and invoke no host
 callbacks. Specializing them does not move key evaluation, projection, errors,
@@ -211,14 +212,13 @@ unchanged, including the external sorter's run/merge ordering. Finite cost,
 query-memory budgets, and profiling therefore do not require disabling this
 comparator tier. Admission never interprets SQL text as a comparator expression.
 
-Aggregate input visits retain FILTER-before-charge-before-argument ordering.
-Reduction starts only after every input has been evaluated: an earlier partial
-sum overflow cannot replace a later argument error. NULL omission and removing
-one-element argument wrappers do not alter the fixed aggregates' logical memory
-charges. Integer sum checks each addition at i64 width with the existing error.
-Boolean reductions still evaluate every input even after their result is known.
-Grouping substitutions, result caching, projection, and output charges stay in
-the ordinary engine. Finite statement/lifetime limits retain the same prefixes.
+Aggregate input visits retain FILTER-before-charge-before-argument ordering. Each row is reduced
+before the next one is read, as in the evaluator: a sum that overflows over the first rows comes
+before the argument error of a later row. NULL omission and removing one-element argument wrappers
+do not alter the fixed aggregates' logical memory charges. Integer sum checks each addition at i64
+width with the existing error. Boolean reductions still evaluate every input even after their result
+is known. Grouping substitutions, result caching, projection, and output charges stay in the
+ordinary engine. Finite statement/lifetime limits retain the same prefixes.
 
 Materialized filtering starts only after relation materialization, access-path
 selection, and scan charging. With query-memory accounting, a rejected row's
@@ -240,9 +240,11 @@ more than seven groups stay with the VM.
 
 ## Column programs
 
-A filter with a projection, a whole-table fold or a grouped fold over one base table runs in a sixth
-tier over typed columns, ahead of the row tiers above. It serves both stores, with and without a cost
-ceiling, a query-memory limit or work_mem.
+The sixth tier began with a filter and a projection, a whole-table fold or a grouped fold over one base table.
+It now also runs sorts, windows, grouping sets, joins and most subqueries, as the parts below say. It runs
+ahead of the row tiers above and serves both stores, with and without a cost ceiling, a query-memory limit or
+work_mem. `EXPLAIN ANALYZE` keeps the row lanes. So does a block over text while the host has loaded
+a collation, since a typed column does not hold the collation of its text.
 
 **Typed columns** (`column_batch.rb`). A batch is one leaf of a paged table or one run of a
 resident one. `column(ordinal)` answers a `BatchColumn`, or nil where the type has no typed form:
@@ -639,7 +641,7 @@ at most five variants that memory limits ask for, and a join two for each of at 
 Resolved plan caches retain at most 64 entries each and already validate table
 publication, parameter types, type registry, environment, timezone, and collation.
 Generated kernels attached to those plans inherit their invalidation. The first
-execution uses the evaluator, except for column programs over many rows; the second use may compile. Unsupported shapes
+execution uses the evaluator, except for column programs over 128 rows or more; the second use may compile. Unsupported shapes
 record a negative admission to avoid repeated emitter work. Internal diagnostic
 switches can force first-use admission or disable compilation for differential
 testing; neither changes public SQL or embedding APIs.
@@ -670,15 +672,16 @@ depth 32, 256 pool entries, 32 KiB of copied string pool data, and 32 KiB source
 The string budget is checked before duplication and restored when partial root
 emission is rejected. Oversized text literals retain ordinary evaluation.
 An ordering kernel permits at most
-192 keys and 32 KiB source, and has no value pool. A plan retains at most five kernels
+192 keys and 32 KiB source, and has no value pool. Beside its column programs, whose bounds are given above,
+a plan retains at most five kernels
 (predicate, projection, sort keys, pipeline, and ordering) and 64 KiB total source. A pipeline
 is attempted before separate expression kernels on eligible execution; fallback
 operators may later request those kernels under the same total cap. Rejection is
 cached. The internal pipeline-disable diagnostic keeps the expression tier active
 for differential comparisons; the ordering-disable diagnostic likewise leaves
 the expression and pipeline tiers active. Neither is a public API.
-Aggregate arguments in the general and spill executors use a separate 64-entry
-LRU cache. Those expressions are resolved afresh, so the exact emitted source and
+Aggregate arguments use a separate 64-entry
+LRU cache, in memory and in groups that may spill. Those expressions are resolved afresh, so the exact emitted source and
 immutable scalar pool form the cache key. Emission happens before lookup;
 `class_eval` happens only after reuse. Unsupported argument vectors have no
 compiled program, and an admitted kernel is reused within all groups of the same
@@ -700,19 +703,15 @@ shared with lazy cursors. Every eligible acquisition emits the current resolved 
 before lookup, observing mutable arguments, metadata and type context. Unsupported
 trees have no negative memo, and expression identity is never an execution key.
 The first encounter records admission; the second can materialize a kernel.
-The general executor avoids setup for exact Array inputs with fewer than sixteen
+The row lane of a join avoids setup for fewer than sixteen
 outer rows on an indexed join, or a product below sixteen on a nonindexed join.
 When this input-size heuristic is below 128, a plain integer comparison of two
 immediate literal, column or parameter leaves also declines before emission.
 The indexed quantity is the outer-input size, not a count of all matching
-candidates. Larger or unknown inputs retain ordinary admission. Unknown
-containers and lateral sources gain no extra length reads; spill paths do not
-add an input-size observation. Immediate-compilation diagnostics bypass both
+candidates. Larger or unknown inputs retain ordinary admission. Immediate-compilation diagnostics bypass both
 size heuristics; global and JOIN-specific disable controls still win.
 A selected plan keeps the kernels its own join and scan predicates were given, whose trees no longer change,
 so a repeated plan does not emit their source again. A switch that disables a tier goes past them.
-Independent ON-program pairs allocate only after a kernel is returned; when
-all roots decline, the executor keeps its original ON-tree evaluator loop.
 Only immutable source, scalar pool data and kernels survive in this cache;
 selected plans and execution owners remain with the caller. Kernels receive
 the current engine, row and bindings at invocation.
