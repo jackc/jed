@@ -106,7 +106,7 @@ module JedNative
               if %w[text unknown null].include?(arg.type)
                 arg
               else
-                Expression.new(kind: :cast, type: 'text', args: [arg])
+                converted_text(arg, 'text')
               end
             end
           end

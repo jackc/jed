@@ -369,7 +369,7 @@ module JedNative
         raise Error.new('42883', "#{name} requires integer arguments")
       elsif name == 'string_agg'
         # a bpchar argument takes the text slot through the stripping cast (bpchar.md §7)
-        expression.args = expression.args.map { |arg| Types.base(arg.type) == 'bpchar' ? Expression.new(kind: :cast, type: 'text', args: [arg]) : arg }
+        expression.args = expression.args.map { |arg| Types.base(arg.type) == 'bpchar' ? converted_text(arg, 'text') : arg }
         expression.args = expression.args.map do |arg|
           registered_cast(arg.type, 'text')&.context == :implicit ? host_unify_conversion(arg, 'text') : arg
         end

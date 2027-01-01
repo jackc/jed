@@ -28,7 +28,7 @@ module JedNative
         item = compile(node[:expr], columns)
         return item unless item.type == 'text' && !bpchar_literal?(item)
 
-        return Expression.new(kind: :cast, type: 'bpchar', args: [item])
+        return converted_text(item, 'bpchar')
       end
       if node[:kind] == :cast && node[:type_mod] && Types.normalize(node[:type].to_s).delete_suffix('[]') == 'bpchar'
         validate_type('bpchar', node[:type_mod])
@@ -46,21 +46,14 @@ module JedNative
       case expression.kind
       when :binary then bpchar_binary(expression)
       when :in then bpchar_in(expression)
-      when :quantified, :width_bucket_array
-        # a bare ARRAY of string literals reads as the bpchar operand's type (array-functions.md
-        # §11.5 item 15); any other text array compares with it as text (bpchar.md §5)
-        left, right = expression.args
-        written = node[:kind] == :quantified ? node[:right] : node[:args].last
-        if left.type == 'bpchar' && written[:kind] == :array && right.kind == :array && !right.args.empty? && right.args.all? { |arg| site_bare_literal?(arg) }
-          expression.args = [left, Expression.new(kind: :cast, type: 'bpchar[]', args: [right])]
-        end
+      when :quantified then adopt_bpchar_elements(*expression.args, node[:right])
       when :call
         if expression.value == 'nullif'
           bpchar_nullif(expression)
         elsif %w[coalesce greatest least].include?(expression.value) && !expression.extra&.dig(:over)
           bpchar_unify(expression, expression.args) { |args| expression.args = args }
         elsif %w[timezone date_trunc].include?(expression.value)
-          expression.args = expression.args.map { |arg| arg.type == 'bpchar' ? bpchar_to_text(arg) : arg }
+          expression.args = expression.args.map { |arg| arg.type == 'bpchar' ? converted_text(arg, 'text') : arg }
         end
       when :case
         operand, branches, fallback = expression.args
@@ -128,7 +121,14 @@ module JedNative
       expression.kind == :literal && expression.extra.is_a?(Hash) && expression.extra[:untyped] && expression.value.is_a?(String)
     end
 
-    def bpchar_to_text(expression) = Expression.new(kind: :cast, type: 'text', args: [expression])
+    # A bare ARRAY of string literals reads as the bpchar operand's type (array-functions.md §11.5
+    # item 15); any other text array compares with it as text (bpchar.md §5).
+    def adopt_bpchar_elements(operand, array, written)
+      return unless operand.type == 'bpchar' && written[:kind] != :cast && array.kind == :array && !array.args.empty?
+      return unless array.args.all? { |arg| site_bare_literal?(arg) || arg.kind == :literal && arg.value.nil? }
+      array.args.each { |literal| bpchar_adapt_literal(literal) if literal.value }
+      array.type = 'bpchar[]'
+    end
 
     def bpchar_adapt_literal(expression)
       expression.value = Bpchar.new(expression.value)
@@ -150,12 +150,12 @@ module JedNative
         end
         left, right = expression.args
         if [left.type, right.type].sort == %w[bpchar text]
-          expression.args = expression.args.map { |side| side.type == 'bpchar' ? bpchar_to_text(side) : side }
+          expression.args = expression.args.map { |side| side.type == 'bpchar' ? converted_text(side, 'text') : side }
         end
       elsif MATCH_OPS.include?(op)
         # the subject keeps its padding (bpcharlike); a bpchar pattern is stripped
-        expression.args = [left.type == 'bpchar' ? Expression.new(kind: :cast, type: 'bpchar', args: [left]) : left,
-                           right.type == 'bpchar' ? bpchar_to_text(right) : right]
+        expression.args = [left.type == 'bpchar' ? converted_text(left, 'bpchar') : left,
+                           right.type == 'bpchar' ? converted_text(right, 'text') : right]
       end
     end
 
@@ -167,12 +167,12 @@ module JedNative
       if subject.type == 'bpchar'
         items = items.map do |item|
           if bpchar_literal?(item) then bpchar_adapt_literal(item)
-          elsif item.type == 'text' then Expression.new(kind: :cast, type: 'bpchar', args: [item])
+          elsif item.type == 'text' then converted_text(item, 'bpchar')
           else item
           end
         end
       elsif subject.type == 'text'
-        items = items.map { |item| item.type == 'bpchar' ? bpchar_to_text(item) : item }
+        items = items.map { |item| item.type == 'bpchar' ? converted_text(item, 'text') : item }
       end
       expression.args = [subject] + items
     end
@@ -203,7 +203,7 @@ module JedNative
         elsif target == 'bpchar' && input.kind == :literal && input.value
           bpchar_adapt_literal(input)
         else
-          Expression.new(kind: :cast, type: target, args: [input])
+          converted_text(input, target)
         end
       end
       yield converted

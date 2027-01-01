@@ -210,7 +210,7 @@ module JedNative
         if mode == :value
           next float_argument(argument, type) if %w[f32 f64].include?(type)
           # bpchar → text strips the padding through a cast node (bpchar.md §7)
-          next Expression.new(kind: :cast, type: 'text', args: [argument]) if type == 'text' && Types.base(argument.type) == 'bpchar'
+          next converted_text(argument, 'text') if type == 'text' && Types.base(argument.type) == 'bpchar'
           next argument unless type == 'decimal' && Types::INTEGER_BITS.key?(Types.base(argument.type))
           next Expression.new(kind: :numeric_context, type: 'decimal', args: [argument])
         end

@@ -437,7 +437,7 @@ module JedNative
       source = Types.base(argument.type)
       if target == 'text' && source == 'bpchar' ||
          %w[f32 f64].include?(target) && scalar && (Types::INTEGER_BITS.key?(source) || source == 'decimal')
-        return Expression.new(kind: :cast, type: target, args: [argument], extra: { kind: :cast, type: target, implicit: true })
+        return converted_text(argument, target, extra: { kind: :cast, type: target, implicit: true })
       end
       return host_unify_conversion(argument, target) if host_involved?(argument.type) || host_involved?(target)
       conversion = Expression.new(kind: :host_conversion, type: target, args: [argument])

@@ -29,6 +29,7 @@ module JedNative
       end
       # An integer or decimal beside float thresholds takes a charged cast, as any argument in a float slot.
       left = float_cast(left, 'f64') if %w[f32 f64].include?(element) && %w[integer decimal].include?(Functions.family(left.type))
+      adopt_bpchar_elements(left, right, node[:args].last)
       label = CollationRules.combine([left, right].map { |arg| arg.instance_variable_get(:@native_collation) })
       raise CollationRules.indeterminate if label&.conflict || label&.none
       Expression.new(kind: :width_bucket_array, type: 'i32', args: [left, right], value: label)
