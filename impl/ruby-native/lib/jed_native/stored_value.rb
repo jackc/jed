@@ -39,7 +39,7 @@ module JedNative
       @compressed_length = nil
       tag = pool.codec.encrypted? ? Crypto::TAG : 0
       # A string column's inline value is the bare form; every other type keeps its value-codec tag.
-      inline = %w[text bpchar bytea json jsonpath].include?(type) ? FileFormat::TAG_INLINE_BARE : 0
+      inline = FileFormat::STRING_TYPES.include?(type) ? FileFormat::TAG_INLINE_BARE : 0
       case @stored_bytes.getbyte(0)
       when inline
         @form = :inline

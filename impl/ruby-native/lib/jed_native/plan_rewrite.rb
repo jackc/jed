@@ -47,7 +47,7 @@ module JedNative
     # Grouping keys -------------------------------------------------------
 
     # Keys implied by a grouped primary key group nothing: those no output
-    # reads are dropped (functional dependency, grouping.md §16).
+    # reads are dropped (functional dependency, aggregates.md §16).
     def prune_dependent_keys(plan, explicit)
       width = plan.group_keys.length
       return if !plan.aggregate || explicit == width || plan.group_sets.length != 1 || plan.group_sets.first != plan.group_keys

@@ -1,7 +1,7 @@
 # frozen_string_literal: true
 
 module JedNative
-  # Work of a SELECT's relations and joins (estimator.md §8, joins.md §4).
+  # Work of a SELECT's relations and joins (estimator.md §8.2).
   module PlanJoinEstimates
     # The built-in functions that return a set; any other one yields one row.
     SET_FUNCTIONS = /\A(jsonb?_(table|array_elements|array_elements_text|object_keys|each|each_text|to_record|to_recordset|populate_record|populate_recordset|path_query|path_query_tz)|regexp_matches|regexp_split_to_table)\z/

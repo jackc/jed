@@ -1659,10 +1659,7 @@ module JedNative
     end
 
     # An index's (entry_key, record-plan) pairs in entry-key order. An index record has an EMPTY
-    # payload (key only — format.md "Index trees"), so its plan is trivially inline. `forged_empty: true`
-    # authors an index whose tree is empty although the table has rows: the stand-in for an index a newer
-    # jed maintained under text this reference cannot evaluate (unparsable_definitions.jed). A reader that
-    # wrongly trusts it loses rows.
+    # payload (key only — format.md "Index trees"), so its plan is trivially inline.
     def index_entries(table, ix)
       table_entries(table).filter_map do |storage_key, row|
         next unless index_admits?(ix, row)
@@ -2659,9 +2656,6 @@ module JedNative
     # of a leaf, the separators after m_max of an interior) is built by this same procedure with the
     # edited index carried along. No m_max at all — a single entry or separator that fits no node — is
     # the mutation's 0A000.
-    #
-    # A table tree and most index trees are built in ascending key order (always a right-edge edit); an
-    # `insert_order` index (compact_leaf_table) and an `ops` table (multiway_split) edit out of key order.
     def split_node(node, cap, edited)
       return [:whole, node] if node_leaf?(node) ? leaf_fits?(node, cap) : node_payload(node, cap) <= cap
 

@@ -101,7 +101,7 @@ module JedNative
 
     # Encrypted databases draw key material and nonces from an INSECURE splitmix64 stream seeded with
     # seed instead of the OS CSPRNG. Repository tooling for the golden files, reached with `send`: no
-    # embedding API replaces the key stream (spec/fileformat/encrypted.md §8, api.md §2.13).
+    # embedding API replaces the key stream (spec/fileformat/encrypted.md §8, environment.md §4).
     def insecure_seeded_key_entropy(seed)
       environment = dup
       environment.instance_variable_set(:@key_seed, seed)

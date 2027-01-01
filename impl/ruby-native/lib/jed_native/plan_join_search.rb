@@ -1,7 +1,7 @@
 # frozen_string_literal: true
 
 module JedNative
-  # Join order for three or more relations (joins.md §7): dynamic programming
+  # Join order for three or more relations (estimator.md §10): dynamic programming
   # over islands of freely ordered base tables up to JOIN_DP_LIMIT relations,
   # and a greedy walk from two starts above it.
   module PlanJoinSearch

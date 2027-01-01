@@ -1,7 +1,7 @@
 # frozen_string_literal: true
 
 module JedNative
-  # EXISTS subqueries answered without running them per row (joins.md §9): from
+  # EXISTS subqueries answered without running them per row (planner.md §3.3.2): from
   # a hash of the inner keys, or by one index descent per outer row.
   module PlanExistence
     # `node` is the EXISTS expression in the outer filter and `body` its plan.
