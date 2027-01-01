@@ -7,9 +7,9 @@ module JedNative
   class SpilledGroups
     attr_reader :keys, :inputs, :charged
 
-    # Unless `charged`, the caller pays for the groups and the rows each aggregate folds.
-    def initialize(engine, calls, charged: true)
-      @engine, @charged = engine, charged
+    # Unless `charged`, the caller pays for the rows each aggregate folds, and for the groups unless `opened`.
+    def initialize(engine, calls, charged: true, opened: charged)
+      @engine, @charged, @opened = engine, charged, opened
       @states, @keys = SpillStateMap.new(engine), RowSpool.new(engine)
       @seen, @unique = SpillStateMap.new(engine), SpillStateMap.new(engine)
       @inputs = SpillHashRows.new(engine)
@@ -31,7 +31,7 @@ module JedNative
     # Folds one input row into the group `key` names.
     def fold(key, row)
       update(key) do |_, fresh|
-        @engine.charge_state_entry if fresh && @charged && !key.empty?
+        @engine.charge_state_entry if fresh && @opened && !key.empty?
         @aggregates.each_index { |index| accumulate(index, row) }
       end
     end
@@ -83,7 +83,7 @@ module JedNative
     # `bytes` are what the running values that can change size hold.
     Resident = Struct.new(:states, :bytes)
 
-    def initialize(engine, calls, charged: true)
+    def initialize(engine, calls, charged: true, opened: charged)
       super
       @calls = calls
       @table, @held = {}, SpillOwner.new(engine)
@@ -112,7 +112,7 @@ module JedNative
       accepted = true
       unless (@group = @table[key])
         accepted = @held.reserve(MemorySchedule::ENTRY + measure(key) + open(key))
-        @engine.charge_state_entry if @charged
+        @engine.charge_state_entry if @opened
       end
       @takes.each_with_index do |take, index|
         take.call(row)

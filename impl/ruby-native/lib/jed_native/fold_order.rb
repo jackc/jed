@@ -201,7 +201,6 @@ module JedNative
 
       def open(key)
         @engine.open_fold_entry(key, @owners) if @owners
-        @engine.charge_state_entry unless @whole || !@charged
         @runs[key] = @engine.with_fold_owner(@owners && @owners[key]) do
           @aggregates.map { |aggregate| @engine.aggregate_run(aggregate, [], charged: @charged) }
         end
@@ -209,10 +208,10 @@ module JedNative
     end
 
     # Where a fold of a scan or of an inline relation keeps its groups. Those of
-    # a file database may move to scratch (memory.md §6.6.1).
+    # a file database may move to scratch (memory.md §6.6.1). The groups are paid for when the fold ends (cost.md §3).
     def lane_groups(plan, charged:)
       whole = plan.group_keys.empty?
-      return scratch(HandoverGroups, plan.aggregates, charged: charged) if @spilling && !whole
+      return scratch(HandoverGroups, plan.aggregates, charged: charged, opened: false) if @spilling && !whole
       LaneGroups.new(self, plan.aggregates, whole: whole, charged: charged)
     end
 

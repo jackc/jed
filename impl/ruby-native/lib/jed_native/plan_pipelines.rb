@@ -221,7 +221,11 @@ module JedNative
           groups.fold(key, row)
         end
       end
-      profile_pipeline(pipeline) if @plan_run.profile
+      if @plan_run.profile
+        profile_pipeline(pipeline)
+        @plan_run.profile.at(:aggregate)
+      end
+      charge_state_entry(groups.length) unless whole
       if @paths
         trace_pipeline(pipeline)
         @paths.aggregate(plan, pipeline.stages.last.passed)
