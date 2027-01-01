@@ -6,7 +6,7 @@
 # VIEW, and ALTER VIEW (§8), the cycle check and the unbounded-varchar rule of OR REPLACE (§1.2), the session
 # privilege envelope (§9), and transactions.
 # CROSS-CORE-checked, NOT PostgreSQL-oracle-checked.
-# requires: ddl.view, ddl.view_cascade, dml.view_write, ddl.view_replace, ddl.view_alter, ddl.create_table, ddl.primary_key, ddl.drop_table, ddl.drop_table_multi, ddl.alter_table, ddl.sequence, ddl.temp_table, ddl.foreign_key, dml.insert, dml.insert_multi_row, dml.update, dml.delete, dml.insert_on_conflict, query.select, query.select_star, query.where_eq, query.order_by, query.join_inner, query.aggregates, query.subquery_scalar, query.subquery_correlated, query.derived_table, query.cte, query.cte_recursive, query.cte_data_modifying, types.i32, types.i64, types.text, types.decimal, types.varchar_length, types.composite, cast.operator, session.privileges, session.allow_ddl, session.allow_temp_ddl, txn.explicit, txn.read_only
+# requires: ddl.view, ddl.generated_column, query.join_natural, ddl.view_cascade, dml.view_write, ddl.view_replace, ddl.view_alter, ddl.create_table, ddl.primary_key, ddl.drop_table, ddl.drop_table_multi, ddl.alter_table, ddl.sequence, ddl.temp_table, ddl.foreign_key, dml.insert, dml.insert_multi_row, dml.update, dml.delete, dml.insert_on_conflict, query.select, query.select_star, query.where_eq, query.order_by, query.join_inner, query.aggregates, query.subquery_scalar, query.subquery_correlated, query.derived_table, query.cte, query.cte_recursive, query.cte_data_modifying, types.i32, types.i64, types.text, types.decimal, types.varchar_length, types.composite, cast.operator, session.privileges, session.allow_ddl, session.allow_temp_ddl, txn.explicit, txn.read_only
 
 statement ok
 CREATE TABLE t (a i32 PRIMARY KEY, b text)
@@ -690,3 +690,48 @@ DROP VIEW pv2, pv, vn, v, mv
 
 statement ok
 DROP TABLE t, p, q, child
+
+# A view keeps what it reads through an ALTER TABLE of several actions: the alias list that a RENAME gave
+# it loses the dropped column before the added one is looked at.
+statement ok
+CREATE TABLE av (a i32, g text GENERATED ALWAYS AS (a::text) STORED, h i32, k i32)
+
+statement ok
+INSERT INTO av (a, h, k) VALUES (1, 2, 3)
+
+statement ok
+CREATE VIEW avv AS SELECT k, h FROM av
+
+statement ok
+ALTER TABLE av RENAME COLUMN k TO m
+
+statement ok
+ALTER TABLE av DROP COLUMN a CASCADE, ADD COLUMN c i32
+
+query II nosort
+SELECT k, h FROM avv
+----
+3
+2
+
+# A column that a NATURAL join of a view would merge is refused.
+statement ok
+CREATE TABLE nj (n1 i32, n2 i32)
+
+statement ok
+CREATE VIEW njv AS SELECT n2, h FROM nj NATURAL JOIN av
+
+statement ok
+ALTER TABLE nj ADD COLUMN n3 i32
+
+statement error 0A000
+ALTER TABLE nj ADD COLUMN h i32
+
+statement error 0A000
+ALTER TABLE nj ADD COLUMN c i32
+
+statement ok
+DROP VIEW njv, avv
+
+statement ok
+DROP TABLE nj, av

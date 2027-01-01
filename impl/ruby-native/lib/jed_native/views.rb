@@ -166,20 +166,9 @@ module JedNative
       end
       return alter_view(statement) if @views.key?(statement[:name])
       bind_view_dependents(statement[:name])
-      original_columns = @tables[statement[:name]]&.dig(:columns)&.map { |column| column[:name] } || []
+      bound = @views.dup
       result = super
-      revalidate_view_bindings(statement[:name]) if (statement[:actions] || []).any? { |action| action[:kind] == :add_column }
-      (statement[:actions] || []).each do |action|
-        next unless action[:kind] == :drop_column
-        ordinal = original_columns.index(action[:column])
-        next unless ordinal
-        @views.transform_values! do |view|
-          next view unless view_dependencies(view).key?(statement[:name])
-          sources = view_sources(view[:definition], statement[:name])
-          rewritten_view(view, DefinitionText.drop_column_alias(view[:definition], sources, ordinal))
-        end
-        original_columns.delete_at(ordinal)
-      end
+      revalidate_view_bindings(statement[:name], bound) if (statement[:actions] || []).any? { |action| action[:kind] == :add_column }
       if statement[:action] == :rename
         rewrite_view_relation(statement[:name], statement[:new_name])
       elsif statement[:action] == :rename_column
@@ -200,6 +189,14 @@ module JedNative
       raise Error.new('2BP01', 'view depends on column') unless action[:cascade]
       drop_dependent_views(dependents, true, except: dependents)
       dependents.each { |name| @views.delete(name) }
+    end
+
+    # A dropped column leaves the alias lists of the views that do not read it.
+    def drop_view_aliases(relation, ordinal)
+      @views.transform_values! do |view|
+        next view unless view_dependencies(view).key?(relation)
+        rewritten_view(view, DefinitionText.drop_column_alias(view[:definition], view_sources(view[:definition], relation), ordinal))
+      end
     end
 
     # Read after every action, so that a view which a CASCADE drops does not count (views.md §6.1).
@@ -722,6 +719,7 @@ module JedNative
           merged = join[:natural] ? [component, columns].map { |side| side.reject { |column| column[:qualified_only] }.map { |column| column[:name] } }.reduce(:&) : join[:using] || []
           component = query_join_columns(component, columns, join)
           component.each { |column| record_view_dependency(column, dependencies) if merged.include?(column[:name]) }
+          join = join.merge(view_merged: merged) if join[:natural]
           joins[index] = join.merge(relation: joined, on: freeze_view_expression(join[:on], ctes, component + outer, dependencies))
         end
         scope.concat(component)
@@ -797,22 +795,30 @@ module JedNative
       names << column[:view_column] unless names.include?(column[:view_column])
     end
 
-    def revalidate_view_bindings(relation)
+    # What each name of a view read, by its query in `bound`, it must still read.
+    def revalidate_view_bindings(relation, bound = @views)
       @views.each do |name, view|
         next if name == relation || !view_dependencies(view).key?(relation)
-        before = []
-        visit_view_nodes(view[:query]) { |node| before << node[:view_binding] if node[:kind] == :column }
+        before = view_bindings(bound[name][:query])
         next if before.all?(&:nil?)
         begin
           rebound = freeze_view_query(view[:query], {}, [], {})
-          after = []
-          visit_view_nodes(rebound) { |node| after << node[:view_binding] if node[:kind] == :column }
-          raise Error.new('0A000', 'schema change would alter a view binding') unless before == after
+          raise Error.new('0A000', 'schema change would alter a view binding') unless before == view_bindings(rebound)
           view_query_columns(rebound)
         rescue Error
           raise Error.new('0A000', 'schema change would alter a view binding')
         end
       end
+    end
+
+    # What each name of a bound query reads, and the names that each NATURAL join merges.
+    def view_bindings(query)
+      found = []
+      visit_view_nodes(query) do |node|
+        found << node[:view_binding] if node[:kind] == :column
+        found << node[:view_merged] if node[:natural]
+      end
+      found
     end
 
     def visit_view_nodes(value, &block)

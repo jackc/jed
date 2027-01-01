@@ -103,6 +103,7 @@ module JedNative
             drop_incoming_foreign_keys(t, [action[:column]], action[:cascade], dropping_columns: true)
             raise Error.new('0A000', 'dropping a primary-key column is not supported') if t[:constraints].any? { |constraint| constraint[:kind] == :primary_key && constraint[:columns].include?(action[:column]) }
             t[:columns].delete_at(index)
+            drop_view_aliases(t[:name], index)
             steps << ->(row) { row.delete_at(index) }
             t[:constraints].reject! { |c| c[:columns]&.include?(action[:column]) }
             t[:constraints].reject! { |constraint| schema_uses_column?(constraint[:expr], action[:column]) || schema_uses_column?(constraint[:elements], action[:column]) }
