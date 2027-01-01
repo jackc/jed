@@ -128,7 +128,7 @@ module JedNative
     end
 
     # Whether a group key is of bytes. Groups of a computed relation by such a key hold its rows, which
-    # an account charges (memory.md §5.4).
+    # an account charges (memory.md §5.4) and which are all paid for before the first fold (cost.md §3).
     def holds_byte_keys?(plan)
       return false if plan.group_keys.empty? || plan.relations.length != 1 || plan.relations.first.base?
       plan.group_keys.any? do |slot|

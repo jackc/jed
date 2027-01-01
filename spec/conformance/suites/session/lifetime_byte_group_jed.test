@@ -1,0 +1,35 @@
+# What a failed GROUP BY over a derived table takes from the session's budget. Groups by an integer
+# key fold each row as it comes, so the rows after the failing one are never paid for. Groups by a
+# byte key keep the rows of the derived table (memory.md §5.4) and have paid for all of them.
+# requires: session.lifetime_cost, resource.cost_metering, resource.cost_limit, ddl.create_table, ddl.primary_key, dml.insert, dml.insert_select, query.select, query.derived_table, query.table_alias, query.group_by, query.aggregates, query.set_returning, expr.case, expr.arithmetic, cast.explicit, types.i32, types.bytea, types.uuid, error.overflow_trap
+# skip: disk — the session's accumulated cost must survive across statements.
+
+statement ok
+CREATE TABLE t (id i32 PRIMARY KEY, k i32, b bytea, u uuid, v i32)
+
+statement ok
+INSERT INTO t SELECT g, g % 3, ('k' || g % 3)::bytea, '00000000-0000-0000-0000-000000000001', CASE WHEN g = 1 THEN 2147483647 ELSE 1 END FROM generate_series(1, 200) g
+
+# The whole session has spent 7041 when the third GROUP BY has failed, and the last count costs 402.
+# lifetime_max_cost: 7200
+statement error 22003
+SELECT k, sum(v + 1) FROM (SELECT k, v FROM t) d GROUP BY k
+
+query I nosort
+SELECT count(*) FROM t
+----
+200
+
+statement error 22003
+SELECT b, sum(v + 1) FROM (SELECT b, v FROM t) d GROUP BY b
+
+query I nosort
+SELECT count(*) FROM t
+----
+200
+
+statement error 22003
+SELECT u, sum(v + 1) FROM (SELECT u, v FROM t) d GROUP BY u
+
+statement error 54P02
+SELECT count(*) FROM t
