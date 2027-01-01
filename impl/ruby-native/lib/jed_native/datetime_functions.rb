@@ -152,8 +152,7 @@ module JedNative
       make_timestamp(args)
     end
 
-    def call_age(name, args, context, types)
-      return call_builtin(name, args, context, types) unless context
+    def call_age(_name, args, context, _types)
       return nil if args.any?(&:nil?)
       values = args
       if args.length == 1

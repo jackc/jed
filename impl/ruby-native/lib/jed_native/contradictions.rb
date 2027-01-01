@@ -2,45 +2,20 @@
 
 module JedNative
   module Contradictions
+    # Whether constants and bound parameters alone decide that no row passes the WHERE of a SELECT
+    # without FROM. PlanFacts decides it for a query that reads a relation.
     def where_contradiction?(expression)
       return false unless expression
-      columns = {}
-      conjunctions(expression).each do |term|
-        literal, value = contradiction_literal(term)
-        return true if literal && (value.nil? || value == false)
+      conjunctions(expression).any? do |term|
+        constant, value = contradiction_literal(term)
+        next value.nil? || value == false if constant
         next unless term.kind == :binary && %w[= < <= > >=].include?(term.value)
-        left, right = term.args
-        operator = term.value
-        a, av = contradiction_literal(left)
-        b, bv = contradiction_literal(right)
-        if a && b
-          return true if av.nil? || bv.nil?
-          comparison = contradiction_compare(av, bv, operator)
-          return true if comparison && !contradiction_accepts?(comparison, operator)
-        elsif left.kind == :column && b || right.kind == :column && a
-          if right.kind == :column
-            left, right, bv = right, left, av
-            operator = { '=' => '=', '<' => '>', '<=' => '>=', '>' => '<', '>=' => '<=' }.fetch(operator)
-          end
-          return true if bv.nil?
-          bounds = columns[left.value] ||= []
-          bounds.each do |previous, value|
-            comparison = contradiction_compare(value, bv, previous == '=' && operator == '=' ? '=' : '<')
-            next unless comparison
-            if previous == '='
-              return true unless contradiction_accepts?(comparison, operator)
-            elsif operator == '='
-              return true unless contradiction_accepts?(-comparison, previous)
-            elsif %w[> >=].include?(previous) && %w[< <=].include?(operator)
-              return true if comparison.positive? || comparison.zero? && (previous == '>' || operator == '<')
-            elsif %w[< <=].include?(previous) && %w[> >=].include?(operator)
-              return true if comparison.negative? || comparison.zero? && (previous == '<' || operator == '>')
-            end
-          end
-          bounds << [operator, bv]
-        end
+        (left, a), (right, b) = term.args.map { |side| contradiction_literal(side) }
+        next unless left && right
+        next true if a.nil? || b.nil?
+        comparison = contradiction_compare(a, b, term.value)
+        comparison && !contradiction_accepts?(comparison, term.value)
       end
-      false
     end
 
     private

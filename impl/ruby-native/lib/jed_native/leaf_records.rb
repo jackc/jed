@@ -144,10 +144,6 @@ module JedNative
 
     def <<(record) = insert(length, record)
 
-    def pop
-      slice!(length - 1, 1).first
-    end
-
     # The records taken out.
     def slice!(start, count)
       taken = part(start, count, nil)

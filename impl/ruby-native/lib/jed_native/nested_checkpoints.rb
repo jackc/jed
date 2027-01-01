@@ -59,7 +59,7 @@ module JedNative
 
     # A comparison pays for its operands' sizes and tests the meter once it has both.
     def compares_operands?(node)
-      %i[in row_query_compare].include?(node.kind) || node.kind == :binary && COMPARISONS.include?(node.value) || node.kind == :call && node.value == 'nullif'
+      node.kind == :row_query_compare || node.kind == :binary && COMPARISONS.include?(node.value) || node.kind == :call && node.value == 'nullif'
     end
 
     def character_count?(node)

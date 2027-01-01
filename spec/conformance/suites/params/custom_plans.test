@@ -1011,3 +1011,29 @@ query I
 SELECT count(*) FROM again LEFT JOIN other ON again.b = other.id AND other.c < $2 WHERE again.a + 1 = $1
 ----
 33
+
+# A SELECT without FROM learns from its bound values too that its WHERE keeps no row.
+# params: 9
+# cost: 0
+query I nosort
+SELECT 1 WHERE $1 < 4
+----
+
+# params: 3
+# cost: 2
+query I nosort
+SELECT 1 WHERE $1 < 4
+----
+1
+
+# params: NULL
+# cost: 0
+query I nosort
+SELECT 1 WHERE $1 < 4
+----
+
+# params: 5, 0
+# cost: 0
+query I nosort
+SELECT 1 WHERE $1 = 4 AND 1 / $2 = 1
+----

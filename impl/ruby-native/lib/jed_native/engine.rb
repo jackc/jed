@@ -162,18 +162,6 @@ module JedNative
       end
     end
 
-    # A write whose WITH runs first.
-    def with_mutation(stmt)
-      previous_ctes = @ctes
-      @ctes = @ctes.dup
-      materialize_ctes(stmt)
-      result = nested_execution { dispatch(stmt.reject { |key, _| key == :with }) }
-      guard_statement_total
-      result
-    ensure
-      @ctes = previous_ctes
-    end
-
     def dispatch(stmt)
       return with_mutation(stmt) if stmt[:with] && %i[insert update delete merge].include?(stmt[:kind])
       case stmt[:kind]
@@ -268,10 +256,6 @@ module JedNative
       @tables, @views, @types = state.take(3).map(&:dup)
       @sequences = state[3].transform_values(&:dup)
     end
-    def persist
-      @dirty = false
-      @underway.changed_domains, @underway.redefined_domains = [], []
-    end
 
     # A catalog, sequence or statistics mutation of `relation`, or of an object of main when nil. It
     # commits even when it leaves every value as it was (transactions.md §2.1). Statistics and a
@@ -354,21 +338,6 @@ module JedNative
         dropped = @tables.delete(name)
         catalog_changed(dropped) if dropped
       end
-      Result.new
-    end
-
-    def create_view(stmt)
-      raise Error.new('42P07', 'relation already exists') if @tables.key?(stmt[:name]) || (@views.key?(stmt[:name]) && !stmt[:replace])
-      select(stmt[:query])
-      @views[stmt[:name]] = stmt
-      catalog_changed
-      Result.new
-    end
-
-    def drop_view(stmt)
-      raise Error.new('42P01', 'view does not exist') unless @views.key?(stmt[:name]) || stmt[:if_exists]
-      @views.delete(stmt[:name])
-      catalog_changed
       Result.new
     end
 
@@ -460,73 +429,6 @@ module JedNative
         raise Error.new('22023', 'invalid temporal precision') if precision && !precision.between?(0, 6)
       else raise Error.new('0A000', "a type modifier is not supported for type #{type}") # layout-classes.md §13.1
       end
-    end
-
-    def create_sequence(stmt)
-      raise Error.new('42P07', 'sequence exists') if @sequences.key?(stmt[:name])
-      options = stmt[:options] || stmt
-      @sequences[stmt[:name]] = { value: options[:start] || 1, increment: options[:increment] || 1, called: false }
-      catalog_changed
-      Result.new
-    end
-
-    def sequence_value(name, operation, value = nil, called = true)
-      sequence = @sequences[name] || raise(Error.new('42P01', "sequence #{name} does not exist"))
-      case operation.to_s
-      when 'nextval'
-        charge_checked
-        sequence[:value] += sequence[:increment] if sequence[:called]
-        sequence[:called] = true
-        @dirty = true
-      when 'currval'
-        raise Error.new('55000', 'sequence has not been used') unless sequence[:called]
-      when 'setval'
-        sequence[:value], sequence[:called] = value, called
-        @dirty = true
-      end
-      sequence[:value]
-    end
-
-    def materialize_ctes(stmt)
-      (stmt[:with] || stmt[:ctes] || []).each do |cte|
-        raise Error.new('0A000', 'recursive SEARCH/CYCLE is not implemented') if cte[:search] || cte[:cycle]
-        body = cte[:query]
-        if stmt[:recursive] && %i[set_operation setop].include?(body[:kind]) && body[:op] == 'union'
-          rel = select(body[:left])
-          rel.columns = rel.columns.zip(cte[:columns]).map { |c, n| c.merge(name: n || c[:name]) } if cte[:columns]
-          all_rows = rel.rows.dup
-          seen = all_rows.to_h { |r| [r, true] }
-          until rel.rows.empty?
-            @ctes[cte[:name]] = rel
-            next_rel = select(body[:right])
-            next_rows = next_rel.rows
-            next_rows = next_rows.reject { |r| seen[r] }.uniq unless body[:all]
-            next_rows.each { |r| seen[r] = true } unless body[:all]
-            all_rows.concat(next_rows)
-            rel = Relation.new(columns: rel.columns, rows: next_rows)
-          end
-          rel = Relation.new(columns: rel.columns, rows: all_rows)
-        elsif %i[insert update delete merge].include?(body[:kind])
-          result = dispatch(body)
-          rel = Relation.new(columns: result.columns.zip(result.column_types).map { |n, t| { name: n, type: t } }, rows: result.rows)
-        else
-          rel = select(body)
-        end
-        if cte[:columns]
-          rel.columns = rel.columns.zip(cte[:columns]).map { |c, name| c.merge(name: name || c[:name]) }
-        end
-        @ctes[cte[:name]] = rel
-      end
-    end
-
-    # The query a WITH applies to, or nil for a statement without one. One object
-    # per statement, since the read plans are cached by identity.
-    def with_body(stmt)
-      return stmt[:query] if stmt[:kind] == :with
-      return nil if (stmt[:with] || stmt[:ctes] || []).empty?
-      @kept.with_bodies ||= {}.compare_by_identity
-      StatementMemory.make_room(@kept.with_bodies, stmt)
-      @kept.with_bodies[stmt] ||= stmt.reject { |key, _| %i[with ctes recursive].include?(key) }
     end
 
     def select_window_bounds(stmt)
@@ -928,12 +830,6 @@ module JedNative
         # Results that are all untyped are text, as PostgreSQL's select_common_type decides.
         type = 'text' if type == 'unknown'
         Expression.new(kind: kind, type: type, args: [operand, branches, fallback])
-      when :in
-        args = [compile(node[:expr] || node[:left], columns)]
-        args.concat((node[:values] || node[:list] || []).map { |e| compile(e, columns) })
-        Expression.new(kind: kind, type: 'boolean', args: args, extra: node.merge(scope: columns))
-      when :between
-        Expression.new(kind: kind, type: 'boolean', args: [compile(node[:expr], columns), compile(node[:low] || node[:lower], columns), compile(node[:high] || node[:upper], columns)], extra: node)
       when :array, :row
         raise Error.new('42804', "cannot determine the element type of an empty ARRAY[]; write '{}'::T[]") if empty_array_constructor?(node)
         args = constructor_elements(node).map { |e| compile(e, columns) }
@@ -959,11 +855,6 @@ module JedNative
     end
 
     def empty_array_constructor?(node) = node[:kind] == :array && (node[:elements] || node[:args] || node[:values]).empty?
-
-    def aggregate_expr?(e)
-      return true if e.kind == :call && Functions.aggregate?(e.value) && !e.extra[:over]
-      (e.args || []).any? { |a| a.is_a?(Expression) && aggregate_expr?(a) }
-    end
 
     def contains_aggregate?(node)
       return node.any? { |child| contains_aggregate?(child) } if node.is_a?(Array)

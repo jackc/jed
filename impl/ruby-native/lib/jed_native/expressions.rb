@@ -229,12 +229,6 @@ module JedNative
       end
       value
     end
-
-    def evaluate_array_query(expr, row, group = nil)
-      rel = correlated(expr.extra[:scope], row) { select(expr.value) }
-      raise Error.new('42601', 'ARRAY subquery must return one column') unless rel.columns.length == 1
-      ArrayValue.new(rel.rows.map(&:first), element_type: rel.columns[0][:type])
-    end
   end
   Engine.prepend(ExtendedExpressions)
 end

@@ -23,26 +23,6 @@ module JedNative
     end
 
     def deferred?(node) = Types.untyped_string?(node)
-
-    # The exact element count of an integer series, within the estimate domain.
-    def count(first, last, step)
-      return 0 if step.zero? || (last - first) * step < 0
-      [(last - first) / step + 1, QueryPlans::MAX_ESTIMATE].min
-    end
-
-    # The estimate for plan-time bounds; nil when some bound is not a number
-    # known at planning (estimator.md §7.2).
-    def estimate(values)
-      return unless values.all? { |value| value.is_a?(Integer) || value.is_a?(Decimal) }
-      if values.any?(Decimal)
-        # The integer rule over the values at the largest scale, when each fits i64.
-        decimals = values.map { |value| Decimal.parse(value) }
-        scale = decimals.map(&:scale).max
-        values = decimals.map { |value| value.coefficient * 10**(scale - value.scale) }
-        return unless values.all? { |value| value.between?(-(1 << 63), (1 << 63) - 1) }
-      end
-      count(*values)
-    end
   end
 
   module GenerateSeries

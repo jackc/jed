@@ -487,9 +487,6 @@ module JedNative
     def eql?(other) = super && same_shape?(other)
     def same_shape?(other) = !other.is_a?(ArrayValue) || @dimensions == other.dimensions && @lower_bounds == other.lower_bounds
     def lower_bound = @lower_bounds.first || 1
-    def lower_bound=(value)
-      @lower_bounds[0] = value
-    end
     def to_s
       prefix = @lower_bounds.any? { |v| v != 1 } ? @dimensions.each_with_index.map { |d, i| "[#{@lower_bounds[i]}:#{@lower_bounds[i] + d - 1}]" }.join + '=' : ''
       offset = 0
@@ -1111,9 +1108,6 @@ module JedNative
       when 'like', 'ilike', 'not like', 'not ilike'
         result = Functions.like(a, b, insensitive: op.include?('ilike'))
         return op.start_with?('not ') ? !result : result
-      when '~', '~*', '!~', '!~*'
-        result = Functions.regex(b, op.end_with?('*') ? 'i' : '').match?(a)
-        return op.start_with?('!') ? !result : result
       when '->', '->>', '#>', '#>>', '?', '?|', '?&' then return a.operator(op, b)
       end
       if a.is_a?(TimestampValue) || a.is_a?(DateValue) || a.is_a?(IntervalValue) || b.is_a?(IntervalValue) || b.is_a?(DateValue) || b.is_a?(TimestampValue)

@@ -106,10 +106,6 @@ module JedNative
       @additions.each_key { |row| yield row }
       self
     end
-    def each_unchanged
-      return enum_for(:each_unchanged) unless block_given?
-      each_stored { |key, row| yield row unless @changes.key?(key) }
-    end
     def changed_rows = @changes.values.compact + @additions.keys
     # Whether the statement writes the row stored under `key`.
     def changed?(key) = @changes.key?(key)

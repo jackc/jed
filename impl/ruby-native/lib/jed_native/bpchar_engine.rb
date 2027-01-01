@@ -45,7 +45,6 @@ module JedNative
 
       case expression.kind
       when :binary then bpchar_binary(expression)
-      when :in then bpchar_in(expression)
       when :quantified then adopt_bpchar_elements(*expression.args, node[:right])
       when :call
         if expression.value == 'nullif'
@@ -157,24 +156,6 @@ module JedNative
         expression.args = [left.type == 'bpchar' ? converted_text(left, 'bpchar') : left,
                            right.type == 'bpchar' ? converted_text(right, 'text') : right]
       end
-    end
-
-    def bpchar_in(expression)
-      subject, *items = expression.args
-      return unless subject.is_a?(Expression) && items.all? { |item| item.is_a?(Expression) }
-      return unless ([subject] + items).any? { |item| item.type == 'bpchar' }
-
-      if subject.type == 'bpchar'
-        items = items.map do |item|
-          if bpchar_literal?(item) then bpchar_adapt_literal(item)
-          elsif item.type == 'text' then converted_text(item, 'bpchar')
-          else item
-          end
-        end
-      elsif subject.type == 'text'
-        items = items.map { |item| item.type == 'bpchar' ? converted_text(item, 'text') : item }
-      end
-      expression.args = [subject] + items
     end
 
     # NULLIF compares as `=` does and returns its first argument unchanged.

@@ -68,7 +68,7 @@ module JedNative
 
     # The operands of these nodes are all among their arguments.
     PURE_KINDS = %i[regex_operator regex_function json_image json_operator json_mutator is_json jsonpath_function array subscript
-                    field row between quantified text_builder enum_function width_bucket_array variadic_count binary unary].freeze
+                    field row quantified text_builder enum_function width_bucket_array variadic_count binary unary].freeze
 
     # Whether a node has no effect but its value, its charges and what it allocates.
     def pure_node?(node)
@@ -76,7 +76,6 @@ module JedNative
       args = node.args || []
       case node.kind
       when :literal then true
-      when :in then !node.extra[:query]
       when :cast then [node.type, args[0].type].none? { |type| host_type(type.delete_suffix('[]')) } && !node.extra&.dig(:unify)
       when :call
         entries = FunctionCatalog::VOLATILITY[node.value]

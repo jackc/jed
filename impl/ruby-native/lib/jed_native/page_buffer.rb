@@ -212,11 +212,6 @@ module JedNative
       return enum_for(:select) unless block_given?
       each_with_object({}) { |(page, bytes), result| result[page] = bytes if yield(page, bytes) }
     end
-
-    def reject
-      return enum_for(:reject) unless block_given?
-      each_with_object({}) { |(page, bytes), result| result[page] = bytes unless yield(page, bytes) }
-    end
   end
 
   # The codec addresses logical pages. A commit buffers only its newly encoded

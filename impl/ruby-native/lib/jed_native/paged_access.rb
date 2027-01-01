@@ -4,21 +4,6 @@ require_relative 'key_reader'
 require_relative 'pending_rows'
 
 module JedNative
-  # Repeatable forward/reverse cursors avoid retaining one token per matched row.
-  class PagedScanOrdinals
-    include Enumerable
-    def initialize(&source) = (@source = source)
-    def each(&block)
-      return enum_for(:each) unless block
-      @source.call(false).each { |_, row| block.call(row) }
-    end
-    def reverse_each(&block)
-      return enum_for(:reverse_each) unless block
-      @source.call(true).each { |_, row| block.call(row) }
-    end
-    def length = count
-  end
-
   class PagedIntegerLookup
     def initialize(rows, codec, type)
       @rows, @codec, @bytes = rows, codec, Types::INTEGER_BITS.fetch(type) / 8

@@ -31,7 +31,6 @@ module JedNative
 
     def conj(terms, predicate)
       return false unless step
-      predicate = expand(predicate)
       return conj(terms, predicate.args[0]) && conj(terms, predicate.args[1]) if logical?(predicate, 'and')
       return true if terms.any? { |term| clause(term, predicate) }
       return conj(terms, predicate.args[0]) || conj(terms, predicate.args[1]) if logical?(predicate, 'or')
@@ -41,7 +40,6 @@ module JedNative
 
     def conj_refute(terms, target)
       return false unless step
-      target = expand(target)
       return conj_refute(terms, target.args[0]) && conj_refute(terms, target.args[1]) if logical?(target, 'or')
       return true if terms.any? { |term| clause_refute(term, target) }
       return conj_refute(terms, target.args[0]) || conj_refute(terms, target.args[1]) if logical?(target, 'and')
@@ -51,7 +49,6 @@ module JedNative
 
     def clause(premise, predicate)
       return false unless step
-      premise, predicate = expand(premise), expand(predicate)
       return true if equal?(premise, predicate)
       return clause(premise, predicate.args[0]) && clause(premise, predicate.args[1]) if logical?(predicate, 'and')
       return clause(premise.args[0], predicate) && clause(premise.args[1], predicate) if logical?(premise, 'or')
@@ -67,7 +64,6 @@ module JedNative
 
     def clause_refute(premise, target)
       return false unless step
-      premise, target = expand(premise), expand(target)
       return clause_refute(premise, target.args[0]) && clause_refute(premise, target.args[1]) if logical?(target, 'or')
       return clause_refute(premise, target.args[0]) || clause_refute(premise, target.args[1]) if logical?(target, 'and')
       return clause_refute(premise.args[0], target) || clause_refute(premise.args[1], target) if logical?(premise, 'and')
@@ -84,7 +80,6 @@ module JedNative
 
     def atom(premise, predicate)
       return false unless step
-      predicate = expand(predicate)
       return atom(premise, predicate.args[0]) && atom(premise, predicate.args[1]) if logical?(predicate, 'and')
       return atom(premise, predicate.args[0]) || atom(premise, predicate.args[1]) if logical?(predicate, 'or')
       return equal?(premise[0], predicate.args[0]) if predicate.kind == :unary && predicate.value == 'is not null'
@@ -96,7 +91,6 @@ module JedNative
 
     def atom_refute(premise, target)
       return false unless step
-      target = expand(target)
       return atom_refute(premise, target.args[0]) && atom_refute(premise, target.args[1]) if logical?(target, 'or')
       return atom_refute(premise, target.args[0]) || atom_refute(premise, target.args[1]) if logical?(target, 'and')
       return equal?(premise[0], target.args[0]) if target.kind == :unary && target.value == 'is null'
@@ -295,9 +289,6 @@ module JedNative
          expression.kind == :unary && ['is null', 'is not null'].include?(expression.value)
         return expression.args.any? { |arg| mentions?(arg, operand) }
       end
-      if expression.kind == :between
-        return expression.args.any? { |arg| mentions?(arg, operand) }
-      end
       false
     end
 
@@ -320,16 +311,6 @@ module JedNative
     end
 
     def equal?(left, right) = @engine.send(:same_expression?, left, right)
-
-    def expand(expression)
-      if expression.kind == :between && !expression.extra&.dig(:negated)
-        value, low, high = expression.args
-        return Expression.new(kind: :binary, type: 'boolean', value: 'and', args: [
-          Expression.new(kind: :binary, type: 'boolean', value: '>=', args: [value, low]),
-          Expression.new(kind: :binary, type: 'boolean', value: '<=', args: [value, high])])
-      end
-      expression
-    end
   end
 
   module PartialPredicateProof

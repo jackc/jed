@@ -1276,7 +1276,7 @@ module JedNative
     # Serialize one table's v29 kind-4 column-statistics groups. The caller already emits tables in name
     # order; columns are sorted here, and each group is summary, MCV ordinals, then histogram ordinals.
     def statistics_entries(table)
-      table_statistics(table).sort_by { |s| s[:column] }.flat_map do |s|
+      (table[:statistics] || []).sort_by { |s| s[:column] }.flat_map do |s|
         col = table[:columns].fetch(s[:column])
         distribution = !s[:distinct_count].nil?
         summary = +"\x04\x00".b
@@ -1312,11 +1312,6 @@ module JedNative
       end
     end
 
-    # A table's statistics facts: written out, or (term_statistics_columns) derived from its rows.
-    def table_statistics(table)
-      table[:statistics] || (table[:term_statistics_columns] || []).map { |c| term_column_statistics(table, c) }
-    end
-
     # The GIN-admitted array element types (gin.md §3); with jsonb, the term-eligible column types.
     GIN_ELEMENT_TYPES = %w[i16 i32 i64 boolean uuid date time timestamp timestamptz f32 f64 interval text bpchar
                            bytea decimal].freeze
@@ -1332,55 +1327,6 @@ module JedNative
     end
 
     TERM_BUCKET_WIDTH = 10_000
-    TERM_ENTRIES = 100
-
-    # A column's GIN term facts (statistics.md §4.5), computed independently of the cores: lossy counting
-    # over every row's term set, rows in storage-key order, bucket width 10,000; the 100 most common
-    # terms by descending count then ascending bytes; the untracked-row bound.
-    def term_statistics(table, column)
-      type = table[:columns][column][:type]
-      occurrences = 0
-      entries = {}
-      pruned = false
-      oversized = false
-      table_entries(table).each do |_key, row|
-        gin_value_terms(type, row[column]).each do |term|
-          occurrences += 1
-          bucket = (occurrences + TERM_BUCKET_WIDTH - 1) / TERM_BUCKET_WIDTH
-          if term.bytesize > 128
-            oversized = true
-          elsif entries.key?(term)
-            entries[term][0] += 1
-          else
-            entries[term] = [1, bucket - 1]
-          end
-          next unless (occurrences % TERM_BUCKET_WIDTH).zero?
-
-          before = entries.size
-          entries.reject! { |_, (count, delta)| count + delta <= bucket }
-          pruned ||= entries.size != before
-        end
-      end
-      ranked = entries.map { |term, (count, _)| [term, count] }.sort_by { |term, count| [-count, term] }
-      untracked = 0
-      untracked = [untracked, ranked[TERM_ENTRIES][1]].max if ranked.size > TERM_ENTRIES
-      untracked = [untracked, (occurrences + TERM_BUCKET_WIDTH - 1) / TERM_BUCKET_WIDTH].max if pruned
-      untracked = [untracked, 1].max if oversized
-      { occurrences: occurrences, untracked_rows: untracked, entries: ranked.first(TERM_ENTRIES) }
-    end
-
-    # A term-eligible column's complete v42 statistics fact, derived from the rows (statistics.md §4):
-    # every row is sampled (the fixture is under 30,000 rows), the width is the value-body length, and
-    # array / jsonb columns are distribution-ineligible (no NDV, MCV, or histogram).
-    def term_column_statistics(table, column)
-      type = table[:columns][column][:type]
-      values = table_entries(table).map { |_key, row| row[column] }
-      nonnull = values.compact
-      { column: column, stale: false, analyzed_rows: values.size, null_count: values.size - nonnull.size,
-        width_sum: nonnull.sum { |v| encode_value(type, v).bytesize - 1 }, distinct_count: nil,
-        sample_rows: values.size, sample_nonnull_rows: nonnull.size, mcv: [], histogram: [],
-        terms: term_statistics(table, column) }
-    end
 
     # Serialize a composite-type catalog entry's BODY (after the entry_kind=1 byte), v9: name, field
     # count, then per field — name, type code, [type name when code 14 (nested composite), the element
@@ -2364,12 +2310,6 @@ module JedNative
       [forms, comps, size]
     end
 
-    def compression_units(table, key, row, cap)
-      units = 0
-      plan_record(table, key, row, cap, compression_units: ->(count) { units += count })
-      units
-    end
-
     # Write a payload across a chain of overflow pages (cap-byte slabs, in order), allocating each via
     # `alloc` and linking with next_page (0 terminates). Returns the first page index for the pointer.
     def write_overflow_chain(payload, cap, alloc, pages)
@@ -2433,25 +2373,6 @@ module JedNative
       sep_keys.each { |k| off += k.bytesize; out << u32(off) }
       sep_keys.each { |k| out << k }
       out
-    end
-
-    def pack(sizes, cap)
-      groups = []
-      cur = []
-      used = 0
-      sizes.each_with_index do |sz, i|
-        raise "item of size #{sz} exceeds page capacity #{cap}" if sz > cap
-
-        if !cur.empty? && used + sz > cap
-          groups << cur
-          cur = []
-          used = 0
-        end
-        cur << i
-        used += sz
-      end
-      groups << cur
-      groups
     end
 
     # `live` defaults to every body page: a from-scratch image has no free list and no manifest.

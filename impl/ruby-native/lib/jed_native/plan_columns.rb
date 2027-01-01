@@ -417,11 +417,6 @@ module JedNative
         end
         true
       end
-
-      def part(column, first, last)
-        values = column.values[first...last]
-        column.dense ? values : values.compact
-      end
     end
 
     # What adding values to a decimal sum costs one by one (cost.md §3 "Aggregate folds").

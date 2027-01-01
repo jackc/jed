@@ -12,7 +12,7 @@ module JedNative
       :codec_domains, :codec_enums, :codec_list, :codec_list_used, :codec_types, :registry, :registry_enums,
       :registry_types, :refreshed_environment, :refreshed_tables, :refreshed_types, :host_functions,
       :host_environment, :domain_plan_key, :domain_plans, :domain_types_cache, :domain_types_key,
-      :relation_field_plans, :scope_columns, :classes, :with_bodies, :query_shape_cache, :cursor_metadata,
+      :relation_field_plans, :scope_columns, :classes, :query_shape_cache, :cursor_metadata,
       :point_cursor_plans, :scalar_cursor_plans, :tables_seen, :references
     )
 

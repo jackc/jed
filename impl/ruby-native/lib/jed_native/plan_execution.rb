@@ -127,10 +127,7 @@ module JedNative
 
     def with_mutation(statement)
       return execute_pending(statement) if @plan_run&.pending
-      return super if @query_planner || !@outer.empty? || !@ctes.empty?
-      plan = execution_plan(statement)
-      return super unless executable_plan?(plan)
-      analyzed(plan, nil) { execute_pending(statement) }
+      analyzed(execution_plan(statement), nil) { execute_pending(statement) }
     end
 
     def execute_pending(_statement)
@@ -140,7 +137,6 @@ module JedNative
 
     # Runs a statement whose plan is chosen.
     def analyzed(plan, profile)
-      raise Error.new('0A000', 'EXPLAIN ANALYZE of this plan is not supported') unless executable_plan?(plan)
       enclosing = @plan_run
       @plan_run = new_plan_run(plan, profile)
       @plan_run.pending = plan
@@ -833,39 +829,6 @@ module JedNative
         [row, keys]
       end
       stable_sort(entries, facts.orders).map(&:first)
-    end
-
-    # Which plans run here. The others still run from their syntax.
-    def executable_plan?(plan) = HostRegistry.nested_level(self, :@executable_depth) { executable_node?(plan) }
-
-    def executable_node?(plan)
-      case plan
-      when QueryPlan::ValuesPlan then plan.rows.flatten.all? { |expression| executable_expressions?(expression) }
-      when QueryPlan::SetPlan then executable_plan?(plan.left) && executable_plan?(plan.right)
-      when QueryPlan::WithPlan
-        plan.tables.all? { |table| executable_plan?(table.plan) && (table.recursive.nil? || executable_plan?(table.recursive)) } && executable_plan?(plan.body)
-      when QueryPlan::MutationPlan then plan.source.nil? || plan.source.statement.equal?(plan.statement) || executable_plan?(plan.source)
-      when QueryPlan::SelectPlan then executable_select?(plan)
-      else false
-      end
-    end
-
-    def executable_select?(plan)
-      return false unless plan.relations.all? { |relation| executable_relation?(relation) }
-      expressions = [plan.filter, plan.having, *plan.joins.map(&:on), *plan.group_expressions, *plan.projections, *plan.order_expressions,
-                     *plan.window_keys, *plan.windows.flat_map { |window| [*window.arguments, window.filter] }, *plan.aggregates]
-      expressions.compact.all? { |expression| executable_expressions?(expression) }
-    end
-
-    def executable_relation?(relation)
-      relation.body.nil? || executable_plan?(relation.body)
-    end
-
-    def executable_expressions?(expression)
-      expression_nodes(expression).all? do |node|
-        body = node.extra.is_a?(Hash) && node.extra[:native_subplan]
-        !body || executable_plan?(body)
-      end
     end
   end
 

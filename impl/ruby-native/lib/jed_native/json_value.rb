@@ -39,21 +39,6 @@ module JedNative
       parser = JsonParser.new(text, unicode: binary)
       new(parser.parse, binary: binary, source: binary ? nil : text, measured: true)
     end
-    def self.from_ruby(value, binary: true)
-      return new(value.value, binary: binary) if value.is_a?(self)
-      data = case value
-             when nil, true, false, Decimal, String then value
-             when Integer then Decimal.new(value)
-             when Bpchar then value.to_s
-             when Float then value.finite? ? Decimal.parse(value.to_s) : Types.format(value)
-             when CompositeValue
-               value.each_with_index.to_h { |item, index| [(value.field_names || [])[index] || "f#{index + 1}", from_ruby(item).value] }
-             when Array then value.map { |v| from_ruby(v).value }
-             when Hash then value.to_h { |k, v| [k.to_s, from_ruby(v).value] }
-             else Types.format(value)
-             end
-      new(data, binary: binary)
-    end
     ESCAPED = /["\\\x00-\x1f]/
     def self.escape(text)
       return "\"#{text}\"" unless text.match?(ESCAPED)

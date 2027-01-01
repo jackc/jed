@@ -23,8 +23,7 @@ module JedNative
       json_constructor: :evaluate_json_constructor, is_json: :evaluate_is_json,
       json_operator: :evaluate_json_operator, json_mutator: :evaluate_json_mutator, json_sql: :evaluate_json_sql,
       jsonpath_function: :evaluate_jsonpath_function, regex_operator: :evaluate_regex, regex_function: :evaluate_regex,
-      grouping: :evaluate_grouping, field: :evaluate_field, array_query: :evaluate_array_query, case: :evaluate_case,
-      in: :evaluate_in, between: :evaluate_between, subquery: :evaluate_subquery, exists: :evaluate_exists
+      grouping: :evaluate_grouping, field: :evaluate_field, case: :evaluate_case
     }.freeze
 
     # Forms whose method already gives the finished value: the node pays for no growth, and a
@@ -360,33 +359,6 @@ module JedNative
       cast_value(evaluate(fallback, row, group), expression.type)
     end
 
-    def evaluate_in(expression, row, group = nil)
-      charge_checked
-      value = evaluate(expression.args.first, row, group)
-      choices = if expression.extra[:query]
-        correlated(expression.extra[:scope], row) { select(expression.extra[:query]).rows.map(&:first) }
-      else
-        expression.args.drop(1).map { |argument| evaluate(argument, row, group) }
-      end
-      answer = false
-      choices.each do |item|
-        equal = Types.sql_equal?(value, item)
-        answer = nil if equal.nil?
-        if equal
-          answer = true
-          break
-        end
-      end
-      expression.extra[:negated] && !answer.nil? ? !answer : answer
-    end
-
-    def evaluate_between(expression, row, group = nil)
-      charge_checked
-      value, low, high = expression.args.map { |argument| evaluate(argument, row, group) }
-      answer = value.nil? || low.nil? || high.nil? ? nil : Types.compare(value, low) >= 0 && Types.compare(value, high) <= 0
-      expression.extra[:negated] && !answer.nil? ? !answer : answer
-    end
-
     def evaluate_array(expression, row, group = nil)
       charge_checked unless @native_literal_container
       values = expression.args.map { |argument| evaluate(argument, row, group) }
@@ -395,18 +367,6 @@ module JedNative
         raise Error.new('2202E', 'multidimensional arrays must have matching dimensions')
       end
       cast_value(values, expression.type)
-    end
-
-    def evaluate_exists(expression, row, _group = nil)
-      relation = correlated(expression.extra[:scope], row) { select(expression.value) }
-      expression.extra[:negated] ? relation.rows.empty? : !relation.rows.empty?
-    end
-
-    def evaluate_subquery(expression, row, _group = nil)
-      relation = correlated(expression.extra[:scope], row) { select(expression.value) }
-      raise Error.new('21000', 'scalar subquery returned multiple rows') if relation.rows.length > 1
-      raise Error.new('42601', 'scalar subquery must have one column') unless relation.columns.length == 1
-      relation.rows.first&.first
     end
 
     def evaluate_unsupported(expression, _row, _group = nil)

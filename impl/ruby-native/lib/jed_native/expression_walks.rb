@@ -8,20 +8,6 @@ module JedNative
   module ExpressionWalks
     EMPTY_ARGS = [].freeze
 
-    def aggregate_expr?(expression)
-      pending = [expression]
-      until pending.empty?
-        current = pending.pop
-        # A CASE holds its branches as nested pairs.
-        next pending.concat(current) if current.is_a?(Array)
-        next unless current.is_a?(Expression)
-        return true if current.kind == :call && Functions.aggregate?(current.value) && !current.extra&.dig(:over)
-        return true if current.extra.is_a?(Hash) && current.extra[:over] && local_aggregate?(current.extra[:over])
-        pending.concat(current.args || [])
-      end
-      false
-    end
-
     private
 
     def expression_nodes(expression)

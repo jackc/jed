@@ -137,15 +137,6 @@ module JedNative
       raise Error.new('42883', "function #{name}(#{types.join(', ')}) does not exist") unless match
       match
     end
-    # Why a call reached no function.
-    def unavailable(name)
-      if name.start_with?('regexp_') || name == 'regex_match' || name == 'regex_imatch'
-        Error.new('0A000', 'bounded regular expressions are not implemented in the Ruby experiment')
-      elsif name.start_with?('json_path_', 'jsonb_path_') || %w[json_exists json_value json_query].include?(name)
-        Error.new('0A000', 'SQL/JSON path is not implemented in the Ruby experiment')
-      else Error.new('42883', "function #{name} does not exist in the experimental Ruby core")
-      end
-    end
     # The functions that need more than the builtin's own rule: the session's zone, clock or
     # collation, the work a comparison pays, or the size of a result before it is built.
     CALLS = {
@@ -173,7 +164,7 @@ module JedNative
       end
       return nil if !NULL_TOLERANT.include?(name) && args.any?(&:nil?)
       method = BuiltinFunctions::BUILTINS[name]
-      raise unavailable(name) unless method
+      raise Error.new('42883', "function #{name} does not exist") unless method
       __send__(method, name, args, context, arg_types)
     rescue Math::DomainError, FloatDomainError
       raise Error.new('22003', 'argument outside function domain')
@@ -285,7 +276,6 @@ module JedNative
       token += 1 while tokens[token]&.first == :many
       token == tokens.length
     end
-    def regex(_pattern, _flags = '') = raise(Error.new('0A000', 'bounded regular expressions are not implemented in the Ruby experiment'))
     def math(name, args, context: nil)
       a, b = args
       return DecimalMath.call(name, args, context: context) if a.is_a?(Decimal) || b.is_a?(Decimal)
@@ -422,20 +412,6 @@ module JedNative
         raise Error.new('22000', 'result of range union would not be contiguous') if op == '+' && !a.overlaps?(b) && !a.adjacent?(b)
         a.with_bounds(lowers <= 0 ? a : b, uppers >= 0 ? a : b)
       end
-    end
-    def series(args, context)
-      first, last, step = args
-      step ||= 1
-      raise Error.new('22023', 'step size cannot equal zero') if step.respond_to?(:zero?) && step.zero?
-      ascending = step.is_a?(IntervalValue) ? step.span.positive? : step.positive?
-      result, value = [], first
-      while ascending ? Types.compare(value, last) <= 0 : Types.compare(value, last) >= 0
-        context&.charge_checked(1)
-        result << value
-        raise Error.new('54000', 'series allocation requires a bounded streaming consumer') if result.length > 1_000_000
-        value = value.is_a?(TimestampValue) ? Types.datetime_binary('+', value, step) : value + step
-      end
-      result
     end
     def justify(interval, name)
       months, days, micros = interval.months, interval.days, interval.micros

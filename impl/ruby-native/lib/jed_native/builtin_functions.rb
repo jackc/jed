@@ -5,10 +5,10 @@ module JedNative
   # Each is a method, so a call costs one table lookup however many functions there are.
   module BuiltinFunctions
     BUILTINS = {
-      'coalesce' => :builtin_coalesce, 'nullif' => :builtin_nullif, 'greatest' => :builtin_greatest,
+      'nullif' => :builtin_nullif, 'greatest' => :builtin_greatest,
       'least' => :builtin_least, 'num_nulls' => :builtin_num_nulls, 'num_nonnulls' => :builtin_num_nonnulls,
       'abs' => :builtin_abs, 'sign' => :builtin_sign, 'round' => :builtin_round, 'trunc' => :builtin_trunc,
-      'ceil' => :builtin_ceil, 'ceiling' => :builtin_ceil, 'floor' => :builtin_floor, 'mod' => :builtin_mod,
+      'ceil' => :builtin_ceil, 'ceiling' => :builtin_ceil, 'floor' => :builtin_floor,
       'div' => :builtin_div, 'scale' => :builtin_scale, 'min_scale' => :builtin_min_scale,
       'trim_scale' => :builtin_trim_scale, 'gcd' => :builtin_gcd, 'lcm' => :builtin_gcd,
       'width_bucket' => :builtin_width_bucket, 'factorial' => :builtin_factorial, 'pi' => :builtin_pi,
@@ -28,14 +28,14 @@ module JedNative
       'quote_nullable' => :builtin_quote_literal, 'to_hex' => :builtin_to_hex, 'encode' => :builtin_encode,
       'decode' => :builtin_decode, 'get_byte' => :builtin_get_byte, 'set_byte' => :builtin_set_byte,
       'get_bit' => :builtin_bit, 'set_bit' => :builtin_bit, 'md5' => :builtin_digest, 'sha224' => :builtin_digest,
-      'sha256' => :builtin_digest, 'sha384' => :builtin_digest, 'sha512' => :builtin_digest, 'like' => :builtin_like,
-      'ilike' => :builtin_like, 'like_escape' => :builtin_like_escape, 'similar_to_escape' => :builtin_similar_to_escape,
+      'sha256' => :builtin_digest, 'sha384' => :builtin_digest, 'sha512' => :builtin_digest,
+      'like_escape' => :builtin_like_escape, 'similar_to_escape' => :builtin_similar_to_escape,
       'array_append' => :builtin_array_append, 'array_prepend' => :builtin_array_prepend, 'array_cat' => :builtin_array_cat,
       'cardinality' => :builtin_cardinality, 'array_ndims' => :builtin_array_ndims, 'array_length' => :builtin_array_length,
       'array_lower' => :builtin_array_lower, 'array_upper' => :builtin_array_upper, 'array_dims' => :builtin_array_dims,
       'array_position' => :builtin_array_position, 'array_positions' => :builtin_array_positions,
-      'array_remove' => :builtin_array_remove, 'string_to_array' => :builtin_string_to_array, 'unnest' => :builtin_unnest,
-      'generate_series' => :builtin_generate_series, 'i32range' => :builtin_range, 'int4range' => :builtin_range,
+      'array_remove' => :builtin_array_remove, 'string_to_array' => :builtin_string_to_array,
+      'i32range' => :builtin_range, 'int4range' => :builtin_range,
       'i64range' => :builtin_range, 'int8range' => :builtin_range, 'numrange' => :builtin_range,
       'tsrange' => :builtin_range, 'tstzrange' => :builtin_range, 'daterange' => :builtin_range,
       'isempty' => :builtin_isempty, 'lower_inc' => :builtin_lower_inc, 'upper_inc' => :builtin_upper_inc,
@@ -44,25 +44,17 @@ module JedNative
       'statement_timestamp' => :builtin_clock, 'clock_timestamp' => :builtin_clock, 'current_date' => :builtin_clock,
       'make_date' => :builtin_make_date, 'make_interval' => :builtin_make_interval, 'justify_days' => :builtin_justify,
       'justify_hours' => :builtin_justify, 'justify_interval' => :builtin_justify, 'extract' => :builtin_extract,
-      'date_part' => :builtin_extract, 'date_trunc' => :builtin_date_trunc, 'age' => :builtin_age,
+      'date_part' => :builtin_extract, 'date_trunc' => :builtin_date_trunc,
       'to_timestamp' => :builtin_to_timestamp, 'to_number' => :builtin_to_number, 'to_date' => :builtin_to_date,
-      'to_char' => :builtin_to_char, 'uuid_extract_version' => :builtin_uuid_extract_version,
+      'uuid_extract_version' => :builtin_uuid_extract_version,
       'uuid_extract_timestamp' => :builtin_uuid_extract_timestamp, 'uuidv4' => :builtin_uuidv4, 'uuidv7' => :builtin_uuidv4,
-      'gen_random_uuid' => :builtin_uuidv4, 'nextval' => :builtin_sequence, 'currval' => :builtin_sequence,
-      'lastval' => :builtin_sequence, 'setval' => :builtin_sequence, 'to_json' => :builtin_to_json,
-      'to_jsonb' => :builtin_to_json, 'array_to_json' => :builtin_to_json, 'row_to_json' => :builtin_to_json,
-      'json_scalar' => :builtin_to_json, 'json_build_array' => :builtin_json_build_array,
-      'jsonb_build_array' => :builtin_json_build_array, 'json_build_object' => :builtin_json_build_object,
-      'jsonb_build_object' => :builtin_json_build_object, 'json_typeof' => :builtin_json_typeof,
+      'gen_random_uuid' => :builtin_uuidv4,
+      'json_typeof' => :builtin_json_typeof,
       'jsonb_typeof' => :builtin_json_typeof, 'json_array_length' => :builtin_json_array_length,
       'jsonb_array_length' => :builtin_json_array_length, 'json_strip_nulls' => :builtin_json_strip_nulls,
       'jsonb_strip_nulls' => :builtin_json_strip_nulls,
       'json_serialize' => :builtin_json_serialize
     }.freeze
-
-    def builtin_coalesce(_name, args, _context, _arg_types)
-      args.find { |v| !v.nil? }
-    end
 
     def builtin_nullif(_name, args, _context, _arg_types)
       a, b = args
@@ -114,11 +106,6 @@ module JedNative
     def builtin_floor(_name, args, _context, _arg_types)
       a = args[0]
       a.is_a?(Decimal) ? a.floor : whole_float(a, &:floor)
-    end
-
-    def builtin_mod(_name, args, _context, _arg_types)
-      a, b = args
-      Types.binary('%', a, b)
     end
 
     def builtin_div(_name, args, _context, _arg_types)
@@ -262,7 +249,6 @@ module JedNative
 
     def builtin_substr(_name, args, _context, _arg_types)
       a, b, c = args
-      raise Error.new('0A000', 'regular expression substring is not implemented in Ruby experiment') if b.is_a?(String)
       raise Error.new('22011', 'negative substring length not allowed') if c && c.negative?
       start = [b, 1].max - 1
       length = c ? [b + c - 1 - start, 0].max : a.length
@@ -373,11 +359,6 @@ module JedNative
       name == 'md5' ? digest.hexdigest(a) : Bytea.new(digest.digest(a))
     end
 
-    def builtin_like(name, args, context, _arg_types)
-      a, b, c = args
-      like(a, b, escape: c || '\\', insensitive: name == 'ilike', context: context)
-    end
-
     def builtin_like_escape(_name, args, _context, _arg_types)
       a, b = args
       like_escape(a, b)
@@ -461,15 +442,6 @@ module JedNative
       ArrayValue.new(values.map { |v| !c.nil? && v == c ? nil : v }, element_type: 'text')
     end
 
-    def builtin_unnest(_name, args, _context, _arg_types)
-      a = args[0]
-      a.to_a
-    end
-
-    def builtin_generate_series(_name, args, context, _arg_types)
-      series(args, context)
-    end
-
     def builtin_range(name, args, _context, _arg_types)
       a, b, c = args
       raise Error.new('22000', 'range bound flags must not be NULL') if args.length == 3 && c.nil?
@@ -539,12 +511,6 @@ module JedNative
       date_trunc(a, b)
     end
 
-    def builtin_age(_name, args, _context, _arg_types)
-      a, b = args
-      raise Error.new('0A000', 'age requires two timestamps in the Ruby experiment') unless b
-      age(a, b)
-    end
-
     def builtin_to_timestamp(_name, args, context, _arg_types)
       a, b = args
       return DateFormatting.from_text(a, b, context: context) if b
@@ -570,10 +536,6 @@ module JedNative
       DateFormatting.from_text(a, b, date: true, context: context)
     end
 
-    def builtin_to_char(_name, _args, _context, _arg_types)
-      raise Error.new('0A000', 'format template functions are not implemented in the Ruby experiment')
-    end
-
     def builtin_uuid_extract_version(_name, args, _context, _arg_types)
       a = args[0]
       (a[19].to_i(16) & 12) == 8 ? a[14].to_i(16) : nil
@@ -595,31 +557,6 @@ module JedNative
     def builtin_uuidv4(name, args, context, _arg_types)
       raise Error.new('0A000', 'UUID generators require an injected entropy source') unless context && context.respond_to?(:uuid_value)
       context.uuid_value(name, args[0])
-    end
-
-    def builtin_sequence(name, args, context, _arg_types)
-      raise Error.new('0A000', 'sequence state is unavailable') unless context && context.respond_to?(:sequence_value)
-      context.sequence_value(name, args)
-    end
-
-    def builtin_to_json(name, args, _context, _arg_types)
-      a = args[0]
-      return nil if a.nil?
-      JsonValue.from_ruby(a, binary: name == 'to_jsonb')
-    end
-
-    def builtin_json_build_array(name, args, _context, _arg_types)
-      JsonValue.from_ruby(args, binary: name.start_with?('jsonb'))
-    end
-
-    def builtin_json_build_object(name, args, _context, _arg_types)
-      raise Error.new('22023', 'argument list must have even number of elements') unless args.length.even?
-      object = {}
-      args.each_slice(2) do |key, value|
-        raise Error.new('22023', 'JSON object key must not be null') if key.nil?
-        object[Types.format(key)] = JsonValue.from_ruby(value).value
-      end
-      JsonValue.new(object, binary: name.start_with?('jsonb'))
     end
 
     def builtin_json_typeof(_name, args, _context, _arg_types)
