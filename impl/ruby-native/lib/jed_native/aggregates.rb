@@ -394,15 +394,15 @@ module JedNative
         node[:order_by].each do |order|
           raise Error.new('42803', 'aggregate ORDER BY cannot contain window functions') unless window_nodes(order[:expr]).empty?
           refuse_aggregate(order[:expr], columns, 'aggregate ORDER BY cannot contain aggregates')
-          if node[:distinct] && args.none? { |arg| arg == order[:expr] }
-            raise Error.new('42P10', 'DISTINCT aggregate ORDER BY expressions must be arguments')
-          end
         end
         expression.extra = expression.extra.merge(aggregate_order: node[:order_by].map do |order|
           compiled = compile(order[:expr], columns)
           require_ordering(compiled.type, compiled.instance_variable_get(:@record_fields), position: expression_location(order[:expr], columns))
           [compiled, order]
         end)
+        if node[:distinct] && node[:order_by].any? { |order| !args.include?(order[:expr]) }
+          raise Error.new('42P10', 'DISTINCT aggregate ORDER BY expressions must be arguments')
+        end
       end
       expression.extra = expression.extra.merge(aggregate_cache_id: node.object_id) unless node[:over]
       unless node[:over]

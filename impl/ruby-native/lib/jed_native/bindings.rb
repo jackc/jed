@@ -359,6 +359,8 @@ module JedNative
             QueryColumns.output(star_columns(expr, scope))
           elsif expr[:kind] == :field_star
             type = expression(expr[:expr], scope)
+            # A name that is not there comes before its type.
+            @engine.send(:uncharged) { @engine.compile(expr[:expr], scope) } if type == UNKNOWN
             @engine.instance_variable_get(:@types)[type] || record_fields(expr[:expr], scope) || raise(Error.new('42809', 'star requires a composite value'))
           else
             [{ name: projection[:alias] || @engine.expression_name(expr), type: select_expression(expr, scope), record_fields: record_fields(expr, scope) }]
