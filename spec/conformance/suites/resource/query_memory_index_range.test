@@ -52,12 +52,12 @@ SELECT s, count(*), sum(q), max(c) FROM index_folds WHERE c >= 3 AND c < 15 AND 
 query IT rowsort
 SELECT id, s FROM index_folds WHERE c = 7 AND q = 27 AND id < 700
 ----
-57
-s1
 207
 s3
 507
 s3
+57
+s1
 657
 s1
 

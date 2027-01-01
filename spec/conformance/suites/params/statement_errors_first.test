@@ -15,7 +15,7 @@ SELECT $1::i32, '99999999999'::i32 FROM t
 
 # params: 'x'
 statement error 22000
-SELECT $1::i32, '[3,1]'::i32range FROM t
+SELECT $1::i32, '[3,1]'::int4range FROM t
 
 # params: 'x'
 statement error 0A000

@@ -170,21 +170,21 @@ statement ok
 CREATE INDEX cs_s ON cs (s)
 
 # cost: 77
-query I nosort
+query I rowsort
 SELECT id FROM cs WHERE s = ANY (ARRAY['s7', 's9', NULL])
 ----
 7
 9
 
 # cost: 80
-query I nosort
+query I rowsort
 SELECT id FROM cs WHERE s IN ('s7', 's9')
 ----
 7
 9
 
 # cost: 200
-query I nosort
+query I rowsort
 SELECT id FROM cs WHERE s COLLATE "C" = ANY (ARRAY['s7', 's9', NULL])
 ----
 7
@@ -193,14 +193,14 @@ SELECT id FROM cs WHERE s COLLATE "C" = ANY (ARRAY['s7', 's9', NULL])
 # A bare NULL is no text, so the comparison with it is under no collation and bounds no collated
 # key: the list with one is a full scan.
 # cost: 319
-query I nosort
+query I rowsort
 SELECT id FROM cs WHERE s IN ('s7', 's9', NULL)
 ----
 7
 9
 
 # cost: 82
-query I nosort
+query I rowsort
 SELECT id FROM cs WHERE s IN ('s7', 's9', NULL::text)
 ----
 7

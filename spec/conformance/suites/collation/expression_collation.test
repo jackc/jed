@@ -401,7 +401,7 @@ SELECT id FROM cc WHERE c < 'b' AND EXISTS (SELECT 1 FROM ct WHERE ct.id = cc.id
 1
 2
 
-query T
+query B
 SELECT length(s) = length(c) FROM ct JOIN cc ON cc.id = ct.id ORDER BY ct.id
 ----
 true

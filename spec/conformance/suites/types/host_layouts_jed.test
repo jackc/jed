@@ -688,7 +688,7 @@ statement ok
 INSERT INTO hw SELECT ord64(g), g FROM generate_series(1::i64, 400::i64) g
 
 # cost: 32
-query I nosort
+query I rowsort
 SELECT v FROM hw WHERE k IN ('#3', '#4', '#5', '#9')
 ----
 3

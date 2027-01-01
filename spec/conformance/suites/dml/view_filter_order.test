@@ -49,7 +49,7 @@ CREATE VIEW m AS SELECT id, g, s FROM t WHERE g = ANY (SELECT id FROM t)
 statement ok
 MERGE INTO m USING (SELECT 2 AS k) q ON m.id = q.k WHEN MATCHED THEN UPDATE SET s = 'm'
 
-query ITT nosort
+query IIT nosort
 SELECT id, g, s FROM t ORDER BY id
 ----
 1

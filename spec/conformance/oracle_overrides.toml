@@ -1529,6 +1529,12 @@ reason = "jed binds typed host values: a text value for an i32 parameter is the 
 
 [[override]]
 file = "params/binding.test"
+sql = "INSERT INTO people VALUES ($1, $2, $3)"
+params = "9, NULL, 'x'"
+reason = "jed binds typed host values: a text value for a decimal parameter is the wrong family, 42804 (api.md §5). PostgreSQL's EXECUTE argument 'x' is an untyped literal, so it attempts numeric input and raises 22P02."
+
+[[override]]
+file = "params/binding.test"
 sql = "SELECT $1 FROM t"
 reason = "jed: a parameter with no context to adopt a type from is 42P18 indeterminate_datatype (api.md §5). PostgreSQL resolves an unknown parameter in a select list to text."
 
@@ -2024,6 +2030,11 @@ reason = "jed evaluates every operand of a strict operator, so 1 / z raises 2201
 [[override]]
 file = "expr/strict_call_evaluates_all_arguments.test"
 sql = "SELECT lpad(NULL::text, 1 / z) FROM t WHERE id = 1"
+reason = "jed evaluates every argument of a strict function, so 1 / z raises 22012 (functions.md §3, cost.md §3). PostgreSQL's planner folds a strict call with a constant NULL argument to NULL without evaluating the rest."
+
+[[override]]
+file = "expr/strict_call_evaluates_all_arguments.test"
+sql = "SELECT substring(NULL::text, (1 / z)::text, '#') FROM t WHERE id = 1"
 reason = "jed evaluates every argument of a strict function, so 1 / z raises 22012 (functions.md §3, cost.md §3). PostgreSQL's planner folds a strict call with a constant NULL argument to NULL without evaluating the rest."
 
 # --- subquery/initplan_first_use.test: an uncorrelated subquery runs on its first use (grammar.md

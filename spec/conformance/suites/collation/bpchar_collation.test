@@ -7,7 +7,7 @@
 # The vendored `unicode` collation is the CLDR-DUCET root: a < A < b < B. jed-specific (the
 # dev-root collation has no PostgreSQL oracle twin), cross-core-checked.
 # Format + the `requires` gate: ../../../design/conformance.md.
-# requires: dml.insert_on_conflict, dml.insert_on_conflict_decorations, ddl.create_table, ddl.primary_key, ddl.secondary_index, ddl.unique, dml.insert, dml.insert_multi_row, query.select, query.order_by, query.where_eq, query.distinct, query.aggregates, expr.collate, ddl.collate_column, types.array, types.i32, types.text, types.bpchar, expr.text_concat, func.casing, ddl.index_expr, query.comparison_order, query.window, query.window_ranking, query.window_collation, func.array_quantified, query.union, query.limit, query.order_by_expr, cast.operator, types.varchar_length
+# requires: dml.insert_on_conflict, dml.insert_on_conflict_decorations, ddl.create_table, ddl.primary_key, ddl.secondary_index, ddl.unique, dml.insert, dml.insert_multi_row, query.select, query.order_by, query.where_eq, query.distinct, query.aggregates, expr.collate, ddl.collate_column, types.array, types.i32, types.text, types.bpchar, expr.text_concat, func.casing, ddl.index_expr, query.comparison_order, query.window, query.window_ranking, query.window_collation, func.array_quantified, query.union, query.limit, query.order_by_expr, cast.operator, types.varchar_length, resource.cost_metering
 
 # load-collation: unicode = collation/17.0.0/root.allkeys
 

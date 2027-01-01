@@ -116,7 +116,7 @@ NULL
 NULL
 3
 
-query TTTI nosort
+query TTTI rowsort
 SELECT * FROM json_populate_recordset(ROW(ARRAY['a'], ROW('Main', 1), 'ok', 2)::home, '[{}, {"rooms": 4, "at": null}]')
 ----
 {a}

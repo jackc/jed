@@ -293,7 +293,7 @@ SELECT id FROM t WHERE tags = $1::i32[]
 
 # params: '[1,2)'
 statement error 42883
-SELECT id FROM t WHERE nums = $1::i32range
+SELECT id FROM t WHERE nums = $1::int4range
 
 # params: '{1}'
 statement error 42846

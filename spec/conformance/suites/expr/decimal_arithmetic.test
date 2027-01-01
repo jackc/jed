@@ -112,7 +112,7 @@ CREATE TABLE null_operand (id i32 PRIMARY KEY, n numeric)
 statement ok
 INSERT INTO null_operand VALUES (1, 1.5), (2, 2.25), (3, NULL)
 
-query R rowsort
+query D rowsort
 SELECT n + NULL::i32 FROM null_operand
 ----
 NULL

@@ -150,12 +150,12 @@ SELECT id, balance FROM people WHERE name = $1
 8
 3
 
-# A NULL into a NOT NULL column.
+# A NULL binds to every type: a NOT NULL column refuses it when the row is written.
 # params: 9, NULL, 1.00
 statement error 23502
 INSERT INTO people VALUES ($1, $2, $3)
 
-# NOT NULL holds for the rows that are written, so an UPDATE without one accepts the NULL.
+# So an UPDATE that writes no row accepts the NULL.
 # params: NULL, 12345
 statement ok
 UPDATE people SET name = $1 WHERE id = $2

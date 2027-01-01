@@ -126,14 +126,14 @@ INSERT INTO probes SELECT g*2,-3000+g*5 FROM generate_series(1,300) AS g
 statement ok
 INSERT INTO probes SELECT g*2+1,g FROM generate_series(1,300) AS g
 
-query III nosort
+query IID nosort
 SELECT count(*),count(b.id),sum(b.v) FROM probes p LEFT JOIN below b ON p.k=b.id
 ----
 600
 300
 -1348500
 
-query II nosort
+query ID nosort
 SELECT count(*),sum(b.v) FROM probes p JOIN below b ON p.k=b.id
 ----
 300
