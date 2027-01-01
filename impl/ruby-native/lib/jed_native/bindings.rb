@@ -363,7 +363,6 @@ module JedNative
       case node[:kind]
       when :select
         scope = input_columns(node, outer)
-        no_relation = scope.empty?
         scope = scope.map { |column| column.merge(binding_scope: @scope_depth) } + outer
         @clause_rank = 2
         output = (node[:columns] || []).each_with_index.flat_map do |projection, output_index|
@@ -371,7 +370,7 @@ module JedNative
           # INSERT … SELECT types a bare item where it would adapt a string literal (grammar.md §24).
           constrain(expr, targets[output_index][:type]) if targets&.[](output_index) && @engine.untyped_item?(node, projection, output_index)
           if expr[:kind] == :star
-            raise Error.new('42601', 'SELECT * requires a FROM relation') if no_relation && !expr[:table]
+            raise Error.new('42601', 'SELECT * with no tables specified is not valid') if !expr[:table] && (node[:from] || []).empty?
             QueryColumns.output(star_columns(expr, scope))
           elsif expr[:kind] == :field_star
             type = expression(expr[:expr], scope)

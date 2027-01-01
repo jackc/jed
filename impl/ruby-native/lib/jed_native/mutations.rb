@@ -629,13 +629,12 @@ module JedNative
       return yield if block_given?
       return Result.new(rows_affected: changes.length) unless expressions
       null_row = Array.new(t[:columns].length)
+      versions = scope.drop(t[:columns].length).map { |column| column[:row_version] }.uniq
       memory_owner = query_memory_owner if @query_memory
       rows = changes.map do |before, after|
         current = operation == :delete ? before : after
         segments = [current]
-        scope.drop(t[:columns].length).each_slice(t[:columns].length) do |group|
-          segments << ((group.first[:row_version] == :old ? before : after) || null_row)
-        end
+        versions.each { |version| segments << ((version == :old ? before : after) || null_row) }
         context = MutationFrame.new(segments)
         charge_checked
         values = expressions.map { |expression| evaluate(expression, context) }

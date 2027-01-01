@@ -708,7 +708,7 @@ module JedNative
       items = statement[:columns].flat_map do |item|
         node = item[:expr]
         next [item] unless node[:kind] == :star && !node[:table]
-        raise Error.new('42601', 'SELECT * requires a FROM relation') if scope.empty?
+        raise Error.new('42601', 'SELECT * with no tables specified is not valid') if (statement[:from] || []).empty?
 
         slots = statement[:native_join_group] ? group_slots(scope, star) : star
         slots.map { |slot| { expr: slot_node(slot), alias: scope[slot][:name] } }

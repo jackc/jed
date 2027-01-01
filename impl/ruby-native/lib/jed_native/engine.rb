@@ -586,9 +586,6 @@ module JedNative
     end
 
     def expand_stars(projections, columns)
-      if columns.empty? && projections.any? { |projection| projection.dig(:expr, :kind) == :star }
-        raise Error.new('42601', 'SELECT * with no tables specified is not valid')
-      end
       projections.flat_map do |projection|
         expr = projection[:expr]
         if expr[:kind] == :star

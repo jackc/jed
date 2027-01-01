@@ -1,0 +1,54 @@
+# A relation whose last column was dropped keeps its rows, and a `*` over it names no column
+# (spec/design/alter.md §3.2, grammar.md §8). Oracle-checked against PostgreSQL 18.
+# requires: ddl.create_table, ddl.alter_table, dml.insert, dml.insert_multi_row, query.select, query.select_star_items, query.derived_table, query.cte, query.subquery_exists, query.aggregates, types.i32
+
+statement ok
+CREATE TABLE t (a i32)
+
+statement ok
+INSERT INTO t VALUES (1), (2), (3)
+
+statement ok
+CREATE TABLE u (b i32)
+
+statement ok
+INSERT INTO u VALUES (7)
+
+statement ok
+ALTER TABLE t DROP COLUMN a
+
+query I nosort
+SELECT * FROM t, u
+----
+7
+7
+7
+
+query I nosort
+SELECT count(*) FROM (SELECT * FROM t) x
+----
+3
+
+query I nosort
+WITH c AS (SELECT * FROM t) SELECT count(*) FROM c
+----
+3
+
+query I nosort
+SELECT b FROM u WHERE EXISTS (SELECT * FROM t)
+----
+7
+
+# A `*` needs a FROM, not a column.
+statement error 42601
+SELECT *
+
+statement ok
+ALTER TABLE t ADD COLUMN c i32 DEFAULT 5
+
+query I nosort
+SELECT * FROM t
+----
+5
+5
+5
