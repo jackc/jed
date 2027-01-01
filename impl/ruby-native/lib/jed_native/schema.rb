@@ -338,11 +338,13 @@ module JedNative
 
     def store_retyped(value, column, conversion) = assign(value, column, conversion)
 
-    # An index over rewritten values or other row keys, or of a constraint this statement adds, is built
-    # as a new tree. Every other index keeps its own. `constraints` are the added ones, nil for all.
+    # An index over rewritten values or other row keys, or with the name of a constraint this statement
+    # adds, is built as a new tree. The cores decide by the name alone, so a CHECK or a foreign key with
+    # the name of a plain index rebuilds that index too. Every other index keeps its own tree.
+    # `constraints` are the added ones, nil for all.
     def discard_rebuilt_trees(original, table, constraints)
       table.delete(:native_primary_tree) unless table[:rows].equal?(original[:rows])
-      names = constraints&.filter_map { |constraint| constraint[:name] if %i[unique exclude].include?(constraint[:kind]) }
+      names = constraints&.filter_map { |constraint| constraint[:name] unless constraint[:kind] == :primary_key }
       %i[native_secondary_metadata native_auxiliary_indexes].each do |trees|
         next unless table[trees]
         table[trees] = names ? table[trees].except(*names).freeze : {}.freeze
