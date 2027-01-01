@@ -6,6 +6,12 @@ module JedNative
   # This also applies to predicates and assignments that will visit zero rows.
   class ParameterBindings
     UNKNOWN = 'unknown'
+    JSON_ACCESSORS = %w[-> ->> #> #>>].freeze
+    # The types of a json operator's right operand.
+    JSON_KEYS = {
+      **%w[-> ->>].to_h { |op| [op, %w[text bpchar i16 i32 i64]] }, **%w[#> #>> #- ?| ?&].to_h { |op| [op, %w[text[]]] },
+      '?' => %w[text bpchar], '@?' => %w[jsonpath], '@@' => %w[jsonpath]
+    }.freeze
     TEXT_OPERATORS = %w[like ilike not\ like not\ ilike similar\ to not\ similar\ to ~ ~* !~ !~*].freeze
     COMPARISONS = %w[= <> != < <= > >= is\ distinct\ from is\ not\ distinct\ from @> <@ && << >> &< &> -|-].freeze
     UNMETERED_SCALARS = %w[i16 i32 i64 boolean text bytea uuid decimal f32 f64].freeze
@@ -731,6 +737,20 @@ module JedNative
       elements.each { |element| binary({ kind: :binary, op: op, left: operand, right: element }, scope, nil) }
     end
 
+    # The operand types of a json operator differ, so neither side types a parameter on the other. An
+    # accessor reads json and jsonb alike, and types neither side.
+    def json_operator(op, left, right, lt, rt, scope)
+      keys = JSON_KEYS[op]
+      if known?(rt) && rt != 'null' && !keys.include?(rt) && !Types.untyped_string?(right)
+        raise Error.new('42883', "operator does not exist: #{lt} #{op} #{rt}")
+      end
+      return op.end_with?('>>') ? 'text' : lt if JSON_ACCESSORS.include?(op)
+
+      lt = expression(left, scope, 'jsonb') if left[:kind] == :param
+      expression(right, scope, keys.first) if right[:kind] == :param && %w[? @? @@].include?(op) && (lt == 'jsonb' || !known?(lt) || lt == 'null' || Types.untyped_string?(left))
+      op == '#-' ? 'jsonb' : 'boolean'
+    end
+
     def binary(node, scope, wanted)
       op = node[:op].to_s.downcase
       left, right = node.values_at(:left, :right)
@@ -757,7 +777,6 @@ module JedNative
         lt = rt if rt.end_with?('[]') || Types::RANGES.key?(rt)
         lt = op == '+' ? 'interval' : rt if %w[+ -].include?(op) && %w[timestamp timestamptz].include?(rt)
         lt = op == '+' ? 'interval' : 'time' if %w[+ -].include?(op) && rt == 'time'
-        lt = 'jsonb' if %w[? ?| ?& #-].include?(op)
       end
       if %w[+ -].include?(op)
         lt = UNKNOWN if Types.untyped_string?(left) && %w[date interval].include?(rt)
@@ -768,22 +787,15 @@ module JedNative
         rt = op == '+' ? 'interval' : lt if %w[+ -].include?(op) && %w[timestamp timestamptz].include?(lt)
         rt = op == '+' ? 'interval' : 'time' if %w[+ -].include?(op) && lt == 'time'
       end
-      # The operand types of a jsonb operator differ, so neither side types a parameter on the other.
-      if JsonOperations::JSON_ONLY_OPERATORS.include?(op) && [left, right].any? { |arg| arg[:kind] == :param }
-        expression(right, scope, 'text') if op == '?' && lt == 'jsonb'
-        return %w[? ?| ?&].include?(op) ? 'boolean' : %w[->> #>>].include?(op) ? 'text' : lt
-      end
+      return json_operator(op, left, right, lt, rt, scope) if JSON_KEYS.key?(op) && [left, right].any? { |arg| arg[:kind] == :param }
+
       # JSON deletion has heterogeneous operands; it does not use arithmetic's
       # common-type rule. Resolution still validates the operand in compile.
       if op == '-' && lt == 'jsonb'
         expression(right, scope, 'text') if right[:kind] == :param && !known?(rt)
         return 'jsonb'
       end
-      # jsonb @? / @@ take a jsonpath on the right (json.md): not the left's type.
-      if %w[@? @@].include?(op) && lt == 'jsonb'
-        expression(right, scope, 'jsonpath') if right[:kind] == :param
-        return 'boolean'
-      end
+      return 'boolean' if %w[@? @@].include?(op) && lt == 'jsonb'
       if op == '||'
         # Two arrays, or an array and an element, meet at the common element type.
         if [lt, rt].any? { |type| type.end_with?('[]') } && lt != rt && [[left, lt], [right, rt]].all? { |arg, type| known?(type) && type != 'null' && !Types.untyped_string?(arg) && arg[:kind] != :param }

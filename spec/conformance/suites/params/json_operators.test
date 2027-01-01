@@ -1,0 +1,102 @@
+# A parameter beside a json operator (spec/design/json.md, api.md §5): a document that `?`, `?|`, `?&`,
+# `#-`, `@?` or `@@` reads is a jsonb, the key of `?` is a text, and the path of `@?` and `@@` is a
+# jsonpath. An operand that no such operator takes is refused before the parameter.
+# Format: ../../../design/conformance.md.
+# requires: harness.params, ddl.create_table, ddl.primary_key, dml.insert, query.select, query.select_no_from, query.where_eq, query.order_by, types.array, types.i32, types.text, types.jsonb, types.jsonpath, func.jsonb_mutate, func.jsonb_contains, func.jsonb_path
+
+statement ok
+CREATE TABLE t (id i32 PRIMARY KEY, k text, j jsonb)
+
+statement ok
+INSERT INTO t VALUES (1, 'a', '{"a": 1}'), (2, 'b', '{"a": 2, "b": [3]}')
+
+# params: '{"a": 1}'
+query B nosort
+SELECT $1 ? 'a'
+----
+true
+
+# params: '{"a": 1}'
+query IB nosort
+SELECT id, $1 ? k FROM t ORDER BY id
+----
+1
+true
+2
+false
+
+# params: '{"a": 1}'
+query B nosort
+SELECT $1 ?| ARRAY['a', 'b']
+----
+true
+
+# params: '{"a": 1}'
+query B nosort
+SELECT $1 ?& ARRAY['a', 'b']
+----
+false
+
+# params: '{"a": 1, "b": 2}'
+query T nosort
+SELECT $1 #- ARRAY['a']
+----
+{"b": 2}
+
+# params: '{"a": 1}'
+query B nosort
+SELECT $1 @? '$.a'
+----
+true
+
+# params: '{"a": 1}'
+query B nosort
+SELECT $1 @@ '$.a == 1'
+----
+true
+
+# params: '$.b'
+query I nosort
+SELECT id FROM t WHERE j @? $1 ORDER BY id
+----
+2
+
+# params: '{"a": 1}', '$.a == 2'
+query B nosort
+SELECT $1 @@ $2
+----
+false
+
+# params: '{"a": 1}', 'a'
+query B nosort
+SELECT $1 ? $2
+----
+true
+
+# params: '$.a'
+query B nosort
+SELECT '{"a": 1}' @? $1
+----
+true
+
+# params: NULL
+query B nosort
+SELECT $1 @? '$.a'
+----
+NULL
+
+# params: 'x'
+statement error 22P02
+SELECT $1 ? 'a'
+
+# params: '{"a": 1}'
+statement error 42883
+SELECT $1 ? 1
+
+# params: '{"a": 1}'
+statement error 42883
+SELECT $1 ->> 1.5
+
+# params: '{"a": 1}'
+statement error 42883
+SELECT $1 #> 1
