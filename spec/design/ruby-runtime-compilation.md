@@ -557,7 +557,8 @@ lanes.
 What a subquery may spend and hold under a limit depends on what the block has spent and holds when the first
 row asks for it. So the filter of a block over one table is evaluated row by row, for up to 1024 of them, till each
 subquery has run, and only what the subqueries spent stays paid. Rows that fail leave nothing behind but the bytes
-they give back. Under a memory limit the block runs by row if one passes before that. The bytes held for the first
+they give back. Under a memory limit the block runs by row if one passes before that. Where the rows wait in a buffer,
+those that fail are given up for good instead, and the program takes the rest. The bytes held for the first
 row are known for a fold, a projection and a
 sort, and for a block that reads all its rows before it tests one (`input_footprint.rb`).
 
@@ -583,7 +584,7 @@ read an index in its order. Under a query-memory limit three kinds of bodies run
 without groups, those that project rows, also sorted by columns, and those of several stages or with computed sort
 keys over the rows of an index. For the first two, the most that the block would hold follows from the number and
 size of the rows it would gather, and is reserved for a moment. A body that filters its table gathers rows there
-only where a ceiling applies as well, or for computed arguments of a fold. Where only its bounds are known, the body
+only where a ceiling applies as well, or for a fold with computed arguments or a FILTER. Where only its bounds are known, the body
 runs if the peak covers them. If they keep being too wide, it goes on as a body of several stages.
 For the last, the rows found are reserved for a moment as the block would hold them, those that pass stay
 reserved, and the stages reserve the rest as they do in a block. The program is made once eight rows
