@@ -123,6 +123,23 @@ ALTER TABLE alter_drop_replace_index DROP value CASCADE, ADD value i32 DEFAULT 9
 statement error 23505
 INSERT INTO alter_drop_replace_index (id) VALUES (2)
 
+# The dropped index has given its name back, so the new one has the plain name.
+statement ok
+ALTER TABLE alter_drop_replace_index DROP CONSTRAINT alter_drop_replace_index_value_key
+
+# The same for a plain index that goes with its column, whose name a later action of the statement may give.
+statement ok
+CREATE INDEX alter_drop_reused_idx ON alter_drop_replace_index (value)
+
+statement error 42P07
+ALTER TABLE alter_drop_replace_index ADD CONSTRAINT alter_drop_reused_idx UNIQUE (id)
+
+statement ok
+ALTER TABLE alter_drop_replace_index DROP value, ADD value i32 CONSTRAINT alter_drop_reused_idx UNIQUE
+
+statement ok
+ALTER TABLE alter_drop_replace_index DROP CONSTRAINT alter_drop_reused_idx
+
 # EXCLUDE backing stores have the same object-identity rule when a dropped name is reused.
 statement ok
 CREATE TABLE alter_drop_replace_exclude (id i32 PRIMARY KEY, value i32, CONSTRAINT alter_drop_replace_exclude_value_excl EXCLUDE USING gist (value WITH =))

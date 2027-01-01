@@ -402,7 +402,7 @@ module JedNative
       named = ->(definition) { definition[:constraints].any? { |item| item[:kind] != :primary_key && item[:name] == name } }
       if %i[unique exclude].include?(constraint[:kind])
         keyed = ->(definition) { definition[:constraints].any? { |item| %i[unique exclude].include?(item[:kind]) && item[:name] == name } }
-        raise Error.new('42P07', "relation already exists: #{name}") if keyed.call(table) || relation_exists?(name) && !keyed.call(original)
+        raise Error.new('42P07', "relation already exists: #{name}") if keyed.call(table) || relation_exists?(name) && !keyed.call(original) && !freed_relations(original, table).include?(name)
       end
       raise Error.new('42710', "constraint \"#{name}\" for relation \"#{table[:name]}\" already exists") if named.call(table)
     end

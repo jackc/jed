@@ -66,6 +66,7 @@ module JedNative
     def name_local_constraints(table)
       creating = !@tables.key?(table[:name])
       kept = (@tables[table[:name]]&.dig(:constraints) || []).filter_map { |constraint| constraint[:name] }
+      freed = creating ? [] : freed_relations(@tables[table[:name]], table)
       used = @tables.values.reject { |other| other[:name] == table[:name] || !!other[:temporary] != !!table[:temporary] }.flat_map { |other| other[:constraints].filter_map { |constraint| constraint[:name] } }
       named, relations = [], [table[:name]]
       ordered = table[:constraints].each_with_index.sort_by do |constraint, index|
@@ -78,7 +79,7 @@ module JedNative
         # The index of a unique or an exclusion constraint has its name.
         relation = %i[unique exclude].include?(kind)
         if name
-          if relation && (relations.include?(name) || relation_exists?(name) && !kept.include?(name))
+          if relation && (relations.include?(name) || relation_exists?(name) && !freed.include?(name) && !kept.include?(name))
             raise Error.new('42P07', 'constraint index relation already exists')
           end
           raise Error.new('42710', 'duplicate constraint name') if named.include?(name)
@@ -90,7 +91,7 @@ module JedNative
           part = object_name_part(columns)
           name = object_name(table[:name], part, label)
           suffix = 0
-          while kind != :primary_key && (used.include?(name) || relation && (relations.include?(name) || relation_exists?(name)))
+          while kind != :primary_key && (used.include?(name) || relation && (relations.include?(name) || relation_exists?(name) && !freed.include?(name)))
             suffix += 1
             name = object_name(table[:name], part, "#{label}#{suffix}")
           end
@@ -101,6 +102,12 @@ module JedNative
         used << name
         relations << name if relation
       end
+    end
+
+    # The names of the indexes an ALTER TABLE has dropped so far, which its later actions may use again.
+    def freed_relations(original, table)
+      keys = original[:constraints].select { |constraint| %i[unique exclude].include?(constraint[:kind]) }
+      (original[:indexes] + keys).map { |relation| relation[:name] } - table[:indexes].map { |index| index[:name] }
     end
 
     def name_schema_constraints(table) = name_constraints(table)
