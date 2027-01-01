@@ -6,8 +6,8 @@ baseline, `d2ba131fb` (format v91). Master has 387 commits between the two. The
 experiment now runs on Ruby 4.1.0. It remains opt-in and is not a supported core.
 
 The port was made in two steps, first to `7e5717681` and then to `3387b062d`.
-This report describes the branch at `4506e7fd0`. The corpus there has 1,274 files:
-1,061 at the old baseline, 174 added on master, and 39 added by this work.
+This report describes the branch at `76adf70a6`. The corpus there has 1,278 files:
+1,061 at the old baseline, 174 added on master, and 43 added by this work.
 
 The [optimization report](OPTIMIZATION_REPORT_2026-12-31.md) has the speed work,
 with its figures. [Runtime instructions](../../bench/ruby-native/RUNTIMES.md)
@@ -108,6 +108,8 @@ comparison with Go, by random queries, or by review. Many passed the corpus as i
   that an older Ruby revision has compacted should be checked. (`2f352e063`)
 - A commit after a fold of the remap list could store a root page that had been
   freed. (`ee7a6ee87`)
+- `ALTER TABLE ... ADD COLUMN IF NOT EXISTS` with a later `DROP ... CASCADE` in the same
+  statement could drop another column and its data. (`bbd842032`)
 - With `synchronous: :off`, the commit after a compaction or a rekey could put a
   live page on the free list. The file then did not open. (`ed5ddb93e`)
 - A page-identical backup of an encrypted file could hold old page tags and not
@@ -117,6 +119,7 @@ comparison with Go, by random queries, or by review. Many passed the corpus as i
 
 **Files that differed from the other cores**
 
+- A new type for a virtual column rebuilt every index of its table. (`ba89652f2`)
 - Indexes on text expressions such as `s || 'x'` or `c COLLATE "unicode"` were
   stored in byte order, and a partial index took its members by the collation of a
   query. (`118a14a7a`, `b831ec795`)
@@ -125,6 +128,12 @@ comparison with Go, by random queries, or by review. Many passed the corpus as i
 
 **Wrong rows**
 
+- In a file database with long text, a join under `SELECT *` with a condition left for
+  `WHERE` could return no rows. (`f90eb9b27`)
+- A prepared `'today'` in `COALESCE`, `CASE` and similar sites kept the day of the first
+  plan. (`052b6fde3`)
+- A write after the `WITH` of a subquery ran from inside a `SELECT`. It is `42601` now.
+  (`6b70da9e7`)
 - Joins of three or more tables left out an `ON` condition in some orders.
   (`d6141f8d3`)
 - A join whose matches were as many as the rows of a leaf returned that leaf's rows.
@@ -205,6 +214,10 @@ Rows, types, costs and files agree in all that was checked, except for these poi
   copies.
 - Casts of `uuid[]` to an array of composites, and casts between JSON arrays, are
   refused with `0A000`.
+- `t.*` or a whole row `t` of a relation without columns is `42P01` or `42703`, where Go
+  answers.
+- A view with an alias list on a parenthesized join accepts an `ADD COLUMN` that shifts the
+  list. Go reports `0A000`.
 - `x = ANY(ARRAY['a', s])` over columns of two collations is `42P22`, as in
   PostgreSQL.
 
@@ -225,7 +238,7 @@ Two more points are open, although they are no difference between the cores:
 
 ## Changes outside `impl/ruby-native`
 
-- 39 corpus files were added, and records were added to others. Small corrections were
+- 43 corpus files were added, and records were added to others. Small corrections were
   made to `aggregates.md`, `api.md`, `collation.md`, `estimator.md` and `indexes.md`.
 - `spec/errors/position_cases.txt` has new cases.
 - `mise.toml` pins Ruby 4.1.0. This is the version of all Ruby tools of the repository.
@@ -235,51 +248,51 @@ Two more points are open, although they are no difference between the cores:
 
 ## Verification
 
-The runs below are from one workstation with Linux x86-64, at `4506e7fd0`, with the
-interpreter of Ruby 4.1.0. The machine was shared with other work. Every record that was
-run passed. There were no timeouts and no memory failures.
+The runs below are from one workstation with Linux x86-64, at `76adf70a6`, with
+Ruby 4.1.0. Every record that was run passed. There were no timeouts and no memory failures.
 
 | Mode | Files run | Excluded | Records |
 |---|---:|---:|---:|
-| Memory, `execute` | 1,271 | 3 | 35,506 |
-| Memory, `query` | 1,271 | 3 | 35,506 |
-| Memory, compilation `immediate` | 1,271 | 3 | 35,506 |
-| Memory, compilation `disabled` | 1,271 | 3 | 35,506 |
-| File, `execute` | 1,118 | 156 | 32,315 |
-| File, `query` | 1,118 | 156 | 32,315 |
-| File, compilation `immediate` | 1,118 | 156 | 32,315 |
-| File, `work_mem` of 256 bytes | 1,118 | 156 | 32,315 |
-| Encrypted file, `execute` | 1,117 | 157 | 32,280 |
+| Memory, `execute` | 1,275 | 3 | 35,604 |
+| Memory, `query` | 1,275 | 3 | 35,604 |
+| Memory, compilation `immediate` | 1,275 | 3 | 35,604 |
+| Memory, compilation `disabled` | 1,275 | 3 | 35,604 |
+| File, `execute` | 1,121 | 157 | 32,390 |
+| File, `query` | 1,121 | 157 | 32,390 |
+| File, compilation `immediate` | 1,121 | 157 | 32,390 |
+| File, `work_mem` of 256 bytes | 1,121 | 157 | 32,390 |
+| Encrypted file, `execute` | 1,120 | 158 | 32,355 |
 
 The excluded files are those that the corpus marks for another storage mode, and the
 schedules that need a database in memory.
 
-A second full run at the same commit gave the same counts. Its run with the small `work_mem`
-had not ended when this was written.
+The corpus also passed as a whole under each JIT, in memory and on files, with the same counts.
+So it did on Go, Rust and TypeScript, in memory and on disk, with the corpus of this branch.
 
-Also at `4506e7fd0`:
+Also at `76adf70a6`:
 
 - All 113 host test files passed.
-- `go_byte_parity.rb` compared the files of Ruby and Go after every statement. All
-  scenarios, the random histories of seeds 1 to 24 and the 968 corpus files that it can
-  run were identical. It loads no collations. Indexes under a collation are covered by
+- `go_byte_parity.rb` compared the files of Ruby and Go after every statement. All nine
+  scenarios were identical. So were the last random histories (20 seeds, and 799 of 800 of
+  `ALTER TABLE`, where the other one differs by an error code only) and 196 corpus files of
+  schema changes and writes, at `f3c0a8669`. All 968 corpus files that it can run were
+  identical at `4506e7fd0`. It loads no collations. Indexes under a collation are covered by
   `storage_test.rb`, and by a separate comparison of 27 index shapes that was made before
   the last commits.
-- The process corpus passed for Ruby with Go.
+- The process corpus passed for Ruby with Go and Rust.
 
 At earlier commits of the branch:
 
 - Ruby was compared with Go on random statements: rows, types, errors, cost, estimates,
   `EXPLAIN` and peak memory, in memory and on files, with limits at, above and below the
-  exact figure. The last round had 108 seeds. 107 had no difference. The other one is the
-  reservation of nothing that is listed above. The last two commits came after it.
+  exact figure. The last whole round had 108 seeds. 107 had no difference. The other one is the
+  reservation of nothing that is listed above. Smaller rounds followed the later commits.
 - The encrypted transcript of costs and plans was the same as Go's, with 4,522 events in
   601 files. It was not repeated at the end.
-- The process corpus passed all 324 cases over Ruby, Go and Rust.
 - New rows that PostgreSQL can run were compared with PostgreSQL 18.
 
 Not run: `mise run ci` as a whole, the browser suites and the simulation suites. The
-simulation has no Ruby actor. The corpus was not run as a whole under YJIT or ZJIT.
+simulation has no Ruby actor.
 
 In three earlier large runs a worker ended with Ruby's own message
 `[BUG] cannot create a new page after GC`. The
