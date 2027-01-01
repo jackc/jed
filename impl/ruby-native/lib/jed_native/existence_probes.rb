@@ -83,8 +83,9 @@ module JedNative
       def table(row = nil)
         return @table if built?
         attempt = @engine.meter_mark
-        table = @engine.existence_table(@join) or return
-        return @table = table if !@engine.accounts_memory? || hold(table, row)
+        table, bytes = @engine.existence_table(@join) { |built| [kept(built), (held_bytes(built) if @engine.accounts_memory?)] }
+        return if table.nil?
+        return @table = table if bytes.nil? || hold(bytes, row)
         @engine.meter_rewind(attempt)
         nil
       end
@@ -95,14 +96,22 @@ module JedNative
 
       private
 
-      # Reserves the entries of the table. nil when they do not fit, or belong in scratch.
-      def hold(table, row)
-        parts = @join.types.length
+      # What stays of the rows that a build by column has read.
+      def kept(built) = built.rows
+
+      # What the entries of the table take up.
+      def held_bytes(built)
+        table, parts = built.rows, @join.types.length
         bytes = table.length * (MemorySchedule::ENTRY + parts * MemorySchedule::VALUE)
         @join.types.each_with_index do |type, part|
           next if JoinFootprint::SIZELESS.include?(type)
           bytes += table.each_key.sum { |key| LogicalMemory.payload(parts == 1 ? key : key[part], type) }
         end
+        bytes
+      end
+
+      # Reserves the entries of the table. nil when they do not fit, or belong in scratch.
+      def hold(bytes, row)
         return if !@engine.query_memory_room?(bytes) || @engine.spill_available? && bytes > @engine.work_mem
         @held = @engine.query_memory_owner
         @engine.query_memory_add(@held, bytes)
@@ -157,20 +166,113 @@ module JedNative
     class BucketProbe < HashProbe
       def found?(row)
         @probes += 1
-        build unless built?
+        build unless built? || @plain && @engine.typed_operators? && table
         @engine.correlated(@join.node.extra[:scope], row) do
-          @keys.each_match(row) { |candidate| return true if @engine.evaluate(@join.candidate, candidate) == true }
+          if @table then return found_by_column?(row)
+          else @keys.each_match(row) { |candidate| return true if @engine.evaluate(@join.candidate, candidate) == true }
+          end
         end
         false
       end
 
+      # What a program finds the rows of a bucket by: the position of the next one after each, if any bucket has
+      # several, and the values of the columns that are compared.
+      attr_reader :buckets
+
       private
+
+      def kept(built)
+        columns = ColumnLookups.compared(@join).map { |slot| typed?(slot) ? built.side.column(slot).values : built.side.values(slot) }
+        @buckets, @engine_values = [built.following, *columns], nil
+        built.rows
+      end
+
+      def definition(slot) = @join.body.relations.first.stored[:columns][slot]
+      def typed?(slot) = !ColumnForms.of(definition(slot)).nil?
+
+      def held_bytes(built)
+        columns = @join.body.relations.first.stored[:columns]
+        JoinFootprint.buckets(built, columns.length, JoinFootprint::Payload.new(columns, @engine.touched_ordinals(@join.body, 0)))
+      end
+
+      # Tests the rows of a bucket for a row that comes from elsewhere than a program.
+      def found_by_column?(row)
+        key = key_of(row, @join.outer, CostSchedule::HASH_PROBE) or return false
+        work = CostSchedule::HASH_PROBE * @engine.hash_key_blocks(key.sum { |part| 4 + part.bytesize })
+        values = row.values_at(*@join.outer)
+        position = @table[values.length == 1 ? values[0] : values]
+        following, candidate = @buckets[0], []
+        while position
+          @engine.charge(work)
+          engine_values.each { |slot, column| candidate[slot] = column[position] }
+          return true if @engine.evaluate(@join.candidate, candidate) == true
+          position = following && following[position]
+        end
+        false
+      end
+
+      # The columns that are compared, as the evaluator reads them.
+      def engine_values
+        @engine_values ||= ColumnLookups.compared(@join).zip(@buckets.drop(1)).map do |slot, values|
+          next [slot, values] unless typed?(slot)
+          column = definition(slot)
+          [slot, values.map { |value| ColumnForms.engine_value(column[:type], value, ColumnForms.fixed_scale(column)) }]
+        end
+      end
 
       def build
         pairs = @join.inner.each_with_index.map { |slot, part| QueryPlan::HashKey.new(@join.outer[part], slot, @join.types[part]) }
         @keys = PlanRelations::SpilledJoinTable.new(@engine, pairs, 0)
         columns, width = @engine.touched_ordinals(@join.body, 0), @join.body.input_width
         each_inner_row { |row| @keys.build([@engine.place_row(Array.new(width), 0, row, columns)]) }
+      end
+    end
+
+    # Whether one of several rows from an index passes the conditions of an EXISTS, by column. They owe the same
+    # as one after another up to the first that does.
+    class RunTest
+      attr_reader :program
+
+      def initialize(engine, join)
+        @program = CorrelatedBody::BodyProgram.new(engine, join.body, join.local, [], folds: false, priced: true)
+        @runs = ColumnProgram.nodes(join.local).none? { |node| ColumnProgram::UNCALLED_KINDS.include?(node.kind) }
+        @asked = 0
+      end
+
+      # Whether enough probes got so far, or one of them so much further, for a program to pay.
+      def worthwhile?(engine, tested)
+        @asked += 1 if tested == 1
+        @asked >= CorrelatedBody::WORTHWHILE || tested >= PlanColumns::FIRST_RUN_ROWS || engine.compiles_at_once?
+      end
+
+      def ready?(engine) = @runs && @program.ready?(engine) { true }
+
+      # nil, with nothing paid, where the rows have to be tested one after another: for an error or a ceiling
+      # among them, or since those after the first that passes paid for what its values allocated.
+      def any?(engine, reader, rows, inputs)
+        mark, prices = engine.values_mark, []
+        state = catch(JoinFrames::DECLINED) { run(rows, inputs, prices) }
+        spent, last = prices
+        if state && (last.nil? || engine.values_mark == mark)
+          read = last ? last + 1 : rows.length
+          owed = reader.owed(rows, 0, read) + read + (spent || state[ColumnProgram::FILTERING])
+          unless engine.cost_limited? && owed >= engine.cost_headroom
+            engine.debit(owed)
+            return !last.nil?
+          end
+        end
+        engine.rewind_values(mark)
+        nil
+      end
+
+      private
+
+      def run(rows, inputs, prices)
+        columns = @program.layout(false).ordinals.map { |ordinal| rows.column(ordinal) or return }
+        dense = !inputs.include?(nil) && columns.all?(&:dense)
+        values = @program.layout(dense).ordinals.map { |ordinal| rows.column(ordinal).values }
+        state = @program.state
+        state if @program.kernel(dense).call(values, 0, rows.length, inputs, state, prices, [])
       end
     end
 
@@ -182,34 +284,91 @@ module JedNative
         @probes = 0
         @body = join.body
         @stored = @body.relations.first.stored
-        @columns = engine.touched_ordinals(@body, 0)
         @predicate = @body.join_on(0) if join.target
+        # It stays with the plan, as for the other bodies of correlated subqueries.
+        join.reader = IndexReader.open(engine, @stored, join.index, @body.touched.first, cover: false) || false if join.reader.nil?
+        @reader = join.reader
       end
 
       def path = 'join/index'
 
       def found?(row)
         @probes += 1
-        name = @join.index.name
         # Comparisons of the two rows are among the conditions that a row from the index has to pass.
-        @engine.correlated(@join.node.extra[:scope], row) do
-          range = @engine.index_ranges(@stored, @join.index).first or return false
-          @engine.debit(@stored[:native_secondary_metadata][name][:height] * CostSchedule::PAGE_READ)
-          @engine.send(:secondary_walk_entries, @stored, name, range.lower, range.upper, reverse: false).each do |_, candidate|
-            @engine.charge
-            return true if @join.index_only?
-            @engine.debit(@engine.point_fetch_units(@stored, candidate, @columns) + 1)
-            candidate = joined_target(candidate) if @join.target
-            return true if candidate && (@join.local.nil? || @engine.evaluate(@join.local, candidate) == true)
-          end
-        end
-        false
+        @engine.correlated(@join.node.extra[:scope], row) { @reader ? read? : walk? }
       end
 
       def close = nil
       def built? = false
 
       private
+
+      def read?
+        lower, upper = @reader.bounds(@engine, nil)
+        return false if lower == :none
+        enter
+        alone, inputs = 0, nil
+        @reader.each_part(lower, upper) do |part, slot, limit|
+          if @join.index_only?
+            next if slot == limit
+            @engine.charge
+            return true
+          end
+          while slot < limit
+            # After a row in vain the next are tested together, ever more of them.
+            inputs = run_inputs(alone) if inputs.nil? && alone.positive?
+            if inputs
+              stop = [slot + (alone * 4).clamp(RUN, FoldOrder::CHECKPOINT_ROWS), limit].min
+              passes = @join.run_test.any?(@engine, @reader, @reader.gather(part, slot, stop), inputs)
+              return true if passes
+              if passes == false
+                alone += stop - slot
+                slot = stop
+                next
+              end
+              inputs = false
+            end
+            return true if passes?(*@reader.row(part, slot))
+            alone += 1
+            slot += 1
+          end
+        end
+        false
+      end
+      RUN = 16
+
+      # What a program that tests many rows at once takes from the enclosing row, false without one, or nil
+      # while too few rows were tested for one.
+      def run_inputs(alone)
+        return false if @join.target || !@engine.typed_operators? || !@engine.correlated_programs?
+        test = @join.run_test ||= RunTest.new(@engine, @join)
+        return unless test.worthwhile?(@engine, alone)
+        test.ready?(@engine) && @engine.column_inputs(test.program) || false
+      end
+
+      # The same over a table that the statement's transaction has changed.
+      def walk?
+        range = @engine.index_ranges(@stored, @join.index).first or return false
+        enter
+        columns = @engine.touched_ordinals(@body, 0)
+        @engine.send(:secondary_walk_entries, @stored, @join.index.name, range.lower, range.upper, reverse: false).each do |_, candidate|
+          if @join.index_only?
+            @engine.charge
+            return true
+          end
+          return true if passes?(candidate, @engine.point_fetch_units(@stored, candidate, columns) + 1)
+        end
+        false
+      end
+
+      def enter = @engine.debit(@stored[:native_secondary_metadata][@join.index.name][:height] * CostSchedule::PAGE_READ)
+
+      def passes?(candidate, owed)
+        @engine.charge
+        @engine.debit(owed)
+        candidate = joined_target(candidate) if @join.target
+        candidate && (@join.local.nil? || @engine.evaluate(@join.local, candidate) == true)
+      end
 
       # The candidate with the one target row its key names, if ON accepts it.
       def joined_target(candidate)

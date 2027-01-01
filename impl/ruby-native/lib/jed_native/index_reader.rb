@@ -8,23 +8,24 @@ module JedNative
     EMPTY = [].freeze
 
     # nil for an access that has to be read row by row. `touched` flags the columns read of the table, and
-    # `large` says whether their large values are owed for.
-    def self.open(engine, stored, access, touched, large: true)
-      new(engine, stored, access, touched, large) if reads?(stored, access)
+    # `large` says whether their large values are owed for. With `cover` a row is made from its key where the
+    # index has all that is read of it.
+    def self.open(engine, stored, access, touched, large: true, cover: true)
+      new(engine, stored, access, touched, large, cover) if reads?(stored, access)
     end
 
     def self.reads?(stored, access)
       access.kind == :secondary && access.endpoint.nil? && (stored[:rows].is_a?(ResidentRows) || stored[:rows].is_a?(PagedRows))
     end
 
-    def initialize(engine, stored, access, touched, large)
+    def initialize(engine, stored, access, touched, large, cover)
       @stored, @access, @rows = stored, access, stored[:rows]
       @paged = @rows.is_a?(PagedRows)
       @metadata = stored[:native_secondary_metadata].fetch(access.name)
       @entries = stored[:native_secondary_indexes].fetch(access.name) unless @paged
       @ordinals = large ? engine.flagged_columns(touched) : EMPTY
       @codec, @width = stored[:native_secondary_codec], touched.length
-      @cover = engine.covering_parts(stored, access.name, touched)
+      @cover = engine.covering_parts(stored, access.name, touched) if cover
       height = stored.dig(:native_primary_metadata, :height) || 1
       @fetch = 1 + (@cover ? CostSchedule::INDEX_COVER : height + CostSchedule::INDEX_FETCH)
       describe_key
@@ -59,6 +60,34 @@ module JedNative
       @batch = @leaf_keys = nil
     end
 
+    # Yields the entries of a range (see bounds) that lie together, with the place of the first and that past the
+    # last. `row` and `gather` find the rows of some of them.
+    def each_part(lower, upper, &)
+      @lead = (lower&.bytesize if @whole)
+      @paged ? walk(@metadata[:tree], lower, upper, &) : @entries.each_run(lower, upper, &)
+    ensure
+      @batch = @leaf_keys = nil
+    end
+
+    # One row, which may hold the touched columns alone, and what the lookup of it owes.
+    def row(part, slot)
+      return [part.rows[slot], @fetch + LargeValues.of_row(@stored, part.rows[slot], @ordinals)] unless @paged
+      batch, place = locate(part[slot], @lead)
+      leaf = batch.leaf
+      [batch.partial_row(place, @ordinals, @width), @fetch + (leaf.large_units.empty? ? 0 : leaf.units(place, @ordinals).sum)]
+    end
+
+    # The rows of some entries together.
+    def gather(part, slot, limit)
+      found.tap { |rows| @paged ? fetch(part[slot...limit], @lead, rows) : rows.rows.concat(part.rows[slot...limit]) }
+    end
+
+    # What the lookups of the rows from `first` to before `limit` owe.
+    def owed(found, first, limit = found.length)
+      units = (limit - first) * @fetch
+      @cover ? units : units + LargeValues.units(@stored, found, first, @ordinals, limit)
+    end
+
     # The pages of the range and how many entries it has, or nil when no key can match.
     def count(engine, left)
       lower, upper = bounds(engine, left)
@@ -68,26 +97,6 @@ module JedNative
       else @entries.each_run(lower, upper) { |_, slot, limit| entries += limit - slot }
       end
       [pages(lower, upper), entries]
-    end
-
-    private
-
-    # Equalities between integers or uuids alone, each on an ascending column, are encoded here. A uuid has
-    # no bias.
-    KeyPart = Struct.new(:source, :tag, :bias, :pack, :sibling)
-    PACKS = { 16 => 'Cn', 32 => 'CN', 64 => 'CQ>' }.freeze
-
-    def describe_key
-      return if @access.range || @access.interval_set?
-      @parts = @access.equalities.each_with_index.map do |equality, position|
-        type = @metadata[:types][position]
-        bits = Types::INTEGER_BITS[type]
-        source = equality.sources.first.expression
-        return @parts = nil unless (bits || type == 'uuid') && equality.sources.length == 1 && !@metadata[:orders][position][0] && %i[outer literal param].include?(source.kind)
-        sibling = source.value[1] if source.kind == :outer && source.extra.is_a?(Hash) && source.extra[:native_sibling]
-        KeyPart.new(source, @codec.ordered_slot_tags(*@metadata[:orders][position]).first, (1 << (bits - 1) if bits), PACKS[bits], sibling)
-      end
-      @whole = @parts.length == @metadata[:types].length
     end
 
     # The range [lower, upper) of index keys, or :none where no key can match.
@@ -114,14 +123,29 @@ module JedNative
       [lower, upper]
     end
 
+    private
+
+    # Equalities between integers or uuids alone, each on an ascending column, are encoded here. A uuid has
+    # no bias.
+    KeyPart = Struct.new(:source, :tag, :bias, :pack, :sibling)
+    PACKS = { 16 => 'Cn', 32 => 'CN', 64 => 'CQ>' }.freeze
+
+    def describe_key
+      return if @access.range || @access.interval_set?
+      @parts = @access.equalities.each_with_index.map do |equality, position|
+        type = @metadata[:types][position]
+        bits = Types::INTEGER_BITS[type]
+        source = equality.sources.first.expression
+        return @parts = nil unless (bits || type == 'uuid') && equality.sources.length == 1 && !@metadata[:orders][position][0] && %i[outer literal param].include?(source.kind)
+        sibling = source.value[1] if source.kind == :outer && source.extra.is_a?(Hash) && source.extra[:native_sibling]
+        KeyPart.new(source, @codec.ordered_slot_tags(*@metadata[:orders][position]).first, (1 << (bits - 1) if bits), PACKS[bits], sibling)
+      end
+      @whole = @parts.length == @metadata[:types].length
+    end
+
     def ranged(engine, left)
       range = engine.index_ranges(@stored, @access, left).first
       range ? [range.lower, range.upper] : :none
-    end
-
-    def owed(found, first)
-      units = (found.length - first) * @fetch
-      @cover ? units : units + LargeValues.units(@stored, found, first, @ordinals)
     end
 
     # The nodes that overlap a range.
@@ -164,17 +188,19 @@ module JedNative
     # Finds the row that each index key ends with. Those of one leaf are found together. `lead` is how much
     # of a key comes before that of its row, if every key has as much.
     def fetch(keys, lead, found)
-      keys.each do |key|
-        start = lead || lead_of(key)
-        storage_key = key.byteslice(start, key.bytesize - start)
-        slot = slot_of(storage_key) if @leaf_keys && storage_key >= @leaf_keys.first
-        unless slot
-          leaf = @rows.leaf_of(storage_key) or raise(Error.new('XX001', 'index entry references absent row'))
-          @batch, @leaf_keys = LeafBatch.new(@rows, leaf), leaf[:keys]
-          slot = slot_of(storage_key) or raise(Error.new('XX001', 'index entry references absent row'))
-        end
-        found.add(@batch, slot)
+      keys.each { |key| found.add(*locate(key, lead)) }
+    end
+
+    def locate(key, lead)
+      start = lead || lead_of(key)
+      storage_key = key.byteslice(start, key.bytesize - start)
+      slot = slot_of(storage_key) if @leaf_keys && storage_key >= @leaf_keys.first
+      unless slot
+        leaf = @rows.leaf_of(storage_key) or raise(Error.new('XX001', 'index entry references absent row'))
+        @batch, @leaf_keys = LeafBatch.new(@rows, leaf), leaf[:keys]
+        slot = slot_of(storage_key) or raise(Error.new('XX001', 'index entry references absent row'))
       end
+      [@batch, slot]
     end
 
     # Where the key of the row starts in an index key that ends with it.
@@ -248,14 +274,21 @@ module JedNative
   module LargeValues
     module_function
 
-    # Of the rows of `found` from `first`, for the columns `ordinals`.
-    def units(stored, found, first, ordinals)
+    # Of a row of a resident table.
+    def of_row(stored, row, ordinals)
+      units = stored[:native_primary_metadata][:scan_units]
+      return 0 if units.nil? || units.empty?
+      units[row].to_h.sum { |column, spent| ordinals.include?(column) ? spent.sum : 0 }
+    end
+
+    # Of the rows of `found` from `first` to before `limit`, for the columns `ordinals`.
+    def units(stored, found, first, ordinals, limit = found.length)
       units = stored[:native_primary_metadata][:scan_units] unless stored[:rows].is_a?(PagedRows)
       return 0 if units&.empty?
       total = 0
-      while first < found.length
+      while first < limit
         if units
-          total += units[found.row(first)].to_h.sum { |column, spent| ordinals.include?(column) ? spent.sum : 0 }
+          total += of_row(stored, found.row(first), ordinals)
         elsif !(leaf = found.batches[first].leaf).large_units.empty?
           total += leaf.units(found.slots[first], ordinals).sum
         end

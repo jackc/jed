@@ -484,13 +484,17 @@ module JedNative
       # The column of a stage that has no form.
       raise Unsupported if @width
       definition = @columns[ordinal]
-      form = ColumnForms.of(definition)
-      raise Unsupported unless form && form == form_of(expression.type) && definition[:type] != 'f32'
+      raise Unsupported unless ColumnForms.of(definition) == form_of(expression.type)
       slot = @ordinals.index(ordinal) || (@ordinals << ordinal).length - 1
-      code = local("column#{slot}[row]")
+      @scopes.last[ordinal] = stored_value(definition, "column#{slot}[row]", nullable: !@dense).tap { |read| read.raw = slot if read.form == :text }
+    end
+
+    # A typed value of a stored column.
+    def stored_value(definition, code, nullable:)
+      form = ColumnForms.of(definition)
+      raise Unsupported if form.nil? || definition[:type] == 'f32'
       digits = form == :decimal ? ColumnForms.precision(definition) : INTEGER_DIGITS[definition[:type]]
-      @scopes.last[ordinal] = Value.new(code: code, form: form, scale: form == :decimal ? ColumnForms.fixed_scale(definition) : 0, digits: digits,
-                                        nullable: !@dense, raw: (slot if form == :text))
+      Value.new(code: local(code), form: form, scale: form == :decimal ? ColumnForms.fixed_scale(definition) : 0, digits: digits, nullable: nullable)
     end
 
     def literal(expression)
@@ -661,7 +665,7 @@ module JedNative
       join = @existence&.[](expression) or raise Unsupported
       widths = ColumnLookups.key_widths(join, @columns) or raise Unsupported
       owe
-      index = lookup(expression)
+      index = join.candidate ? bucket_lookup(join, expression) : lookup(expression)
       keys = join.outer.each_with_index.map do |slot, part|
         read = loaded(Expression.new(kind: :column, type: @columns[slot][:type], value: slot))
         blocks = widths[part] ? (widths[part] + 3) / 4 : "(#{read.code}.bytesize + 5) / 4"
@@ -670,8 +674,83 @@ module JedNative
         end
         read.code
       end
-      found = "table#{index}.key?(#{keys.length == 1 ? keys[0] : "[#{keys.join(', ')}]"})"
+      key = keys.length == 1 ? keys[0] : "[#{keys.join(', ')}]"
+      found = join.candidate ? bucket_match(join, index, key, keys, widths) : "table#{index}.key?(#{key})"
       Value.new(code: local("#{'!' if expression.extra[:negated]}#{found}"), form: :boolean, nullable: false)
+    end
+
+    # The lookup of a join that compares more than the key, with the places of the rows that share a key and the
+    # columns to compare.
+    def bucket_lookup(join, expression)
+      lookup(expression) do |name, index|
+        columns = ColumnLookups.compared(join).each_index.map { |number| "inner#{index}_#{number}" }
+        line("following#{index}, #{columns.join(', ')} = #{name}.buckets")
+      end
+    end
+
+    # Whether one of the rows with an equal key passes the other comparisons. Each is paid for up to the first that
+    # does, and a ceiling is tested within a long bucket as well.
+    def bucket_match(join, index, key, keys, widths)
+      steps = ColumnScans::ScanPlan.steps(join.candidate)
+      outer = steps.grep(Expression).to_h { |term| [term, loaded(compared_columns(term)[1], leaving: true)] }
+      found, position = local('false'), "position#{index}"
+      line("#{position} = table#{index}[#{key}]")
+      framed = widths.sum { |width| 4 + (width || 2) } + 3
+      texts = keys.zip(widths).filter_map { |code, width| "#{code}.bytesize" unless width }
+      line("matching#{index} = (#{[framed, *texts].join(' + ')}) / 4 if #{position}") unless texts.empty?
+      line("while #{position}")
+      branch do
+        open_segment
+        @segment[:needed] = true
+        visited, most = @segment[:count], framed / 4 + ColumnProgram.nodes(join.candidate).length
+        texts.empty? ? owe(framed / 4 * CostSchedule::HASH_PROBE) : line("#{@work} += matching#{index}")
+        bucket_tests(join, steps, outer, index)
+        line("#{found} = true")
+        line('break')
+        steps.grep(Expression).each do
+          @indent -= 1
+          line('end')
+        end
+        @roomy = true
+        line("return if #{visited} & #{FoldOrder::CHECKPOINT_ROWS - 1} == 0 && #{@work} + #{visited} * #{most} >= room")
+        line("#{position} = following#{index} && following#{index}[#{position}]")
+      end
+      line('end')
+      found
+    end
+
+    # Opens a branch for each comparison, which a row enters that has passed those before it.
+    def bucket_tests(join, steps, outer, index)
+      definitions, slots, inner = join.body.relations.first.stored[:columns], ColumnLookups.compared(join), {}
+      steps.each do |step|
+        next owe(step) if step.is_a?(Integer)
+        slot = compared_columns(step)[0].value
+        operand = inner[slot] ||= bucket_value(definitions[slot], "inner#{index}_#{slots.index(slot)}[position#{index}]")
+        line("if #{compared(step, operand, outer[step]).code}")
+        @indent += 1
+        open_segment
+      end
+    end
+
+    # The columns of the inner and of the outer row that a term compares.
+    def compared_columns(term)
+      inner, outer = term.args.partition { |argument| argument.kind == :column }
+      raise Unsupported unless inner.length == 1 && outer.length == 1 && outer[0].kind == :outer
+      slot = outer[0].value[1]
+      [inner[0], Expression.new(kind: :column, type: @columns[slot][:type], value: slot)]
+    end
+
+    def compared(term, inner, outer)
+      visit(term, 1)
+      owe
+      left, right = term.args[0].kind == :column ? [inner, outer] : [outer, inner]
+      [left, right].any? { |operand| operand.form == :engine } ? engine_decimals(term, left, right) : comparison(term, left, right)
+    end
+
+    # A value of a row in a bucket, whose column may hold decimals of several scales.
+    def bucket_value(definition, code)
+      return stored_value(definition, code, nullable: true) unless ColumnForms.free_decimal?(definition)
+      Value.new(code: local(code), form: :engine, scale: 0, nullable: true)
     end
 
     # Arithmetic -------------------------------------------------------------------
@@ -771,11 +850,7 @@ module JedNative
       end
       left, right = expression.args.map { |argument| loaded(argument, depth + 1, leaving: argument.type == 'decimal') }
       return engine_decimals(expression, left, right) if [left, right].any? { |operand| operand.form == :engine }
-      if COMPARISONS.key?(operator)
-        same_types!(*expression.args.map(&:type), left, right)
-        name = strict(left, right) { |result| compare(result, operator, left, right) }
-        return Value.new(code: name, form: :boolean, nullable: nullable?(left, right))
-      end
+      return comparison(expression, left, right) if COMPARISONS.key?(operator)
       return decimal_arithmetic(operator, decimal(left), decimal(right)) if expression.type == 'decimal'
       return float_arithmetic(operator, left, right) if expression.type == 'f64'
       raise Unsupported unless expression.extra.is_a?(Hash) && expression.extra[:integer_kernel]
@@ -784,6 +859,12 @@ module JedNative
       integer!(right, type)
       name = strict(left, right) { |result| integer_arithmetic(result, operator, left.code, right.code, type) }
       Value.new(code: name, form: :integer, scale: 0, digits: INTEGER_DIGITS[type], nullable: nullable?(left, right))
+    end
+
+    def comparison(expression, left, right)
+      same_types!(*expression.args.map(&:type), left, right)
+      name = strict(left, right) { |result| compare(result, expression.value, left, right) }
+      Value.new(code: name, form: :boolean, nullable: nullable?(left, right))
     end
 
     # A result that is not finite, or that may have lost its last digit, is left to the row lanes.

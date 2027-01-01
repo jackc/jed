@@ -15,6 +15,8 @@ module JedNative
       attr_accessor :node, :body, :anti, :local, :candidate, :inner, :outer, :types, :work, :probe_work, :test_work, :index, :target
       # What the build of the hash by column compiles to (column_lookups.rb).
       attr_accessor :scan
+      # What reads the rows of the index and tests many at once (existence_probes.rb).
+      attr_accessor :reader, :run_test
 
       def initialize(body)
         @body = body

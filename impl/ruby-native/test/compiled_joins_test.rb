@@ -32,6 +32,19 @@ module NativeCompiledJoinsTests
   end
   JedNative::Engine.prepend(Lookups)
 
+  # Counts the rows that were tested one after another for an EXISTS that compares more than its key, and what
+  # a program found among many.
+  module Candidates
+    TALLY = Hash.new(0)
+    def found_by_column?(row) = super.tap { TALLY[:row] += 1 }
+    def build = super.tap { TALLY[:row] += 1 }
+  end
+  JedNative::ExistenceProbes::BucketProbe.prepend(Candidates)
+  module IndexedRuns
+    def any?(...) = super.tap { |found| Candidates::TALLY[found] += 1 }
+  end
+  JedNative::ExistenceProbes::RunTest.prepend(IndexedRuns)
+
   # Counts how the bodies of correlated subqueries ran.
   module Bodies
     TALLY = Hash.new(0)
@@ -111,6 +124,9 @@ module NativeCompiledJoinsTests
     end
     session.execute("INSERT INTO u VALUES #{(1..90).map { |id| "(#{id}, #{maybe[random.rand(60)]}, #{maybe[random.rand(120)]}, #{maybe[name[]]}, #{random.rand(90)}.25, #{maybe[random.rand(2).zero?]})" }.join(', ')}")
     session.execute("INSERT INTO pairs VALUES #{(0...80).map { |v| "(#{v % 20}, #{v})" }.join(', ')}")
+    session.execute('CREATE TABLE runs (id i32 PRIMARY KEY, k i32, v i32, c text)')
+    session.execute('CREATE INDEX ON runs (k)')
+    session.execute("INSERT INTO runs SELECT x, x % 4, x, 'n' || x FROM generate_series(1, 700) x")
     session.execute('CREATE TABLE owners (id uuid PRIMARY KEY, name text)')
     session.execute('CREATE TABLE things (id uuid PRIMARY KEY, owner uuid, other uuid, n i32)')
     session.execute('CREATE INDEX ON things (owner)')
@@ -274,6 +290,23 @@ module NativeCompiledJoinsTests
     'SELECT t.id, t.c FROM t WHERE t.id % 5 = 4 AND EXISTS (SELECT 1 FROM u WHERE u.a = t.a) AND NOT EXISTS (SELECT 1 FROM u WHERE u.wide = t.b)'
   ].freeze
 
+  # An EXISTS that compares more than the key: rows of a bucket, a long bucket, and terms of several types.
+  CANDIDATES = [
+    'SELECT count(*), sum(t.b) FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.a = t.a AND u.wide <> t.b)',
+    'SELECT t.id FROM t WHERE NOT EXISTS (SELECT 1 FROM u WHERE t.flag = u.flag AND t.id < u.id AND u.wide > t.b)',
+    'SELECT t.flag, count(*) FROM t WHERE EXISTS (SELECT 1 FROM t x WHERE x.flag = t.flag AND x.c > t.c AND x.b < 100 AND x.d <> t.d) GROUP BY t.flag',
+    'SELECT count(*) FROM t WHERE t.id > 50 AND NOT EXISTS (SELECT 1 FROM t x WHERE x.c = t.c AND x.free > t.free AND x.id <> t.id)',
+    'SELECT count(*) FROM owners o WHERE EXISTS (SELECT 1 FROM things h WHERE h.other = o.id AND h.id > o.id)'
+  ].freeze
+
+  # The same by an index, whose rows are tested one after another and then many at once.
+  INDEXED_CANDIDATES = [
+    'SELECT t.id FROM t WHERE t.id IN (1, 2, 3, 300) AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.k = t.id AND r.v <> t.a AND r.v < 0)',
+    'SELECT t.id FROM t WHERE t.id IN (1, 2, 3, 300) AND EXISTS (SELECT 1 FROM runs r WHERE r.k = t.id AND r.v > t.b AND r.c <> t.c)',
+    "SELECT t.id FROM t WHERE t.id IN (1, 2, 3, 300) AND EXISTS (SELECT 1 FROM runs r WHERE r.k = t.id AND r.v <> t.a AND r.c LIKE '%9' AND upper(r.c) <> 'N')",
+    'SELECT t.id FROM t WHERE t.id IN (1, 2, 3, 300) AND EXISTS (SELECT 1 FROM runs r WHERE r.k = t.id AND r.v > 400)'
+  ].freeze
+
   CORRELATED = [
     # Rows found by the primary key, by a range of it, by an index, by an index that holds all that is read,
     # and by reading the table.
@@ -286,7 +319,7 @@ module NativeCompiledJoinsTests
     'SELECT t.id, (SELECT sum(u.d) FROM u WHERE u.a = t.a) FROM t WHERE t.id < 90',
     'SELECT t.id, (SELECT min(u.id) FROM u WHERE u.a = t.a AND u.wide > 60) FROM t WHERE t.id < 90 ORDER BY t.c, t.id LIMIT 30',
     # Tests of rows, in a block of one relation and of several.
-    'SELECT count(*) FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.a = t.a AND u.d > t.d)',
+    'SELECT count(*) FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.a = t.a AND u.d > t.d + 1)',
     'SELECT t.id FROM t WHERE t.id < 90 AND t.b NOT IN (SELECT u.wide FROM u WHERE u.a = t.a)',
     'SELECT count(*) FROM t JOIN pairs p ON p.v = t.id WHERE EXISTS (SELECT 1 FROM u WHERE u.a = t.a AND u.id > p.k)',
     # LATERAL bodies: rows, a fold, and the first few in an order.
@@ -455,7 +488,7 @@ module NativeCompiledJoinsTests
     random = Random.new(7)
     stores do |database, store|
       next unless store == only
-      (QUERIES + KEYED_LOOPS + COMPUTED_INPUTS + SORTS + MEASURED_JOINS.map(&:last) + FALLIBLE_JOINS.map(&:last) + FAILING_JOINS + HELD_SCANS + PROJECTED + PROBED_GROUPS + PICKED_GROUPS + JOINED_GROUPS + FREE_DECIMALS.map(&:last) + SEMI_JOINS + CORRELATED + CORRELATED_JOINS + FILTERED + FILTERED_JOINS + SETS + FAILING).each_with_index do |sql, index|
+      (QUERIES + KEYED_LOOPS + COMPUTED_INPUTS + SORTS + MEASURED_JOINS.map(&:last) + FALLIBLE_JOINS.map(&:last) + FAILING_JOINS + HELD_SCANS + PROJECTED + PROBED_GROUPS + PICKED_GROUPS + JOINED_GROUPS + FREE_DECIMALS.map(&:last) + SEMI_JOINS + CANDIDATES + INDEXED_CANDIDATES + CORRELATED + CORRELATED_JOINS + FILTERED + FILTERED_JOINS + SETS + FAILING).each_with_index do |sql, index|
         next unless index % parts == part
         cost = same_answers(database, sql, {})[-2]
         [cost, cost + 1, 1 + random.rand(cost), 1 + random.rand(cost)].each { |ceiling| same_answers(database, sql, max_cost: ceiling) }
@@ -513,6 +546,17 @@ module NativeCompiledJoinsTests
         Lookups::TALLY.clear
         outcome(database, sql, On)
         assert(Lookups::TALLY == { kind => 1 }, "#{store} tested #{sql} with #{Lookups::TALLY}")
+      end
+      every_limit = [{}, { max_cost: 10_000_000 }, { max_query_memory_bytes: 10_000_000, max_cost: 10_000_000 }]
+      CANDIDATES.product(every_limit) do |sql, options|
+        [Lookups::TALLY, Candidates::TALLY].each(&:clear)
+        outcome(database, sql, On.merge(options))
+        assert(Lookups::TALLY == { existence: 1 } && Candidates::TALLY.empty?, "#{store} tested #{sql} with #{options} by #{Lookups::TALLY} and #{Candidates::TALLY}")
+      end
+      INDEXED_CANDIDATES.product(every_limit) do |sql, options|
+        Candidates::TALLY.clear
+        outcome(database, sql, On.merge(options))
+        assert(Candidates::TALLY.any? && !Candidates::TALLY.key?(nil), "#{store} tested #{sql} with #{options} by #{Candidates::TALLY}")
       end
       CORRELATED.each do |sql|
         [{}, { max_cost: 10_000_000 }].each do |options|

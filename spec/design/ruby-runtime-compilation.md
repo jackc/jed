@@ -532,9 +532,17 @@ looking a value up, and adds up what the row lanes would charge:
 - An EXISTS or NOT EXISTS that the plan answers from a hash of the inner keys. That hash is built from columns
   by the hash step of a join. Under a query-memory limit its entries are reserved, and a hash that does not fit
   is built by the row lanes. Groups that were folded meanwhile are tested against the limit once more.
-
+- An EXISTS that compares more than the key (planner.md §3.3). The `Hash` then leads to the first inner row with a
+  key, and each row to the next. The program tests those rows in a loop that ends at the first match, and
+  pays for each that it visits. The loop tests the ceiling every 256 rows as well, since one bucket can hold the
+  whole table. Under a limit the entries are reserved with their rows, as the spillable hash join holds them.
 - An uncorrelated scalar subquery hands over its one value. A number is compared with a decimal one by an
   Integer made from it once, since its scale is known only when the subquery has run.
+
+**EXISTS by an index** (`existence_probes.rb`). The first row that the index finds is tested by the evaluator,
+since it mostly decides. After one in vain the next 16 and then ever more, up to 256, go through a program together.
+It tells the first that passes and what was owed by then, so the rows after that are not paid for. Where an error
+or a ceiling lies among them, they are tested one after another.
 
 **Lists of values** (`value_lists.rb`). `x IN (a, b, …)` resolves to a run of ORs, one node for each value
 deep. A run of eight or more is evaluated in a loop, so it needs no further stack. Where `x` is an integer or

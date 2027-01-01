@@ -192,20 +192,21 @@ module JedNative
 
     # The entries of a hash step: a key each, and in a statement that may spill the row as well.
     def table(step, table)
+      index = @order[step + 1]
+      return @tables[step] = JoinFootprint.buckets(table, @plan.relations[index].width, payload(index, 0)) if @budget
       count, text = table.entries
-      bytes = count * (MemorySchedule::ENTRY + table.keys.length * MemorySchedule::VALUE) + text
-      if @budget
-        relation = @plan.relations[@order[step + 1]]
-        present = table.present
-        encoded = table.keys.sum { |key| 4 + (key.width || 2) }
-        bytes = count * (MemorySchedule::ENTRY + row(2) + encoded + relation.width * MemorySchedule::VALUE) + text
-        measured = payload(@order[step + 1], 0)
-        unless measured.none?
-          sizes = measured.each(table.side, 0)
-          bytes += present ? present.sum { |position| sizes[position] } : sizes.sum
-        end
-      end
-      @tables[step] = bytes
+      @tables[step] = count * (MemorySchedule::ENTRY + table.keys.length * MemorySchedule::VALUE) + text
+    end
+
+    # The entries of a table whose rows may move to scratch: each has the bytes of its key and its row of `width`
+    # columns, whose values hold `payload` beside their slots.
+    def self.buckets(table, width, payload)
+      count, text = table.entries
+      encoded = table.keys.sum { |key| 4 + (key.width || 2) }
+      bytes = count * (MemorySchedule::ENTRY + MemorySchedule::ROW + (2 + width) * MemorySchedule::VALUE + encoded) + text
+      return bytes if payload.none?
+      sizes, present = payload.each(table.side, 0), table.present
+      bytes + (present ? present.sum { |position| sizes[position] } : sizes.sum)
     end
 
     # The rows that leave the join, after the WHERE that is left.

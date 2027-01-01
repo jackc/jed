@@ -39,7 +39,7 @@ module JedNative
     # The hashed EXISTS nodes of a block over one relation.
     def existence(plan)
       return if plan.relations.length != 1 || plan.physical.existence.empty?
-      plan.physical.existence.reject { |join| join.index || join.candidate }.to_h { |join| [join.node, join] }.compare_by_identity
+      plan.physical.existence.reject(&:index).to_h { |join| [join.node, join] }.compare_by_identity
     end
 
     # The bytes of each part of an EXISTS key, nil for text; nil in place of all when a part has a form
@@ -48,6 +48,9 @@ module JedNative
       return unless join.types.each_with_index.all? { |type, part| KEY_TYPES.include?(type) && columns[join.outer[part]][:type] == type }
       join.types.map { |type| JoinSteps::WIDTHS[type] }
     end
+
+    # The columns of the inner row that an EXISTS compares beside the key.
+    def compared(join) = ColumnProgram.columns_read(join.candidate)
 
     # The rows of an IN as a lookup.
     class Membership
@@ -221,8 +224,8 @@ module JedNative
       @underway.member_positions[rows] = ColumnLookups.members(rows.map(&:first))
     end
 
-    # The typed keys of the rows that pass an EXISTS body's own conditions, or nil with nothing charged
-    # when they have to be read by row.
+    # What the block makes of the rows that pass an EXISTS body's own conditions, by their typed keys, or nil
+    # with nothing charged when they have to be read by row.
     def existence_table(join)
       attempt = meter_mark
       stored = join.body.relations.first.stored
@@ -238,15 +241,15 @@ module JedNative
           side = gathered_side(touched_ordinals(join.body, 0), columns) do |&take|
             each_scanned_part(stored, [ScanBounds::KeyBound.new], touched_ordinals(join.body, 0), join.scan, purse, &take)
           end
-          JoinSteps::KeyTable.new(side, keys, join.inner).tap do |built|
-            purse.pay(built.blocks * CostSchedule::HASH_BUILD)
-          end
+          built = JoinSteps::KeyTable.new(side, keys, join.inner)
+          purse.pay(built.blocks * CostSchedule::HASH_BUILD)
+          yield built
         end
       rescue Error => error
         # Under a memory limit the row lanes find out which limit comes first.
         raise if @query_memory ? error.sqlstate == '57014' : FoldLane::ENDING_STATES.include?(error.sqlstate)
       end
-      return table.rows if table
+      return table if table
       meter_rewind(attempt)
       nil
     end

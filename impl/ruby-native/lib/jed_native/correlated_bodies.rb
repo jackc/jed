@@ -443,10 +443,10 @@ module JedNative
 
     # The filter, projections and folds of a body as a column program.
     class BodyProgram < PlanColumns::ColumnPlan
-      def initialize(engine, plan, filter, outputs, folds:)
+      def initialize(engine, plan, filter, outputs, folds:, priced: false)
         relation = plan.relations.first
         prepare(engine, relation.base? ? relation.stored[:columns] : relation.columns, filter)
-        @reads_outer = true
+        @reads_outer, @priced = true, priced
         folds ? describe_folds(engine, plan) : (@outputs, @openings = outputs, [])
       end
     end
@@ -629,10 +629,15 @@ module JedNative
       @spilling ? input_buffer(plan).hold(rows, kept) : input_buffer(plan).append(rows, kept)
     end
 
+    # Whether a program may run over rows that belong to one enclosing row.
+    def correlated_programs?
+      !(@native_compilation_disabled || @native_columns_disabled || @native_text_compilation_disabled || @paths || @host_batch_source_charges ||
+        @underway.direct_argument_meter || @plan_run.nil? || @plan_run.profile || labeled_collations?)
+    end
+
     # What a correlated body answers for the row on top of the enclosing ones, or nil when its block has to run.
     def correlated_result(plan)
-      return if @native_compilation_disabled || @native_columns_disabled || @native_text_compilation_disabled || @paths || @host_batch_source_charges ||
-                @underway.direct_argument_meter || @plan_run.nil? || @plan_run.profile || labeled_collations?
+      return unless correlated_programs?
       body = plan.instance_variable_get(:@native_correlated_body)
       if body.nil?
         # How a filter runs depends on what the facts of a block mark in it.

@@ -463,6 +463,18 @@ module JedNative
       column(ordinal).values.values_at(*slots).sum { |value| value.is_a?(StoredReference) ? value.bytes : 0 }
     end
 
+    # A row with the values of `ordinals` alone.
+    def partial_row(slot, ordinals, width)
+      row = Array.new(width)
+      ordinals.each { |ordinal| row[ordinal] = value(ordinal, slot) }
+      row
+    end
+
+    def value(ordinal, slot)
+      typed = column(ordinal) or return row(slot)[ordinal]
+      engine_value(typed, ordinal, typed.values[slot])
+    end
+
     # The engine's values of a column at `slots`, among which a join has a row as often as it matched.
     def values(ordinal, slots)
       typed = column(ordinal)
@@ -474,6 +486,16 @@ module JedNative
         type = @rows.columns[ordinal][:type]
         %w[i16 i32 i64].include?(type) ? values : values.map { |value| ColumnForms.engine_value(type, value, typed.scale) }
       else values
+      end
+    end
+
+    private
+
+    def engine_value(typed, ordinal, value)
+      case typed.form
+      when :text then value.is_a?(StoredReference) ? value.value : value
+      when :integer, :decimal then value && ColumnForms.engine_value(@rows.columns[ordinal][:type], value, typed.scale)
+      else value
       end
     end
   end
