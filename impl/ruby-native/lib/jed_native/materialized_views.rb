@@ -20,7 +20,7 @@ module JedNative
 
     def create_matview(statement)
       name = statement[:name]
-      raise Error.new('42939', 'reserved relation name') if name.start_with?('jed_')
+      check_reserved_catalog_name(name, 'materialized view')
       if statement[:database] == 'temp' || statement[:temporary]
         raise Error.new('0A000', 'a materialized view cannot be temporary')
       end
@@ -134,7 +134,7 @@ module JedNative
       case statement[:action]
       when :rename
         new_name = statement[:new_name]
-        raise Error.new('42939', 'reserved relation name') if new_name.start_with?('jed_')
+        check_reserved_catalog_name(new_name, 'materialized view')
         raise Error.new('42P07', 'relation already exists') if relation_name_taken?(new_name)
       when :rename_column
         index = schema.index { |column| column[:name] == statement[:column] }

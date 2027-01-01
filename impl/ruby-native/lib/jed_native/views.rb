@@ -16,7 +16,7 @@ module JedNative
 
     def create_view(statement)
       name = statement[:name]
-      raise Error.new('42939', 'reserved relation name') if name.start_with?('jed_')
+      check_reserved_catalog_name(name, 'view')
       raise Error.new('42809', "\"#{name}\" is not a view") if statement[:replace] && matview?(name)
       old = plain_view(name)
       raise Error.new('42P07', 'persistent view cannot become temporary') if old && !old[:temporary] && statement[:temporary]
@@ -235,7 +235,7 @@ module JedNative
       view = view.merge(schema: view_schema(view).map(&:dup), columns: view_schema(view).map { |column| column[:name] }, defaults: (view[:defaults] || {}).dup)
       case statement[:action]
       when :rename
-        raise Error.new('42939', 'reserved relation name') if statement[:new_name].start_with?('jed_')
+        check_reserved_catalog_name(statement[:new_name], 'view')
         raise Error.new('42P07', 'relation already exists') if relation_name_taken?(statement[:new_name])
         @views.each_value do |dependent|
           next unless view_dependencies(dependent).key?(name)

@@ -329,7 +329,7 @@ module JedNative
 
     def create_domain(statement)
       name = statement[:name]
-      raise Error.new('42939', 'reserved type name') if name.start_with?('jed_')
+      check_reserved_catalog_name(name, 'type')
       raise Error.new('42710', "type \"#{name}\" already exists") if user_type_name?(name)
 
       base = Types.normalize(statement[:base])
@@ -541,7 +541,7 @@ module JedNative
 
     def rename_domain(name, new_name)
       raise Error.new('42710', "type \"#{new_name}\" already exists") if user_type_name?(new_name)
-      raise Error.new('42939', 'reserved type name') if new_name.start_with?('jed_')
+      check_reserved_catalog_name(new_name, 'type')
 
       dependent_view = @views.any? do |_, view|
         refs = view[:type_dependencies] || view_catalog_dependencies(view[:query], view_schema(view))[1]

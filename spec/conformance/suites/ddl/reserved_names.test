@@ -165,3 +165,24 @@ CREATE TABLE alter_exclude_reserved (id i32 PRIMARY KEY, span int4range, CONSTRA
 
 statement error 42939
 ALTER TABLE alter_exclude_reserved RENAME CONSTRAINT ex TO jed_exclude
+
+# --- ALTER TABLE writes the same names ------------------------------------------------------------
+
+statement error 42939
+ALTER TABLE alter_unique_reserved RENAME TO jed_renamed
+
+statement error 42939
+ALTER TABLE alter_unique_reserved ADD CONSTRAINT jed_unique UNIQUE (v)
+
+statement error 42939
+ALTER TABLE alter_unique_reserved ADD COLUMN w i32 CONSTRAINT jed_unique UNIQUE
+
+statement error 42939
+ALTER TABLE alter_exclude_reserved ADD CONSTRAINT jed_exclude EXCLUDE USING gist (span WITH &&)
+
+# The constraint resolves before its name is looked at.
+statement error 42703
+ALTER TABLE alter_unique_reserved ADD CONSTRAINT jed_unique UNIQUE (nope)
+
+statement ok
+ALTER TABLE alter_unique_reserved ADD CONSTRAINT jed_check CHECK (v > 0)

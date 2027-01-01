@@ -746,7 +746,7 @@ module JedNative
     end
 
     def refuse_reserved_function_name(name)
-      raise Error.new('42939', "function name #{name} is reserved (the jed_ prefix is reserved for system objects)") if name.start_with?('jed_')
+      check_reserved_catalog_name(name, 'function')
     end
 
     def check_routine_kind(stmt)

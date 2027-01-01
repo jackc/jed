@@ -11,7 +11,7 @@ module JedNative
           columns, types = explain_columns(statement)
           return Result.new(columns: columns, column_types: types, rows: [])
         end
-        raise Error.new('42939', 'reserved relation name') if inner[:name].start_with?('jed_')
+        check_reserved_catalog_name(inner[:name], 'table')
       end
       super
     end

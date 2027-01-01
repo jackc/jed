@@ -266,7 +266,7 @@ module JedNative
 
     def create_enum(statement)
       name = statement[:name]
-      raise Error.new('42939', 'reserved type name') if name.start_with?('jed_')
+      check_reserved_catalog_name(name, 'type')
       raise Error.new('42710', "type \"#{name}\" already exists") if user_type_name?(name)
 
       @enums = @enums.merge(name => EnumType.create(name, statement[:labels]))

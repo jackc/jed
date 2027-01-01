@@ -250,6 +250,7 @@ module JedNative
       when :rename
         new_name = stmt[:new_name]
         local_name = local_domain_name(new_name)
+        check_reserved_catalog_name(local_name, 'table')
         raise Error.new('42P07', 'relation already exists') if relation_exists?(new_name)
         @tables.delete(t[:name])
         @sequences.transform_values! do |sequence|
@@ -421,9 +422,10 @@ module JedNative
     # A key's constraint is named by its index. A primary key has no name (alter.md §3.4).
     def reject_constraint_name(original, table, constraint)
       name = constraint[:name]
-      if %i[unique exclude].include?(constraint[:kind]) &&
-         (relation_names(table).include?(name) || relation_exists?(name) && !relation_names(original).include?(name))
-        raise Error.new('42P07', "relation already exists: #{name}")
+      if %i[unique exclude].include?(constraint[:kind])
+        check_reserved_catalog_name(name, 'constraint')
+        taken = relation_names(table).include?(name) || relation_exists?(name) && !relation_names(original).include?(name)
+        raise Error.new('42P07', "relation already exists: #{name}") if taken
       end
       return if table[:constraints].none? { |item| item[:kind] != :primary_key && item[:name] == name }
       raise Error.new('42710', "constraint \"#{name}\" for relation \"#{table[:name]}\" already exists")
@@ -502,7 +504,7 @@ module JedNative
       base = object_name(table[:name], column[:name], 'seq')
       name, suffix = options[:name] || base, 0
       if options[:name]
-        raise Error.new('42939', 'reserved sequence name') if name.start_with?('jed_')
+        check_reserved_catalog_name(name, 'sequence')
         raise Error.new('42P07', 'relation already exists') if relation_exists?(name) || reserved.include?(name)
       else
         while relation_exists?(name) || reserved.include?(name)

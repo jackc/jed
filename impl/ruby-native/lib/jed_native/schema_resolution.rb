@@ -270,8 +270,8 @@ module JedNative
       table = @tables[statement[:name]]
       raise Error.new('42809', 'relation is not a table') if !table && !@views.key?(statement[:name]) && relation_exists?(statement[:name])
       constraint = table && table[:constraints].find { |item| item[:name] == statement[:column] }
-      if statement[:action] == :rename_constraint && constraint && %i[unique exclude].include?(constraint[:kind]) && statement[:new_name].start_with?('jed_')
-        raise Error.new('42939', 'reserved constraint name')
+      if statement[:action] == :rename_constraint && constraint && %i[unique exclude].include?(constraint[:kind])
+        check_reserved_catalog_name(statement[:new_name], 'constraint')
       end
       super
     end
