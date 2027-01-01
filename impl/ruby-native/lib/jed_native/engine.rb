@@ -614,6 +614,13 @@ module JedNative
       end
     end
 
+    # The first error of the items of a select list, where a star has failed.
+    def refuse_items(items, columns)
+      uncharged do
+        items.each { |item| %i[star field_star].include?(item[:expr][:kind]) ? expand_stars([item], columns) : compile(item[:expr], columns) }
+      end
+    end
+
     # The star of a relation an enclosing query reads.
     def outer_star(star)
       @outer.reverse_each do |scope, _|

@@ -173,3 +173,16 @@ SELECT 1 FROM m, LATERAL abs(m.v, nope) g
 # A type that does not exist before a column that is not grouped
 statement error 42704
 SELECT v::nope FROM m GROUP BY id % 2
+
+# An item before a star that stands for nothing, and such a star before the item after it
+statement error 42703
+SELECT nope, *
+
+statement error 42601
+SELECT *, nope(1)
+
+statement error 42703
+SELECT nope, x.* FROM m
+
+statement error 42703
+SELECT nope, (id).* FROM m

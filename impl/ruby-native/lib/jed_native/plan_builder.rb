@@ -696,6 +696,9 @@ module JedNative
         slots.map { |slot| { expr: slot_node(slot), alias: scope[slot][:name] } }
       end
       @engine.send(:expand_stars, items, scope).map { |item| { name: item[:alias] || @engine.send(:expression_name, item[:expr]), expr: item[:expr] } }
+    rescue Error
+      @engine.send(:refuse_items, statement[:columns], scope)
+      raise
     end
 
     # The outputs of a parenthesized join: its star, then the merged keys it hides.

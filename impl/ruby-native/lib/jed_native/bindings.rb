@@ -157,7 +157,7 @@ module JedNative
 
     # Once the types of a statement's parameters are found, one without a type is an error.
     def settle(types)
-      @types, @final = types.dup, true if types
+      @types, @final, @settled = types.dup, true, true if types
     end
     private :settle
 
@@ -377,6 +377,7 @@ module JedNative
       case node[:kind]
       when :select
         scope = input_columns(node, outer)
+        no_relation = scope.empty?
         scope = scope.map { |column| column.merge(binding_scope: @scope_depth) } + outer
         @clause_rank = 2
         output = (node[:columns] || []).each_with_index.flat_map do |projection, output_index|
@@ -384,15 +385,17 @@ module JedNative
           # INSERT … SELECT types a bare item where it would adapt a string literal (grammar.md §24).
           constrain(expr, targets[output_index][:type]) if targets&.[](output_index) && @engine.untyped_item?(node, projection, output_index)
           if expr[:kind] == :star
+            raise Error.new('42601', 'SELECT * requires a FROM relation') if no_relation && !expr[:table]
             QueryColumns.output(star_columns(expr, scope))
           elsif expr[:kind] == :field_star
             type = expression(expr[:expr], scope)
-            # A name that is not there comes before its type.
-            @engine.send(:uncharged) { @engine.compile(expr[:expr], scope) } if type == UNKNOWN
             @engine.instance_variable_get(:@types)[type] || record_fields(expr[:expr], scope) || raise(Error.new('42809', 'star requires a composite value'))
           else
             [{ name: projection[:alias] || @engine.expression_name(expr), type: select_expression(expr, scope), record_fields: record_fields(expr, scope) }]
           end
+        rescue Error
+          @engine.send(:refuse_items, node[:columns].take(output_index + 1), scope) if %i[star field_star].include?(projection[:expr][:kind])
+          raise
         end
         group_output = output.map { |column| column.merge(binding_scope: @scope_depth - 0.5) }
         order_output = output.map { |column| column.merge(binding_scope: @scope_depth + 0.5, output: true) }
@@ -420,13 +423,14 @@ module JedNative
         row_counts(node, outer)
         left, right = statement(node[:left], outer), statement(node[:right], outer)
         raise Error.new('42601', 'set-operation width mismatch') unless left.length == right.length
-        (node[:order_by] || []).each { |order| @engine.require_output_key(order[:expr]) unless order[:expr][:kind] == :literal }
-        left.each_with_index.map do |column, i|
+        output = left.each_with_index.map do |column, i|
           type = @engine.set_literal_column(node[:left], node[:right], i, column[:type], right[i][:type])&.first
           column.merge(type: type || common(column[:type], right[i][:type]), record_fields: common_record_fields([column[:record_fields], right[i][:record_fields]]))
         rescue Error => error
           raise @engine.place_set_error(error, node, i)
         end
+        (node[:order_by] || []).each { |order| @engine.require_output_key(order[:expr]) unless order[:expr][:kind] == :literal }
+        output
       when :insert, :update, :delete
         view = @engine.send(:plain_view, node[:table])
         table = view ? { name: node[:table], columns: @engine.send(:view_schema, view) } : @engine.table(node[:table])
@@ -899,7 +903,8 @@ module JedNative
     end
 
     def values_type(nodes, scope)
-      null_text(unify(nodes, scope), nodes)
+      # While the error of a statement is looked for, a parameter without a type is text as well.
+      null_text(unify(nodes, scope, untyped: @settled ? 'text' : nil), nodes)
     rescue Error => error
       raise @engine.place_column_error(error, nodes, scope)
     end
