@@ -32,3 +32,12 @@ b
 3
 30
 new
+
+# A parameter of the source that has no type is an error of the source.
+# params: 1
+statement error 42725
+MERGE INTO mp USING (VALUES (1, -$1)) AS s(k, x) ON mp.id = s.k WHEN MATCHED THEN UPDATE SET v = s.x
+
+# params: 1
+statement error 42725
+MERGE INTO mp USING (SELECT 1 AS k, -$1 AS x) AS s ON nope = s.k WHEN MATCHED THEN DELETE

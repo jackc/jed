@@ -193,3 +193,16 @@ query I nosort
 SELECT JSON_VALUE(jsonb '{"a": 1}', '$.a' RETURNING i32 DEFAULT 1 / 0 ON EMPTY)
 ----
 1
+
+# The context is resolved first, then the path, RETURNING and the defaults.
+statement error 22P02
+SELECT JSON_VALUE(jsonb 'x', '$.a' RETURNING nope)
+
+statement error 42703
+SELECT JSON_VALUE(nope, '$.a' RETURNING i32 DEFAULT jsonb '1' ON EMPTY)
+
+statement error 42601
+SELECT JSON_VALUE(jsonb '{}', '$.a[' RETURNING nope)
+
+statement error 42703
+SELECT * FROM JSON_TABLE(nope, '$' COLUMNS (a nope PATH '$.a'))

@@ -317,6 +317,8 @@ module JedNative
 
     def merge_source_columns(statement)
       query = merge_source_query(statement)
+      # A parameter of the source that has no type is an error of the source and not of what reads it.
+      QueryPlanner.new(self, @params).plan(query) if @native_binding_error
       query_input_columns(query, @ctes.transform_values(&:columns), [], ParameterBindings.new(self, query))
     end
 

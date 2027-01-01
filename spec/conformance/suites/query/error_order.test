@@ -4,7 +4,7 @@
 # write through a view after its WHERE and its assignments. That SELECT DISTINCT orders by its outputs
 # comes last, as it does for an aggregate. As in PostgreSQL.
 # Format: ../../../design/conformance.md.
-# requires: ddl.create_table, ddl.view, ddl.primary_key, dml.insert, dml.insert_column_list, dml.insert_multi_row, dml.insert_on_conflict, query.join_inner, dml.update, dml.delete, dml.returning, query.select, query.cte, query.values_query, query.group_by, query.having, query.distinct, query.distinct_on, query.order_by, query.aggregates, query.window, types.i32, types.text, types.date
+# requires: ddl.create_table, ddl.view, ddl.primary_key, dml.insert, dml.insert_column_list, dml.insert_multi_row, dml.insert_on_conflict, query.join_inner, dml.update, dml.delete, dml.returning, query.select, query.cte, query.generate_series_numeric, func.generate_series_timestamp, query.values_query, query.group_by, query.having, query.distinct, query.distinct_on, query.order_by, query.aggregates, query.window, types.i32, types.text, types.date
 
 statement ok
 CREATE TABLE m (id i32 PRIMARY KEY, v text, d date)
@@ -159,3 +159,13 @@ INSERT INTO m (nope) VALUES (sum(1))
 
 statement error 42703
 INSERT INTO m (id, v) VALUES (1, 'a') ON CONFLICT (id) DO UPDATE SET v = nope, d = max(m.d)
+
+# The arguments of a function in FROM before the types it takes
+statement error 42703
+SELECT 1 FROM m, generate_series(m.d::timestamp, m.nope, 5) g
+
+statement error 22P02
+SELECT 1 FROM m, LATERAL lower('a'::i32) g
+
+statement error 42703
+SELECT 1 FROM m, LATERAL abs(m.v, nope) g

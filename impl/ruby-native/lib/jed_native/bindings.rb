@@ -147,7 +147,7 @@ module JedNative
     # from references to the subquery's own relations and nested subqueries. Their levels, which may be
     # known already, tell the enclosing scopes apart.
     def query_columns(node = @statement, outer = [], parameter_types: nil)
-      @types = parameter_types.dup if parameter_types
+      settle(parameter_types)
       @types = Array.new(@count, UNKNOWN) if @types.empty? && @count.positive?
       @correlated = false
       @validate_names = true
@@ -155,12 +155,19 @@ module JedNative
       statement(node, QueryColumns.enclosing(outer).map { |column| column.merge(binding_external: true) })
     end
 
+    # Once the types of a statement's parameters are found, one without a type is an error.
+    def settle(types)
+      @types, @final = types.dup, true if types
+    end
+    private :settle
+
     # The scope of a query's expressions, the type of one in a scope, and a query's output.
     def scope_columns(node, outer) = input_columns(node, outer).map { |column| column.merge(binding_scope: @scope_depth) } + outer
     def expression_type(node, scope) = expression(node, scope)
     def statement_columns(node) = statement(node)
 
     def relation_columns(node, outer = [])
+      settle(@engine.instance_variable_get(:@native_binding_types))
       relation(node, outer)
     end
 

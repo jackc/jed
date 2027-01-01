@@ -8,21 +8,21 @@ module JedNative
 
     def compile(node, columns)
       return super unless %i[json_value json_query json_exists].include?(node[:kind])
-      spec = compile_json_spec(node, columns)
-      spec[:context] = compile(node[:context], columns)
-      json_format_validate(spec[:context].type, node[:format_json])
-      unless CONTEXT_TYPES.include?(spec[:context].type)
+      context = compile(node[:context], columns)
+      json_format_validate(context.type, node[:format_json])
+      unless CONTEXT_TYPES.include?(context.type)
         raise Error.new('42804', 'JSON context requires JSON or text')
       end
       # A bare literal is jsonb input, refused where it is written rather than on a row that reads it.
       check_json_literal(node[:context])
-      spec[:path] = compile(node[:path], columns)
-      unless spec[:path].type == 'jsonpath' || json_literal_argument?(spec[:path], 'jsonpath')
+      path = compile(node[:path], columns)
+      unless path.type == 'jsonpath' || json_literal_argument?(path, 'jsonpath')
         raise Error.new('42804', 'JSON path requires a jsonpath value')
       end
-      if spec[:path].kind == :literal && !spec[:path].value.nil?
-        spec[:path] = Expression.new(kind: :literal, type: 'jsonpath', value: JsonPathValue.parse(spec[:path].value))
+      if path.kind == :literal && !path.value.nil?
+        path = Expression.new(kind: :literal, type: 'jsonpath', value: JsonPathValue.parse(path.value))
       end
+      spec = compile_json_spec(node, columns).merge(context: context, path: path)
       spec[:passing] = compile_json_passing(node[:passing], columns)
       Expression.new(kind: :json_sql, type: spec[:type], args: [spec[:context], spec[:path]] + spec[:passing].map { |binding| binding[:expression] }, extra: spec)
     end

@@ -340,8 +340,24 @@ module JedNative
       visible = @engine.send(:from_item_scope, source, visible.take(scope.length), visible.drop(scope.length))
       @engine.send(:query_source_columns, source, ctes, visible, analyzer)
     rescue Error => error
+      raise argument_error(source, scope) || error if source[:kind] == :function
       raise unless source[:kind] == :subquery
       raise @engine.part_error(source[:query], visible) || error
+    end
+
+    # What is wrong within the arguments of a function in FROM comes before their types.
+    def argument_error(source, scope)
+      call = source[:expr]
+      nodes = call[:kind] == :json_table ? [call[:context]] : call[:args] || []
+      return if nodes.first&.dig(:kind) == :star
+      # What no form of a function takes is refused before its arguments.
+      return unless call[:kind] == :json_table || call[:name] == 'generate_series' ||
+                    !FunctionCatalog::SET_RETURNING.include?(call[:name]) && @engine.send(:known_function_name?, call[:name])
+
+      @engine.send(:uncharged) { @engine.planning_scope(outer: item_outer(source) + [[scope, []]]) { nodes.each { |node| resolve(node, []) } } }
+      nil
+    rescue Error => error
+      error
     end
 
     # A parenthesized join is the SELECT * of its chain, plus the columns only
