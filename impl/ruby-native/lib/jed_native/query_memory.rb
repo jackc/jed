@@ -16,6 +16,8 @@ module JedNative
     end
 
     def reserve(bytes)
+      # A lane that adds up what a block holds may find nothing, where another reserves nothing at all.
+      return true if bytes.zero?
       return false if bytes > @limit - @used
       @used += bytes
       @peak = @used if @used > @peak

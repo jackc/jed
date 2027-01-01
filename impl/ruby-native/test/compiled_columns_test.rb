@@ -285,6 +285,30 @@ module NativeCompiledColumnsTests
     end
   end
 
+  # A read in a block whose writes are pending has the same peak in every lane, also where it holds nothing itself.
+  def reads_that_hold_nothing_have_no_peak
+    Dir.mktmpdir('jed-pending') do |directory|
+      database = JedNative.create(File.join(directory, 'pending.jed'))
+      session = database.session
+      session.execute('CREATE TABLE r (id i32 PRIMARY KEY, c text)')
+      session.execute('CREATE TABLE w (id i32 PRIMARY KEY, c text)')
+      session.max_query_memory_bytes = 10_000_000
+      session.execute('BEGIN')
+      session.execute("INSERT INTO w SELECT x, repeat('p', 30) FROM generate_series(1, 200) x")
+      ['SELECT c, count(*) FROM r GROUP BY c', 'SELECT DISTINCT c FROM r', 'SELECT c FROM r ORDER BY c', 'SELECT count(*) FROM w GROUP BY c'].each do |sql|
+        peaks = [true, false].map do |disabled|
+          session.engine.instance_variable_set(:@native_compilation_disabled, disabled)
+          session.engine.instance_variable_set(:@native_compilation_immediate, !disabled)
+          session.query(sql).to_a
+          Accounts::LAST[0].peak
+        end
+        assert(peaks.uniq.length == 1, "held at most #{peaks} for #{sql}")
+      end
+      session.execute('ROLLBACK')
+      database.close
+    end
+  end
+
   # Running values that shrink: each group folds wide values first and then takes them back, or meets shorter ones.
   SHRINKING = ['sum(p.d)', 'sum(p.b), min(p.c)', 'min(p.c), sum(p.b), max(p.c)', 'max(p.n)', 'avg(p.e), max(p.d), count(*)', 'sum(DISTINCT p.b), sum(p.d) FILTER (WHERE p.id > 5)',
                Array.new(9) { |factor| "sum(p.e + #{factor})" }.join(', ')].freeze
@@ -457,6 +481,7 @@ module NativeCompiledColumnsTests
     limits_fall_where_they_did
     groups_account_for_their_scan
     keys_named_twice_are_held_twice
+    reads_that_hold_nothing_have_no_peak
     groups_that_shrink_held_more
     the_first_limit_is_reported
     puts 'ruby-native compiled columns: decoding, versions, limits, spilling, cursors and cache bounds passed'
