@@ -62,7 +62,7 @@ module JedNative
       when 'regexp_matches', 'regexp_split_to_table' then return regex_source_call(call).args
       when 'jsonb_path_query', 'jsonb_path_query_tz' then jsonpath_source_call(call)
       when *JsonRelations::JSON_RELATIONS
-        check_json_relation(name, arguments)
+        check_json_relation(call, arguments)
         document = name.start_with?('jsonb_') ? 'jsonb' : 'json'
         return read_set_literals(call, arguments, [*(arguments.first.type if arguments.length == 2), document])
       when 'unnest' then nil

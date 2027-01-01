@@ -350,14 +350,32 @@ module JedNative
       call = source[:expr]
       nodes = call[:kind] == :json_table ? [call[:context]] : call[:args] || []
       return if nodes.first&.dig(:kind) == :star
+      json = JsonRelations::JSON_RELATIONS.include?(call[:name])
       # What no form of a function takes is refused before its arguments.
-      return unless call[:kind] == :json_table || call[:name] == 'generate_series' ||
+      return unless json || call[:kind] == :json_table || call[:name] == 'generate_series' ||
                     !FunctionCatalog::SET_RETURNING.include?(call[:name]) && @engine.send(:known_function_name?, call[:name])
 
-      @engine.send(:uncharged) { @engine.planning_scope(outer: item_outer(source) + [[scope, []]]) { nodes.each { |node| resolve(node, []) } } }
+      @engine.send(:uncharged) do
+        @engine.planning_scope(outer: item_outer(source) + [[scope, []]]) { json ? json_arguments(source) : nodes.each { |node| resolve(node, []) } }
+      end
       nil
     rescue Error => error
       error
+    end
+
+    # A function that fills a row takes no column definitions, and needs the type of its row before its document.
+    def json_arguments(source)
+      call = source[:expr]
+      populate = call[:name].include?('_populate_')
+      return if populate && source[:definitions]
+
+      @engine.send(:check_json_arity, call)
+      arguments = []
+      call[:args].each do |node|
+        arguments << resolve(node, [])
+        return if populate && !@engine.instance_variable_get(:@types).key?(arguments.first.type)
+      end
+      @engine.send(:bind_set_arguments, call, arguments)
     end
 
     # A parenthesized join is the SELECT * of its chain, plus the columns only
@@ -400,8 +418,8 @@ module JedNative
         candidates = @engine.send(:set_candidates, call) if call[:name]
         signature, _, compiled = @engine.resolve_set_call(call, compiled, candidates) if candidates
         if call[:name] && !signature
-          @engine.send(:refuse_column_definitions, call[:name]) if source[:definitions]
           check_value_function(call)
+          @engine.send(:refuse_column_definitions, call[:name]) if source[:definitions]
           compiled = @engine.send(:bind_set_arguments, call, compiled)
         end
         [compiled, signature]

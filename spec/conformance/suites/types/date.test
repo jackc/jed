@@ -248,3 +248,7 @@ query I nosort
 SELECT id FROM c WHERE d = '2023-01-01'
 ----
 4
+
+# digits that no year can be
+statement error 22008
+SELECT '9223372036854775808'::date

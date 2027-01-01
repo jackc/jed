@@ -251,6 +251,7 @@ module JedNative
       unless m
         read = OFFSET.match(text)
         offset_seconds(read[1], read[2], read[3]) if read
+        raise Error.new('22008', 'year out of range') if text[/\A\s*(\d+)/, 1].to_i >= 2**63
         raise Error.new('22007', "invalid input syntax for type #{type}")
       end
       year = m[1].to_i

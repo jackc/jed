@@ -99,3 +99,49 @@ A
 1
 NULL
 2
+
+# A field of an array, composite or enum type is NULL or the base row's where the document gives it
+# no value.
+statement ok
+CREATE TYPE mood AS ENUM ('ok')
+
+statement ok
+CREATE TYPE home AS (owners text[], at addr, state mood, rooms i32)
+
+query TTTI nosort
+SELECT * FROM jsonb_populate_record(NULL::home, '{"rooms": 3, "at": null}')
+----
+NULL
+NULL
+NULL
+3
+
+query TTTI nosort
+SELECT * FROM json_populate_recordset(ROW(ARRAY['a'], ROW('Main', 1), 'ok', 2)::home, '[{}, {"rooms": 4, "at": null}]')
+----
+{a}
+(Main,1)
+ok
+2
+{a}
+NULL
+ok
+4
+
+query TTTI nosort
+SELECT * FROM json_populate_record(NULL::home, NULL)
+----
+NULL
+NULL
+NULL
+NULL
+
+# The arguments are resolved before the names of the columns.
+statement error 42703
+SELECT * FROM jsonb_populate_record(nope, '{}')
+
+statement error 42883
+SELECT * FROM jsonb_populate_record(NULL::addr)
+
+statement error 42883
+SELECT * FROM jsonb_populate_record(NULL::addr, 1) AS t(a, b, c)

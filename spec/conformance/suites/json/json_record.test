@@ -184,3 +184,29 @@ SELECT * FROM jsonb_to_recordset('[{"b": "\\xff"}]') AS r(b bytea)
 
 statement error 22P02
 SELECT * FROM json_to_record('{"u": "nope"}') AS r(u uuid)
+
+# The document is read before the column definition list
+statement error 42703
+SELECT * FROM jsonb_to_record(nope) AS t(a nope)
+
+statement error 42883
+SELECT * FROM jsonb_to_record(1) AS t(a text, a i32)
+
+statement error 22P02
+SELECT * FROM jsonb_to_record('{') AS t(a nope)
+
+statement error 42883
+SELECT * FROM jsonb_to_record()
+
+statement error 22P02
+SELECT * FROM jsonb_each('{') AS t(a text)
+
+statement error 42703
+SELECT * FROM jsonb_each(nope) AS t(a, b, c)
+
+# and a call that FROM does not take comes before its columns
+statement error 42803
+SELECT * FROM sum(1) AS t(a text)
+
+statement error 42809
+SELECT * FROM rank() AS t(a text)

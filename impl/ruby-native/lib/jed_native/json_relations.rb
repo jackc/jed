@@ -10,9 +10,11 @@ module JedNative
       if source[:definitions] && !name.include?('_to_record')
         raise Error.new('42601', 'only a record function accepts a column definition list')
       end
+      check_json_arity(source[:expr])
       if name.include?('_to_record')
         raise Error.new('42601', 'record function requires a column definition list') unless source[:definitions]
         columns = declared_record_columns(source[:definitions])
+        raise Error.new('0A000', UNSUPPORTED_MEMBER) if columns.any? { |column| json_container_type?(column[:type]) }
       elsif name.include?('_populate_record')
         arguments ||= source[:expr][:args].map { |arg| source_expression(arg) }
         base = arguments[0]&.type
@@ -26,12 +28,18 @@ module JedNative
       else
         columns = [{ name: 'value', type: name.end_with?('_text') ? 'text' : type }]
       end
-      if columns.any? { |column| column[:type].end_with?('[]') || @types.key?(column[:type]) || @enums.key?(column[:type]) }
-        raise Error.new('0A000', 'JSON record array, enum and composite fields are not supported')
-      end
       raise Error.new('42701', 'duplicate record column') unless columns.map { |column| column[:name] }.uniq.length == columns.length
       raise Error.new('42P10', 'too many table function column aliases') if (source[:columns] || []).length > columns.length
       columns.each_with_index.map { |column, i| column.merge(json_field: column[:name], name: source[:columns]&.[](i) || column[:name], table: source[:alias] || name) }
+    end
+
+    UNSUPPORTED_MEMBER = 'JSON record array, enum and composite fields are not supported'
+
+    def json_container_type?(type) = type.end_with?('[]') || @types.key?(type) || @enums.key?(type)
+
+    def check_json_arity(call)
+      return if (call[:args] || []).length == (call[:name].include?('_populate_') ? 2 : 1)
+      raise Error.new('42883', "function #{call[:name]} does not exist", hint: HostCallResolution::FUNCTION_NO_MATCH_HINT)
     end
 
     # The columns a definition list gives a record function's rows.
@@ -134,13 +142,12 @@ module JedNative
 
     # The document is a value of the function's own JSON type, or a literal or
     # parameter that takes it.
-    def check_json_relation(name, arguments)
-      populate = name.include?('_populate_')
+    def check_json_relation(call, arguments)
+      check_json_arity(call)
       document = arguments.last
-      wanted = name.start_with?('jsonb_') ? 'jsonb' : 'json'
-      return if arguments.length == (populate ? 2 : 1) &&
-                (document.type == wanted || %w[unknown null].include?(document.type) || Types.untyped_string?(document.extra))
-      raise Error.new('42883', "function #{name} does not exist", hint: HostCallResolution::FUNCTION_NO_MATCH_HINT)
+      wanted = call[:name].start_with?('jsonb_') ? 'jsonb' : 'json'
+      return if document.type == wanted || %w[unknown null].include?(document.type) || Types.untyped_string?(document.extra)
+      raise Error.new('42883', "function #{call[:name]} does not exist", hint: HostCallResolution::FUNCTION_NO_MATCH_HINT)
     end
 
     def json_require_container(document, kind, decoded: true)
@@ -154,28 +161,15 @@ module JedNative
     JsonSourceMember = Struct.new(:source)
 
     def json_record_field(item, column)
+      source = item.source if item.is_a?(JsonSourceMember)
+      item = JsonParser.new(source).parse if source
       return nil if item.nil?
       type = column[:type]
-      if item.is_a?(JsonSourceMember)
-        source = item.source
-        parsed = JsonParser.new(source).parse
-        return nil if parsed.nil?
-        if type == 'json'
-          return parsed.is_a?(String) ? json_result_value(parsed, type) : JsonValue.new(parsed, binary: false, source: source)
-        end
-        return JsonValue.parse(source, binary: true) if type == 'jsonb'
-        if parsed.is_a?(String) || !(type.end_with?('[]') || @types.key?(type))
-          item = parsed.is_a?(String) ? parsed : JsonSourceMember.new(source)
-          value = item.is_a?(String) ? item : item.source
-          result = cast_value(value, type)
-          result = assign(result, column.merge(type: Types.normalize(type), nullable: true, domain: nil)) if column[:type_mod] && !result.nil?
-          return result
-        end
-        item = parsed
-      end
+      raise Error.new('0A000', UNSUPPORTED_MEMBER) if json_container_type?(type)
+      return JsonValue.new(item, binary: false, source: source) if source && type == 'json' && !item.is_a?(String)
+      return JsonValue.parse(source, binary: true) if source && type == 'jsonb'
       return json_result_value(item, type) if %w[json jsonb].include?(type)
-      value = item.is_a?(String) ? item : JsonValue.render(item)
-      result = cast_value(value, type)
+      result = cast_value(item.is_a?(String) ? item : source || JsonValue.render(item), type)
       result = assign(result, column.merge(type: Types.normalize(type), nullable: true, domain: nil)) if column[:type_mod] && !result.nil?
       result
     end
