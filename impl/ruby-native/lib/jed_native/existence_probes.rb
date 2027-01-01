@@ -286,7 +286,7 @@ module JedNative
         @stored = @body.relations.first.stored
         @predicate = @body.join_on(0) if join.target
         # It stays with the plan, as for the other bodies of correlated subqueries.
-        join.reader = IndexReader.open(engine, @stored, join.index, @body.touched.first, cover: false) || false if join.reader.nil?
+        join.reader ||= IndexReader.open(engine, @stored, join.index, @body.touched.first, cover: false)
         @reader = join.reader
       end
 
@@ -295,7 +295,7 @@ module JedNative
       def found?(row)
         @probes += 1
         # Comparisons of the two rows are among the conditions that a row from the index has to pass.
-        @engine.correlated(@join.node.extra[:scope], row) { @reader ? read? : walk? }
+        @engine.correlated(@join.node.extra[:scope], row) { read? }
       end
 
       def close = nil
@@ -344,21 +344,6 @@ module JedNative
         test = @join.run_test ||= RunTest.new(@engine, @join)
         return unless test.worthwhile?(@engine, alone)
         test.ready?(@engine) && @engine.column_inputs(test.program) || false
-      end
-
-      # The same over a table that the statement's transaction has changed.
-      def walk?
-        range = @engine.index_ranges(@stored, @join.index).first or return false
-        enter
-        columns = @engine.touched_ordinals(@body, 0)
-        @engine.send(:secondary_walk_entries, @stored, @join.index.name, range.lower, range.upper, reverse: false).each do |_, candidate|
-          if @join.index_only?
-            @engine.charge
-            return true
-          end
-          return true if passes?(candidate, @engine.point_fetch_units(@stored, candidate, columns) + 1)
-        end
-        false
       end
 
       def enter = @engine.debit(@stored[:native_secondary_metadata][@join.index.name][:height] * CostSchedule::PAGE_READ)
