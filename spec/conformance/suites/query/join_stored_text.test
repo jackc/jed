@@ -1,0 +1,194 @@
+# A join, a DISTINCT and a grouping over whole rows whose long text stands outside the page that has
+# the row (large-values.md §14): each row has all of its values for the WHERE of the join, also after
+# the rows went to scratch under a small work_mem. Oracle-checked against PostgreSQL 18.
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_select, query.select, query.set_returning, query.table_alias, query.join_inner, query.derived_table, query.distinct, query.distinct_on, query.aggregates, query.group_by, query.having, query.where_eq, query.comparison_order, expr.arithmetic, expr.text_concat, expr.case, types.i32, types.text
+
+statement ok
+CREATE TABLE notes (id integer PRIMARY KEY, near integer, rank integer, body text)
+
+statement ok
+INSERT INTO notes SELECT g, g % 40, g % 60, CASE WHEN g % 3 = 0 THEN repeat(g || 'long ', 2000) ELSE 'x' || g END FROM generate_series(1, 300) g
+
+query III nosort
+SELECT count(*), sum(x), sum(length(y)) FROM (SELECT a.id, a.near, a.rank, a.body, b.id, b.near, b.rank, b.body FROM notes a JOIN notes b ON a.near = b.id WHERE a.rank > b.rank) q (x, x1, x2, y, z, z1, z2, z3)
+----
+135
+22170
+678339
+
+query IIIIIIII rowsort
+SELECT a.id, a.near, a.rank, length(a.body), b.id, b.near, b.rank, length(b.body) FROM (SELECT * FROM notes WHERE id > 290) a JOIN notes b ON a.near = b.id WHERE a.body <> b.body
+----
+291
+11
+51
+16000
+11
+11
+11
+3
+292
+12
+52
+4
+12
+12
+12
+14000
+293
+13
+53
+4
+13
+13
+13
+3
+294
+14
+54
+16000
+14
+14
+14
+3
+295
+15
+55
+4
+15
+15
+15
+14000
+296
+16
+56
+4
+16
+16
+16
+3
+297
+17
+57
+16000
+17
+17
+17
+3
+298
+18
+58
+4
+18
+18
+18
+14000
+299
+19
+59
+4
+19
+19
+19
+3
+300
+20
+0
+16000
+20
+20
+20
+3
+
+query IITI rowsort
+SELECT a.id, b.id, substr(a.body, 1, 5), length(b.body) FROM (SELECT * FROM notes a JOIN notes b ON a.id = b.id WHERE a.rank >= b.near AND a.id < 12) q (id, n, r, body, id2, n2, r2, body2) JOIN notes a ON a.id = q.id JOIN notes b ON b.id = q.id2 WHERE a.rank >= b.near
+----
+1
+1
+x1
+2
+10
+10
+x10
+3
+11
+11
+x11
+3
+2
+2
+x2
+2
+3
+3
+3long
+12000
+4
+4
+x4
+2
+5
+5
+x5
+2
+6
+6
+6long
+12000
+7
+7
+x7
+2
+8
+8
+x8
+2
+9
+9
+9long
+12000
+
+# work_mem: 60000
+query III nosort
+SELECT count(*), sum(id), sum(length(body)) FROM (SELECT DISTINCT * FROM notes WHERE near > 3) q
+----
+269
+40622
+1376654
+
+# work_mem: 60000
+query III nosort
+SELECT count(*), sum(id), sum(length(body)) FROM (SELECT id, max(body) AS body, sum(near), count(rank) FROM notes WHERE rank > 2 GROUP BY id HAVING count(*) > 0) q
+----
+285
+43035
+1450694
+
+# work_mem: 60000
+query IIIT rowsort
+SELECT * FROM (SELECT DISTINCT ON (near) id, near, rank, substr(body, 1, 5) FROM (SELECT DISTINCT * FROM notes) n ORDER BY near, rank, id) q WHERE near < 6
+----
+1
+1
+1
+x1
+120
+0
+0
+120lo
+2
+2
+2
+x2
+3
+3
+3
+3long
+4
+4
+4
+x4
+5
+5
+5
+x5

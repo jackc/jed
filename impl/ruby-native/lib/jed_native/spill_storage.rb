@@ -273,7 +273,7 @@ module JedNative
     def append(rows, bytes)
       return if @file || @resident_bytes + bytes > @budget || @account && bytes > @account.limit - @account.used
       reserve(bytes)
-      @rows.concat(rows)
+      @rows.concat(loaded(rows))
       @length += rows.length
       self
     end
@@ -281,7 +281,7 @@ module JedNative
     # Takes all its rows at once, which measure `bytes` and stay resident.
     def hold(rows, bytes)
       reserve(bytes)
-      @rows, @length = rows, rows.length
+      @rows, @length = loaded(rows), rows.length
     end
 
     def empty? = @length.zero?
@@ -298,6 +298,11 @@ module JedNative
       @file&.close
       @file = @rows = nil
     end
+
+    private
+
+    # A spool has the values of its rows: a stage joins them as arrays, and scratch cannot hold the leaf that loads them.
+    def loaded(rows) = rows.any?(LoadedOnDemand) ? rows.map(&:to_a) : rows
   end
 
   class SpillStateMap < SpillOwner
