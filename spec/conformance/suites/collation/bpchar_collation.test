@@ -189,22 +189,12 @@ SELECT id FROM b WHERE s = ANY (ARRAY['a', NULL])
 ----
 3
 
-# A bare name under a COLLATE is an output column, by the name derived for it too (grammar.md §10).
+# A qualified name under a COLLATE is an input column.
 statement ok
 CREATE TABLE bn (id i32 PRIMARY KEY, c text)
 
 statement ok
 INSERT INTO bn VALUES (1, 'b2'), (2, 'b1'), (3, 'a')
-
-query TI nosort
-SELECT c::varchar(1), id FROM bn ORDER BY c COLLATE "unicode", id
-----
-a
-3
-b
-1
-b
-2
 
 query TI nosort
 SELECT c::varchar(1), id FROM bn ORDER BY bn.c COLLATE "unicode", id
@@ -216,12 +206,6 @@ b
 b
 1
 
-# A set operation sorts by an output column under one COLLATE; a COLLATE of a COLLATE is an expression.
-query T nosort
-SELECT c FROM bn UNION ALL SELECT s || 'x' FROM b ORDER BY c COLLATE "unicode" LIMIT 2
-----
-a
-ax
-
+# A COLLATE of a COLLATE is no output column of a set operation.
 statement error 0A000
 SELECT c FROM bn UNION ALL SELECT s || 'x' FROM b ORDER BY (c COLLATE "C") COLLATE "unicode"

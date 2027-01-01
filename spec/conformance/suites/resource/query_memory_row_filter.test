@@ -18,7 +18,7 @@ statement ok
 INSERT INTO waiting SELECT g, g % 40, g % 7 FROM generate_series(1, 300) g
 
 # max_query_memory_bytes: 39616
-query I nosort
+query D nosort
 SELECT sum(s) FROM (SELECT (SELECT sum(v) FILTER (WHERE v > 2) FROM waiting WHERE waiting.k = asked.id OR waiting.id < 3) AS s FROM asked) z
 ----
 414

@@ -374,7 +374,7 @@ a
 # A comparison is a boolean, which has no collation: one of each collation can stand side by side.
 # ============================================================================================
 
-query ITT nosort
+query IBB nosort
 SELECT ct.id, s < 'B' AND c < 'B', (s < 'B') = (c < 'B') FROM ct JOIN cc ON cc.id = ct.id ORDER BY ct.id
 ----
 1

@@ -76,6 +76,19 @@ module NativeApiTests
     end
   end
 
+  # A bare name under COLLATE is an output column first, by its derived name too. PostgreSQL reads the key as an
+  # expression and so as an input column, and a set operation there takes no COLLATE at all.
+  def collated_keys_name_outputs(db)
+    db.execute('CREATE TABLE collated_keys (id i32 PRIMARY KEY, c text)')
+    db.execute("INSERT INTO collated_keys VALUES (1, 'b2'), (2, 'b1'), (3, 'a')")
+    read = ->(sql) { db.query(sql).to_a.map(&:last) }
+    assert(read.('SELECT c::varchar(1), id FROM collated_keys ORDER BY c COLLATE "C", id') == [3, 1, 2], 'a derived output name')
+    assert(read.('SELECT c::varchar(1) AS z, id FROM collated_keys ORDER BY z COLLATE "C", id') == [3, 1, 2], 'a written output name')
+    assert(read.('SELECT c::varchar(1), id FROM collated_keys ORDER BY collated_keys.c COLLATE "C", id') == [3, 2, 1], 'a qualified input name')
+    error('42702') { db.query('SELECT c::varchar(1) AS c, c, id FROM collated_keys ORDER BY c COLLATE "C"').rows }
+    assert(db.query('SELECT c FROM collated_keys UNION ALL SELECT \'aa\' ORDER BY c COLLATE "C" LIMIT 2').rows == [['a'], ['aa']], 'an output of a set operation')
+  end
+
   def returned_values_are_parameters(db)
     db.execute('CREATE TABLE texts (id i32 PRIMARY KEY, t text, c char(4), a text[], b char(4)[])')
     db.execute("INSERT INTO texts VALUES (1, 'x' COLLATE \"C\", 'x', '{x}', '{x}')")
@@ -153,6 +166,7 @@ module NativeApiTests
       statement_errors_come_before_values(db)
       null_composites_have_no_operator(db)
       returned_values_are_parameters(db)
+      collated_keys_name_outputs(db)
       untyped_results_take_a_type(db)
       elements_without_a_type_are_texts(db)
       text_columns_hold_json(db)
