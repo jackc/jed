@@ -579,7 +579,8 @@ same `(unicode, cldr)` version emits identical key bytes → byte-identical coll
   `suites/collation/collated_pushdown.test`). **Two guards keep it correct:** (a) the comparison's
   resolved collation must **match** the key column's frozen collation — an explicit `COLLATE "C"` (or
   any *other* collation) over a non-`C` column orders differently from the stored keys, so it does
-  **not** push down (a full scan + residual); (b) a **version-skewed** collated index is **never
+  **not** push down (a full scan + residual), nor does
+  one with a bare `NULL`, which is no text and so compares under no collation; (b) a **version-skewed** collated index is **never
   seeked** — its stored keys are at the file's pinned version, wrong for the loaded one (§12), so the
   planner refuses the bound and the scan stays a full heap-scan that recomputes against the loaded
   table. The shared regression `suites/collation/skew.test` (skewed → full scan) / `skew_full.test`

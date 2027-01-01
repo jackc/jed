@@ -20,7 +20,7 @@
 # charge no collate (deterministic-collation equality is byte-identity, §7). The drop is the
 # CROSS-CORE contract (Rust == Go == TS) — a full scan of each query would cost strictly more.
 #
-# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.where_eq, query.comparison_order, query.logical_connectives, query.order_by, query.order_by_keys, query.point_lookup, query.index_range, query.limit, query.order_by_pk_scan, query.order_by_index_scan, query.bounded_limit_streaming, expr.collate, ddl.collate_column, ddl.secondary_index, types.i32, types.text, resource.cost_metering
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.where_eq, query.comparison_order, query.logical_connectives, query.order_by, query.order_by_keys, query.point_lookup, query.index_range, query.limit, query.order_by_pk_scan, query.order_by_index_scan, query.bounded_limit_streaming, expr.collate, ddl.collate_column, ddl.secondary_index, types.i32, types.text, types.array, func.array_quantified, expr.in_list, query.set_returning, query.interval_set, dml.insert_select, resource.cost_metering
 
 # load-collation: unicode = collation/17.0.0/root.allkeys
 
@@ -157,3 +157,51 @@ SELECT name FROM cp ORDER BY name COLLATE "C" LIMIT 2
 ----
 A
 a
+
+# `= ANY` over an array of constants gives the points of a collated key as an IN list does, when it
+# compares under the key's collation.
+statement ok
+CREATE TABLE cs (id i32 PRIMARY KEY, s text COLLATE "unicode")
+
+statement ok
+INSERT INTO cs SELECT n, 's' || n FROM generate_series(1, 40) AS n
+
+statement ok
+CREATE INDEX cs_s ON cs (s)
+
+# cost: 77
+query I nosort
+SELECT id FROM cs WHERE s = ANY (ARRAY['s7', 's9', NULL])
+----
+7
+9
+
+# cost: 80
+query I nosort
+SELECT id FROM cs WHERE s IN ('s7', 's9')
+----
+7
+9
+
+# cost: 200
+query I nosort
+SELECT id FROM cs WHERE s COLLATE "C" = ANY (ARRAY['s7', 's9', NULL])
+----
+7
+9
+
+# A bare NULL is no text, so the comparison with it is under no collation and bounds no collated
+# key: the list with one is a full scan.
+# cost: 319
+query I nosort
+SELECT id FROM cs WHERE s IN ('s7', 's9', NULL)
+----
+7
+9
+
+# cost: 82
+query I nosort
+SELECT id FROM cs WHERE s IN ('s7', 's9', NULL::text)
+----
+7
+9

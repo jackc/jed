@@ -134,7 +134,10 @@ module JedNative
       table.stored[:collation_skew].to_a.include?(name) ? :none : name
     end
 
+    # A bare NULL is no text, so a comparison with one is under no collation.
     def comparison_collation(expression)
+      return '' if expression.kind == :binary && expression.args.any? { |operand| operand.type == 'null' }
+
       label = expression.instance_variable_get(:@native_collation)
       name = label&.name
       name.nil? || name == 'C' ? '' : name

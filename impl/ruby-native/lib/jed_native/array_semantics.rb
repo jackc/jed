@@ -52,7 +52,11 @@ module JedNative
           raise if error.sqlstate == '42804' && record_type?(left.type) && record_type?(element.type) || error.sqlstate.start_with?('22')
           raise Error.new('42883', error.message)
         end
-        return Expression.new(kind: :quantified, type: 'boolean', args: [left, right], extra: node)
+        quantified = Expression.new(kind: :quantified, type: 'boolean', args: [left, right], extra: node)
+        label = combine_collations(node, columns, [left, right]) if left.type == 'text' && element.type == 'text'
+        raise CollationRules.indeterminate if label&.conflict || label&.none
+        quantified.collation = label if label
+        return quantified
       end
       expression = super(node, columns)
       if expression.kind == :binary && expression.value == '||' && expression.type.end_with?('[]')
