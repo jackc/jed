@@ -371,7 +371,6 @@ module JedNative
           extra = insert_defaults.keys - names
           rewritten[:columns] += extra.map { |name| writable_view_column(plan, name) }
           rewritten[:rows] = statement[:rows].map do |row|
-            raise Error.new('42601', 'INSERT column count mismatch') unless row.length == names.length
             row.each_with_index.map { |node, index| node[:kind] == :default && insert_defaults.key?(names[index]) ? insert_defaults[names[index]] : node } + extra.map { |name| insert_defaults[name] }
           end
         elsif statement[:query]
@@ -382,19 +381,7 @@ module JedNative
           end
         end
         if statement[:on_conflict]
-          conflict = statement[:on_conflict].dup
-          raise Error.new('42704', 'views have no named constraints') if conflict[:constraint]
-          if conflict[:elements]
-            conflict[:elements] = conflict[:elements].map do |node|
-              resolve_conflict_element(node, view_schema(view))
-              rewrite_view_value(node, plan[:columns], qualifiers, nil).merge(node.slice(:opclass, :direction, :nulls))
-            end
-            conflict[:columns] = conflict[:elements].map { |node| node[:name] }
-          end
-          conflict[:assignments] = rewrite_view_assignments(conflict[:assignments] || [], view, plan, qualifiers, label)
-          conflict[:where] = rewrite_view_value(conflict[:where], plan[:columns], qualifiers, label)
-          conflict[:predicate] = rewrite_view_value(conflict[:predicate], plan[:columns], qualifiers, nil)
-          rewritten[:on_conflict] = conflict
+          rewritten[:on_conflict] = resolving_after(rewritten.except(:on_conflict, :returning)) { rewrite_view_conflict(statement, view, plan, qualifiers, label) }
         end
       elsif operation == :update
         rewritten[:assignments] = rewrite_view_assignments(statement[:assignments], view, plan, qualifiers, label)
@@ -403,7 +390,9 @@ module JedNative
         own_where = rewrite_view_value(statement[:where], plan[:columns], qualifiers, label)
         rewritten[:where] = conjunction(relabel_view_targets(plan[:predicate], label), own_where)
       end
-      rewritten[:returning] = rewrite_view_returning(statement, view, plan, qualifiers, aliases, rewritten) if statement[:returning]
+      if statement[:returning]
+        rewritten[:returning] = resolving_after(rewritten.except(:returning)) { rewrite_view_returning(statement, view, plan, qualifiers, aliases, rewritten) }
+      end
       previous_checks, previous_visibility = @underway.view_write_checks, @underway.view_conflict_visibility
       @underway.view_write_checks =
         if operation != :delete
@@ -431,9 +420,29 @@ module JedNative
       projections.map do |item|
         item.merge(expr: rewrite_view_value(item[:expr], plan[:columns], qualifiers, label, versions: versions))
       end
+    end
+
+    def rewrite_view_conflict(statement, view, plan, qualifiers, label)
+      conflict = statement[:on_conflict].dup
+      raise Error.new('42704', 'views have no named constraints') if conflict[:constraint]
+      if conflict[:elements]
+        conflict[:elements] = conflict[:elements].map do |node|
+          resolve_conflict_element(node, view_schema(view))
+          rewrite_view_value(node, plan[:columns], qualifiers, nil).merge(node.slice(:opclass, :direction, :nulls))
+        end
+        conflict[:columns] = conflict[:elements].map { |node| node[:name] }
+      end
+      conflict[:assignments] = rewrite_view_assignments(conflict[:assignments] || [], view, plan, qualifiers, label)
+      conflict[:where] = rewrite_view_value(conflict[:where], plan[:columns], qualifiers, label)
+      conflict[:predicate] = rewrite_view_value(conflict[:predicate], plan[:columns], qualifiers, nil)
+      conflict
+    end
+
+    # Rewrites a clause of a write to a view. An error of the clauses before it, which `earlier` holds, is reported first.
+    def resolving_after(earlier)
+      yield
     rescue Error => error
-      # RETURNING resolves after the rest of the statement.
-      uncharged { QueryPlanner.new(self, @params).plan(rewritten.except(:returning)) }
+      uncharged { QueryPlanner.new(self, @params, checks_inserts: true).plan(earlier) }
       raise error
     end
 

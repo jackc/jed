@@ -190,8 +190,7 @@ module JedNative
       # The values are unknown here: only what the statement says counts.
       @engine.instance_variable_set(:@params, Array.new(@count))
       @engine.send(:matview_populated_gate, @statement)
-      QueryPlanner.new(@engine, @engine.instance_variable_get(:@params)).plan(@statement)
-      check_inserts
+      QueryPlanner.new(@engine, @engine.instance_variable_get(:@params), checks_inserts: true).plan(@statement)
       nil
     rescue Error => error
       error
@@ -199,19 +198,6 @@ module JedNative
       state&.each { |name, value| @engine.instance_variable_set(name, value) }
     end
     private :statement_error
-
-    # A plan leaves some errors of an INSERT to the write.
-    def check_inserts
-      pending = [@statement]
-      until pending.empty?
-        node = pending.pop
-        next pending.concat(node) if node.is_a?(Array)
-        next unless node.is_a?(Hash)
-        pending.concat(node.values)
-        @engine.send(:check_insert, node) if node[:kind] == :insert
-      end
-    end
-    private :check_inserts
 
     # Cursor construction validates bindings immediately. Primitive host coercions, arrays of them and
     # temporal values that do not read the session's zone can be retained for its later pull. Other

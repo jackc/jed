@@ -122,6 +122,7 @@ module JedNative
     def plan_insert(statement, table, name)
       query, targets = statement.values_at(:query, :columns)
       @engine.send(:mutation_target_indices, table.stored, targets, SourcePosition.part(targets, :names)) if targets
+      @engine.send(:check_insert, statement, table.stored) if @checks_inserts
       defaults = []
       if query && query[:kind] == :view_source
         defaults = query[:defaults].map { |_, node| compile(node, []) }
@@ -134,9 +135,22 @@ module JedNative
         rows = (statement[:rows] || [[]]).map { |row| row.map { |node| node[:kind] == :default ? literal('null', nil) : compile(node, []) } }
         QueryPlan::ValuesPlan.new(statement: statement, rows: rows, columns: [])
       end
+      clauses = begin
+        plan_insert_clauses(statement, table.stored)
+      rescue Error
+        # The rows resolve before the clauses after them.
+        @engine.send(:check_insert, statement, table.stored)
+        raise
+      end
+      conflict = statement[:on_conflict]
+      QueryPlan::MutationPlan.new(statement: statement, kind: :insert, name: name, source: source, defaults: defaults,
+                                  detail: conflict ? "on conflict do #{conflict[:action]}" : '', **clauses)
+    end
+
+    # What an INSERT plans after its rows: ON CONFLICT and RETURNING.
+    def plan_insert_clauses(statement, stored)
       conflict = statement[:on_conflict]
       if conflict
-        stored = table.stored
         scope = @engine.send(:table_columns, stored, statement[:alias] || stored[:name]) +
                 @engine.send(:table_columns, stored, 'excluded').map { |column| column.merge(qualified_only: true) }
         @engine.send(:conflict_arbiters, stored, conflict)
@@ -144,9 +158,7 @@ module JedNative
         assignments = plan_assignments(stored, conflict[:assignments] || [], scope)
         filter = conflict[:where] && compile(conflict[:where], scope)
       end
-      QueryPlan::MutationPlan.new(statement: statement, kind: :insert, name: name, source: source, defaults: defaults,
-                                  detail: conflict ? "on conflict do #{conflict[:action]}" : '',
-                                  assignments: assignments, conflict_filter: filter, **plan_returning(statement, table.stored))
+      { assignments: assignments, conflict_filter: filter, **plan_returning(statement, stored) }
     end
 
     def plan_merge(original)

@@ -213,6 +213,13 @@ CREATE INDEX ON w (amt) WHERE sum(amt) > 0
 statement error 0A000
 CREATE INDEX ON w (amt) WHERE amt IN (SELECT id FROM w)
 
+# it is refused before its names are looked up
+statement error 0A000
+CREATE INDEX ON w (amt) WHERE amt IN (SELECT nope FROM w)
+
+statement error 0A000
+CREATE INDEX ON w ((amt + (SELECT 1 FROM nowhere)))
+
 # a bind parameter in the predicate → 42P02
 statement error 42P02
 CREATE INDEX ON w (amt) WHERE amt = $1

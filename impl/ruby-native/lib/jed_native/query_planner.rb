@@ -27,9 +27,11 @@ module JedNative
 
     # `params` are the bound values, empty for a plan that does not know them.
     # A `plan_request` constrains the SELECT that carries it, not its subqueries.
-    def initialize(engine, params = [])
+    # `checks_inserts`: no write follows to report what an INSERT may not say.
+    def initialize(engine, params = [], checks_inserts: false)
       @engine = engine
       @params = params
+      @checks_inserts = checks_inserts
       @values_read, @nulls_read, @answers, @bound_pairs, @rows_between = {}, {}, {}, {}, {}
       @engine_answers = {}
       @shapes = {}.compare_by_identity

@@ -581,7 +581,12 @@ module JedNative
     def create_index(statement)
       stored = table(statement[:table])
       # The expressions are validated in their own turn, below the access method's checks.
-      dependencies = index_host_dependencies(statement, table_columns(stored), validate: false)
+      begin
+        dependencies = index_host_dependencies(statement, table_columns(stored), validate: false)
+      rescue Error
+        super(statement)
+        raise
+      end
       super(statement.merge(host_deps: dependencies))
     end
     def alter_table(statement)

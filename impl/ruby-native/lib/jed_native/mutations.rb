@@ -238,15 +238,25 @@ module JedNative
       return parts.slots if parts.slots
       inputs, indices, refused = stmt[:rows], parts.indices, {}
       defaulted = indices.map { |ordinal| stmt[:default_values] || overridden_identity?(stmt, t[:columns][ordinal]) }
-      # The names of every row resolve before any slot is held to its column's type.
+      # A row's names resolve before its slots are held to their columns' types. Those of every row
+      # resolve before a literal, an array or a row is.
       literals = {}
       compiled = inputs.map do |input|
         unless stmt[:default_values] || input.length == indices.length
           raise Error.new('42601', 'INSERT column count mismatch')
         end
         reject_row_functions(input, [])
-        input.each_with_index.map do |node, position|
+        plain = true
+        row = input.each_with_index.map do |node, position|
+          plain = false unless node[:kind] == :literal
           compile_slot(node, literals) unless defaulted[position] || node[:kind] == :default
+        end
+        next row if plain
+        row.each_with_index do |expression, position|
+          next if expression.nil? || constructed_slot?(input[position])
+          require_slot(t, expression, t[:columns][indices[position]], input[position], SourcePosition.part(input, :slots)&.[](position))
+        rescue Error => error
+          raise subquery_error(input[position]) || error
         end
       end
       slots = inputs.each_with_index.map do |input, row|
@@ -256,7 +266,7 @@ module JedNative
           if expression
             next expression if expression.kind == :literal && stored_as_it_is?(expression.value, expression, column)
             begin
-              require_slot(t, expression, column, node, SourcePosition.part(input, :slots)&.[](position))
+              require_slot(t, expression, column, node, SourcePosition.part(input, :slots)&.[](position)) if constructed_slot?(node)
             rescue Error => error
               raise subquery_error(node) || error unless stored_literal?(node, column[:type])
               # The rows before a literal its column refuses are written first.
@@ -273,6 +283,11 @@ module JedNative
       # A text read as a composite is read again by each run.
       parts.slots = [refused, slots] if refused.empty? && t[:columns].none? { |column| @types.key?(column[:type]) }
       [refused, slots]
+    end
+
+    def constructed_slot?(node)
+      node = node[:expr] if node[:kind] == :unary && node[:op] == '-'
+      %i[literal array row].include?(node[:kind])
     end
 
     # The ordinals of the written columns, whose names are at `places` in the statement.
@@ -346,12 +361,12 @@ module JedNative
       end
     end
 
-    # What an INSERT may not say, whatever its values are.
-    def check_insert(stmt)
-      return rewrite_view_mutation(stmt, :insert) { |rewritten| check_insert(rewritten) } if plain_view?(stmt[:table])
-      t = table(stmt[:table])
+    # What an INSERT may not say, whatever its values are. Its plan leaves this to the write.
+    def check_insert(stmt, t)
       names = stmt[:columns] || t[:columns].map { |column| column[:name] }
-      refuse_always_columns(t, stmt, mutation_target_indices(t, names, SourcePosition.part(names, :names)))
+      parts = WriteParts::InsertParts.new(indices: mutation_target_indices(t, names, SourcePosition.part(names, :names)))
+      insert_slots(t, stmt, parts) if stmt[:rows]
+      refuse_always_columns(t, stmt, parts.indices)
     end
 
     # An INSERT ... VALUES slot of the wrong type. A bare literal is read as it is stored.
@@ -401,11 +416,12 @@ module JedNative
     end
 
     def resolve_assignments(t, assignments, scope)
-      names = assignments.map { |assignment| assignment[:column] }
-      assignments.each { |assignment| reject_field_assignment(t, assignment) if assignment[:field] }
-      mutation_target_indices(t, names, assignments.map { |assignment| SourcePosition.of(assignment) })
+      assigned = {}
       assignments.map do |assignment|
+        reject_field_assignment(t, assignment) if assignment[:field]
         target = assignment_ordinal(t, assignment)
+        raise Error.new('42701', 'duplicate target column') if assigned[target]
+        assigned[target] = true
         node = assignment[:expr]
         if node[:kind] != :default && t[:columns][target][:identity] == :always
           raise identity_write_error(t[:columns][target])

@@ -1,6 +1,6 @@
 # What a write may not say is refused when it is planned: EXPLAIN reports it, and a value of the wrong type
 # for one of its parameters does not hide it. PostgreSQL reports the latter when it prepares the statement.
-# requires: harness.params, ddl.create_table, ddl.primary_key, ddl.view, ddl.materialized_view, ddl.generated_column, dml.view_write, dml.insert, dml.insert_on_conflict, dml.update, dml.delete, dml.explain, query.explain, query.select, query.where_eq, query.comparison_order, query.join_inner, query.aggregates, query.window, types.i32
+# requires: harness.params, ddl.create_table, ddl.primary_key, ddl.view, ddl.materialized_view, ddl.generated_column, dml.view_write, dml.insert, dml.insert_on_conflict, dml.insert_multi_row, dml.update, dml.delete, dml.merge, dml.returning, cast.explicit, types.text, types.date, dml.explain, query.explain, query.select, query.where_eq, query.comparison_order, query.join_inner, query.aggregates, query.window, types.i32
 
 statement ok
 CREATE TABLE t (id i32 PRIMARY KEY, v i32)
@@ -13,6 +13,9 @@ CREATE MATERIALIZED VIEW mv AS SELECT id, v FROM t
 
 statement ok
 CREATE VIEW joined AS SELECT t.id, g.v FROM t JOIN g ON g.id = t.id
+
+statement ok
+CREATE VIEW one AS SELECT id, v FROM t
 
 statement error 42809
 EXPLAIN INSERT INTO mv VALUES (1, 2)
@@ -53,3 +56,49 @@ UPDATE t SET v = $1 WHERE row_number() OVER () = 1
 # params: 'x'
 statement error 55000
 UPDATE joined SET id = $1
+
+# A value its column cannot take is refused before the next row, assignment or clause resolves
+statement error 42804
+INSERT INTO t (id, v) VALUES (1, 'x'::text), (2, nope)
+
+statement error 42804
+INSERT INTO t (id, v) VALUES (1, 'x'::text), (2)
+
+statement error 42804
+INSERT INTO t (id, v) VALUES (1, 'x'::text) ON CONFLICT (nope) DO NOTHING
+
+statement error 42804
+INSERT INTO t (id, v) VALUES (1, 'x'::text || 'y') ON CONFLICT (v) DO UPDATE SET v = (SELECT nope)
+
+statement error 42804
+INSERT INTO one VALUES (1, 'x'::text) RETURNING nope
+
+statement error 42804
+INSERT INTO one VALUES (1, 'x'::text) ON CONFLICT (nope) DO NOTHING
+
+statement error 42703
+INSERT INTO one VALUES (1, nope), (2)
+
+statement error 42804
+UPDATE t SET v = 'x'::text, nope = 1
+
+statement error 42804
+UPDATE t SET v = 'x'::text, v = 1
+
+statement error 42703
+UPDATE t SET v = nope, v = 1
+
+statement error 42804
+INSERT INTO t VALUES (1, 1) ON CONFLICT (id) DO UPDATE SET v = 'x'::text, nope = 1
+
+statement error 42804
+MERGE INTO t USING (VALUES (1)) s(q) ON id = q WHEN MATCHED THEN UPDATE SET v = 'x'::text, nope = 1
+
+# and before the values of the parameters
+# params: 'x', 2
+statement error 42804
+INSERT INTO t (id, v) VALUES ($1, 'x'::text)
+
+# params: 'x'
+statement error 42804
+INSERT INTO t (id, v) VALUES (1, $1::date)
