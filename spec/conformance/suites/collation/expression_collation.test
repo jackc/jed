@@ -369,3 +369,40 @@ query T
 SELECT s FROM ct WHERE s::text = 'a'
 ----
 a
+
+# ============================================================================================
+# A comparison is a boolean, which has no collation: one of each collation can stand side by side.
+# ============================================================================================
+
+query ITT nosort
+SELECT ct.id, s < 'B' AND c < 'B', (s < 'B') = (c < 'B') FROM ct JOIN cc ON cc.id = ct.id ORDER BY ct.id
+----
+1
+false
+false
+2
+false
+false
+
+query I
+SELECT ct.id FROM ct JOIN cc ON cc.id = ct.id WHERE (s COLLATE "C" > 'A' OR c COLLATE "unicode" < 'A') AND s IS NOT NULL ORDER BY ct.id
+----
+1
+2
+
+query I
+SELECT count(*) FILTER (WHERE s < 'B' AND s COLLATE "C" < 'a') FROM ct
+----
+1
+
+query I
+SELECT id FROM cc WHERE c < 'b' AND EXISTS (SELECT 1 FROM ct WHERE ct.id = cc.id AND s > 'a' AND c <> 'C') ORDER BY id
+----
+1
+2
+
+query T
+SELECT length(s) = length(c) FROM ct JOIN cc ON cc.id = ct.id ORDER BY ct.id
+----
+true
+true

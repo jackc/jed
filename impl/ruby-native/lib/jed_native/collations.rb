@@ -205,8 +205,9 @@ module JedNative
       expression
     end
 
+    # An operand that is no text has no collation to hand on, whatever it compared itself.
     def combine_collations(node, columns, children)
-      CollationRules.combine(children.map { |child| child.instance_variable_get(:@native_collation) })
+      CollationRules.combine(children.filter_map { |child| child.instance_variable_get(:@native_collation) if collatable_type?(child.type) })
     rescue Error => error
       # A runtime label has no location, so the statement's own text is asked where the mismatch is.
       query_expression_collation(node, columns, {}, ParameterBindings.new(self, nil)) unless error.position || node[:kind] == :resolved_expression
