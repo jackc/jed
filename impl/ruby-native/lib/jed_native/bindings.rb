@@ -1274,6 +1274,15 @@ module JedNative
       end
     end
 
+    # The parameters keep the types that the statement gave them, which their values do not tell.
+    def resolution_error(statement, error)
+      bound = @native_binding_types
+      @native_binding_types ||= @native_binding_plans&.[](statement)&.last&.types
+      super
+    ensure
+      @native_binding_types = bound
+    end
+
     def compile(node, columns)
       if node[:kind] == :param && @native_binding_types
         index = node[:index] - 1

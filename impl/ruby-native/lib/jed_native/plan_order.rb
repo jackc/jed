@@ -156,9 +156,9 @@ module JedNative
       plan.aggregates.each do |call|
         return :none if modified_aggregate?(call)
         next if count_star?(call)
-        return :none unless %w[min max count sum].include?(call.value) && shape(call.args.first).kind == :column
+        return :none unless %w[min max count sum].include?(call.value) && (argument = shape(call.args.first)).kind == :column
 
-        column = call.args.first.value
+        column = argument.value
         return :none unless table.local(column) && integer_type?(table.column_type(table.local(column)))
         return :none if folded && folded != table.local(column)
 

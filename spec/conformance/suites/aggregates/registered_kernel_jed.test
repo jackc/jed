@@ -1,6 +1,6 @@
 # Exact engine kernels over built-in and host carriers. The layouts
 # registrations and LANGUAGE internal names are Jed-specific.
-# requires: host.types, host.operators, host.engine_kernels, host.aggregates, host.engine_aggregates, ddl.create_table, ddl.create_function, ddl.primary_key, dml.insert, dml.insert_multi_row, dml.insert_select, query.select, query.set_returning, query.where_eq, query.comparison_order, query.order_by, query.order_by_expr, query.limit, error.overflow_trap, query.group_by, query.group_by_expr, query.aggregates, query.aggregate_filter, query.derived_table, query.table_alias, expr.arithmetic, expr.case, expr.text_concat, cast.explicit, cast.string_literal, types.i16, types.i32, types.i64, types.text, types.bytea, types.decimal, null.three_valued, resource.cost_metering, resource.cost_limit, resource.query_memory
+# requires: harness.params, ddl.secondary_index, host.types, host.operators, host.engine_kernels, host.aggregates, host.engine_aggregates, ddl.create_table, ddl.create_function, ddl.primary_key, dml.insert, dml.insert_multi_row, dml.insert_select, query.select, query.set_returning, query.where_eq, query.comparison_order, query.order_by, query.order_by_expr, query.limit, error.overflow_trap, query.group_by, query.group_by_expr, query.aggregates, query.aggregate_filter, query.derived_table, query.table_alias, expr.arithmetic, expr.case, expr.text_concat, cast.explicit, cast.string_literal, types.i16, types.i32, types.i64, types.text, types.bytea, types.decimal, null.three_valued, resource.cost_metering, resource.cost_limit, resource.query_memory
 # load-extension: layouts
 
 statement ok
@@ -209,3 +209,18 @@ SELECT sum(chars(s)),sum(bits(s)) FROM strings WHERE octets(s)>6
 ----
 4096
 114688
+
+# A range of an index finds the rows, but it holds no column that the kernel reads.
+statement ok
+CREATE INDEX pairs_v ON pairs (v)
+
+query TI nosort
+SELECT ksum(o), count(*) FROM pairs WHERE v >= 2 AND v <= 3
+----
+640
+256
+
+# A row that fails leaves its own error: the types of the parameters still resolve every call.
+# params: 4
+statement error 22012
+SELECT sum(1 / (id - 515)), max(lane_scale(v, $1)) FROM pairs
