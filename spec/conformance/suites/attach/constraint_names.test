@@ -1,54 +1,52 @@
-# skip: disk — in-memory host attachments do not survive the disk-mode per-record reopen (a fresh
-# Database handle is opened from the file, and an in-memory attachment lives only on the old handle;
-# spec/design/conformance.md §3, attached-databases.md §5).
-# A derived constraint name's schema walk (spec/design/constraints.md §6.7) with attached databases:
-# each attachment is a separate database, so a derived name on an attachment table walks past that
-# attachment's constraint names only, and a main-database table's past main's only. jed-specific
-# (PostgreSQL has no embedded multi-database model), so CROSS-CORE-checked, NOT PostgreSQL-oracle-checked.
-# attach: mydb
-# requires: attach.in_memory, harness.attach, query.qualified_table, ddl.create_table, ddl.check, ddl.unique, ddl.alter_table, ddl.constraint_name_schema, types.i32
-
-# an attachment's explicit names do not occupy main's derived names
-statement ok
-CREATE TABLE mydb.holder (a i32, CONSTRAINT t_a_check CHECK (a > 0), CONSTRAINT u_a_key CHECK (a > 0))
+# skip: disk — the host-attached in-memory database is handle-local and does not survive the disk
+# runner's per-record reopen.
+# The index of a UNIQUE constraint has a name among the relations of its table's own database
+# (spec/design/attached-databases.md, constraints.md §5): a relation of the main database does not take
+# it, and one of the attachment does.
+# attach: att
+# requires: ddl.alter_table, ddl.create_table, ddl.unique, ddl.check, attach.in_memory, harness.attach, query.select, query.qualified_table, introspect.indexes, types.i32, types.text
 
 statement ok
-CREATE TABLE t (a i32 CHECK (a > 0))
+CREATE TABLE m (a i32 UNIQUE, b i32)
 
 statement ok
-ALTER TABLE t DROP CONSTRAINT t_a_check
+CREATE TABLE att.t (a i32, b i32)
 
 statement ok
-CREATE TABLE u (a i32 UNIQUE)
+ALTER TABLE att.t ADD CONSTRAINT m UNIQUE (a)
 
 statement ok
-ALTER TABLE u DROP CONSTRAINT u_a_key
+ALTER TABLE att.t ADD COLUMN c i32 CONSTRAINT m_a_key UNIQUE, DROP CONSTRAINT m
 
-# but within the attachment they do
-statement ok
-CREATE TABLE mydb.t (a i32 CHECK (a > 0))
+statement error 42P07
+ALTER TABLE att.t ADD CONSTRAINT t UNIQUE (b)
 
-statement ok
-ALTER TABLE mydb.t DROP CONSTRAINT t_a_check1
+statement error 42P07
+ALTER TABLE att.t ADD CONSTRAINT m_a_key UNIQUE (b)
 
-statement ok
-CREATE TABLE mydb.u (a i32)
-
-statement ok
-ALTER TABLE mydb.u ADD UNIQUE (a)
+statement error 42710
+ALTER TABLE att.t ADD CONSTRAINT m_a_key CHECK (b > 0)
 
 statement ok
-ALTER TABLE mydb.u DROP CONSTRAINT u_a_key1
+ALTER TABLE att.t ADD CONSTRAINT x1 UNIQUE (b), ADD CONSTRAINT x2 CHECK (b > 0), DROP CONSTRAINT x1, ADD UNIQUE (b, c)
 
-# main's names do not occupy the attachment's
-statement ok
-CREATE TABLE holder_main (a i32 CONSTRAINT v_a_check CHECK (a > 0))
-
-statement ok
-CREATE TABLE mydb.v (a i32)
+statement error 42939
+ALTER TABLE att.t RENAME TO jed_z
 
 statement ok
-ALTER TABLE mydb.v ADD CHECK (a > 0)
+ALTER TABLE att.t RENAME TO m
 
 statement ok
-ALTER TABLE mydb.v DROP CONSTRAINT v_a_check
+ALTER TABLE att.m RENAME CONSTRAINT m_a_key TO m2
+
+query TT rowsort
+SELECT name, table_name FROM att.jed_indexes
+----
+m2
+m
+t_b_c_key
+m
+
+# A constraint of the attachment takes no name in the main database.
+statement ok
+CREATE TABLE t_b_c_key (x i32, CONSTRAINT m2 UNIQUE (x))

@@ -18,10 +18,15 @@ module JedNative
       super
     end
     def relation_exists?(name)
-      super || @tables.values.any? do |table|
-        table[:constraints].any? { |constraint| %i[unique exclude].include?(constraint[:kind]) && constraint[:name] == name }
+      return true if super
+      database, local = domain_from_key(name), local_domain_name(name)
+      @tables.values.any? do |table|
+        table[:database] == database && table[:constraints].any? { |constraint| %i[unique exclude].include?(constraint[:kind]) && constraint[:name] == local }
       end
     end
+
+    # Whether the database of a table has a relation of this name. Temporary relations share the names of the main one.
+    def relation_taken?(table, name) = relation_exists?(table[:database] ? domain_key(table[:database], name) : name)
 
     # PostgreSQL's makeObjectName: shorten the longer part first and retain the
     # complete suffix; clipping to a UTF-8 boundary happens after byte budgeting.
@@ -44,18 +49,20 @@ module JedNative
       result.join('_')
     end
 
-    def name_constraints(table)
+    # Gives the constraints without a name one. The block sees each constraint before its name is settled.
+    def name_constraints(table, &block)
       # Constraint names belong to one database, while attached tables share
       # the executor catalog under internal qualified keys.
       previous_tables, previous_views, previous_sequences = @tables, @views, @sequences
       domain = table[:database] || domain_from_key(table[:name])
       @tables = @tables.filter_map do |key, stored|
-        next unless (stored[:database] || domain_from_key(key)) == domain && !!stored[:temporary] == !!table[:temporary]
+        next unless (stored[:database] || domain_from_key(key)) == domain
+        next [key, stored] unless domain
         local = local_domain_name(key)
-        [local, stored.merge(name: local)]
+        [local, stored.merge(name: local, database: nil, indexes: stored[:indexes].map { |index| index.merge(name: local_domain_name(index[:name])) })]
       end.to_h
       @views, @sequences = {}, {} if domain
-      name_local_constraints(table.merge(name: local_domain_name(table[:name])))
+      name_local_constraints(table.merge(name: local_domain_name(table[:name])), &block)
     ensure
       @tables, @views, @sequences = previous_tables, previous_views, previous_sequences
     end
@@ -70,12 +77,13 @@ module JedNative
       used = @tables.values.reject { |other| other[:name] == table[:name] || !!other[:temporary] != !!table[:temporary] }.flat_map { |other| other[:constraints].filter_map { |constraint| constraint[:name] } }
       named = []
       # An index that an ALTER TABLE has dropped leaves its name to the constraints after it.
-      relations = [table[:name], *(table[:indexes].map { |index| index[:name] } - table[:constraints].map { |constraint| constraint[:name] })]
+      relations = [table[:name], *(table[:indexes].map { |index| local_domain_name(index[:name]) } - table[:constraints].map { |constraint| constraint[:name] })]
       taken = ->(name) { relations.include?(name) || relation_exists?(name) && !own.include?(name) }
       ordered = table[:constraints].each_with_index.sort_by do |constraint, index|
         [constraint[:name] && kept.include?(constraint[:name]) ? 0 : 1, creating ? NAMING_ORDER.index(constraint[:kind]) : 0, index]
       end
       ordered.each do |constraint, _|
+        yield constraint if block_given?
         kind = constraint[:kind]
         name = constraint[:name]
         next if name && kind == :primary_key
@@ -108,10 +116,8 @@ module JedNative
     # The names of a table's indexes, those of its keys and exclusions among them.
     def relation_names(table)
       keys = table[:constraints].select { |constraint| %i[unique exclude].include?(constraint[:kind]) }
-      (table[:indexes] + keys).filter_map { |relation| relation[:name] }.uniq
+      (table[:indexes] + keys).filter_map { |relation| local_domain_name(relation[:name]) }.uniq
     end
-
-    def name_schema_constraints(table) = name_constraints(table)
 
     def create_table(statement)
       resolve_new_columns(statement[:columns] || []) unless relation_exists?(statement[:name])
@@ -179,7 +185,6 @@ module JedNative
         table[:constraints] -= constraints.reject { |constraint| constraint.equal?(survivor) }
       end
       super
-      table[:constraints].each { |constraint| resolve_exclusion(table, constraint) if constraint[:kind] == :exclude }
     end
 
     # The access method of an exclusion, then each element's column, operator class and operator, then its predicate.
@@ -269,10 +274,6 @@ module JedNative
     def alter_table(statement)
       table = @tables[statement[:name]]
       raise Error.new('42809', 'relation is not a table') if !table && !@views.key?(statement[:name]) && relation_exists?(statement[:name])
-      constraint = table && table[:constraints].find { |item| item[:name] == statement[:column] }
-      if statement[:action] == :rename_constraint && constraint && %i[unique exclude].include?(constraint[:kind])
-        check_reserved_catalog_name(statement[:new_name], 'constraint')
-      end
       super
     end
 

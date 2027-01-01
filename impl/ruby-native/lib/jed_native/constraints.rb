@@ -12,12 +12,15 @@ module JedNative
         schema_expression_structure(constraint[:expr], :check)
         compile_boolean_value(constraint[:expr], columns)
       end
-      table[:constraints].each do |constraint|
-        next unless constraint[:kind] == :foreign_key
-        constraint_columns(constraint, columns)
-        resolve_foreign_key(table, constraint)
+      # Each of the others is resolved as its turn to be named comes.
+      name_constraints(table) do |constraint|
+        case constraint[:kind]
+        when :foreign_key
+          constraint_columns(constraint, columns)
+          resolve_foreign_key(table, constraint)
+        when :exclude then resolve_exclusion(table, constraint)
+        end
       end
-      name_constraints(table)
     end
 
     # The columns of a table's keys are looked up before its expressions are resolved.
@@ -116,34 +119,6 @@ module JedNative
     def foreign_key_comparable?(type, referenced)
       type == referenced || Types::INTEGER_BITS.key?(type) && (Types::INTEGER_BITS.key?(referenced) || referenced == 'decimal') ||
         %w[f32 f64].include?(type) && %w[f32 f64].include?(referenced)
-    end
-
-    def name_constraints(table)
-      explicit = table[:constraints].filter_map { |c| c[:name] }
-      raise Error.new('42710', 'duplicate constraint name') unless explicit.uniq.length == explicit.length
-      local = []
-      used = @tables.values.reject { |t| t[:name] == table[:name] }.flat_map { |t| t[:constraints].filter_map { |c| c[:name] } }
-      table[:constraints].each do |constraint|
-        if constraint[:name]
-          raise Error.new('42710', 'duplicate constraint name') if local.include?(constraint[:name])
-          local << constraint[:name]
-          used << constraint[:name]
-          next
-        end
-        suffix = { primary_key: 'pkey', unique: 'key', check: 'check', foreign_key: 'fkey', exclude: 'excl' }.fetch(constraint[:kind])
-        names = constraint[:kind] == :primary_key ? [] : constraint[:columns]
-        names ||= schema_column_names(constraint[:elements] || constraint[:expr]).take(1)
-        base = ([table[:name]] + names + [suffix]).join('_')
-        name, sequence = identifier_prefix(base, 63), 0
-        while used.include?(name) || %i[unique exclude].include?(constraint[:kind]) && relation_exists?(name)
-          sequence += 1
-          ending = sequence.to_s
-          name = identifier_prefix(base, 63 - ending.bytesize) + ending
-        end
-        constraint[:name] = name
-        used << name
-        local << name
-      end
     end
 
     def identifier_prefix(value, bytes)

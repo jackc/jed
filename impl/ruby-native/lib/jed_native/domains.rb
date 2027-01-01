@@ -422,21 +422,6 @@ module JedNative
       drop_table(kind: :drop_table, names: names, name: names.first, cascade: true) unless names.empty?
     end
 
-    def name_constraints(table)
-      domain = table[:database] || domain_from_key(table[:name])
-      previous = @tables
-      local_name = table[:local_name] || local_domain_name(table[:name])
-      original_name = table[:name]
-      @tables = @tables.select { |_, stored| (stored[:database] || domain_from_key(stored[:name])) == domain && !!stored[:temporary] == !!table[:temporary] }
-      table[:name] = local_name
-      super
-    ensure
-      table[:name] = original_name
-      @tables = previous
-    end
-
-    def name_schema_constraints(table) = name_constraints(table)
-
     def domain_from_key(name)
       name&.start_with?("\u0001") ? name[1...name.index("\0")] : nil
     end

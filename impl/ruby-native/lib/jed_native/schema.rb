@@ -14,7 +14,7 @@ module JedNative
       original = table(stmt[:name])
       rewrite = alter_rewrite(original, stmt[:actions] || [])
       t = original.merge(columns: original[:columns].map(&:dup), constraints: Marshal.load(Marshal.dump(original[:constraints])), indexes: copy_index_definitions(original[:indexes] || []))
-      name_schema_constraints(t)
+      name_constraints(t)
       prior_constraints = t[:constraints].dup
       sources = {}.compare_by_identity
       t[:columns].each_with_index { |column, index| sources[column] = index }
@@ -118,7 +118,7 @@ module JedNative
             constraint = action[:constraint].dup
             admit_constraint(original, t, constraint)
             t[:constraints] << constraint
-            name_schema_constraints(t)
+            name_constraints(t)
           when :drop_constraint, :drop_primary_key
             # A primary key has no name to drop it by (alter.md §3.4).
             found = t[:constraints].find { |c| action[:kind] == :drop_primary_key ? c[:kind] == :primary_key : c[:kind] != :primary_key && c[:name] == action[:name] }
@@ -297,7 +297,11 @@ module JedNative
       when :rename_constraint
         constraint = t[:constraints].find { |c| c[:name] == stmt[:column] && c[:kind] != :primary_key }
         raise Error.new('42704', 'constraint does not exist') unless constraint
-        raise Error.new('42710', 'constraint already exists') if t[:constraints].any? { |item| item[:name] == stmt[:new_name] }
+        raise Error.new('42710', 'constraint already exists') if t[:constraints].any? { |item| item[:kind] != :primary_key && item[:name] == stmt[:new_name] }
+        if %i[unique exclude].include?(constraint[:kind])
+          check_reserved_catalog_name(stmt[:new_name], 'constraint')
+          raise Error.new('42P07', "relation already exists: #{stmt[:new_name]}") if relation_taken?(t, stmt[:new_name])
+        end
         constraint[:name] = stmt[:new_name]
         if %i[unique exclude].include?(constraint[:kind])
           t[:indexes].each { |index| index[:name] = stmt[:new_name] if index[:name] == stmt[:column] }
@@ -424,29 +428,11 @@ module JedNative
       name = constraint[:name]
       if %i[unique exclude].include?(constraint[:kind])
         check_reserved_catalog_name(name, 'constraint')
-        taken = relation_names(table).include?(name) || relation_exists?(name) && !relation_names(original).include?(name)
+        taken = relation_names(table).include?(name) || relation_taken?(table, name) && !relation_names(original).include?(name)
         raise Error.new('42P07', "relation already exists: #{name}") if taken
       end
       return if table[:constraints].none? { |item| item[:kind] != :primary_key && item[:name] == name }
       raise Error.new('42710', "constraint \"#{name}\" for relation \"#{table[:name]}\" already exists")
-    end
-
-    def name_schema_constraints(table)
-      used = table[:constraints].filter_map { |constraint| constraint[:name] }
-      table[:constraints].each do |constraint|
-        next if constraint[:name]
-        suffix = { primary_key: 'pkey', unique: 'key', check: 'check', foreign_key: 'fkey', exclude: 'excl' }.fetch(constraint[:kind])
-        columns = constraint[:columns] || (constraint[:elements] || []).map { |element| element[:expr][:name] }
-        columns = [] if constraint[:kind] == :primary_key
-        base = ([table[:name]] + columns + [suffix]).join('_')
-        name, n = base, 0
-        while used.include?(name)
-          n += 1
-          name = "#{base}#{n}"
-        end
-        constraint[:name] = name
-        used << name
-      end
     end
 
     def drop_incoming_foreign_keys(table, columns, cascade, dropping_columns: false)

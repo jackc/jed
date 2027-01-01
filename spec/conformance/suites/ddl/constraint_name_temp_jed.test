@@ -1,0 +1,43 @@
+# skip: disk — a temp table cannot survive the disk runner's per-record reopen.
+# Temporary and persistent relations share one namespace (spec/design/temp-tables.md), so the index of a
+# constraint takes a name that no relation of either kind has. PostgreSQL gives temporary relations a
+# schema of their own. Not oracle-checked.
+# requires: ddl.alter_table, ddl.create_table, ddl.temp_table, ddl.unique, ddl.check, query.select, query.order_by, query.qualified_table, introspect.indexes, types.i32, types.text
+
+statement ok
+CREATE TABLE t_a_key (x i32)
+
+statement ok
+CREATE TABLE t_b_key (x i32)
+
+statement ok
+CREATE TEMP TABLE t (a i32 UNIQUE)
+
+statement ok
+ALTER TABLE t ADD COLUMN b i32 UNIQUE, ADD UNIQUE (a, b)
+
+query T nosort
+SELECT name FROM temp.jed_indexes ORDER BY name
+----
+t_a_b_key
+t_a_key1
+t_b_key1
+
+statement ok
+CREATE TABLE m (a i32 UNIQUE)
+
+statement error 42P07
+ALTER TABLE t ADD CONSTRAINT m UNIQUE (b)
+
+statement error 42P07
+ALTER TABLE t RENAME CONSTRAINT t_a_key1 TO m
+
+statement error 42P07
+ALTER TABLE m RENAME CONSTRAINT m_a_key TO t_a_b_key
+
+# A UNIQUE constraint is renamed to no relation's name, its own table's among them.
+statement error 42P07
+ALTER TABLE m RENAME CONSTRAINT m_a_key TO m
+
+statement ok
+ALTER TABLE t ADD CONSTRAINT m CHECK (a > 0)
