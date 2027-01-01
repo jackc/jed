@@ -140,3 +140,11 @@ SELECT * FROM JSON_TABLE(jsonb '[{"id": 1, "xs": [1, 5]}, {"id": 2, "xs": [2]}]'
 5
 2
 NULL
+
+# A text column with FORMAT JSON holds the item as JSON
+query TTI nosort
+SELECT * FROM JSON_TABLE(jsonb '{"n": 1.5, "b": true}', '$' COLUMNS (n text FORMAT JSON PATH '$.n', b text FORMAT JSON PATH '$.b', i i32 EXISTS PATH '$.b')) AS jt
+----
+1.5
+true
+1

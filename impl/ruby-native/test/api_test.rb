@@ -67,6 +67,15 @@ module NativeApiTests
     end
   end
 
+  # PostgreSQL's rows, which the other cores do not return yet.
+  def text_columns_hold_json(db)
+    { 'text' => ['"x"', '[1, 2]', 'null', '{}'], 'varchar(3)' => ['"x"', nil, nil, '{}'] }.each do |type, values|
+      columns = %w[s a z q].map { |name| "#{name} #{type} FORMAT JSON PATH '$.#{name}' EMPTY OBJECT ON EMPTY" }.join(', ')
+      found = db.query("SELECT * FROM JSON_TABLE(jsonb '{\"s\": \"x\", \"a\": [1, 2], \"z\": null}', '$' COLUMNS (#{columns})) x").to_a[0]
+      raise "FORMAT JSON in #{type}: #{found}" unless found == values
+    end
+  end
+
   def returned_values_are_parameters(db)
     db.execute('CREATE TABLE texts (id i32 PRIMARY KEY, t text, c char(4), a text[], b char(4)[])')
     db.execute("INSERT INTO texts VALUES (1, 'x' COLLATE \"C\", 'x', '{x}', '{x}')")
@@ -145,6 +154,7 @@ module NativeApiTests
       returned_values_are_parameters(db)
       untyped_results_take_a_type(db)
       elements_without_a_type_are_texts(db)
+      text_columns_hold_json(db)
     end
     puts 'ruby-native API: prepared reuse, binding, schema replacement, transaction and script rollback passed'
   end

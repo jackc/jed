@@ -34,7 +34,8 @@ module JedNative
       require_type(type)
       # RETURNING takes a built-in or a host type.
       raise Error.new('42704', "type #{type} does not exist") if !table_column && user_type_name?(type) || Types::RANGES.key?(type) && !node[:domain]
-      if kind == :json_query && (!%w[json jsonb].include?(type) || node[:keep_quotes] == false)
+      # A text column of JSON_TABLE holds the JSON that FORMAT JSON asks for.
+      if kind == :json_query && (!%w[json jsonb].include?(type) && !(table_column && type == 'text') || node[:keep_quotes] == false)
         raise Error.new('0A000', 'JSON_QUERY scalar RETURNING and OMIT QUOTES are not supported')
       end
       if table_column && (type.end_with?('[]') || Types::RANGES.key?(type) || @types.key?(type) || @enums.key?(type))
@@ -79,7 +80,10 @@ module JedNative
         end
         validate_explicit_cast(value, type)
         raise Error.new('42846', "cannot cast type #{value.type} to #{type}") if Types::RANGES.key?(value.type)
-        value = Expression.new(kind: :cast, type: type, args: [value])
+        # A number written as such takes a wider type while the query resolves.
+        adapts = value.kind == :literal && node[:kind] != :cast &&
+                 (type == 'i64' && Types::INTEGER_BITS.key?(value.type) || %w[f32 f64].include?(type) && (value.type == 'decimal' || Types::INTEGER_BITS.key?(value.type)))
+        value = adapts ? Expression.new(kind: :literal, type: type, value: cast_value(value.value, type)) : Expression.new(kind: :cast, type: type, args: [value])
       elsif value.type == 'boolean' && type != 'boolean'
         value = type == 'i32' ? Expression.new(kind: :cast, type: type, args: [value]) : json_converted(value)
       end
@@ -185,12 +189,11 @@ module JedNative
         items = evaluator.run(exists: spec[:kind] == :json_exists, compiled: compiled)[:items]
         charge_checked(items.length) unless source_text
         if spec[:kind] == :json_exists
-          value = !items.empty?
-          return json_column_value(spec, spec[:type] == 'boolean' ? value : cast_value(value, spec[:type]))
+          return json_column_value(spec, json_existence(!items.empty?, spec[:type]))
         end
         if spec[:kind] == :json_query && (spec[:wrapper] == :unconditional || spec[:wrapper] == :conditional && items.length != 1)
           result = json_result_value(items, spec[:type])
-          charge_checked(JsonValue.payload(items)) unless constant
+          charge_checked(result.is_a?(JsonValue) && result.binary ? JsonValue.payload(items) : result.to_s.bytesize) unless constant
           return json_column_value(spec, result)
         end
         empty = items.empty?
@@ -208,8 +211,15 @@ module JedNative
       json_behavior(spec[:on_empty], spec, row, group, Error.new('22035', 'JSON path returned no items')) if empty
     end
 
+    def json_existence(value, type)
+      return value if type == 'boolean'
+      raise Error.new('0A000', "an EXISTS column of type #{type} is not supported") unless %w[text i16 i32 i64].include?(type)
+      cast_value(value, type)
+    end
+
     def json_result_value(value, type)
       result = JsonValue.new(value)
+      return result.to_s if type == 'text'
       type == 'json' ? JsonValue.new(value, binary: false, source: result.to_s) : result
     end
 
@@ -258,8 +268,7 @@ module JedNative
       case behavior[:kind]
       when :null, :unknown then nil
       when :true, :false
-        value = behavior[:kind] == :true
-        spec[:type] == 'boolean' ? value : cast_value(value, spec[:type])
+        json_existence(behavior[:kind] == :true, spec[:type])
       when :empty_array then json_result_value([], spec[:type])
       when :empty_object then json_result_value({}, spec[:type])
       when :default

@@ -1,6 +1,6 @@
 # A json or jsonb constant is read once, and casting it to its own type again is an operation of every
 # row (cost.md §3), as it is for a column.
-# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, types.i32, types.jsonb, types.json, cast.explicit, resource.cost_metering
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, types.i32, types.jsonb, types.json, types.jsonpath, cast.explicit, query.values, query.comma_from, expr.json_query_fns, func.json_table, expr.json_behavior_default, resource.cost_metering
 
 statement ok
 CREATE TABLE t (id i32 PRIMARY KEY)
@@ -28,3 +28,18 @@ SELECT json '{}'::json FROM t
 ----
 {}
 {}
+
+# A wrapped json result is its text, a wrapped jsonb result its items
+# cost: 19
+query T nosort
+SELECT JSON_QUERY(j, '$.s' RETURNING json WITH WRAPPER) FROM (VALUES (jsonb '{"s": "abc"}')) q(j)
+----
+["abc"]
+
+# A number in a DEFAULT takes the wider type of its column once
+# cost: 28
+query I nosort
+SELECT x.w FROM (VALUES (jsonb '[1, 2]')) q(j), JSON_TABLE(q.j, '$[*]' COLUMNS (w i64 PATH '$.b' DEFAULT 1 ON EMPTY)) x
+----
+1
+1
