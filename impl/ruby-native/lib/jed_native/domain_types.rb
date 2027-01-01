@@ -115,7 +115,7 @@ module JedNative
         domain_check(nil, use)
         return super
       end
-      result = super
+      result = deferring_domain_checks { super }
       domain_check(result, use)
       result
     end
@@ -150,9 +150,9 @@ module JedNative
       super
     end
 
-    # A cast to a composite is checked where its value is used: by its own
-    # domain_check, or by the assignment it feeds.
-    def runtime_cast(value, type, source_type)
+    # Converting to a composite checks no field: whoever asked for the value, a cast or an assignment,
+    # checks the whole of it once.
+    def cast_value(value, type, source_type: nil)
       return super if @domains.empty? || !composite_type_has_domains?(type)
 
       deferring_domain_checks { super }
@@ -434,10 +434,10 @@ module JedNative
       end
       return unless expression.kind == :literal
 
-      # The value is read here; its length or precision is checked where it is stored.
+      # The value is read here; its length or precision, and any domain within it, is checked where it is stored.
       column = { name: domain[:name], type: domain[:type], nullable: true }
       begin
-        assign(expression.value, column, expression)
+        deferring_domain_checks { assign(expression.value, column, expression) }
       rescue Error => error
         raise expression_default?(column) ? place_value_error(error, node) : error
       end

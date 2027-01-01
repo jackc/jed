@@ -67,7 +67,7 @@ module JedNative
               # The DEFAULT folds at plan time like an INSERT's (planner.md §3.7).
               expression = default_node && fold_constants(compile(default_node, []))
               added = column.dup
-              steps << ->(row) { row << assign_stored(t, expression && evaluate(expression, []), added, expression) }
+              steps << ->(row) { row << (expression ? default_value(t, expression, added) : assign_stored(t, nil, added)) }
             end
             t[:columns] << column
             if column[:primary_key]

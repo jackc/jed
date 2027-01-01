@@ -37,7 +37,7 @@ module JedNative
         checked = column.merge(nullable: true, domain: nil)
         checked[:type_mod] = nil if expression_default?(column)
         begin
-          value = assign(expression.value, checked, expression)
+          value = deferring_domain_checks { assign(expression.value, checked, expression) }
           # A constant that the session's zone or clock gives is read once, here (constraints.md §2).
           node = { kind: :literal, type: column[:type], value: value } if timezone_type?(column[:type]) && literal_default?(node) && !expression_default?(column)
         rescue Error => error

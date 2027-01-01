@@ -1,0 +1,93 @@
+# The checks of a domain within a composite (spec/design/domain.md §§3, 4): a value that is cast or
+# assigned is checked once, however it was written, and a default when it is applied.
+# Format + the `requires` directive: ../../../design/conformance.md.
+# requires: harness.params, ddl.create_table, ddl.primary_key, ddl.alter_table, ddl.composite_default, types.domain, types.composite, types.array, types.i32, types.text, dml.insert, dml.insert_column_list, dml.update, query.select, query.select_no_from, query.where_eq, query.order_by, cast.explicit, resource.cost_metering
+
+statement ok
+CREATE DOMAIN positive AS i32 CHECK (VALUE + 1 > 1)
+
+statement ok
+CREATE TYPE item AS (n positive, label text)
+
+statement ok
+CREATE DOMAIN small_item AS item CHECK ((VALUE).n < 90)
+
+# params: '(1,a)'
+# cost: 3
+query T nosort
+SELECT $1::item
+----
+(1,a)
+
+# cost: 4
+query T nosort
+SELECT '(1,a)'::item
+----
+(1,a)
+
+# params: '(1,a)'
+# cost: 8
+query T nosort
+SELECT $1::small_item
+----
+(1,a)
+
+# params: '{"(1,a)","(2,b)"}'
+# cost: 5
+query T nosort
+SELECT $1::item[]
+----
+{"(1,a)","(2,b)"}
+
+# params: '(0,a)'
+statement error 23514
+SELECT $1::item
+
+# params: '(95,a)'
+statement error 23514
+SELECT $1::small_item
+
+# --- defaults --------------------------------------------------------------------------------------
+
+# cost: 0
+statement ok
+CREATE TABLE t (id i32 PRIMARY KEY, i item DEFAULT '(1,a)', s small_item DEFAULT '(95,a)')
+
+statement error 23514
+INSERT INTO t (id) VALUES (1)
+
+# params: '(2,b)'
+# cost: 23
+statement ok
+INSERT INTO t (id, s) VALUES (1, $1)
+
+# cost: 23
+statement ok
+INSERT INTO t (id, s) VALUES (2, '(2,b)')
+
+# params: '(3,c)'
+# cost: 49
+statement ok
+UPDATE t SET i = $1, s = '(4,d)'
+
+# cost: 0
+statement ok
+ALTER TABLE t ALTER COLUMN i SET DEFAULT '(5,e)'
+
+# cost: 9
+statement ok
+ALTER TABLE t ADD COLUMN j item DEFAULT '(6,f)'
+
+# params: '(6,f)'
+# cost: 11
+query ITTT nosort
+SELECT * FROM t WHERE j = $1::item ORDER BY id
+----
+1
+(3,c)
+(4,d)
+(6,f)
+2
+(3,c)
+(4,d)
+(6,f)

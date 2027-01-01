@@ -487,12 +487,12 @@ module JedNative
     # A string literal is read when the statement resolves; its type modifier applies at the store.
     def read_written_literal(expression, type)
       if site_bare_literal?(expression) && !(type == 'date' && date_clock_offset(expression.value))
-        uncharged { deferring_domain_checks { cast_value(expression.value, type, source_type: 'text') } }
+        uncharged { cast_value(expression.value, type, source_type: 'text') }
       elsif expression.kind == :literal && expression.extra&.dig(:untyped) && expression.value.is_a?(Numeric) && expression.type != type &&
             Resolution::NUMERIC_CAST_TYPES.include?(type)
         # So is a number written bare, whose range is the column type's. One with a type of its own is
         # converted at the store.
-        deferring_domain_checks { cast_value(expression.value, type) }
+        cast_value(expression.value, type)
       end
     end
 
@@ -524,7 +524,7 @@ module JedNative
       fields = @types[type]
       return expression unless fields
       if site_bare_literal?(expression)
-        value = deferring_domain_checks { cast_value(expression.value, type, source_type: 'text') }
+        value = cast_value(expression.value, type, source_type: 'text')
         return Expression.new(kind: :composite_literal, type: type, value: value)
       end
       if expression.kind == :row && expression.args.length == fields.length
