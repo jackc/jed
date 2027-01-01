@@ -14,15 +14,6 @@ module JedNative
         if %w[num_nulls num_nonnulls].include?(node[:name]) && node[:args].empty?
           raise Error.new('42883', 'function needs at least one argument')
         end
-        if node[:name] == 'array_to_string' && node[:args].length.between?(2, 3)
-          argument = compile(node[:args].first, columns)
-          unless argument.type.end_with?('[]')
-            rest = node[:args].drop(1).map { |arg| compile(arg, columns) }
-            polymorphic = [argument, *rest].all? { |arg| %w[text null unknown].include?(arg.type) }
-            raise Error.new(polymorphic ? '42804' : '42883', 'array_to_string requires an array')
-          end
-          node = node.merge(args: [{ kind: :resolved_expression, expression: argument }] + node[:args].drop(1))
-        end
       elsif node[:kind] == :quantified && node[:right][:kind] != :subquery
         left = compile(node[:left], columns)
         values = node[:right]
@@ -117,7 +108,7 @@ module JedNative
     # strict anyarray/anyrange family is 42804; otherwise an unknown range
     # slot takes the range another argument fixes.
     POLY_COMPATIBLE_ARRAY = %w[array_append array_prepend array_cat array_remove].freeze
-    POLY_STRICT_ARRAY = %w[array_ndims array_length cardinality array_dims array_lower array_upper].freeze
+    POLY_STRICT_ARRAY = %w[array_ndims array_length cardinality array_dims array_lower array_upper array_to_string].freeze
     POLY_STRICT_RANGE = %w[range_merge isempty lower_inc upper_inc lower_inf upper_inf].freeze
 
     def unknown_polymorphic_arguments(expression)
@@ -236,15 +227,4 @@ module JedNative
     end
   end
   Functions.singleton_class.prepend(ArrayFunctionRules)
-
-  module ArrayBindingRules
-    def function(node, scope, wanted)
-      if node[:name] == 'array_to_string' && node[:args].length.between?(2, 3)
-        type = expression(node[:args].first, scope)
-        raise Error.new(%w[text null unknown].include?(type) ? '42804' : '42883', 'array_to_string requires an array') unless type.end_with?('[]')
-      end
-      super
-    end
-  end
-  ParameterBindings.prepend(ArrayBindingRules)
 end

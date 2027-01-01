@@ -127,6 +127,12 @@ SELECT array_to_string('{1,2}', ',')
 statement error 42883
 SELECT array_to_string(1, ',')
 
+statement error 42883
+SELECT array_to_string(NULL::text, ',')
+
+statement error 42883
+SELECT array_to_string(c, ',', '-') FROM (SELECT 'a' AS c) d
+
 # --- string_to_array -----------------------------------------------------------------------------
 query TTTT nosort
 SELECT string_to_array('a,b,,c', ','), string_to_array('aXbXXc', 'XX'), string_to_array('abc', 'abc'), string_to_array('xx', 'x')

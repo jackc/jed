@@ -200,7 +200,7 @@ module JedNative
       if node[:kind] == :call && node[:name] == 'to_char' && node[:args].length == 2
         value, template = node[:args].map { |arg| compile(arg, columns) }
         raise Error.new('42883', "function to_char(#{value.type}, #{template.type}) does not exist") unless %w[text bpchar null unknown].include?(template.type)
-        raise Error.new('42725', 'to_char is ambiguous') if value.kind == :literal && value.type == 'text'
+        raise Error.new('42725', 'to_char is ambiguous') if value.kind == :literal && value.type == 'text' && value.extra&.dig(:untyped)
         if %w[timestamp timestamptz interval].include?(value.type)
           return Expression.new(kind: :datetime_format, type: 'text', args: [value, template])
         elsif %w[i16 i32 i64 decimal f32 f64].include?(value.type)

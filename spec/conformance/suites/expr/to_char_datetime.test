@@ -425,3 +425,7 @@ SELECT to_char('2024-01-01', 'YYYY')
 
 statement error 42883
 SELECT to_char(date '2024-01-01', 'YYYY')
+
+# a text value is no bare literal
+statement error 42883
+SELECT to_char(NULL::text, 'YYYY')
