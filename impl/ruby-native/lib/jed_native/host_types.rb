@@ -230,7 +230,6 @@ module JedNative
     def int = @form == :int ? @lane : nil
     def bool = @form == :bool ? @lane : nil
     def sql_type = @type_name
-    def host_value? = true
 
     def <=>(other)
       return nil unless other.is_a?(HostValue)

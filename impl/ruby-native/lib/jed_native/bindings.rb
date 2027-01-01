@@ -1277,7 +1277,7 @@ module JedNative
     def compile(node, columns)
       if node[:kind] == :param && @native_binding_types
         index = node[:index] - 1
-        raise @native_binding_error if @native_binding_error && @native_binding_types[index] == ParameterBindings::UNKNOWN
+        raise @native_binding_error if @native_binding_error&.sqlstate == '42725' && @native_binding_types[index] == ParameterBindings::UNKNOWN
 
         return Expression.new(kind: :param, type: @native_binding_types[index], value: index)
       end

@@ -96,7 +96,8 @@ module JedNative
           end
         end
       elsif name.include?('array_elements')
-        json_require_container(document, :array)
+        # Elements that stay json are never decoded.
+        json_require_container(document, :array, decoded: name.end_with?('_text'))
         document.decoded_value if name.end_with?('_text')
         if document.binary
           rows = document.value.map do |item|
@@ -142,11 +143,11 @@ module JedNative
       raise Error.new('42883', "function #{name} does not exist", hint: HostCallResolution::FUNCTION_NO_MATCH_HINT)
     end
 
-    def json_require_container(document, kind)
+    def json_require_container(document, kind, decoded: true)
       value = document.value
       correct = kind == :object ? value.is_a?(Hash) : value.is_a?(Array)
       return if correct
-      document.decoded_value unless value.is_a?(Array) || value.is_a?(Hash)
+      document.decoded_value if decoded && !value.is_a?(Array) && !value.is_a?(Hash)
       raise Error.new('22023', "JSON function requires an #{kind}")
     end
 

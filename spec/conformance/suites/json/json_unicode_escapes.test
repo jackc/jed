@@ -286,3 +286,7 @@ SELECT JSON_QUERY('["\ud800"]'::json, '$')
 
 statement error 22P05 unsupported Unicode escape sequence
 SELECT * FROM JSON_TABLE('["\u0000"]'::json, '$[*]' COLUMNS (a text PATH '$'))
+
+# json_array_elements reads no escape, so a scalar is refused for what it is.
+statement error 22023
+SELECT * FROM json_array_elements('"\u0000"'::json)

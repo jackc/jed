@@ -55,12 +55,8 @@ module JedNative
       'jsonb_build_array' => :builtin_json_build_array, 'json_build_object' => :builtin_json_build_object,
       'jsonb_build_object' => :builtin_json_build_object, 'json_typeof' => :builtin_json_typeof,
       'jsonb_typeof' => :builtin_json_typeof, 'json_array_length' => :builtin_json_array_length,
-      'jsonb_array_length' => :builtin_json_array_length, 'json_object_keys' => :builtin_json_object_keys,
-      'jsonb_object_keys' => :builtin_json_object_keys, 'json_array_elements' => :builtin_json_array_elements,
-      'jsonb_array_elements' => :builtin_json_array_elements, 'json_array_elements_text' => :builtin_json_array_elements,
-      'jsonb_array_elements_text' => :builtin_json_array_elements, 'json_each' => :builtin_json_each,
-      'jsonb_each' => :builtin_json_each, 'json_each_text' => :builtin_json_each, 'jsonb_each_text' => :builtin_json_each,
-      'json_strip_nulls' => :builtin_json_strip_nulls, 'jsonb_strip_nulls' => :builtin_json_strip_nulls,
+      'jsonb_array_length' => :builtin_json_array_length, 'json_strip_nulls' => :builtin_json_strip_nulls,
+      'jsonb_strip_nulls' => :builtin_json_strip_nulls,
       'json_serialize' => :builtin_json_serialize
     }.freeze
 
@@ -635,24 +631,6 @@ module JedNative
       a = args[0]
       raise Error.new('22023', 'cannot get array length of a non-array') unless a.value.is_a?(Array)
       a.value.length
-    end
-
-    def builtin_json_object_keys(_name, args, _context, _arg_types)
-      a = args[0]
-      raise Error.new('22023', 'cannot call object_keys on a non-object') unless a.value.is_a?(Hash)
-      JsonValue.ordered_keys(a.value)
-    end
-
-    def builtin_json_array_elements(name, args, _context, _arg_types)
-      a = args[0]
-      raise Error.new('22023', 'cannot extract elements from a scalar') unless a.value.is_a?(Array)
-      a.value.map { |v| wrapped = JsonValue.new(v, binary: a.binary); name.end_with?('_text') ? wrapped.text : wrapped }
-    end
-
-    def builtin_json_each(name, args, _context, _arg_types)
-      a = args[0]
-      raise Error.new('22023', 'cannot call each on a non-object') unless a.value.is_a?(Hash)
-      JsonValue.ordered_keys(a.value).map { |k| v = JsonValue.new(a.value[k], binary: a.binary); [k, name.end_with?('_text') ? v.text : v] }
     end
 
     def builtin_json_strip_nulls(_name, args, _context, _arg_types)

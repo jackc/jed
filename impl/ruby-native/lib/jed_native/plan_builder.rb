@@ -633,13 +633,14 @@ module JedNative
       error
     end
 
-    # Raises for a column or a function that does not exist, outside of subqueries. The names of a
+    # Raises for a column, a function or a type that does not exist, outside of subqueries. The names of a
     # window come after the grouping rules.
     def resolve_names(node, scope)
       return node.each { |child| resolve_names(child, scope) } if node.is_a?(Array)
       return if !node.is_a?(Hash) || %i[subquery exists array_query].include?(node[:kind])
 
       compile(node, scope) if node[:kind] == :column || node[:kind] == :call && !@engine.send(:known_function_name?, node[:name])
+      @engine.send(:require_cast_type, node) if node[:kind] == :cast
       # An IN or a quantified comparison holds its subquery beside its operand.
       resolve_names(node.except(:query, :over).values, scope)
     end

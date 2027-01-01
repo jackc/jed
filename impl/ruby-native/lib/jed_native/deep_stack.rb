@@ -19,17 +19,6 @@ module JedNative
     end
     SHALLOW_KINDS = %i[column outer literal param collate cast unary binary call case quantified].freeze
 
-    # Whether the block holds for some node of a written statement. A list of
-    # the parts still to visit, since a statement nests deeper than the stack.
-    def self.any_node?(root)
-      pending = [root]
-      while (part = pending.pop)
-        return true if part.is_a?(Hash) && yield(part)
-        (part.is_a?(Hash) ? part.each_value : part).each { |child| pending << child if child.is_a?(Hash) || child.is_a?(Array) }
-      end
-      false
-    end
-
     # Whether two trees of arrays and hashes are equal. Array#== would recurse
     # as deeply as the statement nests.
     def self.same?(left, right)

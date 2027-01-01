@@ -53,3 +53,7 @@ UPDATE t SET nope = 1 WHERE abs($1) = 1
 # params: 1
 statement error 42703
 DELETE FROM t WHERE nope = 1 AND abs($1) = 1
+
+# params: 1
+statement error 42803
+SELECT v, $1 FROM t UNION ALL SELECT id FROM t HAVING true

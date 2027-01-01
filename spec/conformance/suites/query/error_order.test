@@ -169,3 +169,7 @@ SELECT 1 FROM m, LATERAL lower('a'::i32) g
 
 statement error 42703
 SELECT 1 FROM m, LATERAL abs(m.v, nope) g
+
+# A type that does not exist before a column that is not grouped
+statement error 42704
+SELECT v::nope FROM m GROUP BY id % 2
