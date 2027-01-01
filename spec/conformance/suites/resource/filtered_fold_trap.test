@@ -1,0 +1,25 @@
+# Which error a fold of a scan reports when its WHERE fails near a cost ceiling (cost.md §6.1).
+# What the aggregates owe for the rows they take is tested before every 256th row, so a failing row
+# before that comes first. Hash work on a text key is charged as it is done and counts at once.
+# requires: resource.cost_metering, resource.cost_limit, ddl.create_table, ddl.primary_key, dml.insert, dml.insert_select, query.select, query.group_by, query.aggregates, query.aggregate_filter, query.set_returning, query.comparison_order, expr.case, expr.arithmetic, types.i32, types.text, error.overflow_trap
+
+statement ok
+CREATE TABLE t (id i32 PRIMARY KEY, s text, v i32)
+
+statement ok
+INSERT INTO t SELECT g, 'k' || g % 3, CASE WHEN g = 40 THEN 2147483647 ELSE g END FROM generate_series(1, 60) g
+
+statement error 22003
+SELECT sum(v) FILTER (WHERE id > 0), count(*) FROM t WHERE v + 1 > 2
+
+# max_cost: 142
+statement error 22003
+SELECT sum(v) FILTER (WHERE id > 0), count(*) FROM t WHERE v + 1 > 2
+
+# max_cost: 141
+statement error 54P01
+SELECT sum(v) FILTER (WHERE id > 0), count(*) FROM t WHERE v + 1 > 2
+
+# max_cost: 142
+statement error 54P01
+SELECT s, count(*) FROM t WHERE v + 1 > 2 GROUP BY s

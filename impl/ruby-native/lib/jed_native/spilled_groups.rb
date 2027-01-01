@@ -5,11 +5,11 @@ module JedNative
   # to scratch when they outgrow memory (memory.md §6.6). A group's state is its
   # ordinal, then what each aggregate holds.
   class SpilledGroups
-    attr_reader :keys, :inputs, :charged
+    attr_reader :keys, :inputs, :charged, :tally
 
     # Unless `charged`, the caller pays for the rows each aggregate folds, and for the groups unless `opened`.
-    def initialize(engine, calls, charged: true, opened: charged)
-      @engine, @charged, @opened = engine, charged, opened
+    def initialize(engine, calls, charged: true, opened: charged, tally: nil)
+      @engine, @charged, @opened, @tally = engine, charged, opened, tally
       @states, @keys = SpillStateMap.new(engine), RowSpool.new(engine)
       @seen, @unique = SpillStateMap.new(engine), SpillStateMap.new(engine)
       @inputs = SpillHashRows.new(engine)
@@ -83,12 +83,12 @@ module JedNative
     # `bytes` are what the running values that can change size hold.
     Resident = Struct.new(:states, :bytes)
 
-    def initialize(engine, calls, charged: true, opened: charged)
+    def initialize(engine, calls, charged: true, opened: charged, tally: nil)
       super
       @calls = calls
       @table, @held = {}, SpillOwner.new(engine)
       @takes = calls.each_index.map do |index|
-        engine.aggregate_intake(calls[index], ->(values) { @group.states[index].add.call(values) }, charged: charged)
+        engine.aggregate_intake(calls[index], ->(values) { @group.states[index].add.call(values) }, charged: charged, tally: tally)
       end
       @fixed = calls.map { |call| fixed_size?(call) }
     end
@@ -230,7 +230,7 @@ module JedNative
     end
 
     def take
-      @take ||= @engine.aggregate_intake(@call, method(:add), charged: @groups.charged, seen: DistinctInputs.new(@groups, @index))
+      @take ||= @engine.aggregate_intake(@call, method(:add), charged: @groups.charged, tally: @groups.tally, seen: DistinctInputs.new(@groups, @index))
     end
 
     # What a new group holds.

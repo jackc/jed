@@ -20,8 +20,8 @@ module JedNative
       aggregate.args.length == 1 && (%i[column star].include?(aggregate.args[0].kind) || discard_safe?(aggregate.args[0]))
     end
 
-    # What each row of a lane owes for its folds when the lane settles. An aggregate with a FILTER pays for a row
-    # when it takes it (cost.md §6.1).
+    # What each row of a lane owes for its folds when the lane settles. An aggregate with a FILTER owes only for
+    # the rows it takes (cost.md §6.1).
     def fold_width(aggregates) = aggregates.count { |aggregate| aggregate.extra[:filter_expr].nil? }
 
     def lane_key_type?(type)

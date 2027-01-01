@@ -655,7 +655,11 @@ module JedNative
       attempt = meter_mark
       # The row lanes test a row before they pay for it, with the one group open where there are no keys.
       run, groups = column_run(plan, columnar, width: fold_width(plan.aggregates), before: ->(_) { [0, columnar.grouped? ? 0 : MemorySchedule::ENTRY] })
-      fold_columns(plan, columnar, run, groups, attempt) { resumed_groups(plan, columnar, run, groups) }
+      fold_columns(plan, columnar, run, groups, attempt) do
+        # The run has paid for the rows that a FILTER took, which the row lane owes until it next tests the ceiling.
+        next discard_column_run(attempt) if cost_limited? && fold_width(plan.aggregates) < plan.aggregates.length
+        resumed_groups(plan, columnar, run, groups)
+      end
     end
 
     # Runs a pass to its groups, or answers nil with the meter at `attempt`. The block finishes a fold

@@ -164,12 +164,15 @@ module JedNative
       @query_memory_aggregate_owner = enclosing
     end
 
+    # How many rows the aggregates with a FILTER have taken that a lane has still to pay for.
+    FoldTally = Struct.new(:taken)
+
     # The groups of a fold that never holds its input rows, all in memory.
     class LaneGroups
-      attr_reader :runs, :owners
+      attr_reader :runs, :owners, :tally
 
-      def initialize(engine, aggregates, whole:, charged:)
-        @engine, @aggregates, @whole, @charged = engine, aggregates, whole, charged
+      def initialize(engine, aggregates, whole:, charged:, tally: nil)
+        @engine, @aggregates, @whole, @charged, @tally = engine, aggregates, whole, charged, tally
         @owners = {} if engine.accounts_memory?
         @holding = @owners && aggregates.any? { |aggregate| engine.holds_inputs?(aggregate) }
         @runs = {}
@@ -185,7 +188,7 @@ module JedNative
           @aggregates.each_with_index.map do |aggregate, index|
             state = @engine.aggregate_state(aggregate)
             state.load.call(packed[index])
-            AggregateRun.new(@engine.aggregate_intake(aggregate, state.add, charged: @charged), state.result)
+            AggregateRun.new(@engine.aggregate_intake(aggregate, state.add, charged: @charged, tally: @tally), state.result)
           end
         end
       end
@@ -202,7 +205,7 @@ module JedNative
       def open(key)
         @engine.open_fold_entry(key, @owners) if @owners
         @runs[key] = @engine.with_fold_owner(@owners && @owners[key]) do
-          @aggregates.map { |aggregate| @engine.aggregate_run(aggregate, [], charged: @charged) }
+          @aggregates.map { |aggregate| @engine.aggregate_run(aggregate, [], charged: @charged, tally: @tally) }
         end
       end
     end
@@ -211,8 +214,9 @@ module JedNative
     # a file database may move to scratch (memory.md §6.6.1). The groups are paid for when the fold ends (cost.md §3).
     def lane_groups(plan, charged:)
       whole = plan.group_keys.empty?
-      return scratch(HandoverGroups, plan.aggregates, charged: charged, opened: false) if @spilling && !whole
-      LaneGroups.new(self, plan.aggregates, whole: whole, charged: charged)
+      tally = FoldTally.new(0) unless charged
+      return scratch(HandoverGroups, plan.aggregates, charged: charged, opened: false, tally: tally) if @spilling && !whole
+      LaneGroups.new(self, plan.aggregates, whole: whole, charged: charged, tally: tally)
     end
 
     def finish_lane_groups(plan, groups)
@@ -234,7 +238,7 @@ module JedNative
       rows.each do |row|
         if (visited % CHECKPOINT_ROWS).zero?
           guard
-          owed = scan_units + visited + folded * width
+          owed = scan_units + visited + folded * width + groups.tally.taken
           charge_checked(owed) if owed >= cost_headroom
         end
         visited += 1
@@ -266,7 +270,7 @@ module JedNative
         debit(-live)
         raise failure
       end
-      debit(folded * width)
+      debit(folded * width + groups.tally.taken)
       if profile
         profile.scan(0, visited, visited)
         profile.output(:filter, folded) if test
@@ -288,11 +292,11 @@ module JedNative
 
     # An aggregate folds its rows as they arrive, unless its own ORDER BY or
     # WITHIN GROUP must see all of them first.
-    def aggregate_run(expression, group, charged: true)
+    def aggregate_run(expression, group, charged: true, tally: nil)
       extra = expression.extra
       return deferred_run(expression, group, charged) if extra[:within_group] || !(extra[:aggregate_order] || []).empty?
       state = aggregate_state(expression, group)
-      AggregateRun.new(aggregate_intake(expression, state.add, charged: charged), state.result)
+      AggregateRun.new(aggregate_intake(expression, state.add, charged: charged, tally: tally), state.result)
     end
 
     def holds_inputs?(expression)

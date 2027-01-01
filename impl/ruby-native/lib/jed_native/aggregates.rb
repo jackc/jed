@@ -558,7 +558,8 @@ module JedNative
       !!host && expression.args.length > 1
     end
 
-    def aggregate_intake(expression, sink, charged: true, seen: Set.new)
+    # With a `tally` the caller also pays for the rows that a FILTER takes, which it counts.
+    def aggregate_intake(expression, sink, charged: true, tally: nil, seen: Set.new)
       extra = expression.extra
       orderings = extra[:aggregate_order] || []
       ordered = !orderings.empty?
@@ -577,7 +578,7 @@ module JedNative
         if filter
           next unless evaluate(filter, row) == true
           # A lane settles what every row owes, which this row is not known to.
-          debit(CostSchedule::AGGREGATE_ACCUMULATE) unless charged
+          tally ? tally.taken += 1 : debit(CostSchedule::AGGREGATE_ACCUMULATE) unless charged
         end
         charge_checked if charged
         charge_checked if extra_charge
