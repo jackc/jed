@@ -477,7 +477,7 @@ module JedNative
         if modifier&.fetch(:precision)
           digits = modifier[:precision] + [0, -modifier[:scale].to_i].max
           decimals += MemorySchedule::DECIMAL_GROUP * ((digits + 3) / 4)
-        elsif FileFormat::STORAGE_WIDTH[column[:type]].nil?
+        elsif statistics_codec.fixed_width(column[:type]).nil?
           return false
         end
       end

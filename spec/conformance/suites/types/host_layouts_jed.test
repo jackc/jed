@@ -4,7 +4,7 @@
 # takes every byte rule of the built-in type of its class, so its plans and costs are those of a
 # built-in table of the same shape; the paired tables below check that. jed-only (the extension
 # has no PostgreSQL counterpart); cross-core-checked.
-# requires: host.types, types.composite, ddl.check, ddl.index_expr, expr.array_subscript, ddl.composite_key, types.domain, func.array_containment, host.operators, ddl.create_table, ddl.primary_key, ddl.secondary_index, ddl.gist_index, ddl.gist_scalar_index, ddl.exclusion_constraint, query.gist_scan, query.gist_scalar_scan, maintenance.analyze, query.set_returning, dml.insert_select, ddl.unique, ddl.foreign_key, dml.insert, dml.insert_multi_row, dml.update, dml.delete, query.select, query.select_no_from, query.where_eq, query.order_by, query.limit, query.group_by, query.aggregates, query.distinct, query.explain, query.join_inner, cast.explicit, cast.string_literal, types.i16, types.i32, types.i64, types.uuid, types.bytea, types.text, types.array, resource.cost_metering
+# requires: host.types, types.composite, ddl.check, ddl.index_expr, expr.array_subscript, ddl.composite_key, types.domain, func.array_containment, host.operators, ddl.create_table, ddl.primary_key, ddl.secondary_index, ddl.gist_index, ddl.gist_scalar_index, ddl.exclusion_constraint, query.gist_scan, query.gist_scalar_scan, maintenance.analyze, query.set_returning, dml.insert_select, ddl.unique, ddl.foreign_key, dml.insert, dml.insert_multi_row, dml.update, dml.delete, query.select, query.select_no_from, query.where_eq, query.order_by, query.limit, query.group_by, query.aggregates, query.distinct, query.explain, query.join_inner, cast.explicit, cast.string_literal, types.i16, types.i32, types.i64, types.uuid, types.bytea, types.text, types.array, resource.cost_metering, expr.in_list, query.interval_set, resource.query_memory
 # load-extension: layouts
 
 # ---- input, output, and the class checks ---------------------------------------------------------
@@ -679,3 +679,25 @@ Scan sb
 Full scan; touched=2
 4000
 4004
+
+# A host type's key is as wide as its layout class (layout-classes.md 3), so adjacent points are one seek.
+statement ok
+CREATE TABLE hw (k ord64 PRIMARY KEY, v i32)
+
+statement ok
+INSERT INTO hw SELECT ord64(g), g FROM generate_series(1::i64, 400::i64) g
+
+# cost: 32
+query I nosort
+SELECT v FROM hw WHERE k IN ('#3', '#4', '#5', '#9')
+----
+3
+4
+5
+9
+
+# The rows that a LIMIT keeps are of a known size, so they never move to scratch (spill.md 4.1).
+# work_mem: 1048576
+# max_query_memory_bytes: 255
+statement error 54P05
+SELECT k FROM hw WHERE k <> '#3' ORDER BY v DESC LIMIT 2

@@ -244,7 +244,8 @@ module JedNative
           found << own
         end
       end
-      merge_key_bounds(found.reject(&:empty?), fixed_key?(slot.type))
+      # Points of a bytes(n) host type are seeks of their own in every core, but for the class of uuid.
+      merge_key_bounds(found.reject(&:empty?), fixed_key?(slot) && [nil, 16].include?(host_type(slot.type)&.width))
     end
 
     # A point member's distinct keys, ascending; nil when they are unknown.
@@ -299,7 +300,7 @@ module JedNative
           [consumed == access.key_count ? key_point(prefix) : prefix_bound(prefix)]
         end
       end
-      merge_key_bounds(ranges.reject(&:empty?), slots.all? { |slot| fixed_key?(slot.type) })
+      merge_key_bounds(ranges.reject(&:empty?), slots.all? { |slot| fixed_key?(slot) })
     end
 
     # A final member's interval below a bare key prefix.
@@ -325,7 +326,7 @@ module JedNative
         final.map { |interval| under_prefix(prefix, slot_interval(interval, slots[consumed - 1])) }.reject(&:empty?)
       end
       ranges = ranges.sort_by.with_index { |range, index| [range.low || ''.b, index] }
-      fixed = slots.all? { |slot| fixed_key?(slot.type) }
+      fixed = slots.all? { |slot| fixed_key?(slot) }
       fixed && ranges.length > 1 ? merge_key_bounds(ranges, true) : ranges
     end
 
@@ -377,7 +378,8 @@ module JedNative
       fixed && current.high_inclusive && following.low_inclusive && prefix_successor(current.high) == following.low
     end
 
-    def fixed_key?(type) = FileFormat::STORAGE_WIDTH.key?(type)
+    # A host type's keys are as wide as its layout class (layout-classes.md §3).
+    def fixed_key?(slot) = !slot.codec.fixed_width(slot.type).nil?
   end
   Engine.include(ScanBounds)
 end
