@@ -80,3 +80,10 @@ SELECT regr_count(y, s) FROM (VALUES (1, 'a')) v(y, s)
 
 statement error 42883
 SELECT regr_count(y) FROM t
+
+# A count has no sum that could overflow.
+# cost: 12
+query I nosort
+SELECT regr_count(y, x) FROM (VALUES (1e300::f64, 1e300::f64), (-1e300::f64, 1::f64)) v(y, x)
+----
+2

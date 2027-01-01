@@ -271,6 +271,8 @@ module JedNative
       count = sx = sy = sxx = syy = sxy = 0.0
       add = lambda do |(y, x)|
         next if x.nil? || y.nil?
+        # A count has no sum to overflow.
+        next count += 1 if name == 'regr_count'
         x, y = x.to_f, y.to_f
         old_x, old_y = sx, sy
         n = count + 1.0
