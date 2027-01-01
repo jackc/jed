@@ -7,7 +7,7 @@ module JedNative
   module PagedConstraints
     ExclusionCheck = Struct.new(:name, :expressions, :operators, :predicate)
 
-    # Every constraint but the foreign keys, which check_written_references checks.
+    # The keys and exclusions of a table. Its checks and foreign keys belong to the callers.
     def validate_rows(table, rows)
       return if table[:constraints].empty? && table[:indexes].empty?
       columns = table_columns(table)
@@ -18,14 +18,6 @@ module JedNative
           check_unique_key(table, rows, constraint) { |row| ordinals.map { |ordinal| row[ordinal] } }
         when :exclude
           check_exclusion(table, rows, constraint, columns)
-        when :check
-          verify_host_dependencies(constraint[:host_deps], "check #{constraint[:name]}")
-          expression = compile_bound(constraint[:expr], columns, constraint[:host_deps])
-          if constraint[:host_deps] && host_dependencies(expression, check: true) != constraint[:host_deps]
-            raise Error.new('XX002', 'CHECK resolved host dependency changed')
-          end
-          raise Error.new('42804', 'CHECK must be boolean') unless %w[boolean unknown].include?(expression.type)
-          rows.each { |row| raise check_violation(table, constraint[:name]) if evaluate(expression, row) == false }
         end
       end
       table[:indexes].each do |index|

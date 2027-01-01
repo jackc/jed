@@ -188,46 +188,21 @@ module JedNative
       value && value[expr.value]
     end
 
+    # One element of an array; evaluate_slice reads the forms with a slice.
     def evaluate_subscript(expr, row, group = nil)
       charge_checked
       value = evaluate(expr.args[0], row, group)
       return nil unless value
       # Every subscript is evaluated, left to right, before any decides.
-      specs = expr.extra[:specs]
-      bounds = specs.map do |spec|
-        if spec[:slice]
-          [spec[:low] && evaluate(expr.args[spec[:low]], row, group), spec[:high] && evaluate(expr.args[spec[:high]], row, group)]
-        else
-          evaluate(expr.args[spec[:index]], row, group)
-        end
+      bounds = expr.extra[:specs].map { |spec| evaluate(expr.args[spec[:index]], row, group) }
+      return nil unless value.dimensions.length == bounds.length
+      offset = 0
+      bounds.each_with_index do |index, axis|
+        base = value.lower_bounds[axis]
+        return nil unless index && index >= base && index < base + value.dimensions[axis]
+        offset = offset * value.dimensions[axis] + index - base
       end
-      if value.respond_to?(:dimensions) && !specs.any? { |spec| spec[:slice] }
-        return nil unless value.dimensions.length == specs.length
-        offset = 0
-        specs.each_index do |axis|
-          index = bounds[axis]
-          base = value.lower_bounds[axis]
-          return nil unless index && index >= base && index < base + value.dimensions[axis]
-          offset = offset * value.dimensions[axis] + index - base
-        end
-        return value[offset]
-      end
-      specs.each_with_index do |spec, position|
-        base = value.respond_to?(:lower_bound) ? value.lower_bound : 1
-        if spec[:slice]
-          low = spec[:low] ? bounds[position][0] : base
-          high = spec[:high] ? bounds[position][1] : base + value.length - 1
-          return nil unless low && high
-          low, high = [low - base, 0].max, [high - base, value.length - 1].min
-          value = ArrayValue.new(low > high ? [] : value[low..high], element_type: expr.type[0...-2])
-        else
-          index = bounds[position]
-          return nil unless index && index >= base && index < base + value.length
-          value = value[index - base]
-        end
-        return nil if value.nil?
-      end
-      value
+      value[offset]
     end
   end
   Engine.prepend(ExtendedExpressions)

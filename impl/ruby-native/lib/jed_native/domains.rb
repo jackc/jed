@@ -136,12 +136,6 @@ module JedNative
     end
 
     def dispatch(statement)
-      if statement[:kind] == :drop_type
-        names = statement[:names] || [statement[:name]]
-        dependent = @tables.values.any? { |table| table[:columns].any? { |column| names.include?(column[:type].delete_suffix('[]')) } }
-        dependent ||= @types.any? { |name, fields| !names.include?(name) && fields.any? { |field| names.include?(field[:type].delete_suffix('[]')) } }
-        raise Error.new('2BP01', 'a relation or composite depends on the type') if dependent
-      end
       if statement[:kind] == :select && statement[:into]
         target = statement[:into]
         query = statement.reject { |key, _| key == :into }

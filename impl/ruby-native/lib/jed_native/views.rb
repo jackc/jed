@@ -8,9 +8,6 @@ module JedNative
     def dispatch(statement)
       validate_view_limits(statement)
       return alter_view(statement) if statement[:kind] == :alter_view
-      if statement[:kind] == :drop_type
-        drop_catalog_view_dependencies(:type_dependencies, statement[:names] || [statement[:name]], statement[:cascade])
-      end
       super
     end
 

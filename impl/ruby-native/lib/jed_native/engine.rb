@@ -235,17 +235,7 @@ module JedNative
         @types = @types.merge(name => stmt[:fields] || stmt[:columns])
         catalog_changed
         Result.new
-      when :drop_type
-        raise Error.new('42704', 'type does not exist') unless @types.key?(stmt[:name]) || stmt[:if_exists]
-        @types = @types.reject { |name, _| name == stmt[:name] }
-        catalog_changed
-        Result.new
       when :create_sequence then create_sequence(stmt)
-      when :drop_sequence
-        raise Error.new('42P01', 'sequence does not exist') unless @sequences.key?(stmt[:name]) || stmt[:if_exists]
-        @sequences = @sequences.reject { |name, _| name == stmt[:name] }
-        catalog_changed
-        Result.new
       else raise Error.new('0A000', "statement #{stmt[:kind]} is not implemented")
       end
     end
@@ -443,23 +433,9 @@ module JedNative
       when :function, :call, :srf
         call = source[:expr] || source[:call] || source
         name = call[:name]
-        args = (call[:args] || []).map { |a| evaluate(source_expression(a), []) } if name == 'unnest'
         case name
         when 'generate_series'
           rel = generate_series(call)
-        when 'unnest'
-          raise Error.new('42883', 'unnest requires an array') if args.empty?
-          values = args.first
-          items = values.respond_to?(:elements) ? values.elements : Array(values)
-          memory_owner = query_memory_owner if @query_memory
-          rows = items.map do |value|
-            charge
-            row = [value]
-            query_memory_add_row(memory_owner, row) if @query_memory
-            row
-          end
-          rel = Relation.new(columns: [{ name: name, type: Types.infer(items.find { |v| !v.nil? }) }], rows: rows)
-          query_memory_attach(rel, memory_owner) if @query_memory
         else
           raise Error.new('42809', 'window function in FROM') if WindowExecution::WINDOW_ARITIES.key?(name)
           raise misplaced_aggregate(call, 'aggregate in FROM') if Functions.aggregate_call?(call)

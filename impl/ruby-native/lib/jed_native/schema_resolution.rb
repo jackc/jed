@@ -9,11 +9,6 @@ module JedNative
       if statement[:kind] == :create_type
         fields = statement[:fields].map { |field| field[:name] }
         raise Error.new('42701', 'duplicate composite field') unless fields.uniq.length == fields.length
-      elsif statement[:kind] == :drop_type && statement[:cascade]
-        names = statement[:names] || [statement[:name]]
-        stored = @tables.values.any? { |table| table[:columns].any? { |column| names.include?(column[:type].delete_suffix('[]')) } }
-        stored ||= @types.any? { |name, fields| !names.include?(name) && fields.any? { |field| names.include?(field[:type].delete_suffix('[]')) } }
-        raise Error.new('0A000', 'DROP TYPE CASCADE cannot rewrite stored columns') if stored
       end
       super
     end
