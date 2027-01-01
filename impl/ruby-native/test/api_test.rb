@@ -145,6 +145,7 @@ module NativeApiTests
       assert(db.query_prepared(declared_null, 42).rows == [[42]], 'reuse NULL plan with integer value')
       error('42P18') { db.query('SELECT $1 FROM empty_bindings', 1) }
       error('42P18') { db.query('SELECT $2::i32', 1, 2) }
+      error('42P18') { db.query('SELECT $1 > $2 COLLATE "C"', 'x', 'y') }
       filtered = db.prepare('SELECT mode() WITHIN GROUP (ORDER BY id) FILTER (WHERE $1) FROM empty_bindings')
       assert(db.query_prepared(filtered, true).rows == [[nil]], 'a parameter in the FILTER of an ordered-set aggregate')
       no_nulls = db.prepare('UPDATE empty_bindings SET id = $1')

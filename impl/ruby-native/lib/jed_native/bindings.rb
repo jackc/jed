@@ -741,7 +741,8 @@ module JedNative
       when :rollup, :cube, :grouping_sets
         node[:sets].flatten(1).each { |item| expression(item, scope) }
         UNKNOWN
-      when :collate then expression(node[:expr], scope, wanted)
+      # A parameter takes no type from beyond its COLLATE that has no collation.
+      when :collate then expression(node[:expr], scope, (wanted if @engine.send(:collatable_type?, wanted)))
       when :field
         type = expression(node[:expr], scope)
         fields = @engine.instance_variable_get(:@types)[type] || record_fields(node[:expr], scope)

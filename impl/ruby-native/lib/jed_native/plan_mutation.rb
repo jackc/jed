@@ -135,16 +135,13 @@ module JedNative
         rows = (statement[:rows] || [[]]).map { |row| row.map { |node| node[:kind] == :default ? literal('null', nil) : compile(node, []) } }
         QueryPlan::ValuesPlan.new(statement: statement, rows: rows, columns: [])
       end
-      clauses = begin
-        plan_insert_clauses(statement, table.stored)
-      rescue Error
-        # The rows resolve before the clauses after them.
-        @engine.send(:check_insert, statement, table.stored)
-        raise
-      end
       conflict = statement[:on_conflict]
       QueryPlan::MutationPlan.new(statement: statement, kind: :insert, name: name, source: source, defaults: defaults,
-                                  detail: conflict ? "on conflict do #{conflict[:action]}" : '', **clauses)
+                                  detail: conflict ? "on conflict do #{conflict[:action]}" : '', **plan_insert_clauses(statement, table.stored))
+    rescue Error
+      # A row is held to its columns before the next row and the clauses after them resolve.
+      @engine.send(:check_insert, statement, table.stored) if statement[:rows]
+      raise
     end
 
     # What an INSERT plans after its rows: ON CONFLICT and RETURNING.

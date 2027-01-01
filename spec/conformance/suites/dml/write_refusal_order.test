@@ -65,6 +65,9 @@ statement error 42804
 INSERT INTO t (id, v) VALUES (1, 'x'::text), (2)
 
 statement error 42804
+INSERT INTO t (id, v) VALUES (1, 'x'::text), (2, nope) ON CONFLICT (id) DO UPDATE SET v = (SELECT 1)
+
+statement error 42804
 INSERT INTO t (id, v) VALUES (1, 'x'::text) ON CONFLICT (nope) DO NOTHING
 
 statement error 42804
