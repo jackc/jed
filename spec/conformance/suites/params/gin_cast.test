@@ -84,3 +84,72 @@ SELECT count(*) FROM tagged WHERE $1::bigint = ANY(tags)
 # params: 2147483648
 statement error 22003
 SELECT id FROM tagged WHERE tags @> ARRAY[($1::bigint)::integer::bigint]
+
+# A text converted to the key's element type is not known while planning. A NULL is the one
+# exception: it stays NULL through a cast to a number, and through no other cast.
+statement ok
+CREATE TABLE dated (id i32 PRIMARY KEY, days date[], tags i32[])
+
+statement ok
+INSERT INTO dated SELECT g::i32, ARRAY['2024-01-02'::date], ARRAY[(g % 2)::i32] FROM generate_series(1, 8) AS g
+
+statement ok
+CREATE INDEX dated_days ON dated USING gin (days)
+
+statement ok
+CREATE INDEX dated_tags ON dated USING gin (tags)
+
+statement ok
+ANALYZE dated
+
+# params: NULL
+query ITTII nosort
+EXPLAIN SELECT id FROM dated WHERE days @> ARRAY[$1::text::date]
+----
+0
+Filter
+conjuncts=1
+1
+49
+1
+Scan dated
+GIN bound: using dated_days; touched=2
+1
+36
+
+# params: NULL
+query ITTII nosort
+EXPLAIN SELECT id FROM dated WHERE tags @> ARRAY[$1::text::i32]
+----
+0
+Filter
+conjuncts=1
+0
+0
+1
+Scan dated
+GIN bound: using dated_tags; touched=2
+0
+0
+
+# The key alone answers a query of the primary key when the operand's value is an integer. The cast
+# of a text is a conversion, whose rows are fetched and checked.
+# params: 1
+# cost: 13
+query I nosort
+SELECT id FROM dated WHERE tags @> ARRAY[$1::i32] ORDER BY id
+----
+1
+3
+5
+7
+
+# params: '1'
+# cost: 193
+query I nosort
+SELECT id FROM dated WHERE tags @> ARRAY[$1::text::i32] ORDER BY id
+----
+1
+3
+5
+7

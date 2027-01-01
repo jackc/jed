@@ -18,7 +18,7 @@ module JedNative
       type = table.column_type(column)
       array = type.end_with?('[]')
       # An empty array is not a term, so no fact counts it.
-      return nil if array && (operator == '<@' || operator == '=' && !value.nil? && value.to_a.empty?)
+      return nil if array && !value.nil? && (operator == '<@' || operator == '=' && value.to_a.empty?)
 
       terms, mode = @engine.send(:gin_query_terms, stored, '', [0, operator, literal(source.type, value)])
       return nil unless terms
@@ -27,6 +27,10 @@ module JedNative
       # An array index's terms carry a category byte the facts leave out.
       gin_tree_estimate(tree, statistics, array ? 1 : 0)
     end
+
+    # A NULL stays one through a cast to these. Another cast of a text has an input function, whose
+    # result is not known while planning.
+    GIN_NULL_CASTS = (AggregateExecution::NUMERIC + %w[boolean text]).freeze
 
     # The operand's value, :unknown when it is not known while planning. An
     # integer parameter keeps its value through a cast.
@@ -38,7 +42,7 @@ module JedNative
       if source.kind == :cast && source.args.first.kind == :param
         known = constant(source.args.first)
         return :unknown unless known
-        return known.value if known.value.nil? || known.type == source.type
+        return known.value if known.type == source.type || known.value.nil? && GIN_NULL_CASTS.include?(source.type)
         return known.value if integer_type?(source.type) && known.value.is_a?(Integer) && integer_in_range?(source.type, known.value)
 
         return :unknown

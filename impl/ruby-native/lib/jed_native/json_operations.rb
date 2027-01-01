@@ -87,7 +87,7 @@ module JedNative
         if left.kind != :param && %w[unknown null].include?(left.type) && JSON_ONLY_OPERATORS.include?(node[:op]) ||
            left.kind == :literal && left.extra&.dig(:untyped) && %w[? ?| ?& #-].include?(node[:op])
           left = json_adapt_argument(left, 'jsonb')
-        elsif %w[@> <@].include?(node[:op]) && left.kind == :literal && left.extra&.dig(:untyped)
+        elsif %w[@> <@].include?(node[:op]) && left.kind == :literal && (left.extra&.dig(:untyped) || left.value.nil? && %w[unknown null].include?(left.type))
           right = compile(node[:right], columns)
           left = json_adapt_argument(left, 'jsonb') if right.type == 'jsonb'
         end

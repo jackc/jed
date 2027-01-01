@@ -1,0 +1,144 @@
+# A NULL operand of a container operator matches nothing. The estimate of the predicate and of its
+# index lookup says so, whichever side the NULL is on and whether or not it has a type
+# (statistics.md §6.1, gin.md §6, gist.md §6).
+# requires: ddl.create_table, ddl.primary_key, ddl.secondary_index, ddl.gin_index, query.gin_scan, query.gin_jsonb_ops, ddl.gist_index, query.gist_scan, dml.insert, dml.insert_select, maintenance.analyze, maintenance.analyze_gin_terms, query.select, query.set_returning, expr.arithmetic, query.explain, query.order_by, func.array, func.array_containment, func.jsonb_contains, func.json_builders, func.range_constructors, func.range_operators, cast.operator, null.three_valued, types.i32, types.array, types.jsonb, types.range, resource.cost_metering
+
+statement ok
+CREATE TABLE t (id i32 PRIMARY KEY, a i32[], j jsonb, r i32range)
+
+statement ok
+INSERT INTO t SELECT g::i32, ARRAY[2, (g % 4)::i32], jsonb_build_object('a', g % 3), i32range((g % 5)::i32, 9) FROM generate_series(1, 30) AS g
+
+statement ok
+ANALYZE t
+
+query ITTII nosort
+EXPLAIN SELECT id FROM t WHERE a <@ NULL
+----
+0
+Filter
+conjuncts=1
+0
+61
+1
+Scan t
+Full scan; touched=2
+30
+31
+
+query ITTII nosort
+EXPLAIN SELECT id FROM t WHERE NULL @> a
+----
+0
+Filter
+conjuncts=1
+0
+61
+1
+Scan t
+Full scan; touched=2
+30
+31
+
+query ITTII nosort
+EXPLAIN SELECT id FROM t WHERE NULL <@ j
+----
+0
+Filter
+conjuncts=1
+0
+61
+1
+Scan t
+Full scan; touched=2
+30
+31
+
+query ITTII nosort
+EXPLAIN SELECT id FROM t WHERE NOT (a = NULL::i32[])
+----
+0
+Filter
+conjuncts=1
+0
+91
+1
+Scan t
+Full scan; touched=2
+30
+31
+
+statement ok
+CREATE INDEX t_a ON t USING gin (a)
+
+statement ok
+CREATE INDEX t_j ON t USING gin (j)
+
+statement ok
+CREATE INDEX t_r ON t USING gist (r)
+
+query ITTII nosort
+EXPLAIN SELECT id FROM t WHERE a <@ NULL
+----
+0
+Filter
+conjuncts=1
+0
+0
+1
+Scan t
+GIN bound: using t_a; touched=2
+0
+0
+
+query ITTII nosort
+EXPLAIN SELECT id FROM t WHERE NULL <@ j
+----
+0
+Filter
+conjuncts=1
+0
+0
+1
+Scan t
+GIN bound: using t_j; touched=2
+0
+0
+
+query ITTII nosort
+EXPLAIN SELECT id FROM t WHERE NULL <@ r
+----
+0
+Filter
+conjuncts=1
+1
+67
+1
+Scan t
+GiST bound: using t_r; touched=2
+1
+65
+
+query ITTII nosort
+EXPLAIN SELECT id FROM t WHERE NULL && r
+----
+0
+Filter
+conjuncts=1
+1
+67
+1
+Scan t
+GiST bound: using t_r; touched=2
+1
+65
+
+# cost: 0
+query I nosort
+SELECT id FROM t WHERE NULL <@ j
+----
+
+# cost: 0
+query I nosort
+SELECT id FROM t WHERE NULL && r
+----

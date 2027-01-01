@@ -325,7 +325,7 @@ module JedNative
 
     def covered_gin_rows?(plan)
       access = plan.physical.accesses.first
-      access&.kind == :gin && !plan.filter.nil? && QueryPlanner.new(self, @params).gin_covers?(plan, access)
+      access&.kind == :gin && !plan.filter.nil? && QueryPlanner.new(self, @params).gin_covers?(plan, access, @params)
     end
 
     # DISTINCT over a stream: projects every row, and answers the values of a

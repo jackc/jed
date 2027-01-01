@@ -349,7 +349,8 @@ module JedNative
                   .add_unit(PlanUnits::STORAGE_ROW_READ, rows)
     end
 
-    def gin_covers?(plan, access)
+    # While planning, a parameter counts as an integer. Given the values of a run, each is checked.
+    def gin_covers?(plan, access, values = nil)
       table = base_table(plan.relations.first)
       primary = table.primary_key
       return false if plan.distinct || plan.distinct_on || plan.projections.length != 1 || primary.length != 1 || access.bound[:arms].length != 1
@@ -362,22 +363,24 @@ module JedNative
 
       kind = shape(plan.filter).kind
       case operator
-      when 'any' then kind == :quantified && plain_integer?(source)
+      when 'any' then kind == :quantified && plain_integer?(source, values)
       when '@>', '&&'
         return false unless kind == :array_function
 
         operand = shape(source)
-        readable = %i[const param].include?(operand.kind) || operand.kind == :array && operand.args.all? { |item| plain_integer?(item) }
+        readable = %i[const param].include?(operand.kind) || operand.kind == :array && operand.args.all? { |item| plain_integer?(item, values) }
         readable && (operator == '&&' || known_array_length(source)&.positive?)
       else false
       end
     end
 
-    def plain_integer?(expression)
+    def plain_integer?(expression, values)
       shape = shape(expression)
       expression = shape.lhs if shape.kind == :cast && integer_type?(expression.type)
       kind = shape(expression).kind
-      kind == :param || kind == :null || kind == :const && expression.value.is_a?(Integer)
+      return values.nil? || values[expression.value].nil? || values[expression.value].is_a?(Integer) if kind == :param
+
+      kind == :null || kind == :const && expression.value.is_a?(Integer)
     end
 
     # Other queries -------------------------------------------------------

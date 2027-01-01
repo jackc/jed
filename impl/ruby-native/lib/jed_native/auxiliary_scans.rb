@@ -256,7 +256,7 @@ module JedNative
       end
       if kind == 'gist' && Types::RANGES.key?(key.type) && %w[&& <@].include?(operator)
         left, right = term.args
-        if same_key_expression?(key, right) && Types::RANGES.key?(left.type) && gist_operand?(left)
+        if same_key_expression?(key, right) && range_operand?(left) && gist_operand?(left)
           return [operator == '<@' ? '@>' : '&&', left]
         end
       end
@@ -270,9 +270,12 @@ module JedNative
       left, right = right, left if (operator == '=' || kind == 'gin' && operator == '&&') && same_key_expression?(key, right)
       return nil unless same_key_expression?(key, left) && (kind == 'gist' ? gist_operand?(right) : scan_constant?(right))
       # The element overload `range @> e` stays a full scan (gist.md §5).
-      return nil if kind == 'gist' && operator == '@>' && Types::RANGES.key?(key.type) && !Types::RANGES.key?(right.type) && !%w[unknown text null].include?(right.type)
+      return nil if kind == 'gist' && operator == '@>' && Types::RANGES.key?(key.type) && !range_operand?(right)
       [operator, right]
     end
+
+    # An operand without a type is a range too.
+    def range_operand?(operand) = Types::RANGES.key?(operand.type) || %w[unknown text null].include?(operand.type)
 
     def disjunction_terms(expression)
       expression.kind == :binary && expression.value == 'or' ? expression.args.flat_map { |arg| disjunction_terms(arg) } : [expression]

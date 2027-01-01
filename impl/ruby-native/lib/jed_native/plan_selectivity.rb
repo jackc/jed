@@ -207,8 +207,8 @@ module JedNative
       nil
     end
 
-    # Column facts order no array.
-    def statistics_literal?(expression) = literal_operand?(expression) && (shape(expression).kind == :param || !expression.type.to_s.end_with?('[]'))
+    # Column facts order no array, but know that nothing equals a NULL one.
+    def statistics_literal?(expression) = literal_operand?(expression) && (shape(expression).kind != :const || !expression.type.to_s.end_with?('[]'))
 
     # A value's probe into a column's key order; nil when the column's
     # statistics cannot order it.
