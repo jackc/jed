@@ -36,7 +36,7 @@ module JedNative
       filter = statement[:where] && compile_filter(statement[:where], scope)
       lasting = @values_read.empty? && @nulls_read.empty? && @answers.empty? && @engine_answers.empty? && only_plain_expressions?(statement)
       read = @engine.send(:scan_column_inventory, statement, mutation: true)[stored[:name]] || []
-      plan = QueryPlan::MutationPlan.new(statement: statement, kind: statement[:kind], name: name, target: target_scan(table, filter, read),
+      plan = QueryPlan::MutationPlan.new(statement: statement, kind: statement[:kind], name: name, target: fixing_subqueries { target_scan(table, filter, read) },
                                          detail: assignments ? "sets=#{assignments.length}" : '', assignments: assignments, **plan_returning(statement, stored))
       # DDL may still change the columns of an unpublished definition in place.
       @lasting = [plan, stored[:columns]] if lasting && stored[:columns].frozen?
@@ -60,7 +60,7 @@ module JedNative
       return if @engine.send(:plain_view?, statement[:table])
       stored = @engine.send(:table, statement[:table])
       return unless columns.equal?(stored[:columns])
-      target = @engine.with_planner(self) { target_scan(PlanTable.new(@engine, stored, 0), kept.target.filter, nil, kept.target.touched) }
+      target = @engine.with_planner(self) { fixing_subqueries { target_scan(PlanTable.new(@engine, stored, 0), kept.target.filter, nil, kept.target.touched) } }
       kept.dup.tap { |plan| plan.target = target }
     end
 
@@ -76,6 +76,15 @@ module JedNative
     def plan_returning(statement, stored)
       scope, expressions, columns = @engine.send(:mutation_returning, statement, stored, statement[:kind])
       { returning: expressions, returning_scope: scope, returning_columns: columns }
+    end
+
+    # An UPDATE or a DELETE chooses how to read its target after its uncorrelated subqueries have been found, so
+    # their values count as constants in its estimates and in those of the bodies within.
+    def fixing_subqueries
+      fixed, @subqueries_fixed = @subqueries_fixed, true
+      yield
+    ensure
+      @subqueries_fixed = fixed
     end
 
     # How a write reads its target. A partial index may serve an unbounded scan.
@@ -96,7 +105,7 @@ module JedNative
     def settle_target(target)
       known = target.filter && with_source_values(target.filter)
       return target if known.equal?(target.filter) || target.contradiction
-      target.dup.tap { |settled| settled.access = target_access(target.table, known) }
+      target.dup.tap { |settled| settled.access = fixing_subqueries { target_access(target.table, known) } }
     end
 
     # The filter with each source that has run as `= ANY` over its values, which prove nothing of a
@@ -214,7 +223,7 @@ module JedNative
       elsif plan.kind == :insert
         [plan.statement[:query] ? estimate_query(plan.source) : EstimatedTree.new(PlanEstimate.new(plan.source.rows.length))]
       else
-        [estimate_target(plan.target)]
+        [fixing_subqueries { estimate_target(plan.target) }]
       end
       root = children.map(&:root).reduce(PlanEstimate.new, :+)
       root.rows = children.first.root.rows

@@ -68,7 +68,10 @@ module JedNative
         when :const, :null, :param then next
         when :column, :sibling, :clock, :subquery then return false
         when :outer then return false unless outer
-        when :initplan then pending.concat(node.args || [])
+        # Its value is not known yet, only that it is the same for every row, which the scan of a write's target asks for.
+        when :initplan
+          return false unless @subqueries_fixed
+          pending.concat(node.args || [])
         else
           return false if volatile_node?(node) || %i[domain_cast assignment_cast].include?(node.kind)
 

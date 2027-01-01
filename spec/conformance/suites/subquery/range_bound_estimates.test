@@ -1,0 +1,43 @@
+# A range with one end from a scalar subquery. A SELECT is planned before the
+# subquery is known to be uncorrelated, so its two ends are estimated apart. The
+# scan of a DELETE is planned later and takes them as one range (estimator.md §7).
+# requires: ddl.create_table, ddl.primary_key, dml.insert_select, dml.delete, query.select, query.set_returning, query.where_eq, query.comparison_order, query.subquery_scalar, query.explain, types.i32
+
+statement ok
+CREATE TABLE range_ends (id i32 PRIMARY KEY, n i32)
+
+statement ok
+INSERT INTO range_ends SELECT g, g FROM generate_series(1, 600) g
+
+query ITTII nosort
+EXPLAIN SELECT id FROM range_ends WHERE n > (SELECT 3) AND n < 90
+----
+0
+Filter
+conjuncts=2
+67
+3069
+1
+Scan range_ends
+Full scan; touched=2
+600
+601
+
+query ITTII nosort
+EXPLAIN DELETE FROM range_ends WHERE n > (SELECT 3) AND n < 90
+----
+0
+Delete range_ends
+-
+3
+3050
+1
+Filter
+conjuncts=2
+3
+3002
+2
+Scan range_ends
+Full scan; touched=1
+600
+601
