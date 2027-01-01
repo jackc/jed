@@ -957,18 +957,14 @@ module JedNative
     # [syntax node, explicit collation] an ORDER BY or DISTINCT ON key names:
     # an output column by position or name, or an expression over the input.
     def order_target(node, frame)
-      collation = nil
-      while node[:kind] == :collate
-        collation ||= node[:name]
-        node = node[:expr]
-      end
+      collation, node = node[:name], node[:expr] if node[:kind] == :collate
       # Only DISTINCT ON's key, and an ORDER BY it is held to, are places of these errors.
       position = SourcePosition.of(node) if frame[:statement][:distinct_on]
       if node[:kind] == :literal && node[:value].is_a?(Integer) && collation.nil?
         raise Error.new('42P10', 'ORDER BY position is not in select list', position: position) unless node[:value].between?(1, frame[:aliases].length)
 
         node = own_subqueries(frame[:aliases][node[:value] - 1][:expr])
-      elsif node[:kind] == :column && !node[:table] && !node.key?(:native_ordinal) && collation.nil?
+      elsif node[:kind] == :column && !node[:table] && !node.key?(:native_ordinal)
         named = frame[:aliases].select { |item| item[:name] == node[:name] }
         if named.length > 1 && !@engine.send(:same_outputs?, named.map { |item| item[:expr] }) { |expr| resolve(expr, frame[:scope]) }
           raise Error.new('42702', 'ORDER BY name is ambiguous', position: position)
@@ -976,14 +972,12 @@ module JedNative
 
         node = own_subqueries(named.first[:expr]) unless named.empty?
       end
-      return [node, collation] unless node[:kind] == :collate
-
-      [node[:expr], collation || node[:name]]
+      [node, collation]
     end
 
     # Casts to these types stay conversions, whatever they are applied to.
     def conversion_node?(node, type)
-      node[:kind] == :cast && (%w[bpchar interval].include?(type) || type.end_with?('[]') || Types::RANGES.key?(type))
+      node[:kind] == :cast && (%w[text bpchar interval].include?(type) || type.end_with?('[]') || Types::RANGES.key?(type))
     end
 
     # What keys are matched by: the expression as written, before it folds.

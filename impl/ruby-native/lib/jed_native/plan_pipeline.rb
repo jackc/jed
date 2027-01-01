@@ -300,7 +300,8 @@ module JedNative
 
     def estimate_distinct(plan, tree)
       input = tree.root.rows
-      slots = plan.projections.all? { |expression| expression.kind == :column } && !plan.aggregate ? plan.projections.map(&:value) : []
+      columns = plan.projections.map { |expression| shape(expression) }
+      slots = columns.all? { |expression| expression.kind == :column } && !plan.aggregate ? columns.map(&:value) : []
       rows = slots.empty? ? capped_combinations(input, plan.projections.length) : key_buckets(plan, slots, input)
       keys = slots.reduce(0) { |sum, slot| EstimateMath.add(sum, payload(plan, slot, input, PlanUnits::HASH_KEY)) }
       tree.wrap(rows, rows, PlanUnits::STATE_ENTRY => rows, PlanUnits::HASH_KEY => keys)

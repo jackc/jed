@@ -471,7 +471,6 @@ module JedNative
       syntax('multiple LIMIT clauses') if limits.key?(:limit) && result[:limit]
       syntax('multiple OFFSET clauses') if limits.key?(:offset) && result[:offset]
       if terms
-        terms.each { |term| resolve_collated_alias(term, result[:columns]) } if result[:kind] == :select
         result[:order_by] = terms
       end
       result.update(limits)
@@ -631,16 +630,6 @@ module JedNative
     def spanned(star, start)
       star[:span] = [start, @index] if @positions
       star
-    end
-
-    # A bare name keeps naming an output column under an explicit COLLATE
-    # (grammar.md §10).
-    def resolve_collated_alias(term, items)
-      key = term[:expr]
-      return unless key[:kind] == :collate && key[:expr][:kind] == :column && !key[:expr][:table]
-      item = items.find { |candidate| candidate[:alias] == key[:expr][:name] }
-      return unless item
-      term[:expr] = key.merge(expr: Marshal.load(Marshal.dump(item[:expr])))
     end
 
     def alias_available?(stops)
