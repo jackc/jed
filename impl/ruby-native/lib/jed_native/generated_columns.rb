@@ -32,39 +32,15 @@ module JedNative
       super
     end
 
-    def alter_table(stmt)
-      table = @tables[stmt[:name]]
-      drops = (stmt[:actions] || []).any? { |action| action[:kind] == :drop_column && action[:cascade] }
-      super(table && drops ? stmt.merge(actions: cascaded_generated_drops(table, stmt[:actions])) : stmt)
-    end
-
-    # The actions with, before each CASCADE drop of a column, the drop of every generated column that
-    # reads it (§6.6), so that the dependents of those go too.
-    def cascaded_generated_drops(table, actions)
-      expressions = table[:columns].to_h { |column| [column[:name], column[:generated]] }
-      actions.flat_map do |action|
-        name = action[:column]
-        case action[:kind]
-        when :add_column then expressions[name[:name]] ||= name[:generated]
-        when :set_expression then expressions[name] = action[:expr]
-        when :drop_expression then expressions[name] = nil
-        when :drop_column
-          readers = action[:cascade] && expressions.key?(name) ? expressions.select { |reader, expression| expression && reader != name && generation_column_names(expression).include?(name) }.keys : []
-          [name, *readers].each { |dropped| expressions.delete(dropped) }
-          next readers.map { |reader| action.merge(column: reader) } << action
-        end
-        [action]
-      end
-    end
-
-    # §2.2: an index may not read a virtual column.
     def create_index(stmt)
       t = @tables[stmt[:table]]
       if t && t[:columns].any? { |column| column[:virtual] }
-        virtual = t[:columns].select { |column| column[:virtual] }.map { |column| column[:name] }
-        uses = (stmt[:elements] || []).any? { |element| (generation_column_names(element[:expr]) & virtual).any? } ||
-               (generation_column_names(stmt[:where]) & virtual).any?
-        raise Error.new('0A000', 'indexes on virtual generated columns are not supported') if uses
+        used = (stmt[:elements] || []).flat_map { |element| generation_column_names(element[:expr]) } | generation_column_names(stmt[:where])
+        read = t[:columns].select { |column| used.include?(column[:name]) }
+        # A name that is no column of the table is refused first, below.
+        if read.length == used.length && read.any? { |column| column[:virtual] }
+          raise Error.new('0A000', 'indexes on virtual generated columns are not supported')
+        end
       end
       super
     end
@@ -368,13 +344,7 @@ module JedNative
         # The expression may read a column an earlier ADD COLUMN of the
         # same statement added (§6.1).
         validate_generation({ name: table[:name], columns: columns + [added], constraints: [] }, added)
-        inline = added[:constraints].select { |constraint| constraint[:kind] == :foreign_key }
-        validate_generated_foreign_keys(columns + [added], [], inline)
-        validate_virtual_constraints(columns + [added], inline_constraints([added]))
-      when :add_constraint
-        constraint = action[:constraint]
-        validate_generated_foreign_keys(columns, [constraint], []) if constraint[:kind] == :foreign_key
-        validate_virtual_constraints(columns, [constraint])
+        validate_virtual_constraints([added], [{ kind: :primary_key, columns: [added[:name]] }]) if added[:primary_key]
       when :set_default, :drop_default
         if column&.dig(:generated)
           # DROP EXPRESSION is refused for a virtual column, so that drop suggests nothing.
@@ -397,6 +367,7 @@ module JedNative
                           detail: "Column \"#{action[:column]}\" is used by generated column \"#{user[:name]}\".")
         end
       when :drop_column
+        return if action[:cascade]
         users = columns.select { |candidate| candidate[:generated] && candidate[:name] != action[:column] && generation_references(candidate).include?(action[:column]) }
         return if users.empty?
         raise Error.new('2BP01', "cannot drop column #{action[:column]} of table #{table[:name]} because other objects depend on it")

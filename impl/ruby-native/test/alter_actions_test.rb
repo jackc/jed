@@ -67,8 +67,25 @@ module NativeAlterActionTests
     error('42P01', 'the view') { session.query('SELECT * FROM w') }
   end
 
+  # The Go, Rust and TypeScript cores still get these wrong, so the corpus leaves them out: they look a
+  # foreign key's columns up by their places before the statement, take a partial index for a key, and
+  # do not let CASCADE go on from a generated column. PostgreSQL answers as here.
+  def test_references(session)
+    constraints = -> { session.query("SELECT name FROM jed_constraints WHERE type = 'foreign_key' ORDER BY name").rows.flatten }
+    session.execute('CREATE TABLE p (a i32, c text PRIMARY KEY, g i32 GENERATED ALWAYS AS (a) STORED UNIQUE)')
+    session.execute('CREATE TABLE r (c text REFERENCES p (c), g i32 REFERENCES p (g))')
+    error('2BP01', 'a key in use, after a column before it') { session.execute('ALTER TABLE p DROP CONSTRAINT p_g_key CASCADE, DROP COLUMN g, DROP COLUMN a, DROP PRIMARY KEY') }
+    session.execute('ALTER TABLE p DROP COLUMN a CASCADE')
+    equal(['r_c_fkey'], constraints.call, 'the reference to a generated column')
+    session.execute('ALTER TABLE p ADD COLUMN z i32, DROP PRIMARY KEY CASCADE')
+    equal([], constraints.call, 'the reference to the primary key')
+    session.execute('CREATE UNIQUE INDEX ON p (z) WHERE z > 0')
+    error('42830', 'a partial index is no key') { session.execute('ALTER TABLE p ADD COLUMN y i32 REFERENCES p (z)') }
+  end
+
   def run
-    actions = %i[test_equal_rows test_column_changed_again test_key_dropped_with_its_column test_earlier_actions_count]
+    actions = %i[test_equal_rows test_column_changed_again test_key_dropped_with_its_column test_earlier_actions_count
+                 test_references]
     JedNative.memory { |database| actions.each { |test| send(test, database.session) } }
     Dir.mktmpdir do |directory|
       path = File.join(directory, 'alter.jed')

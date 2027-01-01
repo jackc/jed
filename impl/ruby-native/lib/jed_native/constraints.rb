@@ -68,7 +68,8 @@ module JedNative
 
     private
 
-    def resolve_foreign_key(child, constraint)
+    # The table a foreign key refers to, and the columns of its key.
+    def find_referenced_key(child, constraint)
       raise Error.new('0A000', 'foreign keys to attached databases are not supported') if constraint[:native_database]
       parent_name = constraint[:table] || constraint[:ref_table]
       parent = parent_name == child[:name] ? child : table(parent_name)
@@ -83,8 +84,13 @@ module JedNative
         parent[:columns].find { |c| c[:name] == name } || raise(Error.new('42703', "unknown referenced column #{name}"))
       end
       raise Error.new('42701', 'referenced column appears twice') unless names.uniq.length == names.length
+      raise Error.new('42830', 'foreign key column count differs') unless constraint[:columns].length == remote.length
+      [parent, names, remote]
+    end
+
+    def resolve_foreign_key(child, constraint)
+      parent, names, remote = find_referenced_key(child, constraint)
       local = constraint[:columns].map { |name| child[:columns].find { |c| c[:name] == name } }
-      raise Error.new('42830', 'foreign key column count differs') unless local.length == remote.length
       key = names.sort
       unique = parent[:constraints].any? { |c| %i[primary_key unique].include?(c[:kind]) && c[:columns].sort == key }
       unique ||= parent[:indexes].any? do |index|
@@ -93,11 +99,10 @@ module JedNative
         index_names && index_names.none?(&:nil?) && index_names.sort == key
       end
       raise Error.new('42830', 'referenced columns have no unique constraint') unless unique
-      local.zip(remote).each do |a, b|
-        left, right = a[:type], b[:type]
-        comparable = left == right || Types::INTEGER_BITS.key?(left) && (Types::INTEGER_BITS.key?(right) || right == 'decimal') ||
-                     %w[f32 f64].include?(left) && %w[f32 f64].include?(right)
-        raise Error.new('42804', 'foreign key columns have incompatible types') unless comparable
+      validate_generated_foreign_keys(child[:columns], [constraint], [])
+      validate_virtual_constraints(child[:columns], [constraint])
+      unless local.zip(remote).all? { |column, referenced| foreign_key_comparable?(column[:type], referenced[:type]) }
+        raise Error.new('42804', 'foreign key columns have incompatible types')
       end
       %i[on_delete on_update].each do |action|
         unless [nil, :no_action, :restrict, :cascade, :set_null, :set_default].include?(constraint[action])
@@ -105,6 +110,12 @@ module JedNative
         end
       end
       constraint[:ref_columns] = names.dup
+    end
+
+    # Whether a column of one type may refer to a column of another (constraints.md §6.2).
+    def foreign_key_comparable?(type, referenced)
+      type == referenced || Types::INTEGER_BITS.key?(type) && (Types::INTEGER_BITS.key?(referenced) || referenced == 'decimal') ||
+        %w[f32 f64].include?(type) && %w[f32 f64].include?(referenced)
     end
 
     def name_constraints(table)

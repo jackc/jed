@@ -291,3 +291,21 @@ SELECT d, e, f, g, h FROM ad WHERE a = 10
 # a column added by the same statement may not itself be a generated column
 statement error 42P17
 ALTER TABLE ad ADD COLUMN i int GENERATED ALWAYS AS (a), ADD COLUMN j int GENERATED ALWAYS AS (i) STORED
+
+# --- DROP COLUMN … CASCADE ------------------------------------------------------------------------
+
+# IF NOT EXISTS skips a column of this name, which then reads nothing: CASCADE must keep it.
+statement ok
+CREATE TABLE dc (a int, b int, c text)
+
+statement ok
+INSERT INTO dc VALUES (1, 2, 'x')
+
+statement ok
+ALTER TABLE dc ADD COLUMN IF NOT EXISTS b text GENERATED ALWAYS AS (a::text) STORED, DROP COLUMN a CASCADE
+
+query IT nosort
+SELECT b, c FROM dc
+----
+2
+x

@@ -66,9 +66,12 @@ module JedNative
     def name_local_constraints(table)
       creating = !@tables.key?(table[:name])
       kept = (@tables[table[:name]]&.dig(:constraints) || []).filter_map { |constraint| constraint[:name] }
-      freed = creating ? [] : freed_relations(@tables[table[:name]], table)
+      own = creating ? [] : relation_names(@tables[table[:name]])
       used = @tables.values.reject { |other| other[:name] == table[:name] || !!other[:temporary] != !!table[:temporary] }.flat_map { |other| other[:constraints].filter_map { |constraint| constraint[:name] } }
-      named, relations = [], [table[:name]]
+      named = []
+      # An index that an ALTER TABLE has dropped leaves its name to the constraints after it.
+      relations = [table[:name], *(table[:indexes].map { |index| index[:name] } - table[:constraints].map { |constraint| constraint[:name] })]
+      taken = ->(name) { relations.include?(name) || relation_exists?(name) && !own.include?(name) }
       ordered = table[:constraints].each_with_index.sort_by do |constraint, index|
         [constraint[:name] && kept.include?(constraint[:name]) ? 0 : 1, creating ? NAMING_ORDER.index(constraint[:kind]) : 0, index]
       end
@@ -79,9 +82,7 @@ module JedNative
         # The index of a unique or an exclusion constraint has its name.
         relation = %i[unique exclude].include?(kind)
         if name
-          if relation && (relations.include?(name) || relation_exists?(name) && !freed.include?(name) && !kept.include?(name))
-            raise Error.new('42P07', 'constraint index relation already exists')
-          end
+          raise Error.new('42P07', 'constraint index relation already exists') if relation && taken.call(name)
           raise Error.new('42710', 'duplicate constraint name') if named.include?(name)
         else
           label = { primary_key: 'pkey', unique: 'key', check: 'check', foreign_key: 'fkey', exclude: 'excl' }.fetch(kind)
@@ -91,7 +92,7 @@ module JedNative
           part = object_name_part(columns)
           name = object_name(table[:name], part, label)
           suffix = 0
-          while kind != :primary_key && (used.include?(name) || relation && (relations.include?(name) || relation_exists?(name) && !freed.include?(name)))
+          while kind != :primary_key && (used.include?(name) || relation && taken.call(name))
             suffix += 1
             name = object_name(table[:name], part, "#{label}#{suffix}")
           end
@@ -104,10 +105,10 @@ module JedNative
       end
     end
 
-    # The names of the indexes an ALTER TABLE has dropped so far, which its later actions may use again.
-    def freed_relations(original, table)
-      keys = original[:constraints].select { |constraint| %i[unique exclude].include?(constraint[:kind]) }
-      (original[:indexes] + keys).map { |relation| relation[:name] } - table[:indexes].map { |index| index[:name] }
+    # The names of a table's indexes, those of its keys and exclusions among them.
+    def relation_names(table)
+      keys = table[:constraints].select { |constraint| %i[unique exclude].include?(constraint[:kind]) }
+      (table[:indexes] + keys).filter_map { |relation| relation[:name] }.uniq
     end
 
     def name_schema_constraints(table) = name_constraints(table)
@@ -178,40 +179,47 @@ module JedNative
         table[:constraints] -= constraints.reject { |constraint| constraint.equal?(survivor) }
       end
       super
-      table[:constraints].each do |constraint|
-        next unless constraint[:kind] == :exclude
-        method = constraint[:method] || 'btree'
-        raise Error.new('0A000', 'GIN cannot enforce exclusion constraints') if method == 'gin'
-        raise Error.new('42704', 'unknown exclusion access method') unless %w[btree gist].include?(method)
-        names = constraint[:elements].map { |element| element[:expr][:name] }
-        raise Error.new('42701', 'duplicate exclusion column') if method == 'gist' && names.uniq.length != names.length
-        constraint[:elements].each do |element|
-          node = element[:expr]
-          raise Error.new('42703', "column \"#{node[:name]}\" does not exist", placed: true) unless table[:columns].any? { |column| column[:name] == node[:name] }
-          require_opclasses(table, method, [element])
-          type = compile(node, table_columns(table)).type
-          if method == 'btree'
-            raise Error.new('42809', 'btree exclusions require equality') unless element[:op] == '='
-            raise Error.new('0A000', 'type has no ordered keys') if %w[json jsonpath].include?(type)
-          else
-            auxiliary_type_gate('gist', type)
-            if host_gist_opclass_of(type)
-              opclass = host_registry.gist_class(type, element[:opclass])
-              raise Error.new('42704', 'unknown GiST operator class') unless opclass
-              check_host_exclusion_operator(element[:op], type, opclass)
-              element[:host_type] = type
-              next
-            end
-            # A non-range's && has no opclass (42704); an operator other than && and = is 0A000.
-            raise Error.new('0A000', "exclusion constraint operator #{element[:op]} is not supported yet") unless %w[&& =].include?(element[:op])
-            raise Error.new('42704', "data type #{type} has no default operator class for access method gist that accepts operator &&") if element[:op] == '&&' && !Types::RANGES.key?(type)
-            raise Error.new('42809', 'unsupported GiST exclusion operator') unless Types::RANGES.key?(type) ? element[:op] == '&&' : element[:op] == '='
-          end
-        end
-        if constraint[:where]
-          validate_index_predicate(constraint[:where], table_columns(table))
-        end
+      table[:constraints].each { |constraint| resolve_exclusion(table, constraint) if constraint[:kind] == :exclude }
+    end
+
+    # The access method of an exclusion, then each element's column, operator class and operator, then its predicate.
+    def resolve_exclusion(table, constraint)
+      method = constraint[:method] || 'btree'
+      raise Error.new('0A000', 'GIN cannot enforce exclusion constraints') if method == 'gin'
+      raise Error.new('42704', 'unknown exclusion access method') unless %w[btree gist].include?(method)
+      names = []
+      constraint[:elements].each do |element|
+        node = element[:expr]
+        raise Error.new('42703', "column \"#{node[:name]}\" does not exist", placed: true) unless table[:columns].any? { |column| column[:name] == node[:name] }
+        raise Error.new('42701', 'duplicate exclusion column') if method == 'gist' && names.include?(node[:name])
+        names << node[:name]
+        require_opclasses(table, method, [element])
+        type = compile(node, table_columns(table)).type
+        method == 'btree' ? resolve_ordered_exclusion(element, type) : resolve_gist_exclusion(element, type)
       end
+      validate_index_predicate(constraint[:where], table_columns(table)) if constraint[:where]
+    end
+
+    def resolve_ordered_exclusion(element, type)
+      raise Error.new('0A000', 'type has no ordered keys') if %w[json jsonpath].include?(type)
+      raise Error.new('42809', 'btree exclusions require equality') unless element[:op] == '='
+    end
+
+    def resolve_gist_exclusion(element, type)
+      if host_gist_opclass_of(type)
+        auxiliary_type_gate('gist', type)
+        opclass = host_registry.gist_class(type, element[:opclass])
+        raise Error.new('42704', 'unknown GiST operator class') unless opclass
+        check_host_exclusion_operator(element[:op], type, opclass)
+        element[:host_type] = type
+        return
+      end
+      raise Error.new('0A000', "exclusion constraint operator #{element[:op]} is not supported yet") unless %w[&& =].include?(element[:op])
+      # A range overlaps another, and a scalar equals one.
+      unless Types::RANGES.key?(type) == (element[:op] == '&&')
+        raise Error.new('42704', "data type #{type} has no default operator class for access method gist that accepts operator #{element[:op]}")
+      end
+      auxiliary_type_gate('gist', type)
     end
 
     def create_index(statement)
@@ -262,10 +270,6 @@ module JedNative
       table = @tables[statement[:name]]
       raise Error.new('42809', 'relation is not a table') if !table && !@views.key?(statement[:name]) && relation_exists?(statement[:name])
       constraint = table && table[:constraints].find { |item| item[:name] == statement[:column] }
-      if table && table[:database]
-        forbidden = (statement[:actions] || []).any? { |action| action[:kind] == :add_constraint && %i[foreign_key exclude].include?(action.dig(:constraint, :kind)) }
-        raise Error.new('0A000', 'attached constraints are not supported') if forbidden
-      end
       if statement[:action] == :rename_constraint && constraint && %i[unique exclude].include?(constraint[:kind]) && statement[:new_name].start_with?('jed_')
         raise Error.new('42939', 'reserved constraint name')
       end
@@ -275,6 +279,10 @@ module JedNative
     # An index that a column's new type reaches passes the gate of CREATE INDEX again (alter.md §3.3).
     def validate_retyped_indexes(original, table)
       scope = table_columns(table)
+      table[:constraints].each do |constraint|
+        next unless constraint[:method] == 'gist'
+        constraint[:elements].each { |element| auxiliary_type_gate('gist', compile(element[:expr], scope).type) }
+      end
       table[:indexes].each do |index|
         (index[:elements] || []).each do |element|
           node = element[:expr]

@@ -25,7 +25,9 @@ module JedNative
       if stmt[:action]
         apply_rename(stmt, original, t)
       else
-        (stmt[:actions] || []).each do |action|
+        actions = (stmt[:actions] || []).dup
+        loop do # a block, as each row step keeps the variables of its action
+          action = actions.shift or break
           validate_generated_action(t, action)
           release_view_dependents(t, action)
           case action[:kind]
@@ -47,7 +49,8 @@ module JedNative
             end
             if serial || identity
               options = identity ? identity[:options] : {}
-              name = create_owned_sequence(t, column, t[:columns].length, options, reserved: inline.filter_map { |constraint| constraint[:name] if constraint[:kind] == :unique })
+              named = column[:primary_key] ? [] : inline.filter_map { |constraint| constraint[:name] if constraint[:kind] == :unique }
+              name = create_owned_sequence(t, column, t[:columns].length, options, reserved: relation_names(t) + named)
               column[:default] = identity_default(name)
               column[:nullable] = false
               column[:identity] = identity[:mode] if identity
@@ -75,14 +78,26 @@ module JedNative
               column[:nullable] = false
               t[:constraints] << { kind: :primary_key, columns: [column[:name]], name: "#{t[:name]}_pkey" }
             end
-            t[:constraints].concat(inline.map(&:dup))
+            # Its constraints are actions of their own, before those that follow. A key needs no UNIQUE beside it.
+            inline = %i[check unique foreign_key].flat_map { |kind| inline.select { |constraint| constraint[:kind] == kind } }
+            inline.reject! { |constraint| constraint[:kind] == :unique } if column[:primary_key]
+            actions.unshift(*inline.map { |constraint| { kind: :add_constraint, constraint: constraint } })
           when :drop_column
             index = t[:columns].index { |c| c[:name] == action[:column] }
             unless index
               next if action[:if_exists]
               raise Error.new('42703', 'column does not exist')
             end
-            dependent = t[:constraints].select { |constraint| constraint[:kind] == :exclude && schema_uses_column?(constraint[:where], action[:column]) }
+            # CASCADE drops the generated columns that read it first, and their dependents with them (generated-columns.md §6.6).
+            readers = action[:cascade] ? t[:columns].select { |column| generation_references(column).include?(action[:column]) } : []
+            unless readers.empty?
+              actions.unshift(*readers.map { |column| action.merge(column: column[:name]) }, action)
+              next
+            end
+            dependent = t[:constraints].select do |constraint|
+              # One that excludes by the column goes with it, whatever its predicate reads.
+              constraint[:kind] == :exclude && schema_uses_column?(constraint[:where], action[:column]) && !schema_uses_column?(constraint[:elements], action[:column])
+            end
             raise Error.new('2BP01', 'exclusion predicate depends on column') if !dependent.empty? && !action[:cascade]
             t[:constraints] -= dependent
             drop_incoming_foreign_keys(t, [action[:column]], action[:cascade], dropping_columns: true)
@@ -100,30 +115,7 @@ module JedNative
             end.to_h
           when :add_constraint
             constraint = action[:constraint].dup
-            raise Error.new('42P16', 'multiple primary keys') if constraint[:kind] == :primary_key && t[:constraints].any? { |c| c[:kind] == :primary_key }
-            (constraint[:columns] || []).each do |name|
-              column = t[:columns].find { |item| item[:name] == name }
-              raise Error.new('42703', 'constraint column does not exist') unless column
-              column[:nullable] = false if constraint[:kind] == :primary_key
-            end
-            if constraint[:kind] == :foreign_key && constraint[:ref_columns] && constraint[:ref_columns].uniq.length != constraint[:ref_columns].length
-              raise Error.new('42701', 'referenced column appears more than once')
-            end
-            if constraint[:kind] == :exclude
-              names = constraint[:elements].map { |element| element[:expr][:name] }
-              raise Error.new('42701', 'exclusion column appears more than once') unless names.uniq.length == names.length
-              constraint[:elements].each do |element|
-                raise Error.new('0A000', 'unsupported exclusion operator') unless %w[= && @> <@].include?(element[:op])
-                type = compile(element[:expr], table_columns(t)).type
-                raise Error.new('42704', 'no exclusion operator class') if element[:op] == '=' && Types::RANGES.key?(type)
-              end
-            end
-            if constraint[:kind] == :check
-              schema_expression_structure(constraint[:expr], :check)
-              compile_boolean_value(constraint[:expr], table_columns(t))
-            end
-            resolve_foreign_key(t, constraint) if constraint[:kind] == :foreign_key
-            reject_constraint_name(original, t, constraint) if constraint[:name]
+            admit_constraint(original, t, constraint)
             t[:constraints] << constraint
             name_schema_constraints(t)
           when :drop_constraint, :drop_primary_key
@@ -196,17 +188,17 @@ module JedNative
                 action[:domain] ? column[:domain] = action[:domain] : column.delete(:domain)
               end
               validate_type(column[:type], column[:type_mod])
-              retype_identity_sequence([t[:name], index], column, old_type) if column[:identity]
-              retype_column_default(column, declared, action)
               # The slot of a virtual column stays NULL; reads evaluate under the new type (§6.4).
-              unless column[:virtual]
-                convert, checked = column_conversion(column, declared, action, source_columns)
-                # A later action may change the column again.
-                converted = column.dup
+              convert, checked = column_conversion(column, declared, action, source_columns) unless column[:virtual]
+              retype_column_default(column, declared, action)
+              retype_identity_sequence([t[:name], index], column, old_type) if column[:identity]
+              if convert
+                # A later action may change the column again. NOT NULL must hold in the end only.
+                converted = column.merge(nullable: true)
                 steps << lambda do |row|
                   value = evaluate(convert, row)
                   charge_checked if checked
-                  value = deferring_domain_checks { store_retyped(t, value, converted, convert) }
+                  value = deferring_domain_checks { store_retyped(value, converted, convert) }
                   charge_checked if action[:domain]
                   domains = converted[:domain] || ([:composite, converted[:type]] if composite_type_has_domains?(converted[:type]))
                   domain_check(value, domains) if domains
@@ -221,8 +213,8 @@ module JedNative
       number_unkeyed_rows(original, t) if primary_ordinals(t).empty? && !primary_ordinals(original).empty?
       unless retyped.empty?
         validate_view_column_types(original, retyped)
-        validate_schema_foreign_types(t)
         validate_retyped_indexes(original, t)
+        validate_schema_foreign_types(t)
       end
       rebind_retyped_expressions(original, t, retyped) if revalidate
       validate_definition(t)
@@ -279,17 +271,21 @@ module JedNative
         raise Error.new('42703', 'column does not exist') unless index
         raise Error.new('42701', 'column already exists') if t[:columns].any? { |c| c[:name] == stmt[:new_name] }
         t[:columns][index][:name] = stmt[:new_name]
-        t[:constraints].each { |c| c[:columns] = c[:columns].map { |n| n == stmt[:column] ? stmt[:new_name] : n } if c[:columns] }
+        renamed = ->(columns) { columns.map { |name| name == stmt[:column] ? stmt[:new_name] : name } }
+        t[:constraints].each do |constraint|
+          constraint[:columns] = renamed.call(constraint[:columns]) if constraint[:columns]
+          constraint[:ref_columns] = renamed.call(constraint[:ref_columns]) if constraint[:ref_columns] && constraint[:table] == t[:name]
+        end
         names = original[:columns].map { |column| column[:name] }
         own_name = t[:local_name] || t[:name]
         rewrite_table_expressions(t, own_name, t[:columns].map { |column| column[:name] }) do |text|
           DefinitionText.rename_column(text, own_name, names, stmt[:column], stmt[:new_name])
         end
-        t[:indexes].each { |index| index[:columns]&.map! { |name| name == stmt[:column] ? stmt[:new_name] : name } }
+        t[:indexes].each { |index| index[:columns] = renamed.call(index[:columns]) if index[:columns] }
         @tables.transform_values! do |other|
           constraints = other[:constraints].map do |constraint|
             if constraint[:kind] == :foreign_key && constraint[:table] == t[:name] && constraint[:ref_columns]
-              constraint.merge(ref_columns: constraint[:ref_columns].map { |name| name == stmt[:column] ? stmt[:new_name] : name })
+              constraint.merge(ref_columns: renamed.call(constraint[:ref_columns]))
             else
               constraint
             end
@@ -339,10 +335,7 @@ module JedNative
       rekeyed || key != primary ? :keys : (:rows if rows)
     end
 
-    # Only a null is a violation of the table (error-fields.md §4).
-    def store_retyped(table, value, column, conversion)
-      value.nil? ? assign_stored(table, value, column, conversion) : assign(value, column, conversion)
-    end
+    def store_retyped(value, column, conversion) = assign(value, column, conversion)
 
     # An index over rewritten values or other row keys, or of a constraint this statement adds, is built
     # as a new tree. Every other index keeps its own. `constraints` are the added ones, nil for all.
@@ -396,15 +389,41 @@ module JedNative
       RelationFields.bind_table(DefinitionText.parse(text), table, names)
     end
 
+    # What a constraint is resolved against is the table as the earlier actions left it.
+    def admit_constraint(original, table, constraint)
+      scope = table_columns(table)
+      raise Error.new('0A000', 'attached constraints are not supported') if table[:database] && %i[foreign_key exclude].include?(constraint[:kind])
+      case constraint[:kind]
+      when :primary_key
+        raise Error.new('42P16', 'multiple primary keys') if table[:constraints].any? { |item| item[:kind] == :primary_key }
+        resolve_key_columns(scope, [constraint])
+      when :unique then resolve_key_columns(scope, [constraint])
+      when :check
+        schema_expression_structure(constraint[:expr], :check)
+        compile_boolean_value(constraint[:expr], scope)
+      when :foreign_key
+        constraint_columns(constraint, scope)
+        find_referenced_key(table, constraint)
+      when :exclude then resolve_exclusion(table, constraint)
+      end
+      validate_virtual_constraints(table[:columns], [constraint]) unless constraint[:kind] == :foreign_key
+      if constraint[:kind] == :primary_key
+        table[:columns].each { |column| column[:nullable] = false if constraint[:columns].include?(column[:name]) }
+      elsif constraint[:name]
+        reject_constraint_name(original, table, constraint)
+      end
+      resolve_foreign_key(table, constraint) if constraint[:kind] == :foreign_key
+    end
+
     # A key's constraint is named by its index. A primary key has no name (alter.md §3.4).
     def reject_constraint_name(original, table, constraint)
       name = constraint[:name]
-      named = ->(definition) { definition[:constraints].any? { |item| item[:kind] != :primary_key && item[:name] == name } }
-      if %i[unique exclude].include?(constraint[:kind])
-        keyed = ->(definition) { definition[:constraints].any? { |item| %i[unique exclude].include?(item[:kind]) && item[:name] == name } }
-        raise Error.new('42P07', "relation already exists: #{name}") if keyed.call(table) || relation_exists?(name) && !keyed.call(original) && !freed_relations(original, table).include?(name)
+      if %i[unique exclude].include?(constraint[:kind]) &&
+         (relation_names(table).include?(name) || relation_exists?(name) && !relation_names(original).include?(name))
+        raise Error.new('42P07', "relation already exists: #{name}")
       end
-      raise Error.new('42710', "constraint \"#{name}\" for relation \"#{table[:name]}\" already exists") if named.call(table)
+      return if table[:constraints].none? { |item| item[:kind] != :primary_key && item[:name] == name }
+      raise Error.new('42710', "constraint \"#{name}\" for relation \"#{table[:name]}\" already exists")
     end
 
     def name_schema_constraints(table)
@@ -454,8 +473,7 @@ module JedNative
           constraint[:columns].zip(names).each do |local, remote|
             a = child[:columns].find { |column| column[:name] == local }
             b = parent[:columns].find { |column| column[:name] == remote }
-            compatible = a && b && (a[:type] == b[:type] || Types::INTEGER_BITS.key?(a[:type]) && (Types::INTEGER_BITS.key?(b[:type]) || b[:type] == 'decimal') || %w[f32 f64].include?(a[:type]) && %w[f32 f64].include?(b[:type]))
-            raise Error.new('42804', 'foreign key column types do not match') unless compatible
+            raise Error.new('42804', 'foreign key column types do not match') unless a && b && foreign_key_comparable?(a[:type], b[:type])
           end
         end
       end
@@ -482,7 +500,7 @@ module JedNative
       name, suffix = options[:name] || base, 0
       if options[:name]
         raise Error.new('42939', 'reserved sequence name') if name.start_with?('jed_')
-        raise Error.new('42P07', 'relation already exists') if relation_exists?(name)
+        raise Error.new('42P07', 'relation already exists') if relation_exists?(name) || reserved.include?(name)
       else
         while relation_exists?(name) || reserved.include?(name)
           suffix += 1
@@ -505,7 +523,7 @@ module JedNative
       column = table[:columns][index]
       if action[:kind] == :add_identity
         definition = action[:identity]
-        name = create_owned_sequence(table, column, index, definition[:options])
+        name = create_owned_sequence(table, column, index, definition[:options], reserved: relation_names(table))
         if column[:nullable] != false || column[:identity] || column[:default]
           raise Error.new('55000', 'column must be NOT NULL, without a default or identity')
         end

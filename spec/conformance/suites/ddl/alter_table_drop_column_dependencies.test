@@ -165,3 +165,20 @@ keep
 
 statement error 0A000
 ALTER TABLE alter_drop_fk_parent DROP COLUMN id CASCADE
+
+# An EXCLUDE that excludes by the dropped column goes with it, also where its predicate reads the column.
+# One that only its predicate ties to the column is a dependent (PostgreSQL does the same).
+statement ok
+CREATE TABLE alter_drop_exclude (a i32, b i32, c i32, CONSTRAINT own EXCLUDE USING gist (a WITH =) WHERE (a > 0), CONSTRAINT other EXCLUDE USING gist (b WITH =) WHERE (c > 0))
+
+statement ok
+ALTER TABLE alter_drop_exclude DROP COLUMN a
+
+statement error 2BP01
+ALTER TABLE alter_drop_exclude DROP COLUMN c
+
+statement ok
+ALTER TABLE alter_drop_exclude DROP COLUMN c CASCADE
+
+statement error 42704
+ALTER TABLE alter_drop_exclude DROP CONSTRAINT other

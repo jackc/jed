@@ -1,0 +1,73 @@
+# The actions of one ALTER TABLE apply left to right to a working copy (spec/design/alter.md §1): each
+# one sees the columns, the constraints, the indexes and their names as the actions before it left them,
+# and the first action that cannot apply gives the error. PostgreSQL instead runs the actions in fixed
+# passes, all DROP forms first (alter.md §7). Not oracle-checked.
+# requires: ddl.alter_table, ddl.create_table, ddl.primary_key, ddl.unique, ddl.check, ddl.not_null, ddl.foreign_key, ddl.identity, ddl.secondary_index, ddl.exclusion_constraint, dml.insert, query.select, query.order_by, types.i32, types.i64, types.text, types.range
+
+statement ok
+CREATE TABLE o (a i32, b i32)
+
+statement ok
+INSERT INTO o VALUES (1, 10), (2, NULL)
+
+# A UNIQUE written with a new column has its name at once: a later action can drop it.
+statement ok
+ALTER TABLE o ADD COLUMN c i32 UNIQUE, DROP CONSTRAINT o_c_key
+
+statement ok
+INSERT INTO o VALUES (3, 30, 5), (4, 40, 5)
+
+# The constraint's name is in use for the actions after it, and free for those after its drop.
+statement error 42P07
+ALTER TABLE o ADD COLUMN d i32 UNIQUE, ADD CONSTRAINT o_d_key UNIQUE (a)
+
+statement ok
+ALTER TABLE o ADD COLUMN d i32 UNIQUE, DROP CONSTRAINT o_d_key, ADD CONSTRAINT o_d_key UNIQUE (a)
+
+statement error 23505
+INSERT INTO o VALUES (4, 41, 6, 7)
+
+# An identity column's sequence does not take the name of an index that an earlier action made.
+statement ok
+ALTER TABLE o ADD CONSTRAINT o_n_seq UNIQUE (a, b), ADD COLUMN n i32 GENERATED ALWAYS AS IDENTITY
+
+query T nosort
+SELECT name FROM jed_sequences
+----
+o_n_seq1
+
+# The first action that fails gives the error, though a later one would fail too.
+statement error 42704
+ALTER TABLE o DROP CONSTRAINT nope, DROP COLUMN nope
+
+statement error 42703
+ALTER TABLE o DROP COLUMN nope, DROP CONSTRAINT nope
+
+statement error 42701
+ALTER TABLE o ADD COLUMN a i32, ADD UNIQUE (nope)
+
+statement error 42703
+ALTER TABLE o ADD UNIQUE (nope), ADD COLUMN a i32
+
+# SET NOT NULL looks at the stored values, also where another action writes new ones (PostgreSQL reads
+# the new ones). A column that a later action drops does not count.
+statement ok
+CREATE TABLE nn (a i32, d i64)
+
+statement ok
+INSERT INTO nn VALUES (1, NULL)
+
+statement error 23502
+ALTER TABLE nn ALTER COLUMN d TYPE i64 USING 4, ALTER COLUMN d SET NOT NULL
+
+statement ok
+ALTER TABLE nn ALTER COLUMN d SET NOT NULL, ALTER COLUMN d TYPE i32, DROP COLUMN d
+
+# Two columns may take turns under one name.
+statement ok
+ALTER TABLE nn ADD COLUMN e text DEFAULT 'x', DROP COLUMN a, ADD COLUMN a text DEFAULT 'y', DROP COLUMN e
+
+query T nosort
+SELECT * FROM nn
+----
+y

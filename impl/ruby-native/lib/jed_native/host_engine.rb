@@ -1936,7 +1936,7 @@ module JedNative
     end
 
     # A conversion that ends in the modifier has applied it.
-    def store_retyped(table, value, column, conversion)
+    def store_retyped(value, column, conversion)
       return super unless conversion.kind == :host_typmod
       deferring_host_typmod { super }
     end
