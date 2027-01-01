@@ -18,16 +18,31 @@ module JedNative
     def enter_query(node, scope)
       case node[:kind]
       when :select then select_keys(node, scope)
+      when :values then ordered_keys(node[:order_by], scope.map { |column| { expr: { kind: :column, name: column[:name] } } }, scope)
       when :set_operation, :setop then set_columns(node)
       end
     end
 
     def select_keys(node, scope)
       items = node[:columns] || []
-      (node[:group_by] || []).each { |key| check(written_key(key, items), scope, key, false) }
-      items.each_with_index { |item, _| check(item[:expr], scope, item[:expr], false) } if node[:distinct]
-      (node[:order_by] || []).each { |order| check(written_key(order[:expr], items), scope, order[:expr], true) }
+      grouped_keys(node[:group_by] || []).each { |key| check(written_key(key, items), scope, key, false) }
+      items.each { |item| check(item[:expr], scope, item[:expr], false) } if node[:distinct] && !node[:distinct_on]
+      ordered_keys(node[:order_by], items, scope)
+      (node[:distinct_on] || []).each { |key| check(written_key(key, items), scope, key, false) }
       windows(node, scope)
+    end
+
+    def ordered_keys(orders, items, scope)
+      (orders || []).each { |order| check(written_key(order[:expr], items), scope, order[:expr], true) }
+    end
+
+    # The keys of GROUP BY, with those in its rows and its grouping sets.
+    def grouped_keys(terms)
+      terms.flatten.flat_map do |term|
+        next grouped_keys(term[:sets]) if term[:sets]
+
+        SourcePosition.unenclosed_row?(term) ? grouped_keys(term[:args]) : [term]
+      end
     end
 
     # The select item that an ordinal or an output name stands for.
@@ -61,7 +76,11 @@ module JedNative
 
     def check(key, scope, written, ordering)
       return unless key
-      types = %i[star field_star].include?(key[:kind]) ? scope.select { |column| !key[:table] || column[:table] == key[:table] }.map { |column| column[:type] } : [quietly('unknown') { @binder.expression_type(key, scope) }]
+      types = if key[:kind] == :star
+                scope.select { |column| !key[:table] || column[:table] == key[:table] }.map { |column| column[:type] }
+              else
+                [quietly('unknown') { @binder.expression_type(key[:kind] == :field_star ? key[:expr] : key, scope) }]
+              end
       return if types.all? { |type| comparable?(type) }
       throw :found, [@engine.expression_location(written, scope), ordering]
     end

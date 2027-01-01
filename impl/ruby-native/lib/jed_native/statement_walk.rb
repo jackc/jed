@@ -86,6 +86,7 @@ module JedNative
         when :values
           output = Item.new(entry('*VALUES*', source_columns({ kind: :subquery, query: node }), nil))
           node.each { |name, child| visit(child, levels + [level(name == :order_by ? [output] : [], frames)]) unless name == :with }
+          enter_query(node, quietly([]) { @binder.statement_columns(node) })
         else
           visit(node[:left], levels, frames)
           visit(node[:right], levels, frames)

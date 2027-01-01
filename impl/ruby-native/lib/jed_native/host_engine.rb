@@ -1699,7 +1699,7 @@ module JedNative
 
     def ensure_comparable_type(type, seen = {})
       if (host = host_type(type)) && !host.comparable?
-        raise Error.new('42883', "operator does not exist: #{type} is not comparable", subject: type)
+        raise Error.new('42883', "operator does not exist: #{type} is not comparable")
       end
       super
     end

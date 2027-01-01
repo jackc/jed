@@ -200,7 +200,7 @@ module JedNative
         right = node[:right]
         # SIMILAR TO desugars, as in PostgreSQL, to `~ similar_to_escape(p [, e])`
         # compiled dot-all (regex.md §8f.2).
-        right = { kind: :call, name: 'similar_to_escape', args: [right, node[:escape]].compact } if similar
+        right = SourcePosition.keep(node, { kind: :call, name: 'similar_to_escape', args: [right, node[:escape]].compact }) if similar
         op = similar ? (node[:op].start_with?('not') ? '!~' : '~') : node[:op]
         args = [compile(node[:left], columns), compile(right, columns)]
         # a bpchar subject keeps its padding (bpcharregexeq); a bpchar pattern is stripped (bpchar.md §7)

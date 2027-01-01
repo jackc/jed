@@ -11,6 +11,7 @@ module JedNative
     AMBIGUOUS_OPERATOR_HINT = 'Could not choose a best candidate operator. You might need to add explicit type casts.'
     RECURSIVE_TYPE_HINT = 'Cast the output of the non-recursive term to the correct type.'
     SUBQUERY_KINDS = %i[subquery exists array_query].freeze
+    SELECTIONS = %i[field field_star subscript].freeze
     REFERENCE_ERRORS = %w[42702 42703 42P01 42P09 42P10].freeze
     BOOLEAN_TYPES = %w[boolean unknown null].freeze
     UNTYPED = %w[unknown null].freeze
@@ -38,7 +39,7 @@ module JedNative
         when '42883'
           return if error.position || error.placed || !error.subject
           error.position, ordering = KeyLocation.new(self, statement).find
-          error.hint ||= KeyLocation::ORDERING_HINT if ordering
+          error.hint = (KeyLocation::ORDERING_HINT if ordering) if error.position
         when '42P10'
           error.position ||= NameHints.new(self, statement).barred_reference if error.detail
         end
@@ -67,8 +68,14 @@ module JedNative
     end
 
     def place_error(error, node, columns)
-      return if error.placed || !node.is_a?(Hash) || !(position = SourcePosition.of(node)) || SUBQUERY_KINDS.include?(node[:kind])
-      error.placed = true
+      return if error.placed || !node.is_a?(Hash) || SUBQUERY_KINDS.include?(node[:kind])
+      # A key of a subquery that has no operator is found where the statement ends.
+      return if error.subject && error.sqlstate == '42883' && (node[:query] || node[:right].is_a?(Hash) && node[:right][:query])
+
+      position = SourcePosition.of(node)
+      # The error of a field or an element has no place, and what is around it does not claim it.
+      error.placed = true if position || SELECTIONS.include?(node[:kind])
+      return unless position
       return if error.position || error.sqlstate == '54001'
       error.hint ||= resolution_hint(error, node, columns)
       error.position = resolution_position(error, node, columns, position)
@@ -122,7 +129,8 @@ module JedNative
       return error if error.position || error.placed
       left, right = output_expression(statement[:left], index), output_expression(statement[:right], index)
       if %w[42804 42846].include?(error.sqlstate)
-        error.position = expression_location(right, []) if right
+        # A column of VALUES is not written in any one place.
+        error.position = expression_location(right, []) if right && first_arm(statement[:right])[:kind] != :values
       else
         literal = [left, right].compact.find { |node| text_literal_error?(error, node) && Types.untyped_string?(node) }
         error.position = SourcePosition.of(literal) if literal
@@ -131,10 +139,15 @@ module JedNative
       error
     end
 
+    def first_arm(query)
+      query = query[:left] while %i[set_operation setop].include?(query[:kind])
+      query
+    end
+
     # The expression of a query's output column, in the first arm of a set operation. A column of a `*`
     # is the star.
     def output_expression(query, index)
-      query = query[:left] while %i[set_operation setop].include?(query[:kind])
+      query = first_arm(query)
       return query[:rows]&.first&.[](index) if query[:kind] == :values
       (query[:columns] || query[:returning] || []).each do |item|
         return item[:expr] if index.zero? && !%i[star field_star].include?(item[:expr][:kind])
@@ -241,20 +254,22 @@ module JedNative
       at && expression_location(nodes[at], columns)
     end
 
-    # Unifying a longer prefix never undoes a mismatch.
     def first_mismatch(expressions)
       typed = expressions.map { |expression| Types.normalize(expression.type) }
       first = typed.find { |type| !UNTYPED.include?(type) }
       kind = first&.end_with?('[]')
       other = first && typed.index { |type| !UNTYPED.include?(type) && type.end_with?('[]') != kind }
-      return other if other
-      count = (1..expressions.length).bsearch do |length|
+      # A scalar among arrays comes before arrays that do not unify (types.md §4).
+      return other if other && kind
+
+      # Unifying a longer prefix never undoes a mismatch.
+      count = (1..(other || expressions.length)).bsearch do |length|
         site_common_type(expressions.first(length).map { |expression| expression.dup })
         false
       rescue Error
         true
       end
-      count && count - 1
+      count ? count - 1 : other
     end
 
     def operand_type(node, columns) = Types.normalize(operand_expression(node, columns).type)
@@ -262,7 +277,8 @@ module JedNative
     def operand_expression(node, columns)
       uncharged { compile(node, columns) }
     rescue Error
-      Expression.new(kind: :literal, type: 'unknown')
+      # A cast has its type whatever the parameter in it is.
+      Expression.new(kind: :literal, type: node[:kind] == :cast ? Types.normalize(node[:type]) : 'unknown')
     end
 
     # Placing an error reads the statement again, which no meter sees.
@@ -299,6 +315,8 @@ module JedNative
       when '42883'
         case node[:kind]
         when :call, :function, :srf
+          return if error.subject # A DISTINCT argument's type has no operator; the function is there.
+
           node[:name] == 'nullif' ? OPERATOR_HINT : FUNCTION_HINT
         when :unary then PREFIX_HINT
         when :binary, :in, :between, :quantified

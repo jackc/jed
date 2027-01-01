@@ -366,7 +366,7 @@ module JedNative
         end
         expression.type = types.include?('bytea') ? 'bytea' : 'text'
       elsif %w[min max].include?(name)
-        require_ordering(types.first, expression.args.first.instance_variable_get(:@record_fields))
+        require_ordering(types.first, expression.args.first.instance_variable_get(:@record_fields), hint: ErrorPositions::FUNCTION_HINT)
       end
       expression.args.each { |arg| require_equality(arg.type, arg.instance_variable_get(:@record_fields)) } if node[:distinct]
       expression.type = %w[f32 f64].include?(types.first) ? 'f64' : 'decimal' if MOMENTS.include?(name)

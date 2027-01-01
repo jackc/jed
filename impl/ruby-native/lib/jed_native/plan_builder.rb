@@ -248,10 +248,18 @@ module JedNative
       end
       condition = pairs.map { |left, right| { kind: :binary, op: '=', left: slot_node(left), right: slot_node(right) } }
                        .reduce { |left, right| { kind: :binary, op: 'and', left: left, right: right } }
-      on = compile_filter(condition, scope)
+      on = compile_join_columns(condition, scope)
       pairs.each { |pair| hide = kind == :right ? pair[0] : pair[1]; scope[hide] = scope[hide].merge(qualified_only: true) }
       merged = pairs.map { |left, right| kind == :right ? right : left }
       [merged + (left_star - pairs.map(&:first)) + (right_star - pairs.map(&:last)), on]
+    end
+
+    # The comparisons of a USING are written nowhere, but have the hint of an operator.
+    def compile_join_columns(condition, scope)
+      compile_filter(condition, scope)
+    rescue Error => error
+      error.hint ||= ErrorPositions::OPERATOR_HINT if error.sqlstate == '42883'
+      raise
     end
 
     def slot_node(slot) = { kind: :column, native_ordinal: slot }

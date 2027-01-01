@@ -39,6 +39,7 @@ module JedNative
           return Expression.new(kind: :composite_construct, type: target, args: args)
         end
         if @types[target] && (source_type == 'record' || @types[source_type] && source_type != target) || (@types[source_type] || source_type == 'record') && !(@types[target] || %w[text bpchar].include?(target) || target == source_type)
+          compile(child, columns) # A cast within it that is refused comes first.
           raise Error.new('42846', 'composite cast is not supported for these types')
         end
         if @types[target] && child[:kind] == :literal && ['text', 'unknown', target].include?(child[:type]) && child[:value].is_a?(String)
