@@ -602,8 +602,8 @@ module JedNative
       statement = statement.merge(columns: frame[:aliases].map { |item| { alias: item[:name], expr: item[:expr] } }) if plan.aggregate
       # A key's collation is settled before the outputs are held to the keys.
       query_columns(statement) if statement[:group_by] && @engine.send(:labeled_collations?)
-      # A call no aggregate matches is reported before the columns it reads.
-      frame[:aliases].each { |item| compile(item[:expr], scope) if within_group?(item[:expr]) }
+      # A call that its clauses do not fit is reported before the columns it reads.
+      frame[:aliases].each { |item| compile(item[:expr], scope) if call_first?(item[:expr]) } if plan.aggregate
       hold_to_groups(plan, statement, scope)
       plan.group_keys, plan.group_expressions, plan.group_sets = [], [], []
       plan.aggregates, plan.groupings = [], []
@@ -671,13 +671,18 @@ module JedNative
       raise
     end
 
-    def within_group?(node)
+    def call_first?(node)
       pending = [node]
       while (current = pending.pop)
         if current.is_a?(Array)
           current.each { |child| pending << child if child.is_a?(Hash) || child.is_a?(Array) }
         elsif current.is_a?(Hash)
-          return true if current[:within_group]
+          return true if current[:within_group] || current[:over]
+          if current[:kind] == :call && !Functions.aggregate_call?(current)
+            clauses = current[:distinct] || current[:filter] || !(current[:order_by] || []).empty?
+            return true if clauses || WindowExecution::WINDOW_ARITIES.key?(current[:name])
+          end
+
           current.each { |key, child| pending << child if key != :query && (child.is_a?(Hash) || child.is_a?(Array)) }
         end
       end

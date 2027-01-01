@@ -1,6 +1,6 @@
 # An aggregate, a GROUPING or a window call that stands where none may is refused when the statement is
 # resolved, whether or not there is a row (aggregates.md, window.md). Codes verified against PostgreSQL 18.
-# requires: ddl.create_table, ddl.primary_key, ddl.check, ddl.column_default, ddl.generated_column, types.domain, ddl.alter_table, ddl.index_partial, dml.update, dml.delete, dml.returning, query.select, query.distinct_on, query.where_eq, query.comparison_order, query.aggregates, query.aggregate_filter, query.group_by, query.grouping_sets, query.window, query.window_aggregate, query.window_aggregate_filter, types.i32
+# requires: ddl.create_table, ddl.primary_key, ddl.check, ddl.column_default, ddl.generated_column, types.domain, ddl.alter_table, ddl.index_partial, dml.update, dml.delete, dml.returning, query.select, query.distinct_on, query.where_eq, query.comparison_order, query.aggregates, query.aggregate_filter, query.group_by, query.grouping_sets, query.window, query.window_aggregate, query.window_aggregate_filter, types.i32, func.abs, func.json_object_agg
 
 statement ok
 CREATE TABLE t (id i32 PRIMARY KEY, v i32)
@@ -67,3 +67,30 @@ CREATE DOMAIN d AS i32 DEFAULT rank() OVER ()
 
 statement error 42803
 CREATE DOMAIN d AS i32 DEFAULT GROUPING(1)
+
+# A call that its clauses do not fit, before an ungrouped column
+statement error 42809
+SELECT lead(id, 1) FROM t GROUP BY v
+
+statement error 42809
+SELECT abs(id) FILTER (WHERE true) FROM t GROUP BY v
+
+statement error 42883
+SELECT row_number(id) OVER () FROM t GROUP BY v
+
+statement error 0A000
+SELECT lead(id) FILTER (WHERE true) OVER () FROM t GROUP BY v
+
+# A window function takes no FILTER, called with * too
+statement error 0A000
+SELECT rank(*) FILTER (WHERE true) OVER () FROM t
+
+# Without OVER the arguments of a window function are looked up before its clauses
+statement error 42883
+SELECT row_number(v) FILTER (WHERE true) FROM t
+
+statement error 42883
+SELECT abs(v) WITHIN GROUP (ORDER BY v) FILTER (WHERE true) FROM t
+
+statement error 0A000
+SELECT json_object_agg(DISTINCT id, v) OVER () FROM t

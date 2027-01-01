@@ -37,9 +37,9 @@ module JedNative
         compile(node.except(:over), columns)
         raise Error.new('42809', "#{name} is not a window function or aggregate")
       end
+      refuse_window_clauses(node)
       # The JSON object aggregates have no window form.
       raise Error.new('42883', "window function #{name} does not exist") if name.match?(/\Ajsonb?_object_agg/)
-      refuse_window_clauses(node)
       refuse_window(node[:args], columns, 'window function calls cannot be nested')
       result = super
       validate_window_arguments(name, node[:args], result.args) if WINDOW_ARITIES.key?(name)
@@ -50,7 +50,7 @@ module JedNative
     def refuse_window_clauses(node)
       raise Error.new('0A000', 'DISTINCT window aggregates are not supported') if node[:distinct]
       raise Error.new('0A000', 'ordered window aggregate arguments are not supported') if node[:order_by] && !node[:order_by].empty?
-      if node[:filter] && !Functions.aggregate_call?(node)
+      if node[:filter] && WINDOW_ARITIES.key?(node[:name])
         raise Error.new('0A000', 'FILTER is only valid for aggregate window functions')
       end
     end

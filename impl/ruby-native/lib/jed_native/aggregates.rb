@@ -807,13 +807,14 @@ module JedNative
         raise Error.new('0A000', "#{clause} is not implemented for window functions") if clause && !node[:within_group]
         return
       end
-      return if Functions.aggregate_call?(node)
-      raise Error.new('42809', "#{clause} specified, but #{name} is not an aggregate function") if clause
+      # Without OVER the count of a window function's arguments comes before its clauses.
+      return if Functions.aggregate_call?(node) || WindowExecution::WINDOW_ARITIES.key?(name)
+      raise Error.new('42809', "#{clause} specified, but #{name} is not an aggregate function") if clause && !node[:within_group]
       return if host_function_name?(name)
       if node[:within_group]
         # Lookup counts the keys after the arguments.
         keys = node[:within_group].map { |order| order[:expr] }
-        compile(node.except(:within_group, :over).merge(args: node[:args] + keys), columns)
+        compile(node.except(:within_group, :filter, :over).merge(args: node[:args] + keys), columns)
         raise Error.new('42809', "WITHIN GROUP specified, but #{name} is not an aggregate function")
       end
       compile(node.except(:over), columns)
