@@ -903,12 +903,9 @@ module JedNative
       loop do
         if minimum <= 30 && (at?('is') || at?('between') || at?('in') || at?('like') || at?('ilike') || similar_to?(0) ||
                               (at?('not') && (%w[in between like ilike].any? { |word| at?(word, 1) } || similar_to?(1))))
-          if compared && (compared == :distinct || !boolean_test?)
-            # IS that begins no predicate is a label.
-            break if at?('is') && %w[not null distinct json true false unknown].none? { |word| at?(word, 1) }
-            advance if at?('is')
-            syntax('comparison predicates cannot be chained')
-          end
+          # No operator reads a comparison as its left operand but a boolean test (grammar.ebnf).
+          break if compared && (compared == :distinct || !boolean_test?)
+
           @left_tokens = @index - start
           chain = rung == 30 ? chain + 1 : 0
           rung = 30
@@ -916,7 +913,7 @@ module JedNative
           at = @index
           left = placed(predicate(left), at)
           compared = left[:kind] == :binary && left[:op].end_with?('distinct from') ? :distinct : true
-        elsif minimum <= 65 && at?('at') && at?('time', 1) && at?('zone', 2)
+        elsif minimum <= 65 && !compared && at?('at') && at?('time', 1) && at?('zone', 2)
           at = @index
           @index += 3
           chain = 0 unless rung == 65
@@ -929,7 +926,8 @@ module JedNative
           precedence = PRECEDENCE[op]
           precedence ||= 40 if generic_operator?
           break unless precedence && precedence >= minimum
-          syntax('comparison operators cannot be chained') if precedence == 30 && compared
+          break if precedence >= 30 && compared
+
           compared = precedence == 30 if precedence <= 30
           chain = rung == precedence ? chain + 1 : (precedence == 30 ? 0 : 1)
           rung = precedence
@@ -1900,7 +1898,6 @@ module JedNative
           expect('null')
           column[:nullable] = false
         elsif accept('default')
-          generation_conflict(column, 'both default and generation expression') if column[:generated]
           semantic('42601', 'multiple defaults or identity clauses') if column[:default] || column[:identity] || %w[smallserial serial bigserial serial2 serial4 serial8].include?(type)
           column[:default] = written { expression }
         elsif accept('unique')
@@ -1916,12 +1913,17 @@ module JedNative
         elsif at?('generated') && generation_clause?
           generation_definition(column)
         elsif accept('generated')
-          generation_conflict(column, 'both identity and generation expression') if column[:generated]
-          semantic('42601', 'multiple defaults or identity clauses') if column[:identity] || column[:default] || %w[smallserial serial bigserial serial2 serial4 serial8].include?(type)
-          column[:identity] = identity_definition
+          identity = identity_definition
+          generation_conflict(column, 'multiple identity specifications') if column[:identity]
+          semantic('42601', 'multiple defaults or identity clauses') if column[:default] || %w[smallserial serial bigserial serial2 serial4 serial8].include?(type)
+          column[:identity] = identity
         else
           break
         end
+      end
+      if column[:generated]
+        generation_conflict(column, 'both default and generation expression') if column[:default]
+        generation_conflict(column, 'both identity and generation expression') if column[:identity]
       end
       column
     end
@@ -1977,12 +1979,10 @@ module JedNative
       expect('(')
       expr = written { expression }
       expect(')')
-      generation_conflict(column, 'multiple generation clauses specified') if column[:generated]
-      generation_conflict(column, 'both default and generation expression') if column[:default]
-      generation_conflict(column, 'both identity and generation expression') if column[:identity]
       # The bare form is VIRTUAL, PostgreSQL 18's default (generated-columns.md §1).
-      stored = accept('stored')
-      accept('virtual') unless stored
+      stored = at?('stored')
+      generation_conflict(column, 'multiple generation clauses') if column[:generated]
+      advance if stored || at?('virtual')
       column[:generated] = expr
       column[:virtual] = true unless stored
     end

@@ -2994,3 +2994,50 @@ run: SELECT NULL << 1::i16
 code: 42725
 position: 13
 hint: Could not choose a best candidate operator. You might need to add explicit type casts.
+
+# jed: a comparison or a predicate is a left operand of no operator but a boolean test.
+case: IS NULL is no left operand of +
+run: SELECT 1 IS NULL + 1
+code: 42601
+position: 18
+
+case: IN is no left operand of ||
+run: SELECT 1 IN (1, 2) || 'x'
+code: 42601
+position: 20
+
+case: = is no left operand of =
+run: SELECT 1 = 1 = true
+code: 42601
+position: 14
+
+case: IS NULL is no left operand of IN
+run: SELECT 1 IS NULL IN (true)
+code: 42601
+position: 21
+
+case: BETWEEN is no left operand of IS DISTINCT FROM
+run: SELECT 1 BETWEEN 0 AND 2 IS DISTINCT FROM true
+code: 42601
+position: 29
+
+# jed: the clauses of a column are held against each other once they are read.
+case: a default and a generation expression
+run: CREATE TABLE g (a i32, b i32 DEFAULT 1 GENERATED ALWAYS AS (a) STORED)
+code: 42601
+position: 70
+
+case: two generation expressions
+run: CREATE TABLE g (a i32, b i32 GENERATED ALWAYS AS (a) STORED GENERATED ALWAYS AS (a) STORED)
+code: 42601
+position: 85
+
+case: an identity and a generation expression
+run: CREATE TABLE g (a i32, b i32 GENERATED ALWAYS AS IDENTITY GENERATED ALWAYS AS (a) STORED)
+code: 42601
+position: 89
+
+case: two identities
+run: CREATE TABLE g (a i32, b i32 GENERATED ALWAYS AS IDENTITY GENERATED ALWAYS AS IDENTITY)
+code: 42601
+position: 87
