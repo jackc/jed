@@ -1,5 +1,5 @@
 # Resident group state, replay order and the materialization fence.
-# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.order_by, query.order_by_pk_scan, query.limit, query.derived_table, query.cte, query.table_alias, query.aggregates, query.group_by, query.group_by_expr, expr.arithmetic, types.i32, resource.cost_metering, resource.cost_limit, resource.query_memory, error.overflow_trap
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.order_by, query.order_by_pk_scan, query.limit, query.derived_table, query.cte, query.table_alias, query.aggregates, query.aggregate_filter, query.group_by, query.group_by_expr, expr.arithmetic, types.i32, resource.cost_metering, resource.cost_limit, resource.query_memory, error.overflow_trap
 
 statement ok
 CREATE TABLE pipe_g (id i32 PRIMARY KEY, x i32)
@@ -22,6 +22,53 @@ SELECT k,sum(v) FROM (SELECT id%2 AS k,x+1 AS v FROM pipe_g) d GROUP BY k ORDER 
 # max_cost: 33
 statement error 54P01
 SELECT k,sum(v) FROM (SELECT id%2 AS k,x+1 AS v FROM pipe_g) d GROUP BY k ORDER BY k
+
+# A FILTER keeps no input either. The key 0 has a group though its only row
+# before the LIMIT fails the FILTER of each aggregate.
+# max_query_memory_bytes: 256
+# cost: 65
+query III nosort
+SELECT k,count(*) FILTER (WHERE v>3),sum(v) FILTER (WHERE k=1) FROM (SELECT id%2 AS k,x+1 AS v FROM pipe_g LIMIT 3) d GROUP BY k ORDER BY k
+----
+0
+0
+NULL
+1
+2
+12
+
+# The same from the other end of the table, after an OFFSET.
+# max_query_memory_bytes: 256
+# cost: 66
+query III nosort
+SELECT k,count(*) FILTER (WHERE v>3),sum(v) FILTER (WHERE k=1) FROM (SELECT id%2 AS k,x+1 AS v FROM pipe_g ORDER BY id DESC LIMIT 3 OFFSET 2) d GROUP BY k ORDER BY k
+----
+0
+1
+NULL
+1
+1
+8
+
+# An operand runs only on the rows its FILTER takes, and a FILTER only on those before the LIMIT.
+query II nosort
+SELECT k,sum(1/v) FILTER (WHERE v>0) FROM (SELECT id%2 AS k,x-3 AS v FROM pipe_g LIMIT 3) d GROUP BY k ORDER BY k
+----
+0
+NULL
+1
+0
+
+query II nosort
+SELECT k,count(*) FILTER (WHERE 1/(x-4)<1) FROM (SELECT id%2 AS k,x FROM pipe_g LIMIT 3) d GROUP BY k ORDER BY k
+----
+0
+0
+1
+2
+
+statement error 22012
+SELECT k,count(*) FILTER (WHERE 1/(x-4)<1) FROM (SELECT id%2 AS k,x FROM pipe_g LIMIT 4) d GROUP BY k
 
 # No empty group is reserved.
 # max_query_memory_bytes: 1
