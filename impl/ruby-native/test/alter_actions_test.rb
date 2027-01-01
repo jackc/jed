@@ -83,6 +83,20 @@ module NativeAlterActionTests
     error('42830', 'a partial index is no key') { session.execute('ALTER TABLE p ADD COLUMN y i32 REFERENCES p (z)') }
   end
 
+  # A file lists its exclusions apart from its keys, so the order in which they were defined is lost.
+  def test_key_before_exclusion(path)
+    updated = lambda do |database|
+      error('23505', 'a key and an exclusion') { database.session.execute('UPDATE x SET a = 36') }
+    end
+    JedNative.open(path) do |database|
+      database.session.execute('CREATE TABLE x (a i32 UNIQUE)')
+      database.session.execute('ALTER TABLE x ADD CONSTRAINT n EXCLUDE USING gist (a WITH =)')
+      database.session.execute('INSERT INTO x VALUES (1), (2)')
+      updated.call(database)
+    end
+    JedNative.open(path, &updated)
+  end
+
   def run
     actions = %i[test_equal_rows test_column_changed_again test_key_dropped_with_its_column test_earlier_actions_count
                  test_references]
@@ -94,6 +108,7 @@ module NativeAlterActionTests
         equal([[nil, nil]], database.session.query('SELECT * FROM e').rows, 'reopened')
         equal([[3]], database.session.query('SELECT * FROM c').rows, 'reopened')
       end
+      test_key_before_exclusion(path)
     end
     puts 'ruby-native ALTER TABLE: combined actions and the writes after them'
   end

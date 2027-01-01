@@ -7,23 +7,21 @@ module JedNative
   module PagedConstraints
     ExclusionCheck = Struct.new(:name, :expressions, :operators, :predicate)
 
-    # The keys and exclusions of a table. Its checks and foreign keys belong to the callers.
+    # The keys and exclusions of a table. Its checks and foreign keys belong to the callers. The keys
+    # come first, whatever the order of the definitions: a file keeps none between the two kinds.
     def validate_rows(table, rows)
       return if table[:constraints].empty? && table[:indexes].empty?
       columns = table_columns(table)
       table[:constraints].each do |constraint|
-        case constraint[:kind]
-        when :primary_key, :unique
-          ordinals = constraint[:columns].map { |name| columns.index { |column| column[:name] == name } }
-          check_unique_key(table, rows, constraint) { |row| ordinals.map { |ordinal| row[ordinal] } }
-        when :exclude
-          check_exclusion(table, rows, constraint, columns)
-        end
+        next unless %i[primary_key unique].include?(constraint[:kind])
+        ordinals = constraint[:columns].map { |name| columns.index { |column| column[:name] == name } }
+        check_unique_key(table, rows, constraint) { |row| ordinals.map { |ordinal| row[ordinal] } }
       end
       table[:indexes].each do |index|
         verify_host_dependencies(index[:host_deps], "index #{index[:name]}")
         check_unique_index(table, rows, index, columns) if index[:unique]
       end
+      table[:constraints].each { |constraint| check_exclusion(table, rows, constraint, columns) if constraint[:kind] == :exclude }
     end
 
     # The table without the keys that an UPDATE of the columns `ordinals` leaves as they were, in which
