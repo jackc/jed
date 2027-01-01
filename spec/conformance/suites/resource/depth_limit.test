@@ -12,7 +12,7 @@
 # suite is the cross-core contract (it is jed-specific, so it is NOT oracle-checked). The
 # over-limit statements below are nested 300 deep (> 256); each aborts at PARSE time, so no rows
 # are produced and no cost is metered. Ordinary, modestly-nested SQL is unaffected.
-# requires: query.constant_folding, ddl.create_table, ddl.primary_key, ddl.check, dml.insert, query.select, query.union, query.setop_parenthesized, query.subquery_scalar, query.subquery_in, types.array, types.boolean, expr.array_subscript, query.join_inner, query.table_alias, query.join_parenthesized, expr.arithmetic, types.array, types.i32, resource.depth_limit, resource.cost_metering
+# requires: query.constant_folding, ddl.create_table, ddl.primary_key, ddl.check, dml.insert, query.select, query.union, query.setop_parenthesized, query.subquery_scalar, query.subquery_in, types.array, types.boolean, expr.array_subscript, query.join_inner, query.table_alias, query.join_parenthesized, expr.arithmetic, types.i32, resource.depth_limit, resource.cost_metering
 
 
 statement ok
@@ -103,13 +103,6 @@ query B
 SELECT (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = (true = true))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))
 ----
 true
-
-# A chain at one precedence adds one level for each operator, and it has ended where a chain at
-# another begins: 200 multiplications, then 100 additions.
-query I
-SELECT 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1
-----
-101
 
 # The subquery of an IN is a level, and so is the expression that it selects.
 query B

@@ -129,8 +129,31 @@ module NativeAccrualTests
     end
   end
 
+  # The ceiling is tested before each lookup of a join, also where none of them finds a row, and before
+  # what is left of an expression after a subquery, as in Go and Rust. The shared corpus holds none of
+  # these: TypeScript runs the join to its end, and whether a statement that costs exactly its ceiling may
+  # finish is a matter of where a core looks.
+  def tested_before_more_work
+    JedNative.memory do |db|
+      session = db.session
+      session.execute('CREATE TABLE probes (id i32 PRIMARY KEY, k i32)')
+      session.execute('INSERT INTO probes SELECT g, 1000 + g FROM generate_series(1, 20) g')
+      session.execute('CREATE TABLE looked (id i32 PRIMARY KEY, v i32)')
+      session.execute('INSERT INTO looked SELECT g, g FROM generate_series(1, 40) g')
+      { 'SELECT a.id, b.id FROM probes a JOIN looked b ON b.id = a.k' => [41, 24],
+        'SELECT CASE WHEN (SELECT b.k = 6 FROM probes b WHERE b.id = a.id) THEN 1 END FROM probes a WHERE a.id = 1' => [11, 11],
+        'SELECT greatest(k, 1, (SELECT b.k FROM probes b WHERE b.id = a.id)) FROM probes a WHERE a.id = 1' => [10, 10] }.each do |sql, (cost, ceiling)|
+        session.max_cost = 0
+        check(session, sql => [nil, cost])
+        session.max_cost = ceiling
+        check(session, sql => ['54P01', ceiling])
+      end
+    end
+  end
+
   def run
     ceilings
+    tested_before_more_work
     failing_folds
     overflowing_moments
     unknown_units

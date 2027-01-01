@@ -18,6 +18,8 @@ module DeepStatementTest
     'common tables' => ["#{nested('WITH x AS (', 'SELECT a FROM t', ') SELECT a FROM x', 40)}", [[1]]],
     'set operations' => ["SELECT a FROM t UNION ALL #{nested('(SELECT a FROM t UNION ALL ', 'SELECT 2', ')', 60)}", [[1]] * 61 + [[2]]],
     'CASE' => ["SELECT #{nested('CASE WHEN true THEN ', 'a', ' END', 240)} FROM t", [[1]]],
+    # A chain at one precedence ends where a chain at another begins, as in the other cores.
+    'operator chains' => ["SELECT a#{' * 1' * 200}#{' + 1' * 100} FROM t", [[101]]],
     'calls' => ["SELECT #{nested('abs(', 'a', ')', 240)} FROM t", [[1]]],
     'conditions' => ["SELECT a FROM t WHERE #{nested('(a = 1 AND ', 'true', ')')}", [[1]]],
     'records' => ["SELECT count(*) FROM (SELECT #{nested('ROW(', 'a', ')')} FROM t) d", [[1]]]
