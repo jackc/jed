@@ -281,3 +281,26 @@ u
 z
 3
 w
+
+# A key that a clause deletes is held by its references before the action of another clause's update
+# could let them go.
+statement ok
+CREATE TABLE two_keys (id i32 PRIMARY KEY, u i32 UNIQUE)
+
+statement ok
+CREATE TABLE held (id i32 PRIMARY KEY, x i32, FOREIGN KEY (x) REFERENCES two_keys (id), FOREIGN KEY (x) REFERENCES two_keys (u) ON UPDATE SET NULL)
+
+statement ok
+INSERT INTO two_keys VALUES (1, 2), (2, 1)
+
+statement ok
+INSERT INTO held VALUES (1, 1)
+
+statement error 23503
+MERGE INTO two_keys t USING (VALUES (1), (2)) s(k) ON t.id = s.k WHEN MATCHED AND s.k = 1 THEN DELETE WHEN MATCHED THEN UPDATE SET u = 9
+
+query II
+SELECT * FROM held
+----
+1
+1

@@ -683,6 +683,8 @@ module JedNative
       unless actions.empty?
         @tables[t[:name]] = t.merge(rows: rows, rowids: rows.rowids, next_rowid: next_id)
         enforce_references(t, actions.select { |kind, *| kind == :delete }.map { |_, old_row, *| [old_row, nil] }, :delete)
+        # The checks of the deleted rows come before an action of the updated ones.
+        settle_queued_references unless @underway.cte_mutation
         enforce_references(t, actions.select { |kind, *| kind == :update }.map { |_, old_row, new_row, _| [old_row, new_row] }, :update)
         rows_changed(t)
       end
