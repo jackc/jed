@@ -4,7 +4,7 @@
 # write through a view after its WHERE and its assignments. That SELECT DISTINCT orders by its outputs
 # comes last, as it does for an aggregate. As in PostgreSQL.
 # Format: ../../../design/conformance.md.
-# requires: ddl.create_table, ddl.view, ddl.primary_key, dml.update, dml.delete, dml.returning, query.select, query.cte, query.values_query, query.group_by, query.having, query.distinct, query.distinct_on, query.order_by, query.aggregates, query.window, types.i32, types.text, types.date
+# requires: ddl.create_table, ddl.view, ddl.primary_key, dml.insert, dml.insert_column_list, dml.insert_multi_row, dml.insert_on_conflict, query.join_inner, dml.update, dml.delete, dml.returning, query.select, query.cte, query.values_query, query.group_by, query.having, query.distinct, query.distinct_on, query.order_by, query.aggregates, query.window, types.i32, types.text, types.date
 
 statement ok
 CREATE TABLE m (id i32 PRIMARY KEY, v text, d date)
@@ -128,3 +128,34 @@ SELECT id FROM m WHERE nope = 1 GROUP BY id ORDER BY id + v
 # A rank without OVER groups no rows
 statement error 42809
 SELECT id, rank() FROM m
+
+# A call that may not stand where it is comes after what is wrong to its left
+statement error 42883
+SELECT id FROM m WHERE lower(id) = 'a' AND sum(id) = 1
+
+statement error 42803
+SELECT 1 FROM m JOIN m n ON sum(m.id) = 1 AND lower(m.id) = 'a'
+
+statement error 42803
+DELETE FROM m WHERE sum(id) = 1 AND nope = 1
+
+statement error 42803
+DELETE FROM m WHERE id = 1 RETURNING sum(id), nope
+
+statement error 42803
+UPDATE m SET id = sum(id), v = nope
+
+statement error 42703
+VALUES (nope), (sum(1))
+
+statement error 42703
+INSERT INTO m (id, v) VALUES (nope, max('a'))
+
+statement error 42P01
+INSERT INTO nope VALUES (sum(1))
+
+statement error 42703
+INSERT INTO m (nope) VALUES (sum(1))
+
+statement error 42703
+INSERT INTO m (id, v) VALUES (1, 'a') ON CONFLICT (id) DO UPDATE SET v = nope, d = max(m.d)

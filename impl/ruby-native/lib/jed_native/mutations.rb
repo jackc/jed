@@ -229,6 +229,7 @@ module JedNative
       arbiters = conflict_arbiters(t, conflict)
       return [arbiters, planned.assignments, planned.conflict_filter] if planned
       scope = table_columns(t, stmt[:alias] || t[:name]) + table_columns(t, 'excluded').map { |column| column.merge(qualified_only: true) }
+      reject_row_functions([conflict[:assignments], conflict[:where]], scope)
       [arbiters, resolve_assignments(t, conflict[:assignments] || [], scope), compile_source_order_filter(conflict[:where], scope)]
     end
 
@@ -243,6 +244,7 @@ module JedNative
         unless stmt[:default_values] || input.length == indices.length
           raise Error.new('42601', 'INSERT column count mismatch')
         end
+        reject_row_functions(input, [])
         input.each_with_index.map do |node, position|
           compile_slot(node, literals) unless defaulted[position] || node[:kind] == :default
         end
@@ -347,7 +349,6 @@ module JedNative
     # What an INSERT may not say, whatever its values are.
     def check_insert(stmt)
       return rewrite_view_mutation(stmt, :insert) { |rewritten| check_insert(rewritten) } if plain_view?(stmt[:table])
-      reject_row_functions([stmt[:rows], stmt[:on_conflict]])
       t = table(stmt[:table])
       names = stmt[:columns] || t[:columns].map { |column| column[:name] }
       refuse_always_columns(t, stmt, mutation_target_indices(t, names, SourcePosition.part(names, :names)))
@@ -600,8 +601,8 @@ module JedNative
         scope += table_columns(t, aliases[version]).map { |column| row_version_column(column, version, presence) }
       end
       projections = expand_stars(stmt[:returning], scope)
+      reject_row_functions(projections.map { |projection| projection[:expr] }, scope)
       expressions = projections.map { |projection| fold_constants(compile(projection[:expr], scope)) }
-      reject_row_functions(projections.map { |projection| projection[:expr] })
       mark_nested_checkpoints(expressions)
       columns = projections.zip(expressions).map { |p, e| { name: p[:alias] || expression_name(p[:expr]), type: e.type } }
       [scope, expressions, columns]

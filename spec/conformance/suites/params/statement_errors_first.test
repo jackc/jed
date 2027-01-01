@@ -1,6 +1,6 @@
 # A literal that its type does not read, or a clause that a window call may not have, is an error of the
 # statement: it comes before a parameter whose value has the wrong type. PostgreSQL reports it on PREPARE.
-# requires: harness.params, ddl.create_table, ddl.primary_key, query.select, query.window, query.window_aggregate, query.aggregates, query.comparison_order, cast.explicit, cast.string_literal, types.i32, types.date, types.range
+# requires: harness.params, ddl.create_table, ddl.primary_key, query.select, query.join_inner, dml.update, dml.delete, func.array_quantified, query.window, query.window_aggregate, query.aggregates, query.comparison_order, cast.explicit, cast.string_literal, types.i32, types.date, types.range
 
 statement ok
 CREATE TABLE t (id i32 PRIMARY KEY, v i32)
@@ -24,3 +24,32 @@ SELECT $1::i32, sum(DISTINCT v) OVER () FROM t
 # The clause comes before the place of the call.
 statement error 0A000
 SELECT id FROM t WHERE sum(DISTINCT v) OVER () > 1
+
+# What a parameter's own expression gets wrong comes in its place among the other errors.
+# params: 1
+statement error 42703
+SELECT nope, abs($1) FROM t
+
+# params: 1
+statement error 42P01
+SELECT abs($1) FROM t JOIN t u ON x.v = 1
+
+# params: 1
+statement error 42703
+SELECT nope FROM t WHERE abs($1) = 1
+
+# params: 1
+statement error 42703
+SELECT nope FROM t WHERE v = $1 AND v
+
+# params: 1
+statement error 42809
+SELECT $1 = ANY(v), lower(v) FROM t
+
+# params: 1
+statement error 42703
+UPDATE t SET nope = 1 WHERE abs($1) = 1
+
+# params: 1
+statement error 42703
+DELETE FROM t WHERE nope = 1 AND abs($1) = 1

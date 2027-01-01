@@ -84,22 +84,41 @@ module JedNative
       if @statement[:kind].to_s.start_with?('create_', 'drop_', 'alter_') && !(@statement[:kind] == :create_table && @statement[:query])
         raise Error.new('42601', 'DDL does not accept parameters')
       end
-      # A later occurrence can constrain an earlier function or expression.
-      (@count + 1).times do
-        previous = @types.dup
-        @expression_types = {}.compare_by_identity
-        statement(@statement)
-        break if @types == previous
+      begin
+        # A later occurrence can constrain an earlier function or expression.
+        (@count + 1).times do
+          previous = @types.dup
+          resolve_types
+          break if @types == previous
+        end
+        @final = true
+        resolve_types
+      rescue Error => error
+        # This pass reads the clauses in its own order, and only the planner knows which error is the first.
+        raise statement_error(@final ? error : final_error || error) || error
       end
-      @final = true
-      @expression_types = {}.compare_by_identity
-      statement(@statement)
       if @types.include?(UNKNOWN)
         error = Error.new('42P18', 'could not determine parameter type')
         raise statement_error || error
       end
       self
     end
+
+    def resolve_types
+      @expression_types = {}.compare_by_identity
+      statement(@statement)
+    end
+    private :resolve_types
+
+    # The first error once no later occurrence can give a parameter its type.
+    def final_error
+      @final = true
+      resolve_types
+      nil
+    rescue Error => error
+      error
+    end
+    private :final_error
 
     # The values of one execution. A statement that does not resolve reports
     # that before anything about its values.
@@ -153,12 +172,14 @@ module JedNative
       end
     end
 
-    # The error of a statement that names, types or literals do not let resolve.
-    def statement_error
+    # The error of a statement that names, types or literals do not let resolve. A parameter
+    # left without a type by `untyped` has that error.
+    def statement_error(untyped = nil)
       return unless Engine::PLANNED_KINDS.include?(@statement[:kind])
-      state = %i[@params @native_binding_types @native_binding_active @cost].to_h { |name| [name, @engine.instance_variable_get(name)] }
+      state = %i[@params @native_binding_types @native_binding_active @native_binding_error @cost].to_h { |name| [name, @engine.instance_variable_get(name)] }
       @engine.instance_variable_set(:@native_binding_types, @types)
       @engine.instance_variable_set(:@native_binding_active, true)
+      @engine.instance_variable_set(:@native_binding_error, untyped)
       # The values are unknown here: only what the statement says counts.
       @engine.instance_variable_set(:@params, Array.new(@count))
       @engine.send(:matview_populated_gate, @statement)
@@ -698,7 +719,11 @@ module JedNative
       when :quantified
         left = expression(node[:left], scope)
         right = expression(node[:right], scope, known?(left) && left != 'record' ? left + '[]' : nil)
-        expression(node[:left], scope, right[0...-2]) if right.end_with?('[]')
+        if right.end_with?('[]')
+          expression(node[:left], scope, right[0...-2])
+        elsif known?(right) && right != 'null' && !Types.untyped_string?(node[:right]) && !%i[param subquery].include?(node[:right][:kind])
+          raise Error.new('42809', 'op ANY/ALL (array) requires array on right side')
+        end
         'boolean'
       when :array
         args = node[:args] || node[:elements] || node[:values] || []
@@ -1245,6 +1270,8 @@ module JedNative
     def compile(node, columns)
       if node[:kind] == :param && @native_binding_types
         index = node[:index] - 1
+        raise @native_binding_error if @native_binding_error && @native_binding_types[index] == ParameterBindings::UNKNOWN
+
         return Expression.new(kind: :param, type: @native_binding_types[index], value: index)
       end
       super

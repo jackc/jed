@@ -4,13 +4,14 @@ module JedNative
   # Assignment admission is static even for an empty source. Only an untouched
   # bare literal in a plain SELECT projection inherits the destination's type.
   module MutationResolution
-    def reject_row_functions(expressions)
+    # The errors before such a call need the columns that the expressions read.
+    def reject_row_functions(expressions, columns = nil)
+      return refuse_calls(expressions, columns) if columns
       raise misplaced_aggregate(expressions, 'aggregate functions are not allowed here') if local_aggregate?(expressions) || grouping_call?(expressions)
       raise Error.new('42P20', 'window functions are not allowed here') unless window_nodes(expressions).empty?
     end
 
     def insert(statement)
-      reject_row_functions([statement[:rows], statement[:on_conflict]]) unless admitted_insert?(statement)
       query = statement[:query]
       return super unless query
       view = plain_view(statement[:table])

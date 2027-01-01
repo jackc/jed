@@ -108,30 +108,35 @@ module JedNative
     # Raises for an aggregate call or a GROUPING where none may stand.
     def refuse_aggregate(value, columns, message)
       return unless local_aggregate?(value) || grouping_call?(value)
-      resolve_names_before(value, columns) { |node| aggregate_or_grouping?(node) && !node[:over] }
+      resolve_before(value, columns) { |node| aggregate_or_grouping?(node) && !node[:over] }
       raise misplaced_aggregate(value, message)
     end
 
     # The same for a window call, whose own clauses come first.
     def refuse_window(value, columns, message)
       return if window_nodes(value).empty?
-      resolve_names_before(value, columns) { |node| node[:over] && refuse_window_clauses(node).nil? }
+      resolve_before(value, columns) { |node| node[:over] && refuse_window_clauses(node).nil? }
       raise Error.new('42P20', message)
     end
 
-    # An expression resolves from its outside in and from left to right, so a
-    # column or function that does not exist is reported before a misplaced call
-    # after it.
-    def resolve_names_before(value, columns)
-      pending = [value]
-      while (node = pending.shift)
-        next pending.unshift(*node) if node.is_a?(Array)
-        next if !node.is_a?(Hash) || %i[subquery exists array_query].include?(node[:kind])
-        break if node[:kind] == :call && yield(node)
-        compile(node, columns) if node[:kind] == :column || node[:kind] == :call && !known_function_name?(node[:name])
-        # An IN or a quantified comparison holds its subquery beside its operand.
-        pending.unshift(*node.except(:query).values)
+    # An expression resolves from left to right, so what is wrong before the first call that the block
+    # picks is reported before that call. Returns whether there is one.
+    def resolve_before(value, columns, &misplaced)
+      return value.any? { |child| resolve_before(child, columns, &misplaced) } if value.is_a?(Array)
+      return false unless value.is_a?(Hash)
+
+      kind = value[:kind]
+      # An IN or a quantified comparison holds its subquery beside its operand.
+      children = value.except(:query).values.select { |child| child.is_a?(Hash) || child.is_a?(Array) }
+      if kind == :call
+        return true if yield(value)
+
+        compile(value, columns) unless known_function_name?(value[:name])
       end
+      return true if !%i[subquery exists array_query].include?(kind) && children.any? { |child| resolve_before(child, columns, &misplaced) }
+
+      compile(value, columns) if kind && !%i[default star].include?(kind)
+      false
     end
 
     def aliased_outputs(projections) = projections.to_h { |item| [item[:alias] || expression_name(item[:expr]), item[:expr]] }
@@ -164,7 +169,7 @@ module JedNative
 
     # Holds a query to the grouping rules.
     def validate_aggregate_scope(statement, columns, grouped)
-      [statement[:where], *(statement[:joins] || []).map { |join| join[:on] }].each { |value| refuse_calls(value, columns) }
+      refuse_calls(statement[:where], columns)
       projections = expand_stars(statement[:columns] || [], columns)
       unless grouped
         # An aggregate among the others would have made it one.

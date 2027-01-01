@@ -74,7 +74,7 @@ module JedNative
 
     def plan_values(statement)
       reject_default_slots(statement)
-      @engine.reject_row_functions(statement[:rows])
+      @engine.reject_row_functions(statement[:rows], [])
 
       columns = values_columns(statement)
       rows = statement[:rows].map { |row| row.map { |expression| resolve(expression, []) } }
@@ -213,7 +213,10 @@ module JedNative
           segment_star += shown
           if join[:on]
             visible = scope.each_with_index.map { |column, slot| slot < segment ? column.merge(name: nil, table: nil) : column }
-            on = @engine.planning_scope(outer: item_outer(nil)) { simplify_join_equalities(compile_filter(join[:on], visible), scope) }
+            on = @engine.planning_scope(outer: item_outer(nil)) do
+              @engine.send(:refuse_calls, join[:on], visible)
+              simplify_join_equalities(compile_filter(join[:on], visible), scope)
+            end
           end
         else
           segment_star, on = merge_using(names, scope, segment_star, shown, relation, kind)
@@ -591,8 +594,8 @@ module JedNative
         # A call that its clauses do not fit comes before the columns it reads.
         compile(node, scope) if clauses?(node)
         if plan.aggregate
-          @engine.send(:resolve_names_before, node, scope) { false }
-          clause = { from: statement[:from], joins: statement[:joins]&.map { |join| join.except(:on) }, columns: [{ expr: node }], group_by: keys }
+          resolve_names(node, scope)
+          clause = { from: statement[:from], joins: statement[:joins], columns: [{ expr: node }], group_by: keys }
           @engine.send(:validate_aggregate_scope, clause, scope, true)
         end
         @engine.send(:resolve_window_calls, { windows: statement[:windows], columns: [{ expr: node }] }, scope) unless calls.empty?
@@ -612,6 +615,17 @@ module JedNative
       nil
     rescue Error => error
       error
+    end
+
+    # Raises for a column or a function that does not exist, outside of subqueries. The names of a
+    # window come after the grouping rules.
+    def resolve_names(node, scope)
+      return node.each { |child| resolve_names(child, scope) } if node.is_a?(Array)
+      return if !node.is_a?(Hash) || %i[subquery exists array_query].include?(node[:kind])
+
+      compile(node, scope) if node[:kind] == :column || node[:kind] == :call && !@engine.send(:known_function_name?, node[:name])
+      # An IN or a quantified comparison holds its subquery beside its operand.
+      resolve_names(node.except(:query, :over).values, scope)
     end
 
     def clauses?(node)

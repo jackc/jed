@@ -31,9 +31,9 @@ module JedNative
       return plan_insert(statement, table, name) if statement[:kind] == :insert
 
       scope = @engine.send(:table_columns, stored, statement[:alias] || stored[:name])
+      @engine.reject_row_functions([statement[:assignments], statement[:where]], scope)
       assignments = plan_assignments(stored, statement[:assignments], scope) if statement[:kind] == :update
       filter = statement[:where] && compile_filter(statement[:where], scope)
-      @engine.reject_row_functions([statement[:assignments], statement[:where]])
       lasting = @values_read.empty? && @nulls_read.empty? && @answers.empty? && @engine_answers.empty? && only_plain_expressions?(statement)
       read = @engine.send(:scan_column_inventory, statement, mutation: true)[stored[:name]] || []
       plan = QueryPlan::MutationPlan.new(statement: statement, kind: statement[:kind], name: name, target: target_scan(table, filter, read),
@@ -130,6 +130,7 @@ module JedNative
       source = if query
         plan_query(query)
       else
+        @engine.reject_row_functions(statement[:rows], [])
         rows = (statement[:rows] || [[]]).map { |row| row.map { |node| node[:kind] == :default ? literal('null', nil) : compile(node, []) } }
         QueryPlan::ValuesPlan.new(statement: statement, rows: rows, columns: [])
       end
@@ -139,6 +140,7 @@ module JedNative
         scope = @engine.send(:table_columns, stored, statement[:alias] || stored[:name]) +
                 @engine.send(:table_columns, stored, 'excluded').map { |column| column.merge(qualified_only: true) }
         @engine.send(:conflict_arbiters, stored, conflict)
+        @engine.reject_row_functions([conflict[:assignments], conflict[:where]], scope)
         assignments = plan_assignments(stored, conflict[:assignments] || [], scope)
         filter = conflict[:where] && compile(conflict[:where], scope)
       end
