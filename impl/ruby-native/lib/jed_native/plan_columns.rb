@@ -547,6 +547,11 @@ module JedNative
     def evaluate_apart(expression, cells)
       spent, lifetime = @cost, @session_cost.total
       evaluate(expression, cells)
+    rescue Error
+      raise
+    rescue StandardError => error
+      # What a host function raised is for the row lanes to report, as an error of the engine is.
+      raise Error.new('38000', error.message)
     ensure
       @apart = @cost - spent
       @cost, @session_cost.total = spent, lifetime

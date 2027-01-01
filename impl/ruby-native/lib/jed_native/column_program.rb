@@ -93,12 +93,13 @@ module JedNative
     # each key. `existence` holds the plan's hashed EXISTS nodes with their joins. `stages` are the blocks
     # between the table and the one the other parts belong to. A `measured` program without folds counts the rows
     # of the first of them, and what their values hold beside their slots. With `calls` a part that has no form
-    # is left to the evaluator.
+    # is left to the evaluator. Only that of a fold may call host functions, since the fold of a run that is
+    # given back is an attempt, for whose rows a function may run again (cost.md §6.1).
     def self.prepare(columns, types:, dense:, filter: nil, outputs: nil, keys: nil, folds: nil, priced: false, sort: nil, existence: nil, stages: [], measured: false, calls: false, tracked: false, reverse: false)
       new(types, columns, dense, existence).prepare(filter, outputs, keys, folds, priced, sort, stages, measured, tracked, reverse)
     rescue Unsupported
       begin
-        new(types, columns, dense, existence, calls: true).prepare(filter, outputs, keys, folds, priced, sort, stages, measured, tracked, reverse) if calls
+        new(types, columns, dense, existence, calls: true, hosts: !folds.nil?).prepare(filter, outputs, keys, folds, priced, sort, stages, measured, tracked, reverse) if calls
       rescue Unsupported
         nil
       end
@@ -119,9 +120,9 @@ module JedNative
     # it takes the values of. One that needs the `engine`, for a call or for the room there is, takes it after those.
     Layout = Struct.new(:program, :ordinals, :inputs, :key_scales, :engine, keyword_init: true)
 
-    def initialize(types, columns, dense, existence = nil, calls: false)
+    def initialize(types, columns, dense, existence = nil, calls: false, hosts: false)
       super(types)
-      @columns, @dense, @existence, @calls = columns, dense, existence, calls
+      @columns, @dense, @existence, @calls, @hosts = columns, dense, existence, calls, hosts
       @lookups = []
       @ordinals, @inputs, @constants = [], [], []
       @segments = []
@@ -384,7 +385,7 @@ module JedNative
     # `evaluate_apart` takes back for the program to owe.
     def evaluated(expression)
       raise Unsupported if !expression.is_a?(Expression) || @node_count >= MAX_NODES
-      raise Unsupported if ColumnProgram.uncalled?(expression)
+      raise Unsupported if ColumnProgram.uncalled?(expression, hosts: @hosts)
       @node_count += 1
       ColumnProgram.columns_read(expression).each { |ordinal| fill_cell(ordinal) }
       code = apart("evaluate_apart(#{pooled(expression)}, cells)")
@@ -430,7 +431,7 @@ module JedNative
     # What the evaluator may not be called for: a query, and the host's code.
     UNCALLED_KINDS = %i[initplan query_value query_membership host_call host_cast host_conversion aggregate_lane].freeze
 
-    def self.uncalled?(expression) = nodes(expression).any? { |node| UNCALLED_KINDS.include?(node.kind) }
+    def self.uncalled?(expression, hosts: false) = nodes(expression).any? { |node| UNCALLED_KINDS.include?(node.kind) && !(hosts && node.kind == :host_call) }
 
     def self.columns_read(expression) = nodes(expression).filter_map { |node| node.value if node.kind == :column }.uniq
 

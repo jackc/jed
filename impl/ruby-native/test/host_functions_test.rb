@@ -166,7 +166,49 @@ module NativeHostFunctionTests
       core.execute('delete from d')
       core.close
     end
+    folded_calls
     puts 'ruby-native host functions: strict registry, overloads, metering, batch ABI and persisted identity gates passed'
+  end
+
+  # A fold calls a host function inside its compiled loop. It answers, charges and fails as the row lanes do,
+  # whatever the function raises, and calls a volatile one once for each row.
+  def folded_calls
+    calls = 0
+    env = JedNative::Environment.new
+    { 'plain' => :immutable, 'own' => :stable, 'wide' => :immutable, 'drawn' => :volatile }.each do |name, volatility|
+      env = env.register_function(name: name, args: ['i32'], returns: 'i32', cost: 3, volatility: volatility) do |value|
+        calls += 1
+        next value unless value == 700
+        raise 'plain failure' if name == 'plain'
+        raise JedNative::Error.new('22023', 'own failure') if name == 'own'
+        name == 'wide' ? 1 << 40 : value
+      end
+    end
+    core = JedNative.memory(environment: env)
+    core.execute('CREATE TABLE numbers (id i32 PRIMARY KEY)')
+    core.execute('INSERT INTO numbers SELECT g FROM generate_series(1, 1000) g')
+    outcome = lambda do |disabled, sql, ceiling|
+      session = core.session(max_cost: ceiling)
+      session.engine.instance_variable_set(:@native_compilation_disabled, disabled)
+      session.engine.instance_variable_set(:@native_compilation_immediate, !disabled)
+      result = begin
+        session.query(sql).rows
+      rescue JedNative::Error => error
+        error.sqlstate
+      rescue RuntimeError => error
+        error.message
+      end
+      [result, session.lifetime_cost]
+    end
+    %w[plain own wide drawn].product(['', ' WHERE id < 700', ' WHERE id > 600'], [0, 1500, 4000]) do |name, where, ceiling|
+      sql = "SELECT sum(#{name}(id)), count(*) FILTER (WHERE #{name}(id) > 5) FROM numbers#{where}"
+      calls = 0
+      by_row = outcome[true, sql, ceiling]
+      made, calls = calls, 0
+      assert(outcome[false, sql, ceiling] == by_row, "#{sql} under #{ceiling}")
+      assert(calls == made, 'calls of a volatile function') if name == 'drawn'
+    end
+    core.close
   end
 end
 NativeHostFunctionTests.run

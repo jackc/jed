@@ -297,6 +297,8 @@ whole-table sum takes too.
 **Parts left to the evaluator.** An expression without a form of its own becomes one evaluator call inside the
 loop, over the engine's values of the columns it reads. `evaluate_apart` measures what the call charges and
 takes it back, so the program owes it with the rest. This needs a block whose expressions are all pure (`FoldLane#pure_node?`) and that runs no query and no host code.
+The program of an aggregate may also call host functions that are not volatile, in its filter, its keys and its operands: a fold that is given back is an
+attempt whose rows may be read again (cost.md §6.1). What such a function raises ends the attempt, and the row lanes report it.
 The safe-to-discard list of cost.md §6.1 is shorter, because the pass it is for does not give back what values allocate. A run that raises an error, or
 that a ceiling cuts short, also gives back the scalar bytes it allocated and the patterns it was the first to pay for. The result of such a call can leave
 the program or be counted; a program works on it further only if it is an integer, a Boolean, text, an f64, a
