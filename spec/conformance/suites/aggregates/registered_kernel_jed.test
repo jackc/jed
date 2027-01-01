@@ -1,6 +1,6 @@
 # Exact engine kernels over built-in and host carriers. The layouts
 # registrations and LANGUAGE internal names are Jed-specific.
-# requires: harness.params, ddl.secondary_index, host.types, host.operators, host.engine_kernels, host.aggregates, host.engine_aggregates, ddl.create_table, ddl.create_function, ddl.primary_key, dml.insert, dml.insert_multi_row, dml.insert_select, query.select, query.set_returning, query.where_eq, query.comparison_order, query.order_by, query.order_by_expr, query.limit, error.overflow_trap, query.group_by, query.group_by_expr, query.aggregates, query.aggregate_filter, query.derived_table, query.table_alias, expr.arithmetic, expr.case, expr.text_concat, cast.explicit, cast.string_literal, types.i16, types.i32, types.i64, types.text, types.bytea, types.decimal, null.three_valued, resource.cost_metering, resource.cost_limit, resource.query_memory
+# requires: harness.params, ddl.secondary_index, host.types, host.operators, host.engine_kernels, host.aggregates, host.engine_aggregates, ddl.create_table, ddl.create_function, ddl.primary_key, dml.insert, dml.insert_multi_row, dml.insert_select, query.select, query.set_returning, query.where_eq, query.comparison_order, query.order_by, query.order_by_expr, query.limit, error.overflow_trap, query.group_by, query.group_by_expr, query.aggregates, query.aggregate_filter, query.derived_table, query.table_alias, expr.arithmetic, expr.case, expr.text_concat, cast.explicit, cast.string_literal, types.i16, types.i32, types.i64, types.text, types.bytea, types.decimal, null.three_valued, resource.cost_metering, resource.cost_limit, resource.query_memory, query.subquery_in
 # load-extension: layouts
 
 statement ok
@@ -224,3 +224,15 @@ SELECT ksum(o), count(*) FROM pairs WHERE v >= 2 AND v <= 3
 # params: 4
 statement error 22012
 SELECT sum(1 / (id - 515)), max(lane_scale(v, $1)) FROM pairs
+
+# A kernel over a host column folds straight from its scan as the built-in does over an integer, also where the
+# WHERE asks a subquery. The account holds the group and the subquery's keys, and no input row.
+# max_query_memory_bytes: 196
+query T nosort
+SELECT ksum(o) FROM pairs WHERE g IN (SELECT id FROM pairs WHERE id < 3)
+----
+384
+
+# max_query_memory_bytes: 195
+statement error 54P05
+SELECT ksum(o) FROM pairs WHERE g IN (SELECT id FROM pairs WHERE id < 3)

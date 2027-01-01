@@ -189,7 +189,8 @@ module JedNative
       cost_limited? || !plan.group_expressions.empty? || plan.aggregates.any? do |call|
         next true if call.extra[:filter_expr]
         operand = call.args.first
-        operand = operand.args.first while operand.kind == :collate
+        # Neither names another value than the column's: one picks a comparison, the other reads a host value's carrier.
+        operand = operand.args.first while %i[collate aggregate_lane].include?(operand.kind)
         !%i[column star].include?(operand.kind)
       end
     end
