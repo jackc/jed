@@ -715,7 +715,7 @@ module JedNative
         'boolean'
       when :quantified
         left = expression(node[:left], scope)
-        right = expression(node[:right], scope, known?(left) && left != 'record' ? left + '[]' : nil)
+        right = expression(node[:right], scope, known?(left) && left != 'record' && !(node[:right][:kind] == :array && @engine.user_value_type?(left)) ? left + '[]' : nil)
         if right.end_with?('[]')
           expression(node[:left], scope, right[0...-2])
         elsif known?(right) && right != 'null' && !Types.untyped_string?(node[:right]) && !%i[param subquery].include?(node[:right][:kind])
@@ -831,6 +831,11 @@ module JedNative
         anchor = [lt, rt].find { |type| type.end_with?('[]') }
         # As in PostgreSQL, a constructor that only parameters fill is a text[] beside an element.
         anchor = 'text[]' if anchor == 'unknown[]' && [lt, rt].any? { |type| !type.end_with?('[]') }
+        # Beside an array of other elements than numbers and booleans, PostgreSQL's text[] has no operator.
+        if anchor && !(AggregateExecution::NUMERIC + %w[boolean text]).include?(anchor.delete_suffix('[]')) && [lt, rt].include?('unknown[]')
+          return anchor unless @final
+          raise Error.new('42883', "operator does not exist: #{lt} || #{rt}")
+        end
         anchor ||= %w[jsonb bytea].find do |wanted_type|
           [lt, rt].include?(wanted_type) && [[left, lt], [right, rt]].all? { |arg, type| [wanted_type, UNKNOWN].include?(type) || arg[:kind] == :literal && arg[:untyped] }
         end

@@ -3,7 +3,7 @@
 # to a container column types it too. A container parameter binds the matching host value — written
 # ARRAY[…] / ROW(…) in the directive (conformance.md §1.2) — or its text form, read by the type's input.
 # Format + the `requires` directive: ../../../design/conformance.md.
-# requires: harness.params, ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, dml.insert_on_conflict, dml.update, dml.update_container, dml.delete, query.select, query.select_no_from, query.where_eq, query.order_by, types.array, types.array_multidim, types.range, types.composite, types.array_composite, types.i32, types.i64, types.text, cast.array, func.array, func.array_containment, func.array_quantified, func.range_constructors, func.range_operators, func.range_set_operators, null.three_valued, resource.cost_metering
+# requires: harness.params, ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, dml.insert_on_conflict, dml.update, dml.update_container, dml.delete, query.select, query.select_no_from, query.where_eq, query.order_by, types.array, types.array_multidim, types.range, types.composite, types.array_composite, types.i32, types.i64, types.text, types.date, cast.array, func.array, func.array_containment, func.array_quantified, func.range_constructors, func.range_operators, func.range_set_operators, null.three_valued, resource.cost_metering
 
 statement ok
 CREATE TABLE t (id i32 PRIMARY KEY, nums i32[], tags text[])
@@ -304,3 +304,12 @@ query I nosort
 SELECT id FROM t WHERE nums = $1::i32[]
 ----
 1
+
+# A constructor that only parameters fill is a text[], which has no operator beside dates or composites.
+# params: '2024-01-02'
+statement error 42883
+SELECT ARRAY['2024-01-01'::date] || ARRAY[$1]
+
+# params: '(1,2)'
+statement error 42883
+SELECT id FROM c WHERE p = ANY(ARRAY[$1])
