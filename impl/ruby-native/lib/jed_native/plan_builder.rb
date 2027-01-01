@@ -549,6 +549,7 @@ module JedNative
       plan.filter = statement[:where] && compile_filter(statement[:where], scope)
       plan.filter = order_conjuncts(conjunction([plan.filter, *pushed])) unless pushed.empty?
       plan_order(plan, frame)
+      @engine.send(:require_distinct_keys, statement, scope)
       finish_windows(plan, frame)
       plan.order.each { |slot| slot.slot = plan.order_base + slot.slot - ORDER_EXPRESSION if slot.slot >= ORDER_EXPRESSION }
       plan.limit, plan.offset = page_counts(plan, statement) || row_counts(statement)

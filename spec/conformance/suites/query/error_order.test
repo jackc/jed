@@ -1,9 +1,10 @@
 # The first error of a statement in the order its parts resolve: the outputs in their order, each with
 # the windows of its calls, then HAVING; what is wrong within an argument, a field or a common table
 # expression before how its type is used; the columns of VALUES one after another; and RETURNING of a
-# write through a view after its WHERE and its assignments. As in PostgreSQL.
+# write through a view after its WHERE and its assignments. That SELECT DISTINCT orders by its outputs
+# comes last. As in PostgreSQL.
 # Format: ../../../design/conformance.md.
-# requires: ddl.create_table, ddl.view, ddl.primary_key, dml.update, dml.delete, dml.returning, query.select, query.cte, query.values_query, query.group_by, query.having, query.distinct_on, query.order_by, query.aggregates, query.window, types.i32, types.text, types.date
+# requires: ddl.create_table, ddl.view, ddl.primary_key, dml.update, dml.delete, dml.returning, query.select, query.cte, query.values_query, query.group_by, query.having, query.distinct, query.distinct_on, query.order_by, query.aggregates, query.window, types.i32, types.text, types.date
 
 statement ok
 CREATE TABLE m (id i32 PRIMARY KEY, v text, d date)
@@ -58,3 +59,30 @@ UPDATE w SET v = 'x' WHERE id RETURNING nope
 
 statement error 42703
 UPDATE w SET v = 'x' WHERE id = 1 RETURNING nope
+
+statement error 42703
+SELECT DISTINCT id + 1 FROM m ORDER BY nope
+
+statement error 42883
+SELECT DISTINCT id FROM m ORDER BY id + v
+
+statement error 42703
+SELECT DISTINCT id FROM m ORDER BY d, nope
+
+statement error 42703
+SELECT DISTINCT id, count(*) FROM m GROUP BY id ORDER BY sum(nope)
+
+statement error 42703
+SELECT DISTINCT id FROM m WHERE nope ORDER BY d
+
+statement error 42804
+SELECT DISTINCT id FROM m WHERE id ORDER BY d
+
+statement error 42703
+SELECT DISTINCT id FROM m ORDER BY (SELECT nope)
+
+statement error 42P10
+SELECT DISTINCT id FROM m ORDER BY d
+
+statement error 42P10
+SELECT DISTINCT id, count(*) FROM m GROUP BY id ORDER BY d

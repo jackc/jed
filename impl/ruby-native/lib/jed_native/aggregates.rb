@@ -134,6 +134,28 @@ module JedNative
       end
     end
 
+    def aliased_outputs(projections) = projections.to_h { |item| [item[:alias] || expression_name(item[:expr]), item[:expr]] }
+
+    # The output that a bare name in ORDER BY or DISTINCT ON stands for.
+    def named_output(key, aliases)
+      key[:kind] == :column && !key[:table] && aliases[key[:name]] || key
+    end
+
+    # The sort keys of SELECT DISTINCT are among its outputs.
+    def require_distinct_keys(statement, columns)
+      return if !statement[:distinct] || statement[:distinct_on]
+
+      projections = expand_stars(statement[:columns] || [], columns)
+      aliases = aliased_outputs(projections)
+      (statement[:order_by] || []).each do |order|
+        key = named_output(order[:expr], aliases)
+        next if key[:kind] == :literal && key[:value].is_a?(Integer)
+        next if projections.any? { |item| distinct_key_match?(item[:expr], key, columns) }
+
+        raise Error.new('42P10', 'for SELECT DISTINCT, ORDER BY expressions must appear in select list')
+      end
+    end
+
     # Holds a query to the grouping rules, and yields each key, each output and
     # HAVING once it has passed them.
     def validate_aggregate_scope(statement, columns, grouped)
@@ -141,16 +163,6 @@ module JedNative
         refuse_aggregate(value, columns, 'aggregates are not allowed in this clause')
       end
       projections = expand_stars(statement[:columns] || [], columns)
-      aliases = projections.to_h { |item| [item[:alias] || expression_name(item[:expr]), item[:expr]] }
-      if statement[:distinct] && !statement[:distinct_on]
-        (statement[:order_by] || []).each do |order|
-          key = order[:expr]
-          next if key[:kind] == :literal && key[:value].is_a?(Integer)
-          key = aliases[key[:name]] if key[:kind] == :column && !key[:table] && aliases[key[:name]]
-          next if projections.any? { |item| distinct_key_match?(item[:expr], key, columns) }
-          raise Error.new('42P10', 'for SELECT DISTINCT, ORDER BY expressions must appear in select list')
-        end
-      end
       unless grouped
         # An aggregate among the others would have made it one.
         outputs = [projections.map { |item| item[:expr] }, statement[:distinct_on], statement[:order_by]]
@@ -222,14 +234,12 @@ module JedNative
         yield node, false
       end
       validator.call(statement[:windows])
+      aliases = aliased_outputs(projections)
       (statement[:order_by] || []).each do |order|
-        key = order[:expr]
-        key = aliases[key[:name]] if key[:kind] == :column && !key[:table] && aliases[key[:name]]
-        validator.call(key)
+        validator.call(named_output(order[:expr], aliases))
       end
       (statement[:distinct_on] || []).each do |key|
-        key = aliases[key[:name]] if key[:kind] == :column && !key[:table] && aliases[key[:name]]
-        validator.call(key)
+        validator.call(named_output(key, aliases))
       end
     end
 
