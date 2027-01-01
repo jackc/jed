@@ -10,7 +10,7 @@
 # coercion of non-literal text DATA (INSERT … SELECT) deliberately stays strict.
 # The pinned clock 1721056591872000 µs = 2024-07-15 15:16:31.872 UTC.
 # Format: ../../../design/conformance.md.
-# requires: ddl.create_table, ddl.primary_key, ddl.secondary_index, ddl.index_expr, ddl.index_partial, ddl.column_default, ddl.column_default_expr, dml.insert, dml.insert_multi_row, dml.insert_column_list, dml.insert_select, dml.update, query.select, query.select_no_from, query.where_eq, query.order_by, types.i32, types.date, types.timestamp, types.text, types.boolean, types.date_clock_literal, cast.explicit, cast.operator, cast.string_literal, cast.runtime_text, cast.text_date, expr.date_arithmetic, resource.cost_metering
+# requires: ddl.create_table, ddl.primary_key, ddl.secondary_index, ddl.index_expr, ddl.index_partial, ddl.column_default, ddl.column_default_expr, dml.insert, dml.insert_multi_row, dml.insert_column_list, dml.insert_select, dml.update, query.select, query.select_no_from, query.where_eq, query.order_by, types.i32, types.date, types.timestamp, types.text, types.boolean, types.date_clock_literal, cast.explicit, cast.operator, cast.string_literal, cast.runtime_text, cast.text_date, expr.date_arithmetic, query.union, query.cte_recursive, func.array_quantified, expr.coalesce, expr.greatest_least, expr.case, resource.cost_metering
 
 # --- the five specials, in the cast-of-literal form (one STABLE node: operator_eval + timezone) --
 # clock: 1721056591872000
@@ -188,3 +188,64 @@ SELECT TIMESTAMP 'today'
 
 statement error 22007
 SELECT 'now'::timestamp
+
+# --- a site that gives its bare literals one type reads them the same way (types.md §5) -----------
+# COALESCE, CASE, GREATEST, ARRAY[...] and a recursive term adopt the date of the other inputs. The
+# clock is read where the value is computed, so each row pays for it.
+statement ok
+CREATE TABLE site (id integer PRIMARY KEY, d date)
+
+statement ok
+INSERT INTO site VALUES (1, NULL), (2, '2024-01-15')
+
+# clock: 1721056591872000
+# cost: 9
+query T rowsort
+SELECT coalesce(d, 'today') FROM site
+----
+2024-01-15
+2024-07-15
+
+# clock: 1721056591872000
+# cost: 11
+query T rowsort
+SELECT CASE WHEN id = 1 THEN d ELSE 'tomorrow' END FROM site
+----
+2024-07-16
+NULL
+
+# clock: 1721056591872000
+# cost: 11
+query T rowsort
+SELECT greatest(d, 'yesterday', 'epoch') FROM site
+----
+2024-07-14
+2024-07-14
+
+# clock: 1721056591872000
+# cost: 177
+query B rowsort
+SELECT d = ANY (ARRAY['today', '2024-01-15']) FROM site
+----
+NULL
+true
+
+# clock: 1721056591872000
+# cost: 33
+query TI rowsort
+WITH RECURSIVE r AS (SELECT DATE '2024-01-15' AS x, 1 AS n UNION ALL SELECT 'today', n + 1 FROM r WHERE n < 3) SELECT x, n FROM r
+----
+2024-01-15
+1
+2024-07-15
+2
+2024-07-15
+3
+
+# clock: 1721056591872000
+query T rowsort
+SELECT d FROM site UNION SELECT 'today'
+----
+2024-01-15
+2024-07-15
+NULL

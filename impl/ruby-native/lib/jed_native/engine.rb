@@ -697,7 +697,7 @@ module JedNative
       return nil unless site_literal_target?(other)
       # The literal is read when the statement is resolved, even over no rows.
       text = (left_bare ? left_stmt : right_stmt)[:columns][index][:expr][:value]
-      unless other == 'date' && respond_to?(:date_clock_offset) && date_clock_offset(text) || SITE_CLOCK_WORDS.include?(text.strip.downcase)
+      unless other == 'date' && date_clock_offset(text) || SITE_CLOCK_WORDS.include?(text.strip.downcase)
         cast_value(text, other)
       end
       [other, left_bare ? :left : :right]
@@ -748,7 +748,7 @@ module JedNative
 
     def adapt_site_literal(literal, type)
       type = Types.normalize(type)
-      if type == 'date' && respond_to?(:date_clock_offset) && (offset = date_clock_offset(literal.value))
+      if type == 'date' && (offset = date_clock_offset(literal.value))
         literal.kind, literal.type, literal.value = :date_clock, 'date', offset
       else
         literal.value = cast_value(literal.value, type)

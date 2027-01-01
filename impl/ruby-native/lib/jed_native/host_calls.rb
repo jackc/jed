@@ -458,6 +458,8 @@ module JedNative
     def host_constant(argument, target)
       value = argument.value
       raise Error.new('42804', "cannot read an untyped literal as type #{target}") if value.is_a?(String) && target == 'record'
+      offset = date_clock_offset(value) if target == 'date'
+      return Expression.new(kind: :date_clock, type: 'date', value: offset) if offset
       Expression.new(kind: :literal, type: target, value: cast_value(value, target, source_type: argument.type), extra: { kind: :literal })
     end
 

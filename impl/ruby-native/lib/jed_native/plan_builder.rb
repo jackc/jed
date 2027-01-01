@@ -548,14 +548,15 @@ module JedNative
       body = table.query
       table.plan = plan_query(body[:left])
       anchor = query_columns(body[:left])
-      table.recursion = @engine.planning_scope(ctes: visible.dup) { @engine.send(:resolve_recursive_cte, @engine.send(:adopt_recursive_literals, item), anchor) }
+      adopted = @engine.send(:adopt_recursive_literals, item)
+      table.recursion = @engine.planning_scope(ctes: visible.dup) { @engine.send(:resolve_recursive_cte, adopted, anchor) }
       seed = common_columns(table, item, anchor)
       added = @engine.send(:cte_search_cycle_columns, item, seed)
       table.columns = seed + added
       table.rows = 0
       table.binding = CTEs::CTEBinding.new(columns: seed + added.map { |column| column.merge(star_hidden: true) }, rows: [], ctes: visible, outer: @engine.planning_outer)
       @common_tables[table.binding] = table
-      table.recursive = @engine.planning_scope(ctes: visible.merge(table.name => table.binding)) { plan_query(body[:right]) }
+      table.recursive = @engine.planning_scope(ctes: visible.merge(table.name => table.binding)) { plan_query(adopted[:query][:right]) }
       table.rows = nil
       table.binding = nil
     end
