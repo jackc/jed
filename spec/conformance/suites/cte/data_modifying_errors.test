@@ -43,3 +43,32 @@ query I nosort
 SELECT count(*) FROM k
 ----
 0
+
+# A WITH inside a subquery precedes a query only, so a write after its list is a syntax error
+# (grammar.md §48).
+statement error 42601
+SELECT * FROM (WITH w AS (SELECT 5) INSERT INTO e VALUES (5) RETURNING id) AS q
+
+statement error 42601
+SELECT (WITH w AS (SELECT 5) INSERT INTO e VALUES (5) RETURNING id)
+
+statement error 42601
+SELECT ARRAY(WITH w AS (SELECT 5) DELETE FROM e RETURNING id)
+
+statement error 42601
+SELECT 1 IN (WITH w AS (SELECT 5) UPDATE e SET id = 9 RETURNING id)
+
+statement error 42601
+SELECT 1 UNION (WITH w AS (SELECT 5) DELETE FROM e RETURNING id)
+
+statement error 42601
+INSERT INTO e WITH w AS (SELECT 5) DELETE FROM e RETURNING id
+
+statement error 42601
+CREATE TABLE copy_of_e AS WITH w AS (SELECT 5) DELETE FROM e RETURNING id
+
+query I rowsort
+SELECT id FROM e
+----
+1
+2

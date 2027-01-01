@@ -40,6 +40,13 @@ module RubyErrorFieldsTest
     end
   end.freeze
 
+  # Only the WITH of a whole statement precedes a write (grammar.md §48). PostgreSQL also takes one that
+  # opens the body of a common table.
+  NESTED_WRITES = ['INSERT INTO none VALUES (1) RETURNING id', 'DELETE FROM none RETURNING id'].map do |write|
+    sql = "WITH v AS (WITH k AS (SELECT 5) #{write}) SELECT * FROM v"
+    Case.new(sql, ['CREATE TABLE none (id i32 PRIMARY KEY)'], [], nil, [], sql, nil, nil, '42601', nil, { position: sql.index(write) + 1 })
+  end.freeze
+
   # Every 22003 of these; the type is nil where the error keeps it unset (§5).
   RANGE_TYPES = {
     "SELECT '3e38'::f32 + '3e38'::f32" => 'f32', "SELECT '1e308'::f64 + '1e308'::f64" => 'f64',
@@ -126,6 +133,7 @@ module RubyErrorFieldsTest
   def run
     failures = named
     failures += UNORDERED.map { |entry| failure(entry, []) }
+    failures += NESTED_WRITES.map { |entry| failure(entry, [:position]) }
     failures += cases('detail_cases.txt').map { |entry| failure(entry, [:detail]) }
     failures += cases('position_cases.txt').map { |entry| failure(entry, %i[position hint detail database_name]) }
     failures.compact!

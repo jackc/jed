@@ -284,7 +284,7 @@ module JedNative
     end
 
     def statement
-      return with_statement if at?('with')
+      return with_statement(writes: true) if at?('with')
       return query if at?('select') || at?('values') || at?('(')
       case current.value
       when 'create' then create_statement
@@ -401,7 +401,8 @@ module JedNative
       { kind: :reindex, object: object.to_sym, name: name, database: database, options: options }
     end
 
-    def with_statement
+    # Only the WITH of a whole statement may precede a write (grammar.md §48).
+    def with_statement(writes: false)
       expect('with')
       recursive = accept('recursive')
       definitions = separated do
@@ -416,7 +417,7 @@ module JedNative
           materialized = true
         end
         expect('(')
-        body = nested { with_body }
+        body = nested { at?('with') ? with_statement : with_body }
         expect(')')
         cte = { name: name, columns: columns, query: body, materialized: materialized }
         clause = @index
@@ -445,14 +446,17 @@ module JedNative
         end
         cte
       end
+      syntax('expected SELECT or VALUES') if !writes && WRITES.any? { |word| at?(word) }
       body = with_body
       syntax('multiple WITH clauses') if body[:with]
       body.merge(with: definitions, recursive: recursive)
     end
 
+    WRITES = %w[insert update delete merge].freeze
+
     # What a WITH list may precede or hold: a query or a data-modifying statement.
     def with_body
-      return statement if %w[select values ( with insert update delete merge].any? { |word| at?(word) }
+      return statement if ['select', 'values', '(', 'with', *WRITES].any? { |word| at?(word) }
       syntax('expected SELECT, VALUES, INSERT, UPDATE, DELETE or MERGE')
     end
 
