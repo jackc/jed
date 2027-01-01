@@ -61,7 +61,7 @@ module JedNative
       end
       return 'text[]' if name == 'regexp_matches'
       return 'text' if name == 'regexp_split_to_table'
-      return JsonPathFunctions.result_type(name) if defined?(JsonPathFunctions) && JsonPathFunctions.function?(name)
+      return JsonPathFunctions.result_type(name) if JsonPathFunctions.function?(name)
       signature = resolve_signature(name, arg_types)
       if signature&.first&.include?('anycompatiblearray')
         elements = signature[0].zip(arg_types).filter_map do |slot, type|
@@ -318,7 +318,7 @@ module JedNative
       Types.out_of_range('f64') if finite && !result.is_a?(Complex) && result.infinite?
       raise Error.new('22003', 'float underflow') if result.is_a?(Complex) || finite && underflow
       result
-          end
+    end
 
     # A float rounded to a whole number keeps its sign when the result is zero; NaN and the infinities
     # are unchanged.
@@ -366,9 +366,9 @@ module JedNative
     end
     def decode(text, format)
       case format.downcase
-when 'hex'
-  raise Error.new('22023', 'invalid hexadecimal input') unless /\A(?:[ \t\r\n]*[0-9a-fA-F]{2})*[ \t\r\n]*\z/.match?(text)
-  Bytea.new([text.delete(" \t\r\n")].pack('H*'))
+      when 'hex'
+        raise Error.new('22023', 'invalid hexadecimal input') unless /\A(?:[ \t\r\n]*[0-9a-fA-F]{2})*[ \t\r\n]*\z/.match?(text)
+        Bytea.new([text.delete(" \t\r\n")].pack('H*'))
       when 'base64'
         alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
         output, buffer, position, ending = +''.b, 0, 0, 0

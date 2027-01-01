@@ -52,12 +52,12 @@ module JedNative
         import_attachment_catalog(name, attachment, storage.load)
       end
       @attachments[name] = attachment
-      remember_attachment_storage(name) if attachment[:storage] && respond_to?(:remember_attachment_storage, true)
+      remember_attachment_storage(name) if attachment[:storage]
       refresh_primary_indexes
       storage.service_finish_open if storage
       nil
     rescue StandardError
-      storage&.close unless defined?(Storage) && source.is_a?(Storage) || @attachments.key?(name)
+      storage&.close unless source.is_a?(Storage) || @attachments.key?(name)
       raise
     end
 

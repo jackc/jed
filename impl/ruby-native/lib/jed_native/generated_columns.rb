@@ -68,8 +68,8 @@ module JedNative
 
     # The kind of a user-defined type: :domain, :enum or :composite, else nil.
     def user_type_kind(type)
-      return :domain if respond_to?(:domain_type, true) && domain_type(type)
-      return :enum if respond_to?(:enum_type, true) && enum_type(type)
+      return :domain if domain_type(type)
+      return :enum if enum_type(type)
       return :composite if @types.key?(type)
       nil
     end

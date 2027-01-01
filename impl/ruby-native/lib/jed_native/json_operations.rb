@@ -184,7 +184,7 @@ module JedNative
       return JsonMutator.change(left, right, mode: :delete) if expression.value == '#-'
       return json_text(expression, left, right) if (expression.value == '->>' || expression.value == '#>>') && left.is_a?(JsonValue) && left.binary
       result = json_result(expression, left, right)
-      charge_checked(JsonValue.payload(result.value)) if expression.value == '||' && !(respond_to?(:growth_constant?, true) && growth_constant?(expression))
+      charge_checked(JsonValue.payload(result.value)) if expression.value == '||' && !growth_constant?(expression)
       return result
     end
 
@@ -232,7 +232,7 @@ module JedNative
         return nil if replacement.nil?
       end
       result = JsonMutator.change(target, path, replacement&.value, mode: mode, create: mode == :insert || create, after: mode == :insert && create)
-      charge_checked(JsonValue.payload(result.value)) unless mode == :delete || respond_to?(:growth_constant?, true) && growth_constant?(expression)
+      charge_checked(JsonValue.payload(result.value)) unless mode == :delete || growth_constant?(expression)
       return result
     end
   end

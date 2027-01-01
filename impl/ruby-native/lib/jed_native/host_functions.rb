@@ -274,7 +274,6 @@ module JedNative
       raise Error.new('58000', 'random source returned wrong byte count') unless bytes.bytesize == count
       bytes
     end
-    def host_function_name?(name) = !host_functions_named(name).empty?
     def builtin_function_name?(name)
       FunctionCatalog::SIGNATURES.key?(name) || preloaded_aggregate?(name) ||
         Functions::WINDOWS.include?(name) || Types::RANGES.key?(Types.normalize(name)) ||

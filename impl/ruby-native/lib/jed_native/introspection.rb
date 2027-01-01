@@ -87,10 +87,6 @@ module JedNative
       scope
     end
 
-    def catalog_tables(scope)
-      @tables.values.select { |table| !!table[:temporary] == (scope == 'temp') }.sort_by { |table| table[:name].b }
-    end
-
     def catalog_views(scope)
       @views.sort_by { |name, _| name.b }.select { |_, view| !view[:materialized] && !!view[:temporary] == (scope == 'temp') }
     end

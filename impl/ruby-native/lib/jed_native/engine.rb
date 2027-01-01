@@ -18,6 +18,7 @@ module JedNative
     end
 
     %i[kind type value args extra].each do |member|
+      remove_method(:"#{member}=")
       define_method(:"#{member}=") do |value|
         @form = @finish = @argument_types = @value_list = nil
         self[member] = value
@@ -573,7 +574,6 @@ module JedNative
         end
       else raise Error.new('0A000', "FROM #{source[:kind]} is not implemented")
       end
-      alias_name = source[:alias] || source[:name]
       column_names = source[:columns] || source[:column_aliases]
       columns = rel.columns.each_with_index.map do |c, i|
         name = column_names&.dig(i) || (source[:kind] == :function && rel.columns.length == 1 ? source[:alias] : nil) || c[:name]
@@ -880,9 +880,8 @@ module JedNative
         # Operands that neither give each other a type nor convert have nothing to ask the type rules.
         settled = settled_type(op, left, right)
         return Expression.new(kind: kind, type: settled, value: op, args: [left, right]) if settled
-        contextual_binary(op, left, right) if respond_to?(:contextual_binary)
-        comparison = %w[= <> != < <= > >= and or like ilike not\ like not\ ilike ~ ~* !~ !~* is\ distinct\ from is\ not\ distinct\ from @> <@ && ? ?| ?&].include?(op)
-        type = respond_to?(:binary_type) ? binary_type(op, left.type, right.type) : (comparison ? 'boolean' : common_type(left.type, right.type))
+        contextual_binary(op, left, right)
+        type = binary_type(op, left.type, right.type)
         Expression.new(kind: kind, type: type, value: op, args: [left, right])
       when :call
         name = node[:name].downcase

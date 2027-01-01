@@ -402,7 +402,7 @@ module JedNative
       value, template = expression.args.map { |arg| evaluate(arg, row, group) }
       return nil if value.nil? || template.nil?
       result = NumberFormatting.to_char(value, template, type: expression.args[0].type)
-      charge_checked(result.bytesize) unless respond_to?(:growth_constant?) && growth_constant?(expression)
+      charge_checked(result.bytesize) unless growth_constant?(expression)
       result
     end
   end

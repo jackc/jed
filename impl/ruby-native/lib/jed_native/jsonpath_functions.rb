@@ -76,7 +76,7 @@ module JedNative
     def evaluate_jsonpath_function(expression, row, group = nil)
       charge_checked
       args = expression.args.map { |arg| evaluate(arg, row, group) }
-      JsonPathFunctions.call(expression.value, args, context: self, operator: expression.extra[:operator], constant: respond_to?(:growth_constant?) && growth_constant?(expression))
+      JsonPathFunctions.call(expression.value, args, context: self, operator: expression.extra[:operator], constant: growth_constant?(expression))
     end
 
     def source_relation(source)

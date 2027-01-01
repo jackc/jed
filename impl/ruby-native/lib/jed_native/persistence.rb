@@ -258,7 +258,6 @@ module JedNative
       end
       result[:collation] = column[:collation] if column[:collation] && column[:collation] != 'C'
       if column[:default]
-        container = type.end_with?('[]') || FileFormat::RANGE_ELEM.key?(type) || @types.key?(type)
         literal = column[:default][:kind] == :literal
         if constant_default?(column)
           # A constant default is stored as its value (format.md *Table entry*, has_default).
@@ -412,7 +411,7 @@ module JedNative
     end
 
     def export_index(table, index)
-      stale = index[:unparsed] || respond_to?(:host_index_usable?, true) && !host_index_usable?(index)
+      stale = index[:unparsed] || !host_index_usable?(index)
       trees = { tree_profile: index[:storage_tree_profile], gist_profile: index[:storage_gist_profile] }.compact if stale
       return index[:storage_index].merge(trees) if stale && index[:storage_index]
       elements = index[:elements] || (index[:columns] || []).map { |name| { expr: { kind: :column, name: name } } }

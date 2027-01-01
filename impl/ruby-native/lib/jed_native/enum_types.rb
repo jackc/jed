@@ -129,8 +129,6 @@ module JedNative
       @kept.codec_list
     end
 
-    def domain_storage_list = []
-
     def new_codec
       codec = super
       codec.set_types(codec_type_list)
@@ -157,10 +155,8 @@ module JedNative
       super(state.merge(types: types.select { |type| type[:fields] }))
     end
 
-    def import_domains(_domains) = nil
-
     def user_type_name?(name)
-      @types.key?(name) || @enums.key?(name) || (respond_to?(:domain_type, true) && !domain_type(name).nil?)
+      @types.key?(name) || @enums.key?(name) || !domain_type(name).nil?
     end
 
     def dispatch(statement)

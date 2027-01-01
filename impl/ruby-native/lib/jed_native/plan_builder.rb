@@ -779,7 +779,7 @@ module JedNative
     end
 
     def plan_outputs(plan, frame)
-      scope, statement = frame[:scope], frame[:statement]
+      statement = frame[:statement]
       plan.windows, plan.window_keys = [], []
       frame[:definitions] = {}
       (statement[:windows] || {}).each { |name, spec| frame[:definitions][name] = @engine.send(:resolve_window_spec, spec, frame[:definitions]) }

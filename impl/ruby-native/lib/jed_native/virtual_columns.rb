@@ -87,7 +87,7 @@ module JedNative
       entry = scope[index]
       info = entry[:virtual]
       return Expression.new(kind: :literal, type: info[:type], value: nil) if entry[:version_absent]
-      require_parsed_definition(info[:expr]) if respond_to?(:require_parsed_definition, true)
+      require_parsed_definition(info[:expr])
       siblings = virtual_siblings(scope, index)
       bind = lambda do |ordinal|
         position = siblings[ordinal]

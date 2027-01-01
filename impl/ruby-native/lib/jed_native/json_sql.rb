@@ -181,7 +181,7 @@ module JedNative
       # The path compiles before the PASSING values are read.
       JsonPathEvaluator.new(path, document, context: self).charge_compile
       vars = evaluate_json_passing(spec[:passing], row, group)
-      json_path_result(spec, document, path, vars, row, group, compiled: true, constant: respond_to?(:growth_constant?) && growth_constant?(expression))
+      json_path_result(spec, document, path, vars, row, group, compiled: true, constant: growth_constant?(expression))
     end
 
     def json_path_result(spec, document, path, vars, row, group = nil, source_text: nil, constant: false, compiled: false)

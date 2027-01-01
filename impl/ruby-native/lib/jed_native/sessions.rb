@@ -124,9 +124,7 @@ module JedNative
       child&.close
       raise
     end
-    def query(sql, *params) = with_session { |child| child.query(sql, *params) }
     def execute(sql, *params) = with_session { |child| child.execute(sql, *params) }
-    def query_prepared(statement, *params) = with_session { |child| child.query_prepared(statement, *params) }
     def execute_prepared(statement, *params) = with_session { |child| child.execute_prepared(statement, *params) }
     def execute_script(sql) = with_session { |child| child.execute_script(sql) }
     def upgrade_collations = with_session { |child| child.upgrade_collations }

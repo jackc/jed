@@ -353,7 +353,7 @@ module JedNative
         if node[:recursive] && %i[set_operation setop].include?(cte[:query][:kind])
           seed = statement(cte[:query][:left], outer)
           seed = seed.each_with_index.map { |column, i| column.merge(name: cte[:columns]&.[](i) || column[:name]) }
-          additions = @engine.cte_search_cycle_columns(cte, seed) if @engine.respond_to?(:cte_search_cycle_columns)
+          additions = @engine.cte_search_cycle_columns(cte, seed)
           @ctes[cte[:name]] = seed + additions.map { |column| column.merge(star_hidden: true) }
         end
         columns = statement(cte[:query], outer)
@@ -563,7 +563,7 @@ module JedNative
           @ctes[node[:name]]
         elsif (view = @engine.send(:plain_view, node[:name]))
           @engine.send(:view_schema, view)
-        elsif @engine.respond_to?(:introspection_columns) && (catalog_columns = @engine.introspection_columns(node[:name], node[:database], name))
+        elsif (catalog_columns = @engine.introspection_columns(node[:name], node[:database], name))
           catalog_columns
         else
           @engine.table_columns(@engine.table(node[:name]), name)
@@ -581,7 +581,7 @@ module JedNative
           @engine.check_json_table_names(call)
           @engine.compile_json_table_columns(call[:columns])
           @engine.json_table_columns(call[:columns])
-        elsif defined?(JsonRelations) && JsonRelations::JSON_RELATIONS.include?(call[:name])
+        elsif JsonRelations::JSON_RELATIONS.include?(call[:name])
           slots = DEDICATED_ARGUMENTS.fetch(call[:name], [])
           arguments = (call[:args] || []).each_with_index.map { |arg, i| Expression.new(kind: :metadata, type: expression(arg, outer, arg[:kind] == :param ? slots[i] : nil)) }
           @engine.json_relation_columns(node, arguments)

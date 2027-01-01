@@ -1581,7 +1581,7 @@ module JedNative
       # Committed rows already carry their encoded storage key in tree order.
       # Keep this a cursor so an index build need not retain a second complete
       # inventory of row tokens (and their demand-loaded values).
-      return table[:rows].each_entry if defined?(PagedRows) && table[:rows].is_a?(PagedRows)
+      return table[:rows].each_entry if table[:rows].is_a?(PagedRows)
 
       pk_idxs = pk_order(table)
       pairs = table[:rows].each_with_index.map do |row, i|
@@ -3108,7 +3108,7 @@ module JedNative
     def read_sealed_page(stored, ps, index)
       raise "page index below the first body page" if index < Crypto::FIRST_BODY
       plain = @crypto.open_body(index, stored, @crypto.tag(index))
-      type, flags, reserved, item_count, next_page = plain.unpack("CCnNN")
+      type, flags, _, item_count, next_page = plain.unpack("CCnNN")
       raise "reserved page flags set" unless flags.zero? # v56: on every page type
       payload = plain.byteslice(PAGE_HEADER, ps - PAGE_HEADER - Crypto::RESERVE)
       if CHAIN_TYPES.include?(type)

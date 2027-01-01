@@ -776,17 +776,17 @@ module JedNative
       type = normalize(type)
       if type.end_with?('[]')
         elem = type[0...-2]
-  if value.is_a?(String)
-    return parse_array(value, elem)
-  end
-  raise Error.new('42804', 'cannot cast value to array') unless value.is_a?(Array)
-  if value.any? { |v| v.is_a?(ArrayValue) }
-    value = ArrayValue.new(value, element_type: elem)
-  end
-  return ArrayValue.new(value.map { |v| cast(v, elem) }, element_type: elem,
-                        dimensions: value.respond_to?(:dimensions) ? value.dimensions : nil,
-                        lower_bounds: value.respond_to?(:lower_bounds) ? value.lower_bounds : nil)
-end
+        if value.is_a?(String)
+          return parse_array(value, elem)
+        end
+        raise Error.new('42804', 'cannot cast value to array') unless value.is_a?(Array)
+        if value.any? { |v| v.is_a?(ArrayValue) }
+          value = ArrayValue.new(value, element_type: elem)
+        end
+        return ArrayValue.new(value.map { |v| cast(v, elem) }, element_type: elem,
+                              dimensions: value.respond_to?(:dimensions) ? value.dimensions : nil,
+                              lower_bounds: value.respond_to?(:lower_bounds) ? value.lower_bounds : nil)
+      end
       return RangeValue.parse(value, element_type: RANGES[type]) if RANGES.key?(type)
       cast_builtin(value, type, source_type)
     end
@@ -1143,15 +1143,15 @@ end
       when '^' then result = a**b
       else raise Error.new('0A000', "unsupported binary operator #{op}")
       end
-  if result.is_a?(Float)
-    result = [result].pack('f').unpack1('f') if type == 'f32'
-    underflow = result.zero? && ((%w[* mul].include?(op) && !a.zero? && !b.zero?) ||
-      (%w[/ div].include?(op) && !a.zero? && b.finite?))
-    raise Error.new('22003', 'float underflow') if underflow
-    out_of_range(type || 'f64') if result.infinite? && a.respond_to?(:finite?) && b.respond_to?(:finite?) && a.finite? && b.finite?
-  end
-  result.is_a?(Integer) ? check_integer(result, type || 'i64') : result
-end
+      if result.is_a?(Float)
+        result = [result].pack('f').unpack1('f') if type == 'f32'
+        underflow = result.zero? && ((%w[* mul].include?(op) && !a.zero? && !b.zero?) ||
+          (%w[/ div].include?(op) && !a.zero? && b.finite?))
+        raise Error.new('22003', 'float underflow') if underflow
+        out_of_range(type || 'f64') if result.infinite? && a.respond_to?(:finite?) && b.respond_to?(:finite?) && a.finite? && b.finite?
+      end
+      result.is_a?(Integer) ? check_integer(result, type || 'i64') : result
+    end
     def datetime_binary(op, a, b)
       return a + b if a.is_a?(DateValue) && b.is_a?(Integer) && op == '+'
       return a - b if a.is_a?(DateValue) && (b.is_a?(Integer) || b.is_a?(DateValue)) && op == '-'

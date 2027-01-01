@@ -214,7 +214,7 @@ module JedNative
       value, template = expression.args.map { |arg| evaluate(arg, row, group) }
       return nil if value.nil? || template.nil?
       result = DateFormatting.to_char(value, template, context: self)
-      charge_checked(result.bytesize) if result && !(respond_to?(:growth_constant?) && growth_constant?(expression))
+      charge_checked(result.bytesize) if result && !growth_constant?(expression)
       result
     end
   end

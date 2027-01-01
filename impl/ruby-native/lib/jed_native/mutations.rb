@@ -83,12 +83,12 @@ module JedNative
         if existing
           next if conflict[:action] == :nothing
           raise Error.new('21000', 'ON CONFLICT cannot affect a row twice') if affected[existing]
-          validate_view_conflict_visibility(existing) if respond_to?(:validate_view_conflict_visibility, true)
+          validate_view_conflict_visibility(existing)
           context = MutationFrame.new([existing, candidate])
           next if predicate && evaluate(predicate, context) != true
           replacement = apply_assignments(t, existing, context, assignments, retain: true)
           validate_candidate(t, replacement, checks)
-          validate_view_candidate(t, replacement) if respond_to?(:validate_view_candidate, true)
+          validate_view_candidate(t, replacement)
           rows.replace(existing, replacement)
           affected[replacement] = true
           note_conflict_keys(t, arbiters, replacement)
@@ -96,7 +96,7 @@ module JedNative
         else
           key_probes&.each { |probe| probe.call(candidate) }
           computed_keys.each { |key| add_built_key(t, key, candidate) }
-          validate_view_candidate(t, candidate) if respond_to?(:validate_view_candidate, true)
+          validate_view_candidate(t, candidate)
           affected[candidate] = true
           rows.append(candidate, next_id)
           note_conflict_keys(t, arbiters, candidate) if conflict
@@ -132,7 +132,7 @@ module JedNative
       end
       keyed = with_assigned_keys(t, assigned_ordinals(assignments))
       validate_rows(keyed.merge(constraints: keyed[:constraints].reject { |c| %i[check foreign_key].include?(c[:kind]) }), rows)
-      changes.each { |_, replacement| validate_view_candidate(t, replacement) } if respond_to?(:validate_view_candidate, true)
+      changes.each { |_, replacement| validate_view_candidate(t, replacement) }
       check_written_references(t, rows, changes)
       result = project_mutation(stmt, t, :update, changes, plan.returning_scope, plan.returning, plan.returning_columns)
       unless changes.empty?
