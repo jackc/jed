@@ -947,8 +947,6 @@ module JedNative
         element = 'text' if %w[unknown null].include?(element)
         type = kind == :row ? 'record' : "#{element}[]"
         Expression.new(kind: kind, type: type, args: args, extra: constructor_facts(node, args))
-      when :subquery, :exists
-        Expression.new(kind: kind, type: kind == :exists ? 'boolean' : 'unknown', value: node[:query], extra: { scope: columns, negated: node[:negated] })
       else raise Error.new('0A000', "expression #{kind} is not implemented")
       end
     end

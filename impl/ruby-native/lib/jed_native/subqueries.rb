@@ -165,23 +165,47 @@ module JedNative
 
     def composite_nodes(value) = 1 + value.sum { |field| field.is_a?(CompositeValue) ? composite_nodes(field) : 0 }
 
-    def compile_query_expression(node, columns, row_fields: nil)
-      query = node[:query]
-      metadata = query_metadata(query, outer_columns(columns))
+    # The output columns of a subquery, which the block holds against what reads them. What is wrong
+    # within the subquery comes before that.
+    def fitted_subquery(query, columns)
+      outer = outer_columns(columns)
+      metadata = query_metadata(query, outer)
+      yield metadata[:columns]
+      metadata
+    rescue Error => error
+      raise part_error(query, outer) || error
+    end
+
+    # The output of a subquery that is a value, a row or an array, and its type.
+    def subquery_output(node, columns, row_fields)
       kind = node[:kind]
-      expected = row_fields ? row_fields.length : 1
-      if kind != :exists && metadata[:columns].length != expected
-        raise Error.new('42601', 'subquery column count does not match its operand')
+      metadata = fitted_subquery(node[:query], columns) do |output|
+        if kind != :exists && output.length != (row_fields ? row_fields.length : 1)
+          raise Error.new('42601', 'subquery column count does not match its operand')
+        end
+        row_fields&.zip(output)&.each { |left, right| validate_row_field(left, compared_element(:source, right[:type], right[:record_fields])) }
       end
-      if row_fields
-        row_fields.zip(metadata[:columns]).each { |left, right| validate_row_field(left, compared_element(:source, right[:type], right[:record_fields])) }
-      end
-      type = if row_fields then 'record'
-             elsif kind == :exists then 'boolean'
-             else metadata[:columns].first[:type]
-             end
+      type = row_fields ? 'record' : kind == :exists ? 'boolean' : metadata[:columns].first[:type]
       type = 'text' if type == 'unknown' && kind == :array_query
       type += '[]' if kind == :array_query && !type.end_with?('[]')
+      [metadata, type]
+    end
+
+    # The output of a subquery whose rows are compared with the fields of an operand.
+    def compared_subquery(query, columns, fields, row_value, quantified)
+      fitted_subquery(query, columns) do |output|
+        raise Error.new('42601', 'subquery column count does not match its operand') unless fields.length == output.length
+
+        fields.zip(output).each { |field, column| send(row_value ? :validate_row_field : :validate_comparison, field, compared_element(:source, column[:type], column[:record_fields])) }
+      rescue Error => error
+        raise Error.new('42883', 'quantified comparison has incompatible operands') if quantified && error.sqlstate == '42804'
+        raise
+      end
+    end
+
+    def compile_query_expression(node, columns, row_fields: nil)
+      query, kind = node[:query], node[:kind]
+      metadata, type = subquery_output(node, columns, row_fields)
       if metadata[:correlated] || nested_with_subquery?(query)
         Expression.new(kind: :query_value, type: type, value: query,
                        extra: { scope: columns, query_kind: kind, row_value: !!row_fields, field_types: metadata[:columns].map { |col| col[:type] }, negated: node[:negated] })
@@ -258,18 +282,9 @@ module JedNative
       left_node = quantified ? node[:left] : node[:expr] || node[:left]
       left = compile(left_node, columns)
       query = quantified ? node[:right][:query] : node[:query]
-      metadata = query_metadata(query, outer_columns(columns))
       row_value = left_node[:kind] == :row
       fields = row_value ? left.args : [left]
-      unless fields.length == metadata[:columns].length
-        raise Error.new('42601', 'subquery column count does not match its operand')
-      end
-      begin
-        fields.zip(metadata[:columns]).each { |field, column| send(row_value ? :validate_row_field : :validate_comparison, field, compared_element(:source, column[:type], column[:record_fields])) }
-      rescue Error => error
-        raise Error.new('42883', 'quantified comparison has incompatible operands') if quantified && error.sqlstate == '42804'
-        raise
-      end
+      metadata = compared_subquery(query, columns, fields, row_value, quantified)
       # Uncorrelated sources run on first use unless key-bound (run_key_bound_sources).
       deferred = !metadata[:correlated]
       rows = nil

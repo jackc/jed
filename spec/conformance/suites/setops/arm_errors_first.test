@@ -1,0 +1,93 @@
+# What is wrong within a query comes before how it fits what is around it: each arm of a set operation
+# before the types and the number of the arms' columns, and a subquery before the operand, the columns
+# or the values that it is held against, as in PostgreSQL.
+# Format: ../../../design/conformance.md.
+# requires: ddl.create_table, ddl.create_table_as, ddl.view, ddl.primary_key, dml.insert, dml.update, query.select, query.union, query.cte, query.derived_table, query.subquery_scalar, query.subquery_exists, query.subquery_in, query.subquery_quantified, query.subquery_row_valued, query.values_query, query.where_eq, query.comparison_order, query.group_by, query.having, query.order_by, query.distinct_on, query.aggregates, query.window, types.i32, types.text, types.date
+
+statement ok
+CREATE TABLE m (id i32 PRIMARY KEY, v text, d date)
+
+# The arms do not fit, and nothing else is wrong.
+statement error 42804
+SELECT id FROM m UNION ALL SELECT d FROM m
+
+statement error 42601
+SELECT id FROM m UNION ALL SELECT d, 1 FROM m
+
+statement error 42803
+SELECT id FROM m WHERE sum(id) > 1 UNION ALL SELECT d FROM m
+
+statement error 42803
+SELECT d FROM m UNION ALL SELECT id FROM m GROUP BY v
+
+statement error 42803
+SELECT d, 1 FROM m UNION ALL SELECT id FROM m HAVING true
+
+statement error 42P20
+SELECT d FROM m UNION SELECT sum(id) OVER (ORDER BY sum(id) OVER ()) FROM m
+
+statement error 42P10
+(SELECT DISTINCT ON (v) id FROM m ORDER BY id) UNION SELECT d FROM m
+
+statement error 42704
+SELECT d FROM m UNION SELECT rank() OVER w FROM m
+
+statement error 42601
+SELECT d FROM m UNION SELECT (SELECT id, v FROM m) FROM m
+
+statement error 22P02
+SELECT d FROM m UNION SELECT 'x'::i32
+
+statement error 42803
+SELECT * FROM (SELECT d FROM m UNION SELECT id FROM m WHERE sum(id) > 1) z
+
+statement error 42803
+WITH c AS (SELECT d FROM m UNION SELECT id FROM m WHERE sum(id) > 1) SELECT 1 FROM c
+
+statement error 42803
+SELECT 1 WHERE EXISTS (SELECT d FROM m UNION SELECT id FROM m GROUP BY v)
+
+statement error 42803
+CREATE VIEW w AS SELECT d FROM m UNION SELECT id FROM m GROUP BY v
+
+statement error 42803
+CREATE TABLE s AS SELECT d FROM m UNION SELECT id FROM m GROUP BY v
+
+# The number of columns comes before the types of those that both arms have.
+statement error 42601
+SELECT id FROM m UNION SELECT d, 1 FROM m
+
+# A subquery that does not fit its operand.
+statement error 42883
+SELECT d IN (SELECT id FROM m) FROM m
+
+statement error 42803
+SELECT d IN (SELECT id FROM m GROUP BY v) FROM m
+
+statement error 42803
+SELECT d = ANY (SELECT id FROM m WHERE sum(id) > 1) FROM m
+
+statement error 42803
+SELECT ROW(1, 2) IN (SELECT id FROM m GROUP BY v)
+
+statement error 42803
+SELECT 1 WHERE EXISTS (SELECT d IN (SELECT id FROM m GROUP BY v) FROM m)
+
+statement error 42803
+VALUES (1), ((SELECT id FROM m GROUP BY v)), (true)
+
+# A query or a value that does not fit the columns it is written to.
+statement error 42804
+INSERT INTO m (d) SELECT id FROM m
+
+statement error 42803
+INSERT INTO m (d) SELECT id FROM m GROUP BY v
+
+statement error 42803
+INSERT INTO m (id, d) SELECT id FROM m GROUP BY v
+
+statement error 42803
+INSERT INTO m (id, v) VALUES (1, (SELECT id FROM m GROUP BY v))
+
+statement error 42803
+UPDATE m SET v = (SELECT id FROM m GROUP BY v)

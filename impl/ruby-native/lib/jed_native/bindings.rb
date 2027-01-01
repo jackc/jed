@@ -383,9 +383,11 @@ module JedNative
       when :set_operation, :setop
         row_counts(node, outer)
         left, right = statement(node[:left], outer), statement(node[:right], outer)
+        raise Error.new('42601', 'set-operation width mismatch') unless left.length == right.length
         (node[:order_by] || []).each { |order| @engine.require_output_key(order[:expr]) unless order[:expr][:kind] == :literal }
         left.each_with_index.map do |column, i|
-          column.merge(type: (right[i] && @engine.set_literal_column(node[:left], node[:right], i, column[:type], right[i][:type])&.first) || common(column[:type], right[i]&.dig(:type)), record_fields: common_record_fields([column[:record_fields], right[i]&.dig(:record_fields)]))
+          type = @engine.set_literal_column(node[:left], node[:right], i, column[:type], right[i][:type])&.first
+          column.merge(type: type || common(column[:type], right[i][:type]), record_fields: common_record_fields([column[:record_fields], right[i][:record_fields]]))
         rescue Error => error
           raise @engine.place_set_error(error, node, i)
         end
@@ -1144,10 +1146,46 @@ module JedNative
         views.all? { |name, identity| (view = @views[name]) && view.object_id == identity }
     end
 
-    def query_metadata(statement, outer = [])
+    def query_metadata(statement, outer = [], planned: false)
       binding = ParameterBindings.new(self, statement)
       columns = binding.query_columns(statement, outer, parameter_types: @native_binding_types)
       { columns: columns, correlated: binding.correlated, external_columns: binding.external_columns }
+    rescue Error => error
+      raise part_error(statement, outer, planned: planned) || error
+    end
+
+    # What is wrong within a part of a query comes before how its parts fit together. `outer` has the
+    # columns around the query with their levels. A query is planned for this once, however many of the
+    # queries around it ask, or the work would double with each level of nesting. What its own plan
+    # refuses is the error, in whatever form the planner has put the query.
+    def part_error(query, outer, planned: false)
+      known = @underway.part_errors
+      return known[query] if known && (planned || known.key?(query))
+      # A plan does not know the columns that a LATERAL item may not name.
+      return if outer.any? { |column| column[:lateral_refused] }
+
+      @underway.part_errors ||= {}.compare_by_identity
+      @underway.part_errors[query] = nil
+      scopes = outer.group_by { |column| column[:binding_scope] }.sort.map { |_, columns| [columns, []] }
+      uncharged { planning_scope(outer: scopes) { QueryPlanner.new(self, @params).plan(query) } }
+      nil
+    rescue Error => error
+      # Planning that ran out of a limit found nothing wrong.
+      @underway.part_errors[query] = error unless %w[54P01 54P05].include?(error.sqlstate)
+    ensure
+      @underway.part_errors = known
+    end
+
+    # The first error within a subquery of a value, which is written outside of any row.
+    def subquery_error(node)
+      children = node.is_a?(Hash) ? node.except(:query).values : node
+      return unless children.is_a?(Array)
+
+      children.each do |child|
+        error = subquery_error(child)
+        return error if error
+      end
+      part_error(node[:query], []) if node.is_a?(Hash) && node[:query]
     end
 
     def dispatch(statement)

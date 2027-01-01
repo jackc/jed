@@ -4,7 +4,7 @@ module JedNative
   # Collation is resolved alongside each output column, including an empty
   # relation. Runtime string wrappers merely preserve those facts in row lanes.
   module CollationMetadata
-    def query_metadata(statement, outer = [])
+    def query_metadata(statement, outer = [], planned: false)
       metadata = super
       return metadata unless @environment && !@environment.collations.empty?
       metadata.merge(columns: view_query_columns(statement, nil, outer))

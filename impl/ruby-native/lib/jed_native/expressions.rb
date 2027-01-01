@@ -4,29 +4,6 @@ module JedNative
   module ExtendedExpressions
     def compile(node, columns)
       case node[:kind]
-      when :subquery, :exists, :array_query
-        outer = outer_columns(columns)
-        metadata = query_metadata(node[:query], outer)
-        kind = node[:kind]
-        if kind != :exists && metadata[:columns].length != 1
-          raise Error.new('42601', 'subquery must return exactly one column')
-        end
-        type = kind == :exists ? 'boolean' : metadata[:columns][0][:type]
-        type = 'text' if type == 'unknown'
-        type += '[]' if kind == :array_query
-        if metadata[:correlated]
-          Expression.new(kind: kind, type: type, value: node[:query], extra: { scope: columns, negated: node[:negated] })
-        else
-          relation = select(node[:query])
-          value = case kind
-          when :exists then node[:negated] ? relation.rows.empty? : !relation.rows.empty?
-          when :array_query then ArrayValue.new(relation.rows.map(&:first), element_type: type[0...-2])
-          else
-            raise Error.new('21000', 'scalar subquery returned multiple rows') if relation.rows.length > 1
-            relation.rows.first&.first
-          end
-          Expression.new(kind: :literal, type: type, value: value)
-        end
       when :collate
         raise Error.new('42704', "collation #{node[:name]} is not loaded") unless node[:name] == 'C'
         super(node[:expr], columns)

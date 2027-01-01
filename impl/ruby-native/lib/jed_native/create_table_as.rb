@@ -5,9 +5,8 @@ module JedNative
     def explain_query(statement)
       inner = statement[:statement]
       if inner[:kind] == :create_table && inner[:query] || inner[:kind] == :create_matview
-        view_query_columns(inner[:query])
+        resolve_view_body(inner[:query])
         if relation_exists?(inner[:name])
-          resolve_view_body(inner[:query])
           raise Error.new('42P07', 'relation already exists') unless inner[:if_not_exists]
           columns, types = explain_columns(statement)
           return Result.new(columns: columns, column_types: types, rows: [])
@@ -20,9 +19,9 @@ module JedNative
     def create_table(statement)
       return super unless statement[:query]
       query = statement[:query]
-      columns = view_query_columns(query)
       # Every error of the query comes before one of the table (grammar.md §13).
       resolve_view_body(query)
+      columns = view_query_columns(query)
       names = statement[:column_names] || []
       if columns.any? { |column| (label = column[:collation_label]) && (label.none || label.conflict) }
         raise CollationRules.indeterminate('table column needs a determinate collation')

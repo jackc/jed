@@ -70,13 +70,13 @@ module JedNative
       @engine.send(:expression_nodes, expression).any? { |node| node.extra.is_a?(Hash) && node.extra[:native_subplan] && node.extra[:correlated] }
     end
 
-    def query_columns(statement) = @engine.send(:query_metadata, statement, @engine.outer_columns)[:columns]
+    def query_columns(statement) = @engine.send(:query_metadata, statement, @engine.outer_columns, planned: true)[:columns]
 
     def plan_values(statement)
       reject_default_slots(statement)
       @engine.reject_row_functions(statement[:rows])
 
-      columns = query_columns(statement)
+      columns = values_columns(statement)
       rows = statement[:rows].map do |row|
         row.each_with_index.map do |expression, index|
           value = resolve(expression, [])
@@ -87,6 +87,14 @@ module JedNative
         end
       end
       ValuesPlan.new(statement: statement, rows: rows, columns: columns)
+    end
+
+    def values_columns(statement)
+      query_columns(statement)
+    rescue Error
+      # What is wrong in a value comes before how the values of a column fit together.
+      @engine.send(:uncharged) { statement[:rows].each { |row| row.each { |value| compile(value, []) } } }
+      raise
     end
 
     # A bare string literal is read as its column's type while the query resolves.
@@ -100,9 +108,10 @@ module JedNative
     end
 
     def plan_set(statement, pushed)
+      # What is wrong in an arm comes before the arms are compared.
+      left = plan_set_arm(statement[:left], pushed, statement)
+      right = plan_set_arm(statement[:right], pushed, statement)
       columns = query_columns(statement)
-      left = plan_set_arm(statement[:left], pushed, columns)
-      right = plan_set_arm(statement[:right], pushed, columns)
       @engine.send(:check_set_operation, statement)
       limit, offset = row_counts(statement)
       SetPlan.new(statement: statement, operation: statement[:op], all: !!statement[:all], left: left, right: right,
@@ -110,10 +119,10 @@ module JedNative
     end
 
     # A pushed conjunct reads the set operation's columns; each arm gets its own.
-    def plan_set_arm(statement, pushed, columns)
-      return plan_query(statement) if pushed.empty?
+    def plan_set_arm(arm, pushed, statement)
+      return plan_query(arm) if pushed.empty?
 
-      plan_pushed_query(statement, shape_of(statement), pushed, columns.map { |column| column[:type] })
+      plan_pushed_query(arm, shape_of(arm), pushed, query_columns(statement).map { |column| column[:type] })
     end
 
     def shape_of(statement)
@@ -311,6 +320,9 @@ module JedNative
       visible = @engine.outer_columns(scope, level: 0)
       visible = @engine.send(:from_item_scope, source, visible.take(scope.length), visible.drop(scope.length))
       @engine.send(:query_source_columns, source, ctes, visible, analyzer)
+    rescue Error => error
+      raise unless source[:kind] == :subquery
+      raise @engine.part_error(source[:query], visible) || error
     end
 
     # A parenthesized join is the SELECT * of its chain, plus the columns only

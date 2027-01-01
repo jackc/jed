@@ -16,17 +16,8 @@ module JedNative
 
     def compile_query_expression(node, columns, row_fields: nil)
       return super unless @underway.subquery_plan_frame
-      query = node[:query]
-      metadata = query_metadata(query, outer_columns(columns))
-      kind = node[:kind]
-      expected = row_fields ? row_fields.length : 1
-      raise Error.new('42601', 'subquery column count does not match its operand') if kind != :exists && metadata[:columns].length != expected
-      row_fields&.zip(metadata[:columns])&.each do |left, right|
-        validate_row_field(left, compared_element(:source, right[:type], right[:record_fields]))
-      end
-      type = row_fields ? 'record' : kind == :exists ? 'boolean' : metadata[:columns].first[:type]
-      type = 'text' if type == 'unknown' && kind == :array_query
-      type += '[]' if kind == :array_query && !type.end_with?('[]')
+      query, kind = node[:query], node[:kind]
+      metadata, type = subquery_output(node, columns, row_fields)
       body = plan_subquery_body(node, query, columns, metadata[:correlated])
       correlated = reads_enclosing_row?(body, metadata)
       # An uncorrelated one is an initplan, marked but never run by EXPLAIN.
@@ -42,16 +33,9 @@ module JedNative
       left_node = quantified ? node[:left] : node[:expr] || node[:left]
       left = compile(left_node, columns)
       query = quantified ? node[:right][:query] : node[:query]
-      metadata = query_metadata(query, outer_columns(columns))
       row_value = left_node[:kind] == :row
       fields = row_value ? left.args : [left]
-      raise Error.new('42601', 'subquery column count does not match its operand') unless fields.length == metadata[:columns].length
-      begin
-        fields.zip(metadata[:columns]).each { |field, column| send(row_value ? :validate_row_field : :validate_comparison, field, compared_element(:source, column[:type], column[:record_fields])) }
-      rescue Error => error
-        raise Error.new('42883', 'quantified comparison has incompatible operands') if quantified && error.sqlstate == '42804'
-        raise
-      end
+      metadata = compared_subquery(query, columns, fields, row_value, quantified)
       body = plan_subquery_body(node, query, columns, metadata[:correlated])
       member_cast = membership_cast(fields, metadata[:columns], row_value)
       left = membership_operand(left, metadata[:columns].first[:type]) unless row_value

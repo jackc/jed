@@ -18,6 +18,17 @@ module JedNative
       targets = statement[:columns] || stored[:columns].map { |column| column[:name] }
       indices = mutation_target_indices(stored, targets, SourcePosition.part(targets, :names))
       overridden = overridden_targets(statement, stored, view)
+      begin
+        adapted = adapted_literals(query, stored, indices, overridden)
+      rescue Error => error
+        raise part_error(query, []) || error
+      end
+      super(adapted.empty? ? statement : statement.merge(adapted_literals: adapted))
+    end
+
+    # Holds the output of an INSERT's query against its target columns. Returns the string literals of its
+    # select list as values of those columns, by position.
+    def adapted_literals(query, stored, indices, overridden)
       metadata = query_metadata(query)[:columns]
       raise Error.new('42601', 'INSERT column count mismatch') unless metadata.length == indices.length
       projections = query[:kind] == :select ? query[:columns] : nil
@@ -59,7 +70,7 @@ module JedNative
                           hint: ErrorDetails::ASSIGNMENT_HINT, position: written && expression_location(written, output_scope(query)))
         end
       end
-      super(adapted.empty? ? statement : statement.merge(adapted_literals: adapted))
+      adapted
     end
 
     # The columns OVERRIDING USER VALUE leaves out: a view's are its base table's identity columns.

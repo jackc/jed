@@ -256,7 +256,7 @@ module JedNative
             begin
               require_slot(t, expression, column, node, SourcePosition.part(input, :slots)&.[](position))
             rescue Error => error
-              raise unless stored_literal?(node, column[:type])
+              raise subquery_error(node) || error unless stored_literal?(node, column[:type])
               # The rows before a literal its column refuses are written first.
               (refused[row] ||= {})[position] = error
               next
