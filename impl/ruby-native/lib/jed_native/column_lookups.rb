@@ -117,10 +117,12 @@ module JedNative
       end
       return @plan_run.existence[expression] if expression.kind == :query_value
       # A run that is given up takes back what its subqueries did, which has to be all in the meter.
-      return if stateful_query?(expression.value)
+      return unless repeatable_body?(expression)
       return if (cost_limited? || @query_memory) && !subquery_ran?(expression)
       expression.kind == :initplan ? ColumnLookups::Scalar.new(self, expression) : ColumnLookups::Membership.new(self, expression)
     end
+
+    def repeatable_body?(expression) = %i[nothing pattern].include?(expression.extra[:body_leaves])
 
     def subquery_ran?(expression)
       kept = expression.kind == :initplan ? @initplan_values : @subquery_hoists
@@ -169,7 +171,7 @@ module JedNative
 
     def subqueries_to_run(columnar)
       columnar.layout(false).inputs.select do |input|
-        %i[initplan query_membership].include?(input.kind) && !stateful_query?(input.value) && !subquery_ran?(input)
+        %i[initplan query_membership].include?(input.kind) && repeatable_body?(input) && !subquery_ran?(input)
       end
     end
 

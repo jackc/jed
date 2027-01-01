@@ -1037,6 +1037,37 @@ module JedNative
       end
     end
 
+    # What running a plan leaves behind where its results are forgotten (cost.md §6.1): :lasting for a volatile
+    # call or the code of a host aggregate, :pattern for a pattern that the statement has paid for, else :nothing.
+    def plan_leaves(plan)
+      HostRegistry.nested_level(self, :@leaves_depth) do
+        found = plan_expressions(plan).flat_map { |expression, _| @engine.send(:expression_nodes, expression).map { |node| node_leaves(node) } }
+        if plan.is_a?(SelectPlan)
+          found << :lasting if plan.aggregates.any? { |call| call.extra[:host_aggregate] }
+          found.concat(plan.relations.filter_map(&:function).map { |function| function_leaves(function) })
+        end
+        found.concat(child_plans(plan).map { |child, _| plan_leaves(child) })
+        %i[lasting pattern].find { |left| found.include?(left) } || :nothing
+      end
+    end
+
+    def node_leaves(node)
+      extra = node.extra.is_a?(Hash) ? node.extra : {}
+      return extra[:body_leaves] if extra[:native_subplan]
+      case node.kind
+      when :call then FunctionCatalog::VOLATILITY[node.value]&.any? { |_, volatility| volatility == 'volatile' } ? :lasting : :nothing
+      when :host_call, :host_cast then node.value.volatility == :volatile ? :lasting : :nothing
+      when :regex_operator, :regex_function then extra[:program] || extra[:matcher] ? :pattern : :nothing
+      else :nothing
+      end
+    end
+
+    # A function in FROM has no node of its own. Its pattern is constant where its arguments are.
+    def function_leaves(function)
+      return :lasting if @engine.host_function_name?(function.name)
+      function.name.start_with?('regexp_') && function.arguments.drop(1).all? { |argument| argument.kind == :literal && argument.value } ? :pattern : :nothing
+    end
+
     # Every expression a plan evaluates itself, with the outer levels its place adds.
     def plan_expressions(plan)
       case plan

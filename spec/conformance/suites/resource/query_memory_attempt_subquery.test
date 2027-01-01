@@ -1,0 +1,121 @@
+# Which uncorrelated subqueries a columnar aggregate attempt may run (cost.md §6.1 "Eligibility"). The sum
+# over an expression makes the lane an attempt, so a subquery in the WHERE must leave nothing behind when the
+# attempt is discarded: a stable call does not count, while a pattern compiled once for the statement and a
+# volatile call do, also where a view holds them. Such a statement keeps the row path, which buffers its
+# input. Each budget is the exact peak (a record at budget - 1 fails 54P05), as in
+# query_memory_point_source.test:
+#   lane 256 = subquery result row 64 + two group rows 2 * 96
+#   row  832 = subquery result row 64 + six input rows 6 * 96 + group stage 192
+# A jed-specific resource contract, not a PostgreSQL limit.
+# skip: disk — this pins the in-memory group table account
+# requires: query.select, ddl.create_table, ddl.sequence, ddl.view, dml.insert, dml.insert_multi_row, query.aggregates, query.group_by, query.subquery_scalar, types.f64, types.i32, types.i64, types.text, cast.explicit, query.is_null, expr.case, expr.regex_match, func.regexp_replace, func.now, func.sequence, resource.query_memory
+
+statement ok
+CREATE TABLE pt (id i32 PRIMARY KEY, g i32)
+
+statement ok
+INSERT INTO pt VALUES (1,1),(2,0),(3,1),(4,0),(5,1),(6,0)
+
+statement ok
+CREATE SEQUENCE sq
+
+statement ok
+CREATE VIEW vp AS SELECT 0 AS v WHERE 'ab' ~ 'a.'
+
+statement ok
+CREATE VIEW vn AS SELECT nextval('sq') * 0 AS v
+
+# A plain body, and one with a stable call, run within the attempt.
+# max_query_memory_bytes: 256
+query IR rowsort
+SELECT g, sum(id::f64) FROM pt WHERE id > (SELECT 0) GROUP BY g
+----
+0
+12
+1
+9
+
+# max_query_memory_bytes: 255
+statement error 54P05
+SELECT g, sum(id::f64) FROM pt WHERE id > (SELECT 0) GROUP BY g
+
+# max_query_memory_bytes: 256
+query IR rowsort
+SELECT g, sum(id::f64) FROM pt WHERE id > (SELECT CASE WHEN now() IS NULL THEN 1 ELSE 0 END) GROUP BY g
+----
+0
+12
+1
+9
+
+# max_query_memory_bytes: 255
+statement error 54P05
+SELECT g, sum(id::f64) FROM pt WHERE id > (SELECT CASE WHEN now() IS NULL THEN 1 ELSE 0 END) GROUP BY g
+
+# A constant pattern is compiled once for the statement.
+# max_query_memory_bytes: 832
+query IR rowsort
+SELECT g, sum(id::f64) FROM pt WHERE id > (SELECT 0 WHERE 'ab' ~ 'a.') GROUP BY g
+----
+0
+12
+1
+9
+
+# max_query_memory_bytes: 831
+statement error 54P05
+SELECT g, sum(id::f64) FROM pt WHERE id > (SELECT 0 WHERE 'ab' ~ 'a.') GROUP BY g
+
+# max_query_memory_bytes: 832
+query IR rowsort
+SELECT g, sum(id::f64) FROM pt WHERE id > (SELECT 0 WHERE regexp_replace('ab', 'a', '') = 'b') GROUP BY g
+----
+0
+12
+1
+9
+
+# max_query_memory_bytes: 831
+statement error 54P05
+SELECT g, sum(id::f64) FROM pt WHERE id > (SELECT 0 WHERE regexp_replace('ab', 'a', '') = 'b') GROUP BY g
+
+# A pattern that is computed for each row is paid for each time, so it leaves nothing behind.
+# max_query_memory_bytes: 256
+query IR rowsort
+SELECT g, sum(id::f64) FROM pt WHERE id > (SELECT count(*) FROM pt WHERE 'x' ~ CASE WHEN id > 0 THEN 'a' END) GROUP BY g
+----
+0
+12
+1
+9
+
+# max_query_memory_bytes: 255
+statement error 54P05
+SELECT g, sum(id::f64) FROM pt WHERE id > (SELECT count(*) FROM pt WHERE 'x' ~ CASE WHEN id > 0 THEN 'a' END) GROUP BY g
+
+# The body of a view counts as its own.
+# max_query_memory_bytes: 832
+query IR rowsort
+SELECT g, sum(id::f64) FROM pt WHERE id > (SELECT v FROM vp) GROUP BY g
+----
+0
+12
+1
+9
+
+# max_query_memory_bytes: 831
+statement error 54P05
+SELECT g, sum(id::f64) FROM pt WHERE id > (SELECT v FROM vp) GROUP BY g
+
+# max_query_memory_bytes: 832
+query IR rowsort
+SELECT g, sum(id::f64) FROM pt WHERE id > (SELECT v FROM vn) GROUP BY g
+----
+0
+12
+1
+9
+
+# max_query_memory_bytes: 831
+statement error 54P05
+SELECT g, sum(id::f64) FROM pt WHERE id > (SELECT v FROM vn) GROUP BY g

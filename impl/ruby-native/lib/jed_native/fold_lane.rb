@@ -85,11 +85,11 @@ module JedNative
       args = node.args || []
       case node.kind
       when :column, :param, :date_clock, :case, :collate, :numeric_context, :host_conversion, :aggregate_lane, :datetime_format, :number_format then true
-      when :initplan then !stateful_query?(node.value)
-      when :query_value then !node.extra[:correlated] && node.extra[:native_subplan] && !stateful_query?(node.value)
+      when :initplan then node.extra[:body_leaves] == :nothing
+      when :query_value then !node.extra[:correlated] && node.extra[:body_leaves] == :nothing
       when :query_membership
         data = node.extra
-        !data[:correlated] && !data[:quantified] && !data[:row_value] && !data[:member_cast] && !stateful_query?(node.value) &&
+        !data[:correlated] && !data[:quantified] && !data[:row_value] && !data[:member_cast] && data[:body_leaves] == :nothing &&
           !point_source_types?(args[0].type, data[:field_types][0])
       when :literal
         DISCARD_SAFE_TYPES.include?(node.type) || node.value.is_a?(ArrayValue) || node.value.is_a?(EnumValue) || !host_type(node.type).nil?
@@ -128,12 +128,6 @@ module JedNative
       return true if left == right || [left, right].sort == %w[f32 f64] || %w[f32 f64].include?(left) && float_crossing?(left, right)
       exact = ->(type) { Types::INTEGER_BITS.key?(type) || type == 'decimal' }
       exact.call(left) && exact.call(right) && !(left == 'decimal' && right == 'decimal')
-    end
-
-    def stateful_query?(query)
-      DeepStack.any_node?(query) do |node|
-        node[:kind] == :call && (PreparedSelect::STATEFUL_FUNCTIONS.include?(node[:name]) || host_function_name?(node[:name]))
-      end
     end
 
     ENDING_STATES = %w[54P01 54P02 57014].freeze

@@ -280,6 +280,8 @@ module JedNative
       @query_planner ? @query_planner.plan_subquery(query, columns) : super
     end
 
+    def subquery_leaves(body) = @query_planner&.plan_leaves(body)
+
     # A subquery also depends on the rows its inlined common tables read.
     def reads_enclosing_row?(body, metadata)
       metadata[:correlated] || !@query_planner.nil? && @query_planner.reads_enclosing_row?(body, @outer.length + 1)

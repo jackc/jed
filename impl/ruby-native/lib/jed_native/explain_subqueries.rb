@@ -25,7 +25,7 @@ module JedNative
       Expression.new(kind: initplan ? :initplan : :query_value, type: type, value: query,
                      extra: { scope: columns, query_kind: kind, row_value: !!row_fields, field_types: metadata[:columns].map { |col| col[:type] },
                               negated: node[:negated], correlated: correlated,
-                              native_subplan: body, subquery_origin: true })
+                              native_subplan: body, body_leaves: subquery_leaves(body), subquery_origin: true })
     end
 
     def compile_query_membership(node, columns, quantified)
@@ -43,7 +43,7 @@ module JedNative
                      extra: { scope: columns, correlated: reads_enclosing_row?(body, metadata), rows: nil, row_value: row_value, field_types: metadata[:columns].map { |col| col[:type] },
                               quantified: quantified, quantifier: quantified ? node[:quantifier] : 'any',
                               op: quantified ? node[:op] : '=', negated: node[:negated], member_cast: member_cast, element_type: metadata[:columns].first[:type],
-                              native_subplan: body, subquery_origin: true })
+                              native_subplan: body, body_leaves: subquery_leaves(body), subquery_origin: true })
     end
 
     def expression_work(expression)
