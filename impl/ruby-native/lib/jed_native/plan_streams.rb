@@ -441,7 +441,7 @@ module JedNative
           profile&.at(:sort)
           debit(units)
           keys = sort_keys(plan, facts, row)
-          charge_sort_keys(keys, facts.labels)
+          charge_sort_keys(keys, facts.labels) unless labels
           sorter.push(row, keys)
           profile&.at(:scan)
         end
@@ -451,8 +451,9 @@ module JedNative
         @paths.filter(read) if filter
         @paths.sort(keep, kept)
       end
-      profile&.at_root
+      profile&.at(:sort)
       rows = labels ? sorter.labeled_rows(keep) : sorter.rows
+      profile&.at_root
       host_batch_rows(row_window(plan, rows), plan.projections, pulled: true).each { |row| output.project(row) }
       sorter.close
       true
@@ -548,14 +549,11 @@ module JedNative
     # Entries are [row, keys, arrival].
     class StreamedSort
       def initialize(engine, facts, keep, ordering)
-        @engine, @orders, @labels, @mask, @keep = engine, facts.orders, facts.labels, facts.mask, keep
+        @engine, @labels, @mask, @keep = engine, facts.labels, facts.mask, keep
         @entries = []
         @arrival = 0
         @owner = engine.query_memory_owner if engine.accounts_memory?
-        @compare = ordering || lambda do |left, right|
-          comparison = engine.compare_order_keys(left[1], right[1], @orders)
-          comparison.zero? ? left[2] <=> right[2] : comparison
-        end
+        @compare = ordering || engine.arrival_order(facts.orders)
       end
 
       def push(row, keys)
@@ -580,18 +578,14 @@ module JedNative
       def entries = @entries.sort(&@compare)
       def rows = entries.map(&:first)
 
-      # Collated keys are decorated while they sort; a LIMIT selects first.
+      # Collated keys are paid for and decorated once every row is here; a LIMIT selects first.
       def labeled_rows(keep)
-        decorations = @engine.query_memory_owner if @owner
         if keep
           @engine.query_memory_release(@owner) if @owner
-          heap = []
-          @entries.each { |entry| select_labeled(heap, entry, keep, decorations) }
-          @engine.query_memory_release(decorations) if @owner
-          heap.each { |entry| reserve(entry[0]) }
-          @entries = heap
-        elsif @owner
-          @entries.each { |entry| @engine.query_memory_add(decorations, @engine.query_memory_collation_bytes(entry[1], @labels)) }
+          @entries = @engine.select_labeled(@entries, keep, @labels, @compare)
+          @entries.each { |entry| reserve(entry[0]) }
+        else
+          @engine.decorate_labeled(@entries, @labels)
         end
         rows
       end
@@ -605,23 +599,43 @@ module JedNative
       def reserve(row)
         @engine.query_memory_add_row(@owner, row, nil, @mask) if @owner
       end
+    end
 
-      def select_labeled(heap, entry, keep, decorations)
+    # Pays for the sort keys of entries [row, keys, arrival], each just before it
+    # is decorated with its collated ones (memory.md §6.8). Answers their owner.
+    def decorate_labeled(entries, labels)
+      decorations = query_memory_owner if accounts_memory? && labeled_collations?
+      entries.each do |_, keys,|
+        charge_sort_keys(keys, labels)
+        query_memory_add(decorations, query_memory_collation_bytes(keys, labels)) if decorations
+      end
+      decorations
+    end
+
+    # The first `keep` of the same entries, in heap order. Only those the heap
+    # holds are decorated meanwhile.
+    def select_labeled(entries, keep, labels, order)
+      decorations = query_memory_owner if accounts_memory?
+      heap = []
+      entries.each do |entry|
+        charge_sort_keys(entry[1], labels)
         full = heap.length >= keep
-        return if full && !(keep.positive? && @compare.call(entry, heap.first).negative?)
+        next if full && !(keep.positive? && order.call(entry, heap.first).negative?)
         if decorations
-          entry[3] = @engine.query_memory_collation_bytes(entry[1], @labels)
-          @engine.query_memory_add(decorations, entry[3])
-          @engine.query_memory_release(decorations, heap.first[3]) if full
+          entry[3] = query_memory_collation_bytes(entry[1], labels)
+          query_memory_add(decorations, entry[3])
+          query_memory_release(decorations, heap.first[3]) if full
         end
         if full
           heap[0] = entry
-          @engine.sort_heap_down(heap, 0, @compare)
+          sort_heap_down(heap, 0, order)
         else
           heap << entry
-          @engine.sort_heap_up(heap, heap.length - 1, @compare)
+          sort_heap_up(heap, heap.length - 1, order)
         end
       end
+      query_memory_release(decorations) if decorations
+      heap
     end
   end
   Engine.include(PlanStreams)

@@ -16,10 +16,6 @@ module JedNative
     private_constant :ResolvedWindow
 
     def compile(node, columns)
-      if node && node[:kind] == :collate
-        arg = compile(node[:expr], columns)
-        raise Error.new('42804', 'COLLATE requires text') unless %w[text varchar char].include?(Types.base(arg.type))
-      end
       return super unless node && node[:kind] == :call
       name = node[:name]
       if Functions.aggregate_call?(node) && !node[:over] && !(node[:args] || []).all? { |arg| window_nodes(arg).empty? }
@@ -113,9 +109,6 @@ module JedNative
 
     def validate_window_key(expression)
       raise Error.new('0A000', 'correlated window keys are not supported') if expression.kind == :outer
-      if expression.kind == :collate && !%w[text varchar char].include?(expression.args.first.type)
-        raise Error.new('42804', 'COLLATE requires text')
-      end
       (expression.args || []).each { |arg| validate_window_key(arg) if arg.is_a?(Expression) }
     end
 
@@ -151,31 +144,26 @@ module JedNative
       result
     end
 
-    def window_partitions(contexts, partition_exprs, order_exprs, orders, charge_keys: true)
+    # Every row's partition key is paid for and entered, then every row's sort
+    # key is paid for and decorated (cost.md §3, memory.md §6.8).
+    def window_partitions(contexts, partition_exprs, order_exprs, orders)
       partitions = {}
-      entries = [] if charge_keys
       order_labels = expression_labels(order_exprs)
-      contexts.each_with_index do |(row, group), ordinal|
+      owner = @underway.query_memory_window_partition_owner if @query_memory
+      entries = contexts.each_with_index.map do |(row, group), ordinal|
         key = partition_exprs.map { |expression| evaluate(expression, row, group) }
-        order = order_exprs.map { |expression| evaluate(expression, row, group) }
+        charge_hash_keys(key)
         same = grouping_key(key)
-        if @query_memory
-          [partition_exprs, order_exprs].zip([key, order]).each do |exprs, values|
-            exprs.each_with_index do |expr, i|
-              # A COLLATE label on a slot reuses that slot's value.
-              next if expr.kind == :column || expr.kind == :collate && expr.args.first.kind == :column
-              query_memory_add(@underway.query_memory_window_partition_owner, LogicalMemory.value_bytes(values[i], expr.type))
-            end
-          end
-          query_memory_add(@underway.query_memory_window_partition_owner, MemorySchedule::ENTRY + query_memory_key_bytes(key)) unless partitions.key?(same)
-          query_memory_add(@underway.query_memory_window_partition_owner, query_memory_collation_bytes(order, order_labels))
-        end
-        (partitions[same] ||= []) << { row: row, group: group, order: order, ordinal: ordinal }
-        entries << [key, order] if charge_keys
+        query_memory_add(owner, MemorySchedule::ENTRY + query_memory_key_bytes(key)) unless owner.nil? || partitions.key?(same)
+        entry = { row: row, group: group, order: order_exprs.map { |expression| evaluate(expression, row, group) }, ordinal: ordinal }
+        (partitions[same] ||= []) << entry
+        entry
       end
-      if charge_keys
-        entries.each { |key, _| charge_hash_keys(key) }
-        entries.each { |_, order| charge_sort_keys(order, order_labels) } unless orders.empty?
+      unless orders.empty?
+        entries.each do |entry|
+          charge_sort_keys(entry[:order], order_labels)
+          query_memory_add(owner, query_memory_collation_bytes(entry[:order], order_labels)) if owner
+        end
       end
       partitions.each_value do |partition|
         unless orders.empty?

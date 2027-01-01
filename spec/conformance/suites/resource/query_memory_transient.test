@@ -7,7 +7,7 @@
 # `mise run conformance:query_memory` cross-checks between cores, so this file pins the in-memory
 # lanes only.
 # skip: disk — blocking operators take the bounded-spill lane on file-backed databases
-# requires: query.select, ddl.create_table, dml.insert, dml.insert_multi_row, types.text, types.i32, query.order_by, query.limit, query.order_by_topk, query.window, query.window_aggregate, query.window_frame, query.aggregates, query.ordered_set_aggregate, query.set_returning, dml.insert_select, expr.collate, resource.query_memory
+# requires: query.select, ddl.create_table, dml.insert, dml.insert_multi_row, types.text, types.i32, query.order_by, query.limit, query.order_by_topk, query.window, query.window_aggregate, query.window_frame, query.aggregates, query.ordered_set_aggregate, query.set_returning, dml.insert_select, expr.collate, query.union, resource.cost_limit, resource.query_memory
 
 # load-collation: unicode = collation/17.0.0/root.allkeys
 
@@ -135,3 +135,33 @@ SELECT id, count(s) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) 
 # max_query_memory_bytes: 863
 statement error 54P05
 SELECT id, count(s) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM d
+
+# So does the selection over a computed key, whose input rows are released before it starts.
+# max_query_memory_bytes: 832
+query I nosort
+SELECT id FROM d ORDER BY lower(s) COLLATE "unicode" LIMIT 1
+----
+4
+
+# max_query_memory_bytes: 831
+statement error 54P05
+SELECT id FROM d ORDER BY lower(s) COLLATE "unicode" LIMIT 1
+
+# The sort receives its rows once all are collected, and only then pays for their keys: the rows
+# exceed the budget before the keys reach the cost ceiling.
+# max_query_memory_bytes: 320
+# max_cost: 100
+statement error 54P05
+SELECT id FROM d ORDER BY s COLLATE "unicode" LIMIT 1
+
+# Each key is paid for just before it is decorated, in a window ...
+# max_query_memory_bytes: 992
+# max_cost: 50
+statement error 54P01
+SELECT id, row_number() OVER (ORDER BY s COLLATE "unicode") FROM d
+
+# ... and in the ORDER BY of a set operation.
+# max_query_memory_bytes: 2918
+# max_cost: 300
+statement error 54P05
+SELECT id, s COLLATE "unicode" AS z FROM d UNION ALL SELECT id + 4, s COLLATE "unicode" FROM d ORDER BY z, id

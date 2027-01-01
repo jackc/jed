@@ -693,16 +693,27 @@ module JedNative
       if (sorted = sorted_by_columns(rows.rows, plan.order, plan.order.map(&:slot), facts, keep))
         return keep && keep < rows.length ? rows.replace(sorted) : rows.arrange(sorted)
       end
-      entries = rows.map { |row| [row, sort_keys(plan, facts, row)] }
-      decorations = query_memory_owner if @query_memory
-      entries.each do |_, keys|
-        charge_sort_keys(keys, facts.labels)
-        query_memory_add(decorations, query_memory_collation_bytes(keys, facts.labels)) if decorations && labeled_collations?
+      entries = rows.each_with_index.map { |row, index| [row, sort_keys(plan, facts, row), index] }
+      if keep && labeled_collations?
+        order = arrival_order(facts.orders)
+        # The selection discards rows, so its input gives up its reservation first (memory.md §5.3).
+        rows.close
+        kept = select_labeled(entries, keep, facts.labels, order)
+        return rows.replace(kept.sort(&order).map(&:first))
       end
+      decorations = decorate_labeled(entries, facts.labels)
       sorted = stable_sort(entries, facts.orders).map(&:first)
       query_memory_release(decorations) if decorations
       return rows.arrange(sorted) unless keep && keep < sorted.length
       rows.replace(sorted.first(keep))
+    end
+
+    # Orders entries [row, keys, arrival], equal keys by their arrival.
+    def arrival_order(orders)
+      lambda do |left, right|
+        comparison = compare_order_keys(left[1], right[1], orders)
+        comparison.zero? ? left[2] <=> right[2] : comparison
+      end
     end
 
     # The rows, or the first `keep` of them, in the order of their values at `slots`. nil when a key has
