@@ -118,7 +118,7 @@ module JedNative
         [0, 1].each do |index|
           argument = node[:args][index]
           other = types[1 - index]
-          if argument[:kind] == :literal && argument[:untyped] && types[index] == 'text' && StrictContext::STRING_NATIVE.include?(other)
+          if argument[:kind] == :literal && argument[:untyped] && types[index] == 'text' && (StrictContext::STRING_NATIVE.include?(other) || @engine.enum_type(other))
             types[index] = other
           end
         end

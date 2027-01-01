@@ -417,3 +417,14 @@ SELECT NULL::mood::char(3)[]
 
 statement error 42846
 SELECT 1 WHERE ARRAY[1]::mood[] = nope(1)
+
+# A string beside a label in nullif is a label too, and so is the result.
+query B nosort
+SELECT z.m = 'sad'::mood FROM (SELECT nullif('sad', 'happy'::mood) AS m) z
+----
+true
+
+query B nosort
+SELECT z.m = 'sad'::mood FROM (SELECT nullif('sad', 'happy'::mood) AS m UNION SELECT 'sad'::mood) z
+----
+true
