@@ -458,3 +458,16 @@ tmin(anyelement)
 tspread(ord64)
 tsum(i32)
 tsum(ord64)
+
+# A query around the call reads the type of the kernel's result too. Where a kernel takes any integer of its
+# class, the result is the built-in type of that class.
+statement ok
+CREATE AGGREGATE tbits(ord64) (KERNEL = 'int64_bit_or')
+
+query TTIT nosort
+SELECT (SELECT tsum(o) FROM t) + 0.5, (SELECT tspread(o) FILTER (WHERE id > 1) FROM t) > 0, (SELECT tbits(o) FROM t) + 1, (SELECT tmin(o) FROM t)
+----
+9223372036854775808.5
+true
+0
+#-3

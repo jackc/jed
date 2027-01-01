@@ -291,7 +291,10 @@ module JedNative
       @engine.missing_host_aggregate(node[:name], arguments.map(&:type)) unless binding
       result = settle_host_call(binding, nodes)
       entry = binding.form.entry
-      return super(node.merge(name: entry.builtin), scope, wanted) if entry.is_a?(AggregateDefinitions::KernelAggregate)
+      if entry.is_a?(AggregateDefinitions::KernelAggregate)
+        return super(node.merge(name: entry.builtin), scope, wanted) if HostSlots.generic?(entry.result)
+        result = entry.result
+      end
       expression(node[:filter], scope, 'boolean') if node[:filter]
       Array(node[:order_by]).each { |order| expression(order[:expr], scope) }
       window_expressions(node[:over], scope) if node[:over].is_a?(Hash)

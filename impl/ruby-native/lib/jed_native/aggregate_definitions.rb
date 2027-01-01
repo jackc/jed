@@ -190,7 +190,7 @@ module JedNative
         next if slot['classes']&.include?(cls) || slot['types']&.include?(type) || slot['polymorphic'] == type
         raise Error.new('22023', "engine kernel #{kernel} does not accept #{type}")
       end
-      result = facts.dig('result', 'types', 0) || facts.dig('result', 'polymorphic')
+      result = facts.dig('result', 'types', 0) || facts.dig('result', 'polymorphic') || FunctionCatalog::KERNEL_CLASSES.key(facts.dig('result', 'classes', 0))
       KernelAggregate.new(name: name, args: args, result: result, builtin: builtin, key: key, component: component).freeze
     end
 
