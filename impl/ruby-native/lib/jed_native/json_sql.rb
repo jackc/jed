@@ -117,9 +117,7 @@ module JedNative
       (passing || []).map do |binding|
         expr = compile(binding[:expr], columns)
         json_format_validate(expr.type, binding[:format_json])
-        if !binding[:format_json] && %w[date time timestamp timestamptz].include?(expr.type)
-          raise Error.new('0A000', 'a date/time PASSING value is not supported yet')
-        end
+        check_passing_type(binding, expr.type)
         if expr.type == 'json' || binding[:format_json] && expr.type == 'text'
           expr = Expression.new(kind: :cast, type: 'jsonb', args: [expr])
         elsif !PATH_VALUES.include?(expr.type) && !(binding[:format_json] && expr.type == 'bytea') || binding[:format_json] && !%w[unknown null text jsonb bytea].include?(expr.type)
@@ -127,6 +125,11 @@ module JedNative
         end
         binding.merge(expression: expr)
       end
+    end
+
+    def check_passing_type(binding, type)
+      return if binding[:format_json] || !%w[date time timestamp timestamptz].include?(type)
+      raise Error.new('0A000', 'a date/time PASSING value is not supported yet')
     end
 
     # Types a path variable holds as they are; any other passes through to_jsonb.

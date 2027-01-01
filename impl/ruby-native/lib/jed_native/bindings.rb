@@ -1084,7 +1084,10 @@ module JedNative
 
     # A parameter bound to a variable of a path is text, whatever another occurrence says of it.
     def json_variables(node, scope)
-      (node[:passing] || []).each { |binding| expression(binding[:expr], scope, binding[:expr][:kind] == :param ? 'text' : nil) }
+      (node[:passing] || []).each do |binding|
+        type = expression(binding[:expr], scope, binding[:expr][:kind] == :param ? 'text' : nil)
+        @engine.send(:check_passing_type, binding, type)
+      end
     end
 
     # Elements that nothing types are text, once no parameter can still type them.
