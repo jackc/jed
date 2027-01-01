@@ -167,7 +167,8 @@ module JedNative
         count
       elsif a.is_a?(Float)
         ratio = (c - b).infinite? ? (a / 2 - b / 2) / (c / 2 - b / 2) : (a - b) / (c - b)
-        (ratio * count).floor
+        # The quotient of an operand below the far bound may round up to one.
+        [(ratio * count).floor, count - 1].min
       else
         ratio = (Decimal.parse(a).to_r - Decimal.parse(b).to_r) / (Decimal.parse(c).to_r - Decimal.parse(b).to_r)
         (ratio * count).floor

@@ -54,3 +54,11 @@ SELECT width_bucket(1e308::float8, -1e308::float8, 1.5e308::float8, 3), width_bu
 ----
 3
 3
+
+# an operand just inside the far bound, whose fraction rounds up to one, is in the last bucket
+# cost: 1
+query II nosort
+SELECT width_bucket(0::float8, 1e308::float8, -1.5::float8, 10), width_bucket(1e308::float8, 1.5::float8, 1.0000000000000002e308::float8, 1000000000)
+----
+10
+1000000000
