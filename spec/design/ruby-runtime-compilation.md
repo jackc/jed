@@ -429,7 +429,9 @@ a program of its own. The subqueries that its first row asks for run before it.
 
 **Fused blocks** (`column_pipelines.rb`). A block over derived tables, views or CTEs that are read once,
 down to one base table, compiles with the blocks below it into one program: the filter and the projections
-of each block in turn, then the folds or output of the outermost one. Under a query-memory limit that output is
+of each block in turn, then the folds or output of the outermost one. A fold also takes a chain with one LIMIT
+and one OFFSET, or one that reads its table backwards. The program counts the rows that the block with the LIMIT hands
+on, and a run never reads more rows than that block may still hand on, so the pass ends with the row that fills it. Under a query-memory limit that output is
 fused with one body only, whose rows the program measures: all of them are held before the outer filter runs. A block that folds a relation which
 has to be computed first, such as a materialized CTE or a set operation, runs a program over those rows as
 a resident table's runs, and charges only what the fold owes. It needs each decimal column that it reads to

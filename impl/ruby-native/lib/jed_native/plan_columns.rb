@@ -22,6 +22,7 @@ module JedNative
       end
 
       def grouped? = !@keys.nil?
+      def reverse? = @reverse || false
 
       # Whether `plan` has the block this was made for, and streams it or not as that one did.
       def runs?(plan, priced)
@@ -69,7 +70,7 @@ module JedNative
       def layout(dense)
         @layouts.fetch(dense) do
           @layouts[dense] = agreed(dense) do
-            ColumnProgram.prepare(@definitions, types: @types, dense: dense, filter: @filter, outputs: @outputs, keys: @keys, folds: @folds, priced: @priced, sort: @sort, existence: @existence, stages: @stages || [], measured: @measured, tracked: @tracked || false, calls: @calls)
+            ColumnProgram.prepare(@definitions, types: @types, dense: dense, filter: @filter, outputs: @outputs, keys: @keys, folds: @folds, priced: @priced, sort: @sort, existence: @existence, stages: @stages || [], measured: @measured, tracked: @tracked || false, calls: @calls, reverse: @reverse || false)
           end
         end
       end
@@ -113,7 +114,7 @@ module JedNative
       end
 
       # The expressions a program would compute.
-      def expressions = [@filter, @outputs, @keys, @sort&.keys, @folds&.flat_map { |fold| [fold.filter, fold.argument] }].flatten.grep(Expression)
+      def expressions = [@filter, @outputs, @keys, @sort&.keys, @folds&.flat_map { |fold| [fold.filter, fold.argument] }, @stages&.map(&:to_a)].flatten.grep(Expression)
 
       def kernel(dense)
         @kernels[dense] ||= layout(dense).program.materialize
@@ -126,7 +127,7 @@ module JedNative
       end
 
       # What a run starts from: a value for each slot of a whole-table fold, an array for a grouped one.
-      def state = [0, 0, 0, 0, 0, *(grouped? ? @openings.map { [] } : @openings)]
+      def state = [*([0] * ColumnProgram::SLOTS), *(grouped? ? @openings.map { [] } : @openings)]
 
       # The most a new group of up to `widest` bytes of text reserves.
       def key_bytes(widest)
@@ -300,8 +301,9 @@ module JedNative
       # the projected rows, and the block hands them on. `fits` says whether so many more rows of a batch
       # may be folded. Answers :done, :trap where a value raises, :full when `fits` refused, or :ceiling
       # when a limit is reached: before a run, or for a projection within the next one. `input` takes the
-      # slots of the rows that pass.
-      def call(output: nil, fits: nil, input: nil)
+      # slots of the rows that pass. A `limited` chain goes on until the block with the LIMIT has handed on
+      # that many rows, and never reads more at once than it may still hand on.
+      def call(output: nil, fits: nil, input: nil, limited: nil)
         @source.each do |batch, first, last|
           next if first == last
           if @columnar.bulk?
@@ -319,12 +321,19 @@ module JedNative
             count = FoldOrder::CHECKPOINT_ROWS
             count -= @visited % count if @limited
             count = last - first if count > last - first
+            if limited
+              left = limited - @state[ColumnProgram::PASSED]
+              return :done if left.zero?
+              count = left if count > left
+            end
+            # The end of the batch comes first where the program runs backwards.
+            from = @columnar.reverse? ? last - count : first
             return :full if fits && !fits.call(columns, count)
             kept = folded
-            @first = first
+            @first = from
             mark = @engine.values_mark
             begin
-              return :trap unless (finished = kernel.call(values, first, first + count, @inputs, @state, @groups, output || input&.slots))
+              return :trap unless (finished = kernel.call(values, from, from + count, @inputs, @state, @groups, output || input&.slots))
             rescue Error
               # The row lanes run these rows again and report it.
               return :trap
@@ -337,9 +346,9 @@ module JedNative
               return :ceiling
             end
             input&.pass(batch)
-            first += count
+            @columnar.reverse? ? last -= count : first += count
             @visited += count
-            yield batch, first - count, count if output
+            yield batch, from, count if output
           end
         end
         :done
@@ -587,7 +596,7 @@ module JedNative
     def column_run(plan, columnar, width: 0, index: 0, before: nil, input: nil)
       stored = plan.relations[index].stored
       ranges = primary_ranges(stored, plan.physical.accesses[index] || PlanAccess::FULL)
-      source = ColumnSource.open(stored, ranges) or return
+      source = ColumnSource.open(stored, columnar.reverse? ? ranges.reverse : ranges, reverse: columnar.reverse?) or return
       columns = touched_ordinals(plan, index)
       # A projection under a ceiling tests the large values of the rows it has reached.
       return if !plan.aggregate && cost_limited? && !primary_scan_units(stored, nil, columns).sum.zero?
@@ -636,7 +645,7 @@ module JedNative
 
     # Runs a pass to its groups, or answers nil with the meter at `attempt`. The block finishes a fold
     # whose groups may not fit the limits. `input` is for one whose input counts too.
-    def fold_columns(plan, columnar, run, groups, attempt, input: nil)
+    def fold_columns(plan, columnar, run, groups, attempt, input: nil, limited: nil)
       return unless run
       if !groups && @query_memory && input.nil?
         # The row lanes tell whether a ceiling comes before a limit that has no room for the one group.
@@ -645,7 +654,7 @@ module JedNative
         query_memory_add(owner, MemorySchedule::ENTRY)
       end
       before = @query_memory&.used
-      outcome = run.call(fits: groups && group_allowance(columnar, groups), input: input)
+      outcome = run.call(fits: groups && group_allowance(columnar, groups), input: input, limited: limited)
       # What stops a stage of the row operators is left to them.
       return discard_column_run(attempt) if outcome == :ceiling && input
       # A sum that is not finite holds an infinite input or has overflowed, which the row lanes tell apart.

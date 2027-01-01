@@ -42,7 +42,7 @@ module JedNative
     # over the groups. A `tracked` one keeps what its groups hold in scratch and the most they held, after each
     # of the :folds of a row or once for all of them at the end of the :rows (memory.md §6.6, §6.6.1).
     # Other programs add up there what the values take up that they built and put out.
-    FILTERING, FOLDING, KEPT, HELD, MOST, SLOTS = 0, 1, 2, 3, 4, 5
+    FILTERING, FOLDING, KEPT, HELD, MOST, PASSED, SKIP, SLOTS = 0, 1, 2, 3, 4, 5, 6, 7
 
     # The largest Integer that Ruby keeps immediate. Rows compare what they owe with the room there is.
     MAX_ROOM = (1 << 62) - 1
@@ -94,11 +94,11 @@ module JedNative
     # between the table and the one the other parts belong to. A `measured` program without folds counts the rows
     # of the first of them, and what their values hold beside their slots. With `calls` a part that has no form
     # is left to the evaluator.
-    def self.prepare(columns, types:, dense:, filter: nil, outputs: nil, keys: nil, folds: nil, priced: false, sort: nil, existence: nil, stages: [], measured: false, calls: false, tracked: false)
-      new(types, columns, dense, existence).prepare(filter, outputs, keys, folds, priced, sort, stages, measured, tracked)
+    def self.prepare(columns, types:, dense:, filter: nil, outputs: nil, keys: nil, folds: nil, priced: false, sort: nil, existence: nil, stages: [], measured: false, calls: false, tracked: false, reverse: false)
+      new(types, columns, dense, existence).prepare(filter, outputs, keys, folds, priced, sort, stages, measured, tracked, reverse)
     rescue Unsupported
       begin
-        new(types, columns, dense, existence, calls: true).prepare(filter, outputs, keys, folds, priced, sort, stages, measured, tracked) if calls
+        new(types, columns, dense, existence, calls: true).prepare(filter, outputs, keys, folds, priced, sort, stages, measured, tracked, reverse) if calls
       rescue Unsupported
         nil
       end
@@ -111,8 +111,9 @@ module JedNative
     # which `equal` says.
     Sort = Struct.new(:keys, :holds, :cutoff, :descending, :equal, keyword_init: true)
 
-    # A block that filters and projects the rows of the one before it.
-    Stage = Struct.new(:filter, :projections)
+    # A block that filters and projects the rows of the one before it. PASSED counts the rows that one
+    # with a LIMIT hands on, and SKIP is how many more one with an OFFSET drops.
+    Stage = Struct.new(:filter, :projections, :limited, :skips)
 
     # `ordinals` are the columns a program reads, in the order it takes them, and `inputs` the expressions
     # it takes the values of. One that needs the `engine`, for a call or for the room there is, takes it after those.
@@ -125,12 +126,14 @@ module JedNative
       @ordinals, @inputs, @constants = [], [], []
       @segments = []
       @scopes = [{}]
+      # What the columns at hand are once a block has projected them, and the most that any block has.
+      @passed, @widest = nil, columns.length
       @names = 0
       @work = 'work'
       @roomy = @taken = @joined = false
     end
 
-    def prepare(filter, outputs, keys, folds, priced = false, sort = nil, stages = [], measured = false, tracked = false)
+    def prepare(filter, outputs, keys, folds, priced = false, sort = nil, stages = [], measured = false, tracked = false, reverse = false)
       @tracked, @streamed = tracked, priced
       @holding = outputs && outputs != :slots || sort&.holds
       @staged = !stages.empty?
@@ -143,14 +146,14 @@ module JedNative
       line('keyed = 0') if sort&.holds
       line('held = 0') if measured
       line("held, most = state[#{HELD}], state[#{MOST}]") if @tracked
-      line('row = first - 1')
-      line('final = last - 1')
+      line(reverse ? 'row = last' : 'row = first - 1')
+      line(reverse ? 'final = first' : 'final = last - 1')
       load_folds(keys, folds) if folds
       load_sort(sort) if sort&.holds
       @grouped = !keys.nil?
-      line('while row < final')
+      line("while row #{reverse ? '>' : '<'} final")
       @indent += 1
-      line('row += 1')
+      line("row #{reverse ? '-' : '+'}= 1")
       open_segment('(last - first)')
       stages.each_with_index { |stage, index| emit_stage(stage, measured && index.zero?) }
       filter.is_a?(Array) ? emit_steps(filter) : emit_filter(filter) if filter
@@ -179,6 +182,7 @@ module JedNative
       line("state[#{FOLDING}] += #{['folding', *('keyed' if sort&.holds), *charges(folding)].join(' + ')}") if folds
       line("state[#{SLOTS}] += keyed") if sort&.holds
       line("state[#{KEPT}] += #{kept[:count]}")
+      line("state[#{PASSED}] += #{@limited[:count]}") if @limited
       line("state[#{SLOTS}] += #{@measured[:count]}") if measured
       line("state[#{SLOTS + 1}] += held") if measured
       line("state[#{HELD}], state[#{MOST}] = held, most") if @tracked
@@ -190,7 +194,7 @@ module JedNative
       load_operands(prologue)
       insert(prologue + 1, "taken, space = 0, engine.values_room(#{priced ? true : false})") if @taken
       insert(prologue + 1, "room = [engine.cost_headroom, #{@joined ? 'engine.values_room(true)' : MAX_ROOM}].min") if @roomy
-      insert(prologue + 1, "cells = ::Array.new(#{@columns.length})") if @called
+      insert(prologue + 1, "cells = ::Array.new(#{@widest})") if @called
       insert(prologue + 1, "engine = inputs[#{@inputs.length}]") if (engine = @called || @roomy || @taken)
       Layout.new(program: Program.new(@lines.join, @node_count, @pool), ordinals: @ordinals.freeze, inputs: @inputs.freeze, key_scales: @key_scales, engine: engine)
     end
@@ -405,7 +409,7 @@ module JedNative
     def fill_cell(ordinal)
       key = [:cell, ordinal]
       return if @scopes.any? { |scope| scope[key] }
-      type = @columns[ordinal]&.fetch(:type)
+      type = @passed ? @passed[ordinal] : @columns[ordinal]&.fetch(:type)
       read = loaded(Expression.new(kind: :column, type: type, value: ordinal), leaving: true)
       made = engine_value(read, type)
       line("cells[#{ordinal}] = #{read.nullable && made != read.code ? "#{read.code}.nil? ? nil : #{made}" : made}")
@@ -475,7 +479,7 @@ module JedNative
       ordinal = expression.value
       raise Unsupported unless ordinal.is_a?(Integer) && ordinal.between?(0, (@width || @columns.length) - 1)
       known = @scopes.reverse_each.find { |scope| scope[ordinal] }
-      return known[ordinal].tap { |read| raise Unsupported unless read.form == form_of(expression.type) } if known
+      return known[ordinal].tap { |read| raise Unsupported unless read.form == :engine || read.form == form_of(expression.type) } if known
       # The column of a stage that has no form.
       raise Unsupported if @width
       definition = @columns[ordinal]
@@ -988,12 +992,19 @@ module JedNative
     # A stage pays for each row it hands on. What reads its output from here on reads its projections.
     def emit_stage(stage, measured)
       emit_filter(stage.filter) if stage.filter
+      if stage.skips
+        line("next state[#{SKIP}] -= 1 if state[#{SKIP}] > 0")
+        open_segment
+      end
       owe
       (@measured = @segment)[:needed] = true if measured
+      (@limited = @segment)[:needed] = true if stage.limited
       bound = {}
       stage.projections.each_with_index { |expression, index| bound[index] = projected(expression, measured) }
       @scopes = [bound]
+      @passed = stage.projections.map(&:type)
       @width = bound.length
+      @widest = [@widest, @width].max
     end
 
     # The value of a projection. A bare column that no program holds matters only to what reads it.

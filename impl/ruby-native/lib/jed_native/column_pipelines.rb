@@ -12,7 +12,8 @@ module JedNative
       def initialize(engine, plan, bodies, measured)
         @measured = measured && !plan.aggregate
         prepare(engine, bodies.first.relations.first.stored[:columns], plan.residual_filter)
-        @stages = bodies.map { |body| ColumnProgram::Stage.new(body.residual_filter, body.projections) }
+        @stages = bodies.map { |body| ColumnProgram::Stage.new(body.residual_filter, body.projections, !body.limit.nil?, !body.offset.nil?) }
+        @reverse = bodies.first.physical.reverse?
         if plan.aggregate then describe_folds(engine, plan)
         else
           @openings, @folds = [], []
@@ -20,15 +21,10 @@ module JedNative
             Expression.new(kind: :column, type: column[:type], value: ordinal) if plan.touched.first[ordinal]
           end
         end
-        texts = [*@keys, *@folds.map(&:argument).select { |argument| argument.kind == :column }].select { |expression| expression.type == 'text' }
+        arguments = @folds.reject { |fold| %i[count count_star].include?(fold.op) }.map(&:argument)
+        texts = [*@keys, *arguments.select { |argument| argument.kind == :column }].select { |expression| expression.type == 'text' }
         # Limits on groups go by the widest text of a stored column.
         @refused = texts.any? { |expression| expression.kind != :column || stored_ordinal(expression.value).nil? }
-      end
-
-      # The evaluator reads the columns of the table, not those of a block between.
-      def ready?(_)
-        @calls = false
-        super
       end
 
       def layout(dense) = (super unless @refused)
@@ -195,12 +191,13 @@ module JedNative
 
     # The finished groups of a block that folds the output of the blocks below it, or nil.
     def fused_groups(plan)
-      with_fused_plan(plan) do |columnar, base|
+      with_fused_plan(plan) do |columnar, base, limit, skip|
         columnar = columnar.variant(tracked: :folds) || next if columnar.grouped? && @spilling && @query_memory
         attempt = meter_mark
         run, groups = column_run(base, columnar, width: fold_width(plan.aggregates))
+        run.state[ColumnProgram::SKIP] = skip if run
         # The row pipeline folds everything itself where the groups may not fit.
-        rows = fold_columns(plan, columnar, run, groups, attempt) { discard_column_run(attempt) }
+        rows = fold_columns(plan, columnar, run, groups, attempt, limited: limit) { discard_column_run(attempt) }
         # Without a group no row of the result tests the ceiling after the last row read.
         next discard_column_run(attempt) if rows&.empty? && cost_limited? && cost_headroom < 1
         rows
@@ -244,8 +241,8 @@ module JedNative
 
     private
 
-    # Yields the program of the chain below `plan` and the block that reads the base table. Whoever asks
-    # for profiles or paths gets them from the blocks one by one.
+    # Yields the program of the chain below `plan`, the block that reads the base table, and the LIMIT
+    # and the OFFSET of the chain. Whoever asks for profiles or paths gets them from the blocks one by one.
     def with_fused_plan(plan)
       return if !typed_operators? || @plan_run.profile || @paths || @host_batch_source_charges || plan.contradiction?
       name = @query_memory ? :@native_measured_fused_plan : :@native_fused_plan
@@ -260,16 +257,19 @@ module JedNative
         # Collated text takes its collation with it, which a typed column does not hold.
         return if (labeled_collations? || @native_text_compilation_disabled) && columnar.text?
         # The scan's bounds are those of its own block.
-        return within(stages.last.outer) { yield(columnar, stages.last.plan) }
+        producers = stages.drop(1)
+        return within(stages.last.outer) { yield(columnar, stages.last.plan, producers.filter_map(&:left).first, producers.sum(&:skip)) }
       end
       plan.instance_variable_set(name, false) if columnar.unsupported?
       nil
     end
 
     def fusable?(plan, stages)
-      base = stages.last.plan
-      stages.length > 1 && pipeline_base?(base) && !base.physical.reverse? && block_facts(plan).filters.first.nil? &&
-        stages.drop(1).all? { |stage| stage.skip.zero? && stage.left.nil? }
+      base, producers = stages.last.plan, stages.drop(1)
+      return false unless producers.any? && pipeline_base?(base) && block_facts(plan).filters.first.nil?
+      bounds = [producers.count(&:left), producers.count { |stage| stage.plan.offset }]
+      # Only a fold stops at a LIMIT or reads backwards, and a program counts for one block.
+      plan.aggregate ? bounds.max <= 1 : bounds.sum.zero? && !base.physical.reverse?
     end
   end
   Engine.include(ColumnPipelines)
