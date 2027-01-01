@@ -259,7 +259,7 @@ module JedNative
     def key_bound_source?(expression)
       data = expression.extra
       !data[:correlated] && !data[:negated] && !data[:row_value] && data[:op] == '=' && data[:quantifier] != 'all' &&
-        expression.args.first.kind == :column && interval_set_source?(expression)
+        PlanShape.of(expression.args.first).kind == :column && interval_set_source?(expression)
     end
 
     def query_expression_value(kind, relation, type, row_value, negated)

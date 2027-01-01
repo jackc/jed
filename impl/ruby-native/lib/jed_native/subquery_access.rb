@@ -6,12 +6,8 @@ module JedNative
 
     # Whether the members of `IN` or `= ANY` over a subquery can be points of a key.
     def interval_set_source?(expression)
-      data = expression.extra
-      left = expression.args.first
-      label = left.instance_variable_get(:@native_collation)
-      return false if !data[:quantified] && label && label.name != 'C'
-      type = data[:element_type]
-      !type || point_source_types?(left.type, type)
+      type = expression.extra[:element_type]
+      !type || point_source_types?(expression.args.first.type, type)
     end
 
     def expression_work(expression)

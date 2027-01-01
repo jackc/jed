@@ -20,7 +20,7 @@
 # charge no collate (deterministic-collation equality is byte-identity, §7). The drop is the
 # CROSS-CORE contract (Rust == Go == TS) — a full scan of each query would cost strictly more.
 #
-# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.where_eq, query.comparison_order, query.logical_connectives, query.order_by, query.order_by_keys, query.point_lookup, query.index_range, query.limit, query.order_by_pk_scan, query.order_by_index_scan, query.bounded_limit_streaming, expr.collate, ddl.collate_column, ddl.secondary_index, types.i32, types.text, types.array, func.array_quantified, expr.in_list, query.set_returning, query.interval_set, dml.insert_select, resource.cost_metering
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.where_eq, query.comparison_order, query.logical_connectives, query.order_by, query.order_by_keys, query.point_lookup, query.index_range, query.limit, query.order_by_pk_scan, query.order_by_index_scan, query.bounded_limit_streaming, expr.collate, ddl.collate_column, ddl.secondary_index, types.i32, types.text, types.array, func.array_quantified, expr.in_list, query.set_returning, query.interval_set, query.subquery_in, dml.insert_select, resource.cost_metering, query.index_expr, ddl.index_expr, func.casing
 
 # load-collation: unicode = collation/17.0.0/root.allkeys
 
@@ -205,3 +205,35 @@ SELECT id FROM cs WHERE s IN ('s7', 's9', NULL::text)
 ----
 7
 9
+
+# An IN list over a subquery runs when its block is set up, whatever the collation of the column and
+# although no row reaches it (cost.md §3 "Key-bound sources run when the block is set up").
+statement ok
+CREATE TABLE ce (id i32 PRIMARY KEY, s text COLLATE "unicode")
+
+# cost: 9
+query I nosort
+SELECT id FROM ce WHERE s IN (SELECT name FROM cp)
+----
+
+# cost: 9
+query I nosort
+SELECT id FROM ce WHERE s COLLATE "C" IN (SELECT name COLLATE "C" FROM cp)
+----
+
+# A COLLATE inside an operand that gives its bytes unchanged leaves the operand what it is, so an
+# equality with it seeks the index on the expression without one.
+statement ok
+CREATE INDEX cs_lower ON cs (lower(s))
+
+# cost: 39
+query I nosort
+SELECT id FROM cs WHERE lower(s) = 's7'
+----
+7
+
+# cost: 39
+query I nosort
+SELECT id FROM cs WHERE lower(s COLLATE "C") = 's7'
+----
+7

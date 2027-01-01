@@ -182,7 +182,7 @@ module NativeExpressionWalkTests
     noted.extra, other.extra = { ignored: 1 }, { ignored: 2 }
     check_key(call.([noted]), call.([other]), true)
     check_key(expression(:collate, type: 'text', value: 'C', args: [a]),
-      expression(:collate, type: 'text', value: 'unicode', args: [b]), false)
+      expression(:collate, type: 'text', value: 'unicode', args: [b]), true, written: false)
     cast = ->(extra) { expression(:cast, type: 'decimal', value: nil, args: [a], extra: extra) }
     check_key(cast.({ type_mod: [8, 2] }), cast.({ type_mod: [8, 2], ignored: true }), true)
     check_key(cast.({ type_mod: [8, 2] }), cast.({ type_mod: [8, 3] }), false)

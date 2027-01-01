@@ -34,6 +34,8 @@ module JedNative
     def same_resolved_expression?(left, right, written: false)
       return false unless left.is_a?(Expression) && right.is_a?(Expression)
       return true if left.equal?(right)
+      # COLLATE only labels a value, and what reads the label compares it below.
+      left, right = uncollated(left), uncollated(right) unless written
       return false unless left.kind == right.kind
       if left.kind == :column
         return left.value == right.value && (left.type == right.type || resized_column?(left, right))
@@ -43,10 +45,21 @@ module JedNative
       METADATA.fetch(left.kind, NO_METADATA).each do |name|
         return false unless same_part?(metadata_part(left, name), metadata_part(right, name), written)
       end
-      return false if written && written_form(left) != written_form(right)
+      return false if written ? written_form(left) != written_form(right) : reads_collation?(left) && collation_name(left) != collation_name(right)
 
       same_part?(left.args || NO_METADATA, right.args || NO_METADATA, written)
     end
+
+    # Whether the collation of a node's operands decides its value (collation.md §7).
+    def reads_collation?(expression)
+      case expression.kind
+      when :binary then %w[< <= > >=].include?(expression.value)
+      when :call then %w[greatest least].include?(expression.value)
+      else expression.kind == :host_call
+      end
+    end
+
+    def collation_name(expression) = expression.collation&.name || 'C'
 
     # The same rule as a hash key.
     def aggregate_expression_key(expression)

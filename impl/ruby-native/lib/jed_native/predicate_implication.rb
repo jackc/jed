@@ -319,15 +319,7 @@ module JedNative
       expression.kind == :unary && expression.value == 'not'
     end
 
-    def equal?(left, right)
-      @engine.send(:same_expression?, left, right) && ordering_collation(left) == ordering_collation(right)
-    end
-
-    def ordering_collation(expression)
-      return nil unless expression.kind == :binary && %w[< <= > >=].include?(expression.value)
-      label = expression.instance_variable_get(:@native_collation)
-      label && [label.name, label.conflict, label.none]
-    end
+    def equal?(left, right) = @engine.send(:same_expression?, left, right)
 
     def expand(expression)
       if expression.kind == :between && !expression.extra&.dig(:negated)
