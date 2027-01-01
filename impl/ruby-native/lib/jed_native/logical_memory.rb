@@ -17,7 +17,8 @@ module JedNative
     end
     # What the values of a column hold beside their slots.
     def payloads(values, type = nil)
-      return 0 if JoinFootprint::SIZELESS.include?(type)
+      # Comparing nil with each of the names would take longer than the rest.
+      return 0 if type && JoinFootprint::SIZELESS.include?(type)
       values.sum { |value| value.nil? || value.instance_of?(Integer) ? 0 : value.instance_of?(String) ? value.bytesize : payload(value) }
     end
     def payload(value, type = nil)
