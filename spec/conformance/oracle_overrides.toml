@@ -1412,6 +1412,16 @@ file = "query/whole_row.test"
 sql = "SELECT row_to_json(s) FROM p LEFT JOIN (SELECT id FROM q) s ON p.id = s.id"
 reason = "jed tells a NULL-extended row from a row of NULLs by reading a NOT NULL column of the relation (grammar.md §15 \"Whole-row references\"); a relation an outer join may NULL-extend that has no NOT NULL column, as a derived table's columns never are, is a deferred 0A000. PostgreSQL carries the whole-row value through the join, NULL on a NULL-extended row."
 
+[[override]]
+file = "query/whole_row.test"
+sql = "SELECT s FROM p LEFT JOIN (SELECT * FROM q) s ON p.id = s.id"
+reason = "jed: as above, a derived table or a CTE has no NOT NULL column, also where SELECT * passes a primary key through (grammar.md §15 \"Whole-row references\")."
+
+[[override]]
+file = "query/whole_row.test"
+sql = "WITH s AS (SELECT * FROM q) SELECT p.id FROM s RIGHT JOIN p ON p.id = s.id WHERE s IS NULL"
+reason = "jed: as above, a derived table or a CTE has no NOT NULL column, also where SELECT * passes a primary key through (grammar.md §15 \"Whole-row references\")."
+
 # --- Whole-row references: not in a persisted index expression or predicate.
 [[override]]
 file = "query/whole_row.test"

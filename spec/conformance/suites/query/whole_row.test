@@ -326,6 +326,12 @@ CREATE TABLE pc AS SELECT t FROM p t
 statement error 0A000
 SELECT row_to_json(s) FROM p LEFT JOIN (SELECT id FROM q) s ON p.id = s.id
 
+statement error 0A000
+SELECT s FROM p LEFT JOIN (SELECT * FROM q) s ON p.id = s.id
+
+statement error 0A000
+WITH s AS (SELECT * FROM q) SELECT p.id FROM s RIGHT JOIN p ON p.id = s.id WHERE s IS NULL
+
 # A persisted index expression or predicate may not hold a whole-row reference: its dependencies are
 # the columns it names (index-dependencies.md), and ADD COLUMN would change the value. PostgreSQL
 # admits it.

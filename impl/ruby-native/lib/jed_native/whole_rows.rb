@@ -22,10 +22,11 @@ module JedNative
         stored&.dig(:columns) || view&.dig(:schema) || view&.dig(:columns)&.map { |name| { name: name } }
       end
       columns.each_with_index.map do |column, i|
+        # Only a base table's column is known to be NOT NULL (grammar.md §15).
         # A relation's column of unknown type is text (types.md §5).
         column.merge(whole_name: catalog&.[](i)&.dig(:name) || column[:name],
                      type: column[:type] == 'unknown' ? 'text' : column[:type],
-                     whole_nullable: false, source_ordinal: i)
+                     whole_nullable: false, whole_not_null: !stored.nil? && column[:whole_not_null], source_ordinal: i)
       end
     end
   end
