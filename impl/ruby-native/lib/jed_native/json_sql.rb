@@ -376,22 +376,19 @@ module JedNative
             offset += 1
           end
         end
-        if nested.empty?
-          rows << base
-        else
-          nested.each do |node, position, child_width|
-            evaluation = JsonPathEvaluator.new(node[:program], item, vars: vars, context: self,
-              passing: true, variable_bases: vars.length, source_text: node[:path]).run(silent: true)
-            children = evaluation[:error] ? [] : evaluation[:items]
-            child_rows = json_table_expand(node[:columns], children, vars)
-            child_rows = [Array.new(child_width)] if child_rows.empty?
-            child_rows.each do |child|
-              result = base.dup
-              result[position, child_width] = child
-              rows << result
-            end
+        before = rows.length
+        nested.each do |node, position, child_width|
+          evaluation = JsonPathEvaluator.new(node[:program], item, vars: vars, context: self,
+            passing: true, variable_bases: vars.length, source_text: node[:path]).run(silent: true)
+          children = evaluation[:error] ? [] : evaluation[:items]
+          json_table_expand(node[:columns], children, vars).each do |child|
+            result = base.dup
+            result[position, child_width] = child
+            rows << result
           end
         end
+        # An item that no nested path finds a row in is one row.
+        rows << base if rows.length == before
       end
       rows
     end

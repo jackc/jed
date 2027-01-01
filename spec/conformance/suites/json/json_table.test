@@ -37,6 +37,23 @@ NULL
 NULL
 20
 
+# A sibling that finds nothing adds no row beside one that does, and an item has one row if none does.
+query IIII
+SELECT * FROM JSON_TABLE('[{"b": [1, 2]}, {}]', '$[*]' COLUMNS (o FOR ORDINALITY, NESTED PATH '$.a[*]' COLUMNS (x i32 PATH '$'), NESTED PATH '$.b[*]' COLUMNS (y i32 PATH '$'), NESTED PATH '$.c[*]' COLUMNS (z i32 PATH '$'))) AS jt ORDER BY o, y
+----
+1
+NULL
+1
+NULL
+1
+NULL
+2
+NULL
+2
+NULL
+NULL
+NULL
+
 # A root array (multiple row items), default column paths ($.<name>), an EXISTS column, ordinality.
 query ITII nosort
 SELECT * FROM JSON_TABLE('[{"a": 1, "b": "x"}, {"a": 2}]', '$[*]' COLUMNS (a i32, b text, hasb i32 EXISTS PATH '$.b', n FOR ORDINALITY)) AS jt ORDER BY n
