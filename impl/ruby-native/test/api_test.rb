@@ -32,6 +32,9 @@ module NativeApiTests
     db.execute('CREATE MATERIALIZED VIEW unfilled AS SELECT id FROM unkeyed WITH NO DATA')
     error('55000') { db.query('SELECT id FROM unfilled WHERE id = $1', 'x').to_a }
     error('42804') { db.query('INSERT INTO unkeyed (id, v) VALUES ($1, 1)', 'x').to_a }
+    # A target is found before what is stored there, and the targets before the rows.
+    error('42703') { db.query('INSERT INTO unkeyed (id) VALUES (1) ON CONFLICT (nope) DO UPDATE SET v = true', 1).to_a }
+    error('42701') { db.query('INSERT INTO unkeyed (id, id) SELECT 1 + true', 1).to_a }
   end
 
   # A string beside a composite is not read as one, though PostgreSQL's error is 0A000.

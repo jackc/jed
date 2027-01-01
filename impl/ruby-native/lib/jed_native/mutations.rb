@@ -351,7 +351,6 @@ module JedNative
       t = table(stmt[:table])
       names = stmt[:columns] || t[:columns].map { |column| column[:name] }
       refuse_always_columns(t, stmt, mutation_target_indices(t, names, SourcePosition.part(names, :names)))
-      conflict_arbiters(t, stmt[:on_conflict]) if stmt[:on_conflict]
     end
 
     # An INSERT ... VALUES slot of the wrong type. A bare literal is read as it is stored.

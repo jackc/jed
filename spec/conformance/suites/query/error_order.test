@@ -1,0 +1,60 @@
+# The first error of a statement in the order its parts resolve: the outputs in their order, each with
+# the windows of its calls, then HAVING; what is wrong within an argument, a field or a common table
+# expression before how its type is used; the columns of VALUES one after another; and RETURNING of a
+# write through a view after its WHERE and its assignments. As in PostgreSQL.
+# Format: ../../../design/conformance.md.
+# requires: ddl.create_table, ddl.view, ddl.primary_key, dml.update, dml.delete, dml.returning, query.select, query.cte, query.values_query, query.group_by, query.having, query.distinct_on, query.order_by, query.aggregates, query.window, types.i32, types.text, types.date
+
+statement ok
+CREATE TABLE m (id i32 PRIMARY KEY, v text, d date)
+
+statement ok
+CREATE VIEW w AS SELECT id, v FROM m
+
+statement error 42883
+SELECT id + v, rank() OVER (ORDER BY nope) FROM m
+
+statement error 42883
+SELECT id + v, rank() OVER w FROM m WINDOW w AS (ORDER BY nope)
+
+statement error 42703
+SELECT nope, rank() OVER (ORDER BY id + v) FROM m
+
+statement error 42883
+SELECT rank() OVER (ORDER BY id), id + v, rank() OVER (ORDER BY nope) FROM m
+
+statement error 42883
+SELECT id + v, rank() OVER (ORDER BY rank() OVER ()) FROM m
+
+statement error 42883
+SELECT id + v FROM m WHERE rank() OVER () = 1
+
+statement error 42883
+SELECT id + v, count(*) FROM m GROUP BY id HAVING nope
+
+statement error 42809
+WITH q AS (SELECT (id).y AS a FROM m) SELECT a + 1 FROM q
+
+statement error 42809
+SELECT (id).y FROM m WHERE coalesce(v, d) IS NULL
+
+statement error 42703
+SELECT * FROM unnest(nope) AS g
+
+statement error 42809
+SELECT * FROM m, unnest((id).y) AS g
+
+statement error 22007
+VALUES ('x', 'y'), (date '2020-01-01', 1)
+
+statement error 42804
+DELETE FROM w WHERE id RETURNING nope
+
+statement error 42883
+DELETE FROM w WHERE id + v = 1 RETURNING nope
+
+statement error 42804
+UPDATE w SET v = 'x' WHERE id RETURNING nope
+
+statement error 42703
+UPDATE w SET v = 'x' WHERE id = 1 RETURNING nope

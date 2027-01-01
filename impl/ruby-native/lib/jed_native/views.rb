@@ -403,23 +403,7 @@ module JedNative
         own_where = rewrite_view_value(statement[:where], plan[:columns], qualifiers, label)
         rewritten[:where] = conjunction(relabel_view_targets(plan[:predicate], label), own_where)
       end
-      if statement[:returning]
-        projections = statement[:returning].flat_map do |item|
-          node = item[:expr]
-          if node[:kind] == :star
-            if node[:table] && !qualifiers.include?(node[:table])
-              raise Error.new('42P01', 'unknown RETURNING relation')
-            end
-            view_schema(view).map { |column| { expr: { kind: :column, name: column[:name], table: node[:table] }, alias: column[:name] } }
-          else
-            [item.merge(alias: item[:alias] || expression_name(node))]
-          end
-        end
-        versions = view_version_columns(statement, view, plan, aliases)
-        rewritten[:returning] = projections.map do |item|
-          item.merge(expr: rewrite_view_value(item[:expr], plan[:columns], qualifiers, label, versions: versions))
-        end
-      end
+      rewritten[:returning] = rewrite_view_returning(statement, view, plan, qualifiers, aliases, rewritten) if statement[:returning]
       previous_checks, previous_visibility = @underway.view_write_checks, @underway.view_conflict_visibility
       @underway.view_write_checks =
         if operation != :delete
@@ -432,6 +416,25 @@ module JedNative
       yield rewritten, @underway.view_write_checks, @underway.view_conflict_visibility
     ensure
       @underway.view_write_checks, @underway.view_conflict_visibility = previous_checks, previous_visibility
+    end
+
+    def rewrite_view_returning(statement, view, plan, qualifiers, aliases, rewritten)
+      label = rewritten[:alias]
+      projections = statement[:returning].flat_map do |item|
+        node = item[:expr]
+        next [item.merge(alias: item[:alias] || expression_name(node))] unless node[:kind] == :star
+
+        raise Error.new('42P01', 'unknown RETURNING relation') if node[:table] && !qualifiers.include?(node[:table])
+        view_schema(view).map { |column| { expr: { kind: :column, name: column[:name], table: node[:table] }, alias: column[:name] } }
+      end
+      versions = view_version_columns(statement, view, plan, aliases)
+      projections.map do |item|
+        item.merge(expr: rewrite_view_value(item[:expr], plan[:columns], qualifiers, label, versions: versions))
+      end
+    rescue Error => error
+      # RETURNING resolves after the rest of the statement.
+      uncharged { QueryPlanner.new(self, @params).plan(rewritten.except(:returning)) }
+      raise error
     end
 
     # Whether a view of the chain that a write through `name` goes through has a subquery in its WHERE.

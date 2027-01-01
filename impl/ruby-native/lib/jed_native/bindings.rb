@@ -713,7 +713,9 @@ module JedNative
       when :field
         type = expression(node[:expr], scope)
         fields = @engine.instance_variable_get(:@types)[type] || record_fields(node[:expr], scope)
-        fields&.find { |field| field[:name] == node[:name] }&.dig(:type) || UNKNOWN
+        return UNKNOWN if !fields && [UNKNOWN, 'null', 'record'].include?(type)
+
+        @engine.composite_field(fields, node[:name], type)[:type] || UNKNOWN
       when :subscript
         type = expression(node[:expr], scope)
         (node[:specs] || []).each { |spec| spec.each_value { |v| expression(v, scope, 'i32') if v.is_a?(Hash) } }

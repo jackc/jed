@@ -101,6 +101,8 @@ module JedNative
         argument, extra = node[:expr][:args]
         raise Error.new('42883', 'unnest takes one array') if extra || argument.nil?
         type = expression(argument, outer)
+        # What is wrong in the argument comes before its type.
+        @engine.send(:uncharged) { @engine.compile(argument, outer) } unless type.end_with?('[]') || highest_parameter(argument).positive?
         return @engine.record_unnest_columns(node, type, record_fields(argument, outer))
       end
       super
@@ -111,7 +113,6 @@ module JedNative
   module RecordShapes
     def record_unnest_columns(source, type, fields)
       raise Error.new('42P18', 'could not determine the element type of an untyped NULL') if %w[unknown null].include?(type)
-      raise Error.new('42P18', 'could not determine the array type of unnest') if %w[unknown null].include?(type)
       raise Error.new('42883', 'unnest requires an array') unless type.end_with?('[]')
       type = type.delete_suffix('[]')
       definitions = source[:definitions]
@@ -139,16 +140,21 @@ module JedNative
       columns.each_with_index.map { |column, i| column.merge(table: source[:alias] || 'unnest', name: source[:columns]&.[](i) || column[:name], source_ordinal: i) }
     end
 
+    def composite_field(fields, name, type)
+      raise Error.new('42809', "column notation .#{name} applied to type #{type}, which is not a composite type") unless fields
+
+      fields.find { |field| field[:name] == name } || raise(Error.new('42703', "column #{name} not found in data type #{type}"))
+    end
+    public :composite_field
+
     def compile(node, columns)
       raise Error.new('42883', 'unnest is only available as a table function') if node[:kind] == :call && node[:name] == 'unnest'
       if node[:kind] == :field
         value = compile(node[:expr], columns)
         fields = @types[value.type] || value.instance_variable_get(:@record_fields) unless value.type.end_with?('[]')
-        raise Error.new('42809', "column notation .#{node[:name]} applied to type #{value.type}, which is not a composite type") unless fields
-        index = fields.index { |field| field[:name] == node[:name] }
-        raise Error.new('42703', "column #{node[:name]} not found in data type #{value.type}") unless index
-        result = Expression.new(kind: :field, type: fields[index][:type], value: index, args: [value])
-        result.instance_variable_set(:@record_fields, fields[index][:record_fields])
+        field = composite_field(fields, node[:name], value.type)
+        result = Expression.new(kind: :field, type: field[:type], value: fields.index(field), args: [value])
+        result.instance_variable_set(:@record_fields, field[:record_fields])
         return result
       end
       result = super

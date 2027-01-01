@@ -120,7 +120,8 @@ module JedNative
     end
 
     def plan_insert(statement, table, name)
-      query = statement[:query]
+      query, targets = statement.values_at(:query, :columns)
+      @engine.send(:mutation_target_indices, table.stored, targets, SourcePosition.part(targets, :names)) if targets
       defaults = []
       if query && query[:kind] == :view_source
         defaults = query[:defaults].map { |_, node| compile(node, []) }
@@ -137,6 +138,7 @@ module JedNative
         stored = table.stored
         scope = @engine.send(:table_columns, stored, statement[:alias] || stored[:name]) +
                 @engine.send(:table_columns, stored, 'excluded').map { |column| column.merge(qualified_only: true) }
+        @engine.send(:conflict_arbiters, stored, conflict)
         assignments = plan_assignments(stored, conflict[:assignments] || [], scope)
         filter = conflict[:where] && compile(conflict[:where], scope)
       end

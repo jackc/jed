@@ -77,16 +77,19 @@ module JedNative
       @engine.reject_row_functions(statement[:rows])
 
       columns = values_columns(statement)
-      rows = statement[:rows].map do |row|
-        row.each_with_index.map do |expression, index|
-          value = resolve(expression, [])
-          type = columns[index][:type]
-          next values_literal(statement, index, value, type) if Types.untyped_string?(expression) && type != 'text'
-          next @engine.send(:host_unify_conversion, value, type) if value.type != type && @engine.send(:host_involved?, value.type)
-          type.to_s.end_with?('[]') ? @engine.send(:convert_to_common, value, type) : value
-        end
+      rows = statement[:rows].map { |row| row.map { |expression| resolve(expression, []) } }
+      # The values of one column take their type before those of the next.
+      columns.each_with_index do |column, index|
+        rows.each_with_index { |row, number| row[index] = values_conversion(statement, number, index, row[index], column[:type]) }
       end
       ValuesPlan.new(statement: statement, rows: rows, columns: columns)
+    end
+
+    def values_conversion(statement, number, index, value, type)
+      return values_literal(statement, index, value, type) if Types.untyped_string?(statement[:rows][number][index]) && type != 'text'
+      return @engine.send(:host_unify_conversion, value, type) if value.type != type && @engine.send(:host_involved?, value.type)
+
+      type.to_s.end_with?('[]') ? @engine.send(:convert_to_common, value, type) : value
     end
 
     def values_columns(statement)
@@ -94,6 +97,11 @@ module JedNative
     rescue Error
       # What is wrong in a value comes before how the values of a column fit together.
       @engine.send(:uncharged) { statement[:rows].each { |row| row.each { |value| compile(value, []) } } }
+      # A column is complete, its literals read, before the next one is.
+      width = statement[:rows].first.length
+      raise if width == 1 || statement[:rows].any? { |row| row.length != width }
+
+      width.times { |index| plan_values({ kind: :values, rows: statement[:rows].map { |row| [row[index]] } }) }
       raise
     end
 
@@ -528,7 +536,7 @@ module JedNative
       scope, star = plan_from(plan, statement)
       frame = { statement: statement, scope: scope, star: star, aliases: output_names(statement, scope, star) }
       plan_grouping(plan, frame)
-      @engine.send(:resolve_window_calls, statement, scope)
+      check_windows(frame)
       plan_outputs(plan, frame)
       plan.filter = statement[:where] && compile_filter(statement[:where], scope)
       plan.filter = order_conjuncts(conjunction([plan.filter, *pushed])) unless pushed.empty?
@@ -626,13 +634,26 @@ module JedNative
       frame[:explicit_keys] = explicit.any? { |node| %i[rollup cube grouping_sets].include?(node[:kind]) } ? frame[:keys].length : explicit.map { |node| written_key(node, scope) }.uniq.length
     end
 
+    # The outputs resolve in their order, each with the windows of its calls.
+    def check_windows(frame)
+      statement, scope = frame[:statement], frame[:scope]
+      @engine.send(:resolve_window_calls, statement, scope)
+    rescue Error
+      frame[:aliases].each do |item|
+        next compile(item[:expr], scope) if @engine.send(:window_nodes, item[:expr]).empty?
+
+        @engine.send(:resolve_window_calls, statement.merge(columns: [item], order_by: []), scope)
+      end
+      raise
+    end
+
     # Expressions resolve in the order they are written, the keys first, so an
     # error in one is reported before a grouping rule that a later one breaks.
     def hold_to_groups(plan, statement, scope)
       passed = []
       @engine.send(:validate_aggregate_scope, statement, scope, plan.aggregate) { |node, key| passed << [node, key] }
     rescue Error => error
-      if error.sqlstate == '42803'
+      if %w[42703 42803].include?(error.sqlstate)
         passed.each do |node, key|
           expression = compile(node, scope)
           require_equality([expression]) if key
