@@ -134,10 +134,7 @@ module JedNative
       table.stored[:collation_skew].to_a.include?(name) ? :none : name
     end
 
-    # A bare NULL is no text, so a comparison with one is under no collation.
     def comparison_collation(expression)
-      return '' if expression.kind == :binary && expression.args.any? { |operand| operand.type == 'null' }
-
       label = expression.instance_variable_get(:@native_collation)
       name = label&.name
       name.nil? || name == 'C' ? '' : name
@@ -403,7 +400,7 @@ module JedNative
         next if metadata[:predicate] && !implied?(metadata[:predicate], terms)
 
         bound = secondary_access(table, name, metadata, terms)
-        if bound.nil? && partial_scans && metadata[:predicate] && skippable?(metadata[:expressions]) && index_keys(table, metadata).none? { |_, _, collation| collation == :none }
+        if bound.nil? && partial_scans && metadata[:predicate] && skippable?(metadata[:expressions]) && metadata[:columns].none? { |ordinal| ordinal && key_collation(table, ordinal) == :none }
           bound = PlanAccess.new(:secondary, name: name, key_count: metadata[:expressions].length, unique: unique_index?(metadata), partial: metadata[:predicate])
         end
         paths << bound << secondary_interval_access(table, name, metadata, terms)

@@ -134,6 +134,10 @@ module JedNative
       CollationLabel.new(name: name, explicit: explicit, conflict: false, default: default, table: resolve_collation(name), lone: labeled_collations? ? nil : true).freeze
     end
 
+    # What orders text that no column and no COLLATE gives a collation: its bytes, unless a value beside
+    # it has one. The default of the database is for the columns it creates.
+    def undeclared_collation = collation_label('C', default: true)
+
     def create_table(statement)
       if statement[:columns]
         statement = statement.merge(columns: statement[:columns].map do |column|
@@ -153,16 +157,30 @@ module JedNative
     end
 
     def compile(node, columns)
-      if node[:kind] == :collate
-        expression = compile(node[:expr], columns)
-        raise Error.new('42804', 'collation requires a text type') unless collatable_type?(expression.type) || %w[null unknown].include?(expression.type)
-        expression.type = 'text' if %w[null unknown].include?(expression.type)
-        label = collation_label(node[:name], explicit: true)
-        expression = Expression.new(kind: :collate, type: expression.type, args: [expression], value: label)
-        expression.collation = label
-        return expression
-      end
-      expression = super
+      node[:kind] == :collate ? collate_expression(node, columns) : label_expression(node, columns, super)
+    end
+
+    def collate_expression(node, columns)
+      operand = compile(node[:expr], columns)
+      raise Error.new('42804', "collations are not supported by type #{operand.type}") unless collatable_type?(operand.type) || %w[null unknown].include?(operand.type)
+      operand.type = 'text' if %w[null unknown].include?(operand.type)
+      under_collation(operand, collation_label(node[:name], explicit: true))
+    end
+
+    # An operand that its place converts to text, or to char(n), hands on the collation it has.
+    def converted_text(operand, type, extra: nil)
+      expression = Expression.new(kind: :cast, type: type, args: [operand], extra: extra)
+      expression.collation = operand.collation if collatable_type?(operand.type) && collatable_type?(type)
+      expression
+    end
+
+    def under_collation(operand, label)
+      expression = Expression.new(kind: :collate, type: operand.type, args: [operand], value: label)
+      expression.collation = label
+      expression
+    end
+
+    def label_expression(node, columns, expression)
       if node[:collations]
         expression.collation = node[:collations].map { |name| collation_label(name, explicit: true) }.last
         return expression
@@ -192,17 +210,34 @@ module JedNative
         label = expression.instance_variable_get(:@native_collation) if expression.kind == :domain_check
         label ||= combine_collations(node, columns, children)
         label ||= CollationRules.label(expression.value) if expression.kind == :literal
-        label ||= collation_label(default_collation, default: true) if expression.kind == :literal && collatable_type?(expression.type)
+        label ||= undeclared_collation if expression.kind == :literal && collatable_type?(expression.type)
       end
-      label = collation_label(default_collation, default: true) if expression.kind == :cast && expression.extra&.dig(:type_mod) && label&.none
+      label = undeclared_collation if expression.kind == :cast && expression.extra&.dig(:type_mod) && label&.none
+      if expression.kind == :binary && expression.value != '||' && label
+        raise CollationRules.indeterminate if label.conflict
+        # A bare NULL is no text, so a comparison with one is under no collation.
+        label = nil if expression.args.any? { |operand| operand.type == 'null' }
+      end
       expression.collation = label if label
-      if expression.kind == :binary && expression.value != '||' && label&.conflict
-        raise CollationRules.indeterminate
-      end
       if expression.kind == :call && %w[greatest least nullif min max width_bucket].include?(expression.value) && (label&.conflict || label&.none)
         raise CollationRules.indeterminate
       end
       expression
+    end
+
+    # Resolves the expressions of an index: of them only a column, COLLATE and || hand on a collation,
+    # so that stored keys and members never change their meaning (collation.md §1).
+    def with_storage_collations
+      previous, @underway.storage_collations = @underway.storage_collations, true
+      yield
+    ensure
+      @underway.storage_collations = previous
+    end
+
+    def stored_expression(node, expression)
+      return expression if !labeled_collations? || !collatable_type?(expression.type) || expression.kind == :literal
+      return expression if %i[column collate resolved_expression].include?(node[:kind]) || node[:kind] == :binary && node[:op] == '||'
+      under_collation(expression, undeclared_collation)
     end
 
     # An operand that is no text has no collation to hand on, whatever it compared itself.

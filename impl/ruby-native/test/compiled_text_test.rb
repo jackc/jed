@@ -22,10 +22,9 @@ module NativeCompiledTextTests
     current
   end
 
-  def resolve(sql, types: [], columns: [], filter: false, environment: nil, default: 'C')
+  def resolve(sql, types: [], columns: [], filter: false, environment: nil)
     current = engine(Array.new(types.length), types)
     current.instance_variable_set(:@environment, environment) if environment
-    current.default_collation = default
     ast = JedNative::Statement.new(sql).ast
     expression = filter ? current.compile_filter(ast[:where], columns) : current.compile(ast[:columns].first[:expr], columns)
     [expression, current.instance_variable_get(:@types)]
@@ -160,10 +159,6 @@ module NativeCompiledTextTests
      "SELECT CASE WHEN TRUE THEN 'a' ELSE 'b' END", "SELECT coalesce(NULL::text, 'a')", "SELECT 'a' LIKE '%a_b%'"].each do |sql|
       node, registry = resolve(sql, environment: unicode_environment)
       assert(JedNative::CompiledExpression.build(node, types: registry).nil?, "unsupported text shape compiled: #{sql}")
-    end
-    ['unicode', 'es'].each do |name|
-      node, registry = resolve("SELECT 'z' < 'ä'", environment: unicode_environment, default: name)
-      assert(JedNative::CompiledExpression.build(node, types: registry).nil?, 'loaded default collation compiled as C')
     end
     labels.drop(1).each do |label|
       node = JedNative::Expression.new(kind: :column, type: 'text', value: 0)

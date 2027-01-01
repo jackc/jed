@@ -55,7 +55,7 @@ module JedNative
           raise Error.new('0A000', 'GIN expression keys are not supported') if method == 'gin'
           scope = table_columns(stored)
           validate_index_expression(node, scope)
-          type = compile(node, scope).type
+          type = compile_index_key(node, scope).type
           index_key_gate(node, type) unless host_type(type)
           auxiliary_type_gate(method, type)
         end
@@ -538,14 +538,18 @@ module JedNative
       { definition: index, kind: index[:method] || 'btree', elements: elements,
         types: expressions.map(&:type), expressions: expressions, predicate: predicate,
         columns: elements.map { |element| table[:columns].index { |column| column[:name] == element[:expr][:name] } if element[:expr][:kind] == :column },
-        collations: elements.map do |element|
-          column = element[:expr][:kind] == :column && table[:columns].find { |item| item[:name] == element[:expr][:name] }
-          column && column[:collation] != 'C' ? column[:collation] : nil
-        end,
+        collations: expressions.map { |expression| index_key_collation(expression) },
         orders: elements.map do |element|
           desc = element[:direction] == :desc
           [desc, element[:nulls] ? element[:nulls] == :first : desc]
         end }
+    end
+
+    # The collation that an index key of text is stored under, or nil for C.
+    def index_key_collation(expression)
+      return unless collatable_type?(expression.type) && (label = expression.collation)
+      raise CollationRules.indeterminate if label.conflict || label.none
+      label.name unless label.name == 'C'
     end
 
     # Whether an index over unchanged rows still holds the entries its definition asks for. A rename

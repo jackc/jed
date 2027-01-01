@@ -155,7 +155,7 @@ module JedNative
 
     def validate_index_expression(node, columns, &resolve)
       schema_expression_structure(node, :index)
-      expression, session_literal = tracking_session_reads(&(resolve || -> { compile(node, columns) }))
+      expression, session_literal = with_storage_collations { tracking_session_reads(&(resolve || -> { compile(node, columns) })) }
       reject_index_dependency if session_literal
       validate_index_dependencies(expression)
     end

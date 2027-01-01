@@ -373,15 +373,6 @@ module JedNative
 
     def create_index(stmt)
       t = table(stmt[:table])
-      unless stmt[:name]
-        base = "#{t[:name]}_#{(stmt[:elements] || []).map { |e| e.dig(:expr, :name) || 'expr' }.join('_')}_idx"
-        name, suffix = base, 0
-        while relation_exists?(name)
-          suffix += 1
-          name = "#{base}#{suffix}"
-        end
-        stmt = stmt.merge(name: name)
-      end
       if relation_exists?(stmt[:name])
         return Result.new if stmt[:if_not_exists]
         raise Error.new('42P07', 'index exists')
@@ -391,7 +382,7 @@ module JedNative
       (stmt[:elements] || []).each { |element| validate_index_expression(element[:expr], scope) }
       if stmt[:where]
         validate_index_predicate(stmt[:where], scope)
-        compile_filter(stmt[:where], scope)
+        compile_index_predicate(stmt, scope)
       end
       scan_index_build(t, stmt)
       @tables[t[:name]] = t.merge(indexes: t[:indexes] + [stmt])

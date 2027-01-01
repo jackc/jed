@@ -410,7 +410,7 @@ module RubyStorageTest
   end
 
   def self.run
-    tests = %i[golden_decode golden_encode stored_jsonpath durable_recovery locking storage_limit_and_serialization io_failure sql_reopen unique_ownership_reopen view_query_reopen view_catalog_reopen exclusion_reopen statistics_reopen temporal_containers_reopen collation_upgrade default_collation incremental_reclamation preallocation]
+    tests = %i[golden_decode golden_encode stored_jsonpath durable_recovery locking storage_limit_and_serialization io_failure sql_reopen unique_ownership_reopen view_query_reopen view_catalog_reopen exclusion_reopen statistics_reopen temporal_containers_reopen collation_upgrade default_collation index_collations incremental_reclamation preallocation]
     tests.each do |name|
       public_send(name)
       puts "ruby-native storage: #{name} passed"
@@ -522,6 +522,31 @@ module RubyStorageTest
     end
   end
 
+  # An index key of text has the order that a column, COLLATE or || gives it, and that of its bytes under any other
+  # expression, as its predicate has (collation.md §1). So the entries are those of a column that holds the same
+  # text under that collation, which an index of every core keeps.
+  def self.index_collations
+    bundle = File.expand_path('../../../spec/collation/fixtures/unicode.jucd', __dir__)
+    environment = JedNative::Environment.new.load_unicode_data(File.binread(bundle))
+    JedNative.memory(environment: environment) do |database|
+      database.execute('create table t (id i32 primary key, s text collate "unicode", c text, b char(4) collate "unicode", u text collate "unicode", v text)')
+      indexes = { "(s || 'x')" => "(u || 'x')", '(c collate "unicode")' => 'u', '(b || c collate "unicode")' => '(u || u)', '(lower(c) collate "unicode")' => '(lower(u) collate "unicode")',
+                  '(s::text)' => 'v', "coalesce(s, 'z')" => 'v', "greatest(s, 'A')" => "greatest(u, 'A')", 'lower(s)' => 'lower(v)',
+                  "(id) where lower(s) < 'f'" => "(id) where lower(v) < 'f'", "(id) where coalesce(s, '') < 'b'" => "(id) where v < 'b'",
+                  "(id) where s || 'x' < 'b'" => "(id) where u || 'x' < 'b'" }
+      indexes.each_with_index do |(written, same), index|
+        [written, same].zip(%w[a b]) { |keys, name| database.execute("create index #{name}#{index} on t #{keys.start_with?('(id)') ? keys : "(#{keys})"}") }
+      end
+      %w[a B b C É e f Ef].each_with_index { |text, id| database.execute("insert into t values (#{id}, '#{text}', '#{text}', '#{text}', '#{text}', '#{text}')") }
+      database.query('select 1').rows
+      trees = database.engine.tables.fetch('t')[:native_secondary_metadata].transform_values { |metadata| metadata[:physical_tree][:keys] }
+      indexes.each_with_index { |(written, same), index| assert(trees.fetch("a#{index}") == trees.fetch("b#{index}"), "#{written} is not stored as #{same}") }
+      assert(trees.fetch('a0') != trees.fetch('a4') && trees.fetch('a8').length == 6 && trees.fetch('a9').length == 4, 'index collation')
+      error('42P22') { database.execute('create index on t ((s || c))') }
+      database.execute('create index on t (lower(s || c))')
+    end
+  end
+
   # A default collation is written by the call that sets it, and the file names a collation only while the schema does.
   def self.default_collation
     bundle = File.expand_path('../../../spec/collation/fixtures/unicode.jucd', __dir__)
@@ -537,6 +562,9 @@ module RubyStorageTest
         assert(database.version == version + 1)
         database.set_default_collation('unicode')
         assert(database.version == version + 1)
+        # The default is for the columns to come: text that has no collation keeps the order of its bytes.
+        assert(database.query("select 'a' < 'B', greatest('a', 'B'), 1::text || 'a' < '1B'").rows == [[false, 'a', false]])
+        assert(database.query("select x from (values ('a'), ('B'), ('b')) v (x) order by x").rows == [['B'], ['a'], ['b']])
         database.execute("create table t (id i32 primary key, s text)")
         database.execute("insert into t values (1, 'B'), (2, 'a')")
         db = database.session

@@ -28,8 +28,8 @@ module JedNative
       table[:indexes].each do |index|
         next unless index[:unique]
         elements = index[:elements] || index[:columns].map { |name| { expr: { kind: :column, name: name } } }
-        expressions = elements.map { |element| compile_bound(element[:expr], columns, index[:host_deps]) }
-        specs << UniqueKeySpec.new(index.slice(*WriteParts::INDEX_FIELDS), nil, expressions, compile_bound_predicate(index, columns))
+        expressions = elements.map { |element| compile_index_key(element[:expr], columns, index[:host_deps]) }
+        specs << UniqueKeySpec.new(index.slice(*WriteParts::INDEX_FIELDS), nil, expressions, compile_index_predicate(index, columns))
       end
       specs.sort_by { |spec| [spec.primary ? 0 : 1, spec.name.b] }
     end

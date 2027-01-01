@@ -50,8 +50,8 @@ module JedNative
 
     def check_unique_index(table, rows, index, columns = table_columns(table))
       elements = index[:elements] || index[:columns].map { |name| { expr: { kind: :column, name: name } } }
-      expressions = elements.map { |element| compile_bound(element[:expr], columns, index[:host_deps]) }
-      predicate = compile_bound_predicate(index, columns)
+      expressions = elements.map { |element| compile_index_key(element[:expr], columns, index[:host_deps]) }
+      predicate = compile_index_predicate(index, columns)
       unmetered_index_entries do
         check_unique_key(table, rows, index) do |row|
           next if predicate && evaluate(predicate, row) != true
@@ -191,8 +191,8 @@ module JedNative
     end
 
     def exclusion_check(constraint, columns)
-      ExclusionCheck.new(constraint[:name], constraint[:elements].map { |element| compile(element[:expr], columns) },
-                         constraint[:elements].map { |element| element[:op] }, compile_bound_predicate(constraint, columns))
+      ExclusionCheck.new(constraint[:name], constraint[:elements].map { |element| compile_index_key(element[:expr], columns) },
+                         constraint[:elements].map { |element| element[:op] }, compile_index_predicate(constraint, columns))
     end
 
     # The values a row is compared by, or nil for one that conflicts with nothing: outside the

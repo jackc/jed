@@ -30,8 +30,8 @@ module JedNative
     def built_key(index, columns)
       elements = index[:elements] || index[:columns].map { |name| { expr: { kind: :column, name: name } } }
       return if !index[:unique] && !index[:where] && elements.all? { |element| element[:expr][:kind] == :column }
-      expressions = elements.map { |element| compile_bound(element[:expr], columns, index[:host_deps]) }
-      BuiltKey.new(index, expressions, compile_bound_predicate(index, columns), index[:unique] ? unaccounted { SpillStateMap.new(self) } : nil, 0)
+      expressions = elements.map { |element| compile_index_key(element[:expr], columns, index[:host_deps]) }
+      BuiltKey.new(index, expressions, compile_index_predicate(index, columns), index[:unique] ? unaccounted { SpillStateMap.new(self) } : nil, 0)
     end
 
     # The build computes the keys of a unique index again to write them.

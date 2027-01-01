@@ -65,10 +65,6 @@ module NativeCompiledLikeTests
     expression, = resolve("SELECT a LIKE 'a%'")
     assert(JedNative::CompiledExpression.build(expression, types: {}, text: false).nil?, 'text-disable flag admitted LIKE')
     assert(JedNative::CompiledExpression.build(expression, types: { 'text' => [] }).nil?, 'nominal text type admitted LIKE')
-    ['unicode', 'es'].each do |name|
-      node, = resolve("SELECT 'a' LIKE 'a%'", environment: Helpers.unicode_environment, default: name)
-      assert(JedNative::CompiledExpression.build(node, types: {}).nil?, 'loaded collation compiled as C LIKE')
-    end
     [JedNative::CollationLabel.new(conflict: true), JedNative::CollationLabel.new(none: true)].each do |label|
       node, = resolve("SELECT a LIKE 'a%'")
       node.args.first.instance_variable_set(:@native_collation, label)

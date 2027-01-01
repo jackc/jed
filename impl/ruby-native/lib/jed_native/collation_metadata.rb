@@ -119,7 +119,7 @@ module JedNative
       case node[:kind]
       when :literal
         return collation_label(node[:collations].last, explicit: true).at(SourcePosition.of(node)) if node[:collations]
-        collation_label(default_collation, default: true) if node[:value].is_a?(String)
+        undeclared_collation if node[:value].is_a?(String)
       when :column
         column = scope.find { |entry| entry[:name] == node[:name] && (node[:table] ? entry[:table] == node[:table] : !entry[:qualified_only]) }
         column && column_collation(column)&.at(SourcePosition.of(node))
@@ -130,7 +130,7 @@ module JedNative
         label = query_expression_collation(node[:expr], scope, ctes, analyzer)
         return collation_label(erased[3]) if erased && erased[3] && !label&.explicit
         label = nil if label&.none && node[:type_mod]
-        label || collation_label(default_collation, default: true)
+        label || undeclared_collation
       when :subquery, :array_query
         label = view_query_columns(node[:query], ctes, scope).first&.dig(:collation_label)
         column = label && output_expression(node[:query], 0)

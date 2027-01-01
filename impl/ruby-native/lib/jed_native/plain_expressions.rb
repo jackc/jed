@@ -12,7 +12,8 @@ module JedNative
     COLUMN_MARKS = %i[virtual record_fields function_label collation_label].freeze
 
     def compile(node, columns)
-      (plain_expression(node, columns) if node.is_a?(Hash)) || super
+      expression = (plain_expression(node, columns) if node.is_a?(Hash)) || super
+      @underway.storage_collations ? stored_expression(node, expression) : expression
     end
 
     private

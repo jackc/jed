@@ -25,7 +25,7 @@ module JedNative
       :query_metadata_depth, :subquery_plan_frame, :part_errors, :values_order_subquery, :opaque_replacement_name,
       :opaque_replacement_schema, :reference_action_depth, :session_reads, :zone_metered,
       :view_conflict_visibility, :view_stars, :view_write_checks, :stored_binding_scope, :dml_scan,
-      :scan_statement, :scan_columns, :source_order_filter, :growth_mode, :cte_mutation, :cte_read_tables,
+      :scan_statement, :scan_columns, :source_order_filter, :storage_collations, :growth_mode, :cte_mutation, :cte_read_tables,
       :cte_working_tables, :executing_set, :admitted_insert, :carried_values, :staged_tables, :written_keys,
       :rewritten_rows, :durable_writer, :queued_references, :running_statement, :applied_casts,
       :cursor_buffered_output, :select_depth, :root_buffered, :taken_aggregate_inputs, :direct_argument_meter,

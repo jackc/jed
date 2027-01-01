@@ -677,11 +677,11 @@ module JedNative
         arbiters.select! do |arbiter|
           next false unless decorations_match && arbiter[:kind] != :exclude && arbiter[:columns]&.compact&.uniq&.sort == names
           keys = arbiter[:elements].each_with_index.filter_map do |element, position|
-            compile_bound(element[:expr], scope, arbiter[:host_deps]) unless arbiter[:columns][position]
+            compile_index_key(element[:expr], scope, arbiter[:host_deps]) unless arbiter[:columns][position]
           end
           next false unless expressions.all? { |expression| keys.any? { |key| same_expression?(expression[:expr], key) && conflict_decorations_hold?(expression, key) } }
           next false unless keys.all? { |key| expressions.any? { |expression| same_expression?(expression[:expr], key) } }
-          !arbiter[:where] || partial_predicate_implied?(compile_bound(arbiter[:where], scope, arbiter[:host_deps]), premise ? conjunctions(premise) : [])
+          !arbiter[:where] || partial_predicate_implied?(compile_index_key(arbiter[:where], scope, arbiter[:host_deps]), premise ? conjunctions(premise) : [])
         end
         raise Error.new('42P10', 'there is no unique or exclusion constraint matching the ON CONFLICT specification') if arbiters.empty?
         arbiters.sort_by! { |arbiter| [arbiter[:kind] == :primary_key ? 0 : 1, arbiter[:name].b] }
@@ -691,8 +691,8 @@ module JedNative
       arbiters.map do |arbiter|
         written = arbiter[:kind] == :exclude ? [] : {}
         arbiter.merge(check: (exclusion_check(arbiter, scope) if arbiter[:kind] == :exclude), written: written,
-                      expressions: arbiter[:elements].map { |element| compile_bound(element[:expr], scope, arbiter[:host_deps]) },
-                      predicate: compile_bound_predicate(arbiter, scope))
+                      expressions: arbiter[:elements].map { |element| compile_index_key(element[:expr], scope, arbiter[:host_deps]) },
+                      predicate: compile_index_predicate(arbiter, scope))
       end
     end
 
@@ -706,7 +706,7 @@ module JedNative
 
     def compile_conflict_predicate(node, scope)
       schema_expression_structure(node, :conflict)
-      compile(node, scope)
+      compile_index_key(node, scope)
     end
 
     # An inference element (upsert.md §2): a column, or an expression spelled like an index key.
@@ -727,14 +727,14 @@ module JedNative
       unless node[:kind] == :column
         return [nil, true, nil] unless scope
         schema_expression_structure(node, :conflict)
-        expression = compile(SourcePosition.keep(node, node.except(:opclass)), scope)
+        expression = compile_index_key(SourcePosition.keep(node, node.except(:opclass)), scope)
         collation = nil
         if element[:kind] == :collate
           resolve_collation(element[:name])
           collation = element[:name]
         end
         check_opclass.call
-        return [nil, true, { expr: expression, collation: collation, opclass: opclass, columns: columns, node: node }]
+        return [nil, true, { expr: expression, collation: collation, opclass: opclass }]
       end
       column = columns.find { |candidate| candidate[:name] == node[:name] }
       raise Error.new('42703', "unknown column #{node[:name]}") unless column
@@ -756,10 +756,7 @@ module JedNative
     # collation (its expression's, by the storage rule) and the class of its result type.
     def conflict_decorations_hold?(element, key)
       if element[:collation]
-        return false unless collatable_type?(key.type)
-        referenced = schema_column_names(element[:node])
-        column = element[:columns].find { |candidate| referenced.include?(candidate[:name]) && collatable_type?(candidate[:type]) }
-        return false unless column && (column[:collation] || 'C') == element[:collation]
+        return false unless collatable_type?(key.type) && (index_key_collation(key) || 'C') == element[:collation]
       end
       return false if element[:opclass] && element[:opclass] != conflict_opclass(key.type)
       true

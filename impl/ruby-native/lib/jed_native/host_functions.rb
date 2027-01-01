@@ -471,7 +471,7 @@ module JedNative
     def index_host_dependencies(index, scope, validate: true)
       roots = (index[:elements] || []).map { |element| element[:expr] } + [index[:where]].compact
       dependencies = roots.flat_map do |node|
-        expression = compile(node, scope)
+        expression = compile_index_key(node, scope)
         validate_index_dependencies(expression) if validate
         host_dependencies(expression)
       end

@@ -2,6 +2,9 @@
 
 module JedNative
   module SchemaResolution
+    # Written like a call, but no function: an index key of one is named `expr` (indexes.md §1).
+    INDEX_SYNTAX = %w[coalesce greatest least nullif extract].freeze
+
     def dispatch(statement)
       if statement[:kind] == :create_type
         fields = statement[:fields].map { |field| field[:name] }
@@ -210,7 +213,9 @@ module JedNative
         scope = table_columns(table)
         (statement[:elements] || []).each do |element|
           validate_index_expression(element[:expr], scope)
-          index_key_gate(element[:expr], compile(element[:expr], scope).type)
+          key = compile_index_key(element[:expr], scope)
+          index_key_gate(element[:expr], key.type)
+          index_key_collation(key)
         end
         if statement[:where]
           validate_index_predicate(statement[:where], scope)
@@ -220,7 +225,7 @@ module JedNative
         parts = []
         (statement[:elements] || []).each do |element|
           node = element[:expr]
-          base = %i[column call].include?(node[:kind]) ? node[:name] : 'expr'
+          base = node[:kind] == :column || node[:kind] == :call && !INDEX_SYNTAX.include?(node[:name]) ? node[:name] : 'expr'
           part, count = base, 0
           while parts.include?(part)
             count += 1
@@ -266,9 +271,9 @@ module JedNative
       table[:indexes].each do |index|
         (index[:elements] || []).each do |element|
           node = element[:expr]
-          type = compile(node, scope).type
+          type = compile_index_key(node, scope).type
           if %w[gin gist].include?(index[:method])
-            if node[:kind] != :column && type != compile_bound(node, table_columns(original), index[:host_deps]).type
+            if node[:kind] != :column && type != compile_index_key(node, table_columns(original), index[:host_deps]).type
               raise Error.new('0A000', 'cannot change the result type of an index expression')
             end
             auxiliary_type_gate(index[:method], type)

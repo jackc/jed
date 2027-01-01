@@ -92,11 +92,11 @@ module JedNative
     end
 
     def secondary_metadata(table, index)
-      with_stored_bindings(index[:host_deps]) { super }
+      with_storage_collations { with_stored_bindings(index[:host_deps]) { super } }
     end
 
     def export_index(table, index)
-      result = with_stored_bindings(index[:host_deps]) { super }
+      result = with_storage_collations { with_stored_bindings(index[:host_deps]) { super } }
       if index[:method] == 'gist' && !result[:opclass_deps]
         types = result[:cols].map { |col| col.is_a?(Hash) ? col[:type] : table[:columns][col][:type] }
         result[:opclass_deps] = gist_bindings(index, types)
@@ -113,8 +113,12 @@ module JedNative
       with_stored_bindings(deps) { compile(node, columns) }
     end
 
-    def compile_bound_predicate(index, columns)
-      with_stored_bindings(index[:host_deps]) { compile_source_order_filter(index[:where], columns) }
+    def compile_index_key(node, columns, deps = nil)
+      with_storage_collations { compile_bound(node, columns, deps) }
+    end
+
+    def compile_index_predicate(index, columns)
+      with_storage_collations { with_stored_bindings(index[:host_deps]) { compile_source_order_filter(index[:where], columns) } }
     end
   end
 end

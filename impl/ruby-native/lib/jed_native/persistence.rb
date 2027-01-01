@@ -424,7 +424,7 @@ module JedNative
         else
           reject_stateful_index(node)
           resolved = compile(node, scope)
-          { expr: catalog_expression(node), type: resolved.type,
+          { expr: catalog_expression(node), type: resolved.type, collation: index_key_collation(resolved),
             evaluate: ->(row) { unmetered_storage_evaluate(resolved, columns, row, resolved.type) } }
         end
       end
