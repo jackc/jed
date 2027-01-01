@@ -7,17 +7,19 @@
 # catalog-tree puts, migration and reclamation must leave byte-identical files (CLAUDE.md §8).
 # synchronous = off is left out: its time-based flush (validated-cow.md §4.1) batches by wall clock.
 # Needs the Go actor: `mise run ruby-native:process:build`.
-# usage: go_byte_parity.rb [scenario...] | go_byte_parity.rb corpus [path-substring...] | go_byte_parity.rb random [first-seed [last-seed]]
+# usage: go_byte_parity.rb [scenario...] | go_byte_parity.rb corpus [path-substring...] | go_byte_parity.rb random|alter [first-seed [last-seed]]
 # `corpus` runs the statements of the conformance files instead, each in a session of its own, and
 # compares each one's SQLSTATE and the file it leaves. It leaves out files that load a host extension,
 # time zones or collations. `random` runs seeded histories (write_histories.rb) on small pages, where trees
-# are deep and long values spill, and reopens the files every REOPEN_EVERY statements.
+# are deep and long values spill, and reopens the files every REOPEN_EVERY statements. `alter` does the
+# same with ALTER TABLE statements of several actions (alter_histories.rb).
 require 'digest'
 require 'open3'
 require 'fileutils'
 require 'tmpdir'
 require_relative '../lib/jed_native'
 require_relative 'write_histories'
+require_relative 'alter_histories'
 
 ROOT = File.expand_path('../../..', __dir__)
 GO = [ENV.fetch('JED_GO_PROCESS_ACTOR', File.join(ROOT, 'impl/go/process_actor'))].freeze
@@ -202,8 +204,8 @@ def corpus_scenarios(substrings)
   end.to_h
 end
 
-def random_scenarios(first = 1, last = first.to_i + 19)
-  (first.to_i..last.to_i).to_h { |seed| ["seed #{seed}", -> { WriteHistory.statements(seed) }] }
+def random_scenarios(histories, first = 1, last = first.to_i + 19)
+  (first.to_i..last.to_i).to_h { |seed| ["seed #{seed}", -> { histories.statements(seed) }] }
 end
 
 # Both files start as copies of one empty file, since the actors create files at the default page size only.
@@ -217,10 +219,11 @@ end
 
 abort "no Go actor at #{GO.first}; run mise run ruby-native:process:build" unless File.executable?(GO.first)
 failed = false
-mode = ARGV.first if %w[corpus random].include?(ARGV.first)
+mode = ARGV.first if %w[corpus random alter].include?(ARGV.first)
 scenarios = case mode
             when 'corpus' then corpus_scenarios(ARGV.drop(1))
-            when 'random' then random_scenarios(*ARGV.drop(1))
+            when 'random' then random_scenarios(WriteHistory, *ARGV.drop(1))
+            when 'alter' then random_scenarios(AlterHistory, *ARGV.drop(1))
             else SCENARIOS
             end
 (mode || ARGV.empty? ? scenarios.keys : ARGV).each do |name|
@@ -228,7 +231,7 @@ scenarios = case mode
     statements = scenarios.fetch(name).call
     go, ruby = [GO, RUBY].map do |command|
       path = File.join(dir, "#{command.equal?(GO) ? 'go' : 'ruby'}.jed")
-      mode == 'random' ? run_reopened(command, path, statements, PAGE_SIZES[name[/\d+/].to_i % PAGE_SIZES.length]) : run_actor(command, path, statements, errors: !mode.nil?)
+      %w[random alter].include?(mode) ? run_reopened(command, path, statements, PAGE_SIZES[name[/\d+/].to_i % PAGE_SIZES.length]) : run_actor(command, path, statements, errors: !mode.nil?)
     end
     if (at = go.each_index.find { |index| go[index] != ruby[index] })
       failed = true
@@ -238,6 +241,9 @@ scenarios = case mode
     else
       puts "#{name}: identical after each of #{statements.length} statements, up to #{go.map(&:length).max} pages"
     end
+  rescue RuntimeError => error # an actor that aborted, or cannot open its file again
+    failed = true
+    puts "#{name}: #{error.message.lines.first.chomp}"
   end
 end
 exit(failed ? 1 : 0)
