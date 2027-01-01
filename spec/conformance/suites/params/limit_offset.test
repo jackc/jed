@@ -5,7 +5,7 @@
 # PostgreSQL, a NULL count is no limit (LIMIT ALL) / no offset (OFFSET 0), and a negative bound
 # count is 2201W (LIMIT) / 2201X (OFFSET), raised before any row is read.
 # Format + the `requires` directive: ../../../design/conformance.md.
-# requires: harness.params, query.limit_param, ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.where_eq, query.comparison_order, query.order_by, query.order_by_keys, query.limit, query.offset, query.limit_short_circuit, query.order_by_pk_scan, query.subquery_in, query.subquery_scalar, query.derived_table, query.cte, query.union, types.i32, types.i64, types.text, null.three_valued, resource.cost_metering
+# requires: harness.params, query.limit_param, ddl.create_table, ddl.primary_key, ddl.secondary_index, dml.insert, dml.insert_multi_row, dml.insert_select, query.set_returning, query.subquery_exists, query.select, query.where_eq, query.comparison_order, query.order_by, query.order_by_keys, query.limit, query.offset, query.limit_short_circuit, query.order_by_pk_scan, query.subquery_in, query.subquery_scalar, query.derived_table, query.cte, query.union, types.i32, types.i64, types.text, null.three_valued, resource.cost_metering
 
 statement ok
 CREATE TABLE t (id i32 PRIMARY KEY, val i32)
@@ -146,6 +146,53 @@ SELECT id FROM (SELECT id FROM t ORDER BY id DESC LIMIT $1) AS d
 ----
 5
 6
+
+# A NULL count leaves a derived table as it is without one, so the filter around it still moves in.
+# params: NULL
+# cost: 5
+query I nosort
+SELECT d.id FROM (SELECT id, val FROM t ORDER BY id DESC LIMIT $1) AS d WHERE d.id = 2 OFFSET 0
+----
+2
+
+# cost: 5
+query I nosort
+SELECT d.id FROM (SELECT id, val FROM t ORDER BY id DESC) AS d WHERE d.id = 2 OFFSET 0
+----
+2
+
+# params: NULL
+# cost: 23
+query I nosort
+SELECT d.id FROM (SELECT id FROM t UNION ALL SELECT 2 OFFSET $1) AS d WHERE d.id = 2
+----
+2
+2
+
+# And the body of EXISTS still joins.
+statement ok
+CREATE TABLE marks (id i32 PRIMARY KEY, tid i32)
+
+statement ok
+INSERT INTO marks SELECT i, i % 9 + 3 FROM generate_series(1, 60) AS g(i)
+
+statement ok
+CREATE INDEX ON marks (tid)
+
+# params: NULL
+# cost: 31
+query I rowsort
+SELECT id FROM t WHERE NOT EXISTS (SELECT 1 FROM marks WHERE marks.tid = t.id LIMIT $1)
+----
+1
+2
+
+# cost: 31
+query I rowsort
+SELECT id FROM t WHERE NOT EXISTS (SELECT 1 FROM marks WHERE marks.tid = t.id)
+----
+1
+2
 
 # A CTE.
 # params: 1, 2

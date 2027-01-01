@@ -65,7 +65,7 @@ module JedNative
     def existence_body?(body)
       return false unless body.relations.length.between?(1, 2) && movable?(body.relations.first) && body.filter && !body.contradiction?
 
-      !bounded_tail?(body.statement) && !body.aggregate && body.windows.empty? && !body.distinct && body.distinct_on.nil? && body.order.empty? &&
+      !bounded_tail?(body) && !body.aggregate && body.windows.empty? && !body.distinct && body.distinct_on.nil? && body.order.empty? &&
         body.projections.all? { |expression| %i[column const null].include?(shape(expression).kind) }
     end
 

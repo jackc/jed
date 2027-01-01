@@ -344,16 +344,16 @@ module JedNative
     def body_pushable?(body)
       case body
       when QueryPlan::SelectPlan
-        body.limit.nil? && body.offset.nil? && !bounded_tail?(body.statement) &&
+        !bounded_tail?(body) &&
           (!body.aggregate || body.group_sets.length == 1 && !body.group_keys.empty?)
       when QueryPlan::SetPlan
-        body.limit.nil? && body.offset.nil? && !bounded_tail?(body.statement) && body_pushable?(body.left) && body_pushable?(body.right)
+        !bounded_tail?(body) && body_pushable?(body.left) && body_pushable?(body.right)
       else false
       end
     end
 
-    # A LIMIT or OFFSET counts whether or not its value is known.
-    def bounded_tail?(statement) = !statement[:limit].nil? || !statement[:offset].nil?
+    # A bound NULL is no LIMIT and no OFFSET.
+    def bounded_tail?(body) = !body.limit.nil? || !body.offset.nil?
 
     def keeps_every_row?(body)
       case body
