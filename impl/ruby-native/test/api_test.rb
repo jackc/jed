@@ -59,6 +59,14 @@ module NativeApiTests
     end
   end
 
+  # The elements are text to a function where nothing else types them, as in PostgreSQL. Rust refuses them.
+  def elements_without_a_type_are_texts(db)
+    { 'cardinality(ARRAY[$1])' => 1, 'cardinality(ARRAY[$1, NULL])' => 2, "array_to_string(ARRAY[$1, NULL, 'b'], ',', '-')" => 'a,-,b' }.each do |expression, value|
+      found = db.query("SELECT #{expression}", 'a').to_a[0][0]
+      raise "#{expression}: #{found}" unless found == value
+    end
+  end
+
   def returned_values_are_parameters(db)
     db.execute('CREATE TABLE texts (id i32 PRIMARY KEY, t text, c char(4), a text[], b char(4)[])')
     db.execute("INSERT INTO texts VALUES (1, 'x' COLLATE \"C\", 'x', '{x}', '{x}')")
@@ -136,6 +144,7 @@ module NativeApiTests
       null_composites_have_no_operator(db)
       returned_values_are_parameters(db)
       untyped_results_take_a_type(db)
+      elements_without_a_type_are_texts(db)
     end
     puts 'ruby-native API: prepared reuse, binding, schema replacement, transaction and script rollback passed'
   end

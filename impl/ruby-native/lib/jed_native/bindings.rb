@@ -655,7 +655,9 @@ module JedNative
         arg = expression(node[:expr] || node[:operand], scope, op == 'not' || Engine::BOOLEAN_TESTS.include?(op) ? 'boolean' : op.start_with?('is ') ? nil : wanted)
         raise Error.new('42725', "operator is not unique: #{op} unknown") if @final && %w[- ~].include?(op) && (!known?(arg) || signed && typed_later?(signed))
         op == 'not' || op.start_with?('is ') ? 'boolean' : arg
-      when :call, :function, :srf then function(node, scope, wanted)
+      when :call, :function, :srf
+        type_element_parameters(node, scope)
+        function(node, scope, wanted)
       when :json_value, :json_query, :json_exists
         expression(node[:context], scope, 'jsonb')
         expression(node[:path], scope, 'jsonpath')
@@ -979,8 +981,8 @@ module JedNative
       # These JSON image functions contextually type an untyped pretty flag.
       # Keep the actual cast in compile so invalid text retains its 22P02 error.
       if %w[array_to_json row_to_json].include?(name) && args.length == 2 &&
-          args[1][:kind] == :literal && (args[1][:value].nil? || Types.untyped_string?(args[1]))
-        types[1] = 'boolean'
+          (args[1][:kind] == :param && !known?(types[1]) || args[1][:kind] == :literal && (args[1][:value].nil? || Types.untyped_string?(args[1])))
+        types[1] = expression(args[1], scope, 'boolean')
       end
       signatures = FunctionCatalog::SIGNATURES[name]
       if signatures
@@ -1063,6 +1065,15 @@ module JedNative
 
     # Elements that nothing types are text, once no parameter can still type them.
     def text_elements(type) = type == 'unknown[]' && (@final || @count.zero?) ? 'text[]' : type
+
+    # An ARRAY whose elements nothing types is an array of texts to a built-in function.
+    def type_element_parameters(node, scope)
+      name = node[:name]
+      return unless node[:args]&.any? { |arg| arg[:kind] == :array }
+      return unless FunctionCatalog::SIGNATURES.key?(name) || DEDICATED_ARGUMENTS.key?(name) || name == 'width_bucket'
+
+      node[:args].each { |arg| expression(arg, scope, 'text[]') if arg[:kind] == :array && !known?(expression(arg, scope)) }
+    end
 
     # A bare $N is an i32 as a bucket count, a position or an offset, and takes
     # the value's type as the default of lag and lead (window.md §4).
