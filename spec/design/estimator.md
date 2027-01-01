@@ -422,9 +422,10 @@ Let `N` be a base relation's exact row count.
   opposite sides must be independent of input columns. They can be expressions
   such as `$1 + 15` on either side of the comparison. This test neither evaluates
   those expressions nor proves them usable as access bounds or histogram probes.
-  A scalar subquery is such an expression only once it is known to be uncorrelated.
-  A SELECT is planned before that, so an end that reads one is not paired there. The
-  target scan of an UPDATE or DELETE is planned after it, and pairs them.
+  **Pin (artifact).** A scalar subquery is such an expression only once it is known to be
+  uncorrelated. A SELECT is planned before that, so an end that reads one is not paired
+  there. The target scan of an UPDATE or DELETE is planned after it, and pairs them.
+  Pairing them in both would be the less accidental behavior.
 - Positive `BETWEEN` is that paired-range rule. `NOT BETWEEN` is the §7.1 OR of its two
   one-sided inequalities. A known literal NULL bound proves zero true rows for positive BETWEEN;
   for NOT BETWEEN the remaining non-NULL bound contributes its one outward inequality, or zero if

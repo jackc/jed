@@ -3113,12 +3113,14 @@ run: VALUES (interval '1 day', 'x'), ('2020-01-01', interval '1 day')
 code: 22007
 position: 34
 
-# jed: a comparison or a predicate is a left operand of no operator but a boolean test.
+# jed: a comparison or a predicate is a left operand of no operator but a boolean test. PostgreSQL
+# reads this one and finds no operator for it (42883).
 case: IS NULL is no left operand of +
 run: SELECT 1 IS NULL + 1
 code: 42601
 position: 18
 
+# jed: as above. PostgreSQL accepts this one.
 case: IN is no left operand of ||
 run: SELECT 1 IN (1, 2) || 'x'
 code: 42601
@@ -3129,32 +3131,38 @@ run: SELECT 1 = 1 = true
 code: 42601
 position: 14
 
+# jed: as above. PostgreSQL accepts this one.
 case: IS NULL is no left operand of IN
 run: SELECT 1 IS NULL IN (true)
 code: 42601
 position: 21
 
+# jed: as above. PostgreSQL accepts this one.
 case: BETWEEN is no left operand of IS DISTINCT FROM
 run: SELECT 1 BETWEEN 0 AND 2 IS DISTINCT FROM true
 code: 42601
 position: 29
 
-# jed: the clauses of a column are held against each other once they are read.
+# jed: the clauses of a column are held against each other once they are read. PostgreSQL points at
+# the second clause.
 case: a default and a generation expression
 run: CREATE TABLE g (a i32, b i32 DEFAULT 1 GENERATED ALWAYS AS (a) STORED)
 code: 42601
 position: 70
 
+# jed: as above.
 case: two generation expressions
 run: CREATE TABLE g (a i32, b i32 GENERATED ALWAYS AS (a) STORED GENERATED ALWAYS AS (a) STORED)
 code: 42601
 position: 85
 
+# jed: as above.
 case: an identity and a generation expression
 run: CREATE TABLE g (a i32, b i32 GENERATED ALWAYS AS IDENTITY GENERATED ALWAYS AS (a) STORED)
 code: 42601
 position: 89
 
+# jed: as above.
 case: two identities
 run: CREATE TABLE g (a i32, b i32 GENERATED ALWAYS AS IDENTITY GENERATED ALWAYS AS IDENTITY)
 code: 42601
@@ -3166,12 +3174,14 @@ run: SELECT true AND 1 >= 0 < 3
 code: 42601
 position: 24
 
-# jed: what a negation or a disjunction gives is no left operand of a predicate either.
+# jed: what a negation or a disjunction gives is no left operand of a predicate either. PostgreSQL
+# accepts this one.
 case: a predicate over a negated comparison
 run: SELECT NOT 1 = 1 IS NULL
 code: 42601
 position: 21
 
+# jed: as above. PostgreSQL refuses it one token earlier, at IS.
 case: a boolean test over IS DISTINCT FROM after OR
 run: SELECT true OR 1 IS DISTINCT FROM 2 IS TRUE
 code: 42601

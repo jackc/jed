@@ -579,14 +579,17 @@ same `(unicode, cldr)` version emits identical key bytes → byte-identical coll
   `suites/collation/collated_pushdown.test`). **Two guards keep it correct:** (a) the comparison's
   resolved collation must **match** the key column's frozen collation — an explicit `COLLATE "C"` (or
   any *other* collation) over a non-`C` column orders differently from the stored keys, so it does
-  **not** push down (a full scan + residual), nor does
-  one with a bare `NULL`, which is no text and so compares under no collation; (b) a **version-skewed** collated index is **never
+  **not** push down (a full scan + residual); (b) a **version-skewed** collated index is **never
   seeked** — its stored keys are at the file's pinned version, wrong for the loaded one (§12), so the
   planner refuses the bound and the scan stays a full heap-scan that recomputes against the loaded
   table. The shared regression `suites/collation/skew.test` (skewed → full scan) / `skew_full.test`
   (Full → safe to seek) is the cross-core proof that guard (b) holds: it would turn red the instant
   pushdown trusted a skewed index. (The slice-1e key path originally *deferred* this — a collated
   comparison contributed no bound — which is why the tripwire was authored ahead of the lift.)
+  **Pin (artifact).** A bare `NULL` is no text, so a comparison with it has no collation and fails
+  guard (a). An `IN` list that holds one therefore bounds no collated key, while the same list with
+  `NULL::text`, or `= ANY` over an array with a NULL element, seeks its other values. Leaving the NULL
+  out would be the less accidental behavior.
 - **One uniform component codec.** A collated text key component is the **full** sort key (identical
   level included) in every position — PK body, secondary-index entry, `UNIQUE` prefix. The
   alternative `sort_key ‖ pk` (no identical level) for a secondary index is *also* correct but is not

@@ -29,8 +29,8 @@ not update it for new supported-core features unless requested.
 
 ## Toolchain
 
-Tool versions are pinned in the repo-root [`mise.toml`](../mise.toml): `rust 1.92`,
-`go 1.26`, `node 24`, `ruby 4.0`.
+Tool versions are pinned in the repo-root [`mise.toml`](../mise.toml): `rust 1.99`,
+`go 1.28`, `node 26`, `ruby 4.1`.
 
 > Status: all three cores are **built and at parity** — they pass the shared conformance
 > corpus and write byte-identical on-disk files. See each core's README for how to run its
