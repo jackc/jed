@@ -113,7 +113,7 @@ module JedNative
       end
 
       # The expressions a program would compute.
-      def expressions = [@filter, @outputs, @keys, @sort&.keys, @folds&.map(&:argument)].flatten.grep(Expression)
+      def expressions = [@filter, @outputs, @keys, @sort&.keys, @folds&.flat_map { |fold| [fold.filter, fold.argument] }].flatten.grep(Expression)
 
       def kernel(dense)
         @kernels[dense] ||= layout(dense).program.materialize
@@ -202,7 +202,7 @@ module JedNative
           counted = op == :average || op == :sum && call.type == 'f64'
           slots = counted ? [slot, slot + 1] : [slot]
           slot += slots.length
-          ColumnProgram::Fold.new(op: op, slots: slots, type: call.type, call: call, argument: argument)
+          ColumnProgram::Fold.new(op: op, slots: slots, type: call.type, call: call, argument: argument, filter: call.extra[:filter_expr])
         end
         @openings = @folds.flat_map(&:openings)
         return if plan.group_keys.empty?
@@ -213,6 +213,7 @@ module JedNative
       end
 
       def describe_bulk(fold)
+        return false if fold.filter
         return true if fold.op == :count_star
         argument = fold.argument
         return false unless argument.kind == :column && (definition = @definitions[argument.value])
@@ -629,7 +630,7 @@ module JedNative
       columnar = columnar.variant(tracked: :folds) || return if columnar.grouped? && @spilling && @query_memory
       attempt = meter_mark
       # The row lanes test a row before they pay for it, with the one group open where there are no keys.
-      run, groups = column_run(plan, columnar, width: plan.aggregates.length, before: ->(_) { [0, columnar.grouped? ? 0 : MemorySchedule::ENTRY] })
+      run, groups = column_run(plan, columnar, width: fold_width(plan.aggregates), before: ->(_) { [0, columnar.grouped? ? 0 : MemorySchedule::ENTRY] })
       fold_columns(plan, columnar, run, groups, attempt) { resumed_groups(plan, columnar, run, groups) }
     end
 

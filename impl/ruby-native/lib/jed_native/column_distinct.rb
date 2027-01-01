@@ -74,7 +74,7 @@ module JedNative
         input = scanned_input(plan) or return
         columnar = columnar.variant(slots: true) || return if input.slots
       end
-      run, sets = column_run(plan, columnar, width: plan.aggregates.length, before: :scan, input: input)
+      run, sets = column_run(plan, columnar, width: fold_width(plan.aggregates), before: :scan, input: input)
       return unless run
       outcome = run.call(fits: group_allowance(columnar, sets), input: input)
       return discard_column_run(attempt) if outcome != :done || cost_limited? && run.owed >= cost_headroom

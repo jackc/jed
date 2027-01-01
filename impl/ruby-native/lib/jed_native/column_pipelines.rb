@@ -131,7 +131,7 @@ module JedNative
       inputs = columnar.bulk? ? [] : column_inputs(columnar) or return
       groups = PlanColumns::ColumnGroups.new(columnar.keys.length) if columnar.grouped?
       run = PlanColumns::ColumnRun.new(self, columnar, BufferSource.new(input.rows, columnar.definitions), inputs,
-                                       state: columnar.state, units: 0, width: plan.aggregates.length, read: 0, groups: groups)
+                                       state: columnar.state, units: 0, width: fold_width(plan.aggregates), read: 0, groups: groups)
       return buffer_fold(plan, columnar, run, groups, input) if @query_memory
       attempt = meter_mark
       fold_columns(plan, columnar, run, groups, attempt) { discard_column_run(attempt) }
@@ -198,7 +198,7 @@ module JedNative
       with_fused_plan(plan) do |columnar, base|
         columnar = columnar.variant(tracked: :folds) || next if columnar.grouped? && @spilling && @query_memory
         attempt = meter_mark
-        run, groups = column_run(base, columnar, width: plan.aggregates.length)
+        run, groups = column_run(base, columnar, width: fold_width(plan.aggregates))
         # The row pipeline folds everything itself where the groups may not fit.
         rows = fold_columns(plan, columnar, run, groups, attempt) { discard_column_run(attempt) }
         # Without a group no row of the result tests the ceiling after the last row read.

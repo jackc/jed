@@ -160,7 +160,7 @@ module JedNative
         columnar = columnar.variant(slots: !input.slots.nil?, tracked: tracked) || return if input.slots || tracked
       end
       attempt = meter_mark
-      run, groups = column_run(plan, columnar, width: plan.aggregates.length, before: :scan, input: input)
+      run, groups = column_run(plan, columnar, width: fold_width(plan.aggregates), before: :scan, input: input)
       rows = fold_columns(plan, columnar, run, groups, attempt, input: input) { discard_column_run(attempt) }
       # At the ceiling it depends on the order of the work whether the block can go on.
       return rows if rows.nil? || !(cost_limited? && cost_headroom <= 0)
@@ -171,10 +171,11 @@ module JedNative
       discard_column_run(attempt)
     end
 
-    # A run that evaluates an expression, or runs under a ceiling, may be
+    # A run that evaluates an expression or a FILTER, or runs under a ceiling, may be
     # discarded, so everything it evaluates must be safe to run again.
     def fold_attempt?(plan)
       cost_limited? || !plan.group_expressions.empty? || plan.aggregates.any? do |call|
+        next true if call.extra[:filter_expr]
         operand = call.args.first
         operand = operand.args.first while operand.kind == :collate
         !%i[column star].include?(operand.kind)
@@ -274,7 +275,7 @@ module JedNative
       rows, units = resumed ? [resumed.rows, resumed.units] : lane_rows(plan)
       groups = resumed ? resumed.groups : lane_groups(plan, charged: false)
       read, folded = with_fold_owner(nil) do
-        fold_lane(rows, filter && row_test(filter), lane_keys(plan), groups, width: plan.aggregates.length, scan_units: units, resumed: resumed)
+        fold_lane(rows, filter && row_test(filter), lane_keys(plan), groups, width: fold_width(plan.aggregates), scan_units: units, resumed: resumed)
       end
       charge_state_entry(groups.length) unless plan.group_keys.empty?
       if @paths

@@ -190,7 +190,7 @@ module JedNative
         groups = PlanColumns::ColumnGroups.new(join.keys.length) if join.grouped?
         join = join.variant(tracked: :rows) || JoinFrames.decline if footprint && @spilling && (footprint.lookups? || join.shrinks?)
         inputs = join.bulk? ? [] : column_inputs(join) || JoinFrames.decline
-        run = JoinRun.new(self, join, JoinSource.new(frames, footprint), inputs, state: state, units: 0, width: plan.aggregates.length, groups: groups)
+        run = JoinRun.new(self, join, JoinSource.new(frames, footprint), inputs, state: state, units: 0, width: fold_width(plan.aggregates), groups: groups)
         case run.call(fits: groups && group_allowance(join, groups))
         when :trap, :full then JoinFrames.decline
         when :ceiling then guard

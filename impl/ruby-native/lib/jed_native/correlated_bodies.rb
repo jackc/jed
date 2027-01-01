@@ -61,7 +61,7 @@ module JedNative
       @counts, @folds_entries = access.count_only, access.fold_column
       @exact = @counts || @folds_entries
       @filter = plan.residual_filter unless @exact
-      @width = plan.aggregates.length if plan.aggregate && !staged
+      @width = engine.fold_width(plan.aggregates) if plan.aggregate && !staged
       @outputs = if staged then input_columns(plan)
                  # The keys of a sort leave after the columns of a row.
                  elsif plan.sorted? then plan.projections + engine.sort_key_expressions(plan)

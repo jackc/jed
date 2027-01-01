@@ -302,7 +302,11 @@ that a ceiling cuts short, also gives back the scalar bytes it allocated and the
 the program or be counted; a program works on it further only if it is an integer, a Boolean, text, an f64, a
 date or a timestamp. Any other unsupported part declines the block.
 
-A fold of bare columns without a filter or groups needs no program. Each batch keeps the count, sum,
+The `FILTER` of an aggregate is a value of the loop like any other, computed for each row that the block keeps.
+Only the rows it accepts owe the accumulate and the operand, so those are counted in the branch that folds them,
+where an aggregate without one owes for every kept row (`FoldLane#fold_width`).
+
+A fold of bare columns without filters or groups needs no program. Each batch keeps the count, sum,
 least and greatest value of a column, and the fold adds those up. The size work of a decimal sum is
 computed for a whole batch where no prefix of it changes its number of digit groups, and otherwise by value.
 

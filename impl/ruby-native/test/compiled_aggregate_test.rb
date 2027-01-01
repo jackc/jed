@@ -313,7 +313,8 @@ module NativeCompiledAggregateTests
   def plan_reuse(database)
     %i[execute query execute_prepared query_prepared].each do |api|
       current = session(database)
-      sql = 'SELECT sum(v + $1) FILTER (WHERE id > $2) FROM aggregate_t'
+      # The rows of a sorted relation reach the kernel, where those of a table fold by column.
+      sql = 'SELECT sum(v + $1) FILTER (WHERE id > $2) FROM (SELECT * FROM aggregate_t ORDER BY v LIMIT 10) sorted'
       statement = current.prepare(sql)
       assert(dispatched { outcome(current, statement, sql, [2, 1], api) }.empty?, 'first-use aggregate compiled eagerly')
       calls = dispatched { outcome(current, statement, sql, [2, 1], api) }

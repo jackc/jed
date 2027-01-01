@@ -574,7 +574,11 @@ module JedNative
       # A plain count needs only whether its argument is present.
       counted = expression.args[0] if name == 'count' && !distinct && !ordered && expression.args.length == 1 && expression.args[0].kind == :column
       lambda do |row|
-        next if filter && evaluate(filter, row) != true
+        if filter
+          next unless evaluate(filter, row) == true
+          # A lane settles what every row owes, which this row is not known to.
+          debit(CostSchedule::AGGREGATE_ACCUMULATE) unless charged
+        end
         charge_checked if charged
         charge_checked if extra_charge
         values = argument_kernel ? argument_kernel.call(self, row, @params) : counted ? [stored_null?(counted, row) ? nil : true] : expression.args.map { |arg| arg.kind == :star ? 1 : evaluate(arg, row) }

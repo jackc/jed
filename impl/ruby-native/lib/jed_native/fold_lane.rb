@@ -13,11 +13,16 @@ module JedNative
 
     def lane_aggregate?(aggregate)
       extra = aggregate.extra
-      return false if !AGGREGATES.include?(aggregate.value) || extra[:host_aggregate] || extra[:distinct] || extra[:filter_expr] ||
+      return false if !AGGREGATES.include?(aggregate.value) || extra[:host_aggregate] || extra[:distinct] ||
                       extra[:within_group] || !(extra[:aggregate_order] || []).empty?
+      return false unless extra[:filter_expr].nil? || discard_safe?(extra[:filter_expr])
       return false if aggregate.type == 'interval' && %w[sum avg].include?(aggregate.value)
       aggregate.args.length == 1 && (%i[column star].include?(aggregate.args[0].kind) || discard_safe?(aggregate.args[0]))
     end
+
+    # What each row of a lane owes for its folds when the lane settles. An aggregate with a FILTER pays for a row
+    # when it takes it (cost.md §6.1).
+    def fold_width(aggregates) = aggregates.count { |aggregate| aggregate.extra[:filter_expr].nil? }
 
     def lane_key_type?(type)
       type = Types.normalize(type.to_s)

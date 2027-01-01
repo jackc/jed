@@ -107,7 +107,7 @@ module JedNative
       read = kept = folded = 0
       if resumed
         read, kept = resumed.visited, resumed.folded
-        settled = kept * plan.aggregates.length + groups.length * CostSchedule::STATE_ENTRY
+        settled = kept * fold_width(plan.aggregates) + groups.length * CostSchedule::STATE_ENTRY
         folded = resumed.folding + settled
         debit(resumed.units + read + settled)
       end

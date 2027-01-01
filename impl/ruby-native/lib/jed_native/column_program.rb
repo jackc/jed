@@ -27,8 +27,9 @@ module JedNative
     Value = Struct.new(:code, :form, :scale, :digits, :nullable, :raw, :line, keyword_init: true)
 
     # How an aggregate folds: `op` is :count_star, :count, :sum, :average, :minimum or :maximum;
-    # `slots` are where its running values are in the state.
-    Fold = Struct.new(:op, :form, :scale, :digits, :slots, :type, :call, :argument, keyword_init: true) do
+    # `slots` are where its running values are in the state. One with a `filter` pays for each row it takes, where
+    # every other owes the same for each row that is kept.
+    Fold = Struct.new(:op, :form, :scale, :digits, :slots, :type, :call, :argument, :filter, keyword_init: true) do
       # What its slots start from: a count at zero, any other value without one.
       def openings = %i[count count_star].include?(op) ? [0] : [nil, 0].first(slots.length)
 
@@ -1349,7 +1350,7 @@ module JedNative
 
     def emit_folds(keys, folds)
       emit_keys(keys, folds.flat_map(&:openings), folds.sum(&:places)) if keys
-      folds.each { |fold| emit_fold(fold, keys ? '[group]' : '') }
+      folds.each { |fold| emit_filtered_fold(fold, keys ? '[group]' : '') }
       line('most = held if held > most') if @tracked
     end
 
@@ -1453,6 +1454,18 @@ module JedNative
       return yield unless read.nullable
       line("unless #{read.code}.nil?")
       branch { yield }
+      line('end')
+    end
+
+    def emit_filtered_fold(fold, at)
+      return emit_fold(fold, at) unless fold.filter
+      accepted = value(fold.filter)
+      raise Unsupported unless accepted.form == :boolean
+      line("if #{accepted.code}")
+      counted_branch do
+        owe
+        emit_fold(fold, at)
+      end
       line('end')
     end
 
