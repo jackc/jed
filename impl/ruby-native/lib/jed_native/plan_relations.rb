@@ -280,20 +280,30 @@ module JedNative
     class SpilledJoinTable < JoinTable
       def close = @entries.close
 
+      # Yields the rows whose key equals the left row's, each paid for, until the block has seen enough.
+      def each_match(left, &)
+        key = row_key(left, CostSchedule::HASH_PROBE, &:left) or return
+        each_entry(key, CostSchedule::HASH_PROBE * @engine.hash_key_blocks(key.bytesize), &)
+      end
+
       private
 
       def open
         @entries = SpillHashRows.new(@engine)
       end
 
+      def each_entry(key, work)
+        @entries.each(key) do |_, row|
+          @engine.charge(work)
+          yield row
+        end
+      end
+
       def store(key, row) = @entries.push(key, [key, CompositeValue.new(row)])
 
       def matches(key, work)
         found = RowSpool.new(@engine)
-        @entries.each(key) do |_, row|
-          @engine.charge(work)
-          found.push(row)
-        end
+        each_entry(key, work) { |row| found.push(row) }
         found
       rescue StandardError
         found&.close

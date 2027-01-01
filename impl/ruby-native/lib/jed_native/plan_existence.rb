@@ -6,11 +6,13 @@ module JedNative
   module PlanExistence
     # `node` is the EXISTS expression in the outer filter and `body` its plan.
     # `inner` and `outer` are the equal columns of the two rows, `local` the
-    # body's other conjuncts. `index` probes the inner table instead of hashing
-    # it; `target` is then the primary-key probe of the body's second table.
-    # `work` is one hash build, or one probe.
+    # conjuncts over the body's own row and `candidate` the other comparisons of
+    # the two rows. `index` probes the inner table instead of hashing it, and
+    # `local` then has every conjunct but the equality; `target` is the
+    # primary-key probe of the body's second table. `work` is one hash build, or
+    # one probe.
     class ExistenceJoin
-      attr_accessor :node, :body, :anti, :local, :inner, :outer, :types, :work, :probe_work, :index, :target
+      attr_accessor :node, :body, :anti, :local, :candidate, :inner, :outer, :types, :work, :probe_work, :test_work, :index, :target
       # What the build of the hash by column compiles to (column_lookups.rb).
       attr_accessor :scan
 
@@ -19,7 +21,7 @@ module JedNative
         @inner = []
         @outer = []
         @types = []
-        @probe_work = 0
+        @probe_work = @test_work = 0
         @work = PlanEstimate.new
       end
 
@@ -29,7 +31,7 @@ module JedNative
         return PlanEstimate.new if calls.zero?
         return @work.repeat(calls) if @index
 
-        @work.dup.add_unit(PlanUnits::HASH_PROBE, EstimateMath.mul(calls, @probe_work))
+        @work.dup.add_unit(PlanUnits::HASH_PROBE, EstimateMath.mul(calls, @probe_work)).add_unit(PlanUnits::OPERATOR_EVAL, EstimateMath.mul(calls, @test_work))
       end
     end
 
@@ -77,54 +79,65 @@ module JedNative
       terms = conjuncts(body.filter)
       return nil if terms.length > 64
 
+      residual = nil
       terms.each do |term|
-        pair = existence_key(term)
-        if pair
-          column, other = pair
+        column, other = correlated_columns(term)
+        if column
           return nil unless inner.local(column)
 
-          type = inner.column_type(column)
-          return nil unless @engine.send(:hash_join_key_pair?, type, outer.column_type(other))
+          if shape(term).op == '='
+            type = inner.column_type(column)
+            return nil unless @engine.send(:hash_join_key_pair?, type, outer.column_type(other))
 
-          join.inner << column
-          join.outer << other
-          join.types << type
-          next
+            join.inner << column
+            join.outer << other
+            join.types << type
+            next
+          end
+          return nil unless body.relations.length == 1 && comparison_collation(term) == ''
+
+          join.candidate = conjunction([join.candidate, term])
+        else
+          return nil unless pushdown_safe?(term)
+
+          join.local = conjunction([join.local, term])
         end
-        return nil unless pushdown_safe?(term)
-
-        join.local = conjunction([join.local, term])
+        residual = conjunction([residual, term])
       end
       return nil if join.inner.empty?
 
-      @engine.send(:mark_filter_conjunction, join.local)
-      indexed = index_existence(join, inner)
+      [join.local, join.candidate, residual].each { |filter| @engine.send(:mark_filter_conjunction, filter) }
+      indexed = index_existence(join, inner, residual)
       return indexed unless body.relations.length == 1 && calls >= HASH_CALLS
 
       probe = price_existence_hash(join, inner) && indexed ? index_probe_cost(indexed) : estimate_query(body).root.cost
       join.estimate(calls).cost < EstimateMath.mul(calls, probe) ? join : indexed
     end
 
-    # [inner column, outer column] of `inner.c = outer.c`.
-    def existence_key(term)
-      shape = shape(term)
-      return nil unless shape.kind == :compare && shape.op == '='
+    # The columns of the inner and the outer row that a comparison is between.
+    def correlated_columns(term)
+      compare = shape(term)
+      return nil unless compare.kind == :compare
 
-      left, right = shape.lhs, shape.rhs
-      left, right = right, left if shape(left).kind == :outer
-      return nil unless shape(left).kind == :column && shape(right).kind == :outer && right.value[0].zero?
-
-      [left.value, right.value[1]]
+      left, right = shape(compare.lhs), shape(compare.rhs)
+      left, right = right, left if left.kind == :outer
+      [left.value, right.value] if left.kind == :column && right.kind == :outer && right.level.zero?
     end
 
     # True when statistics cover every conjunct the build applies.
     def price_existence_hash(join, inner)
-      join.probe_work = join.inner.each_with_index.sum { |column, index| hash_join_work(key_width(join.body, column, join.types[index])) }
+      widths = join.inner.each_with_index.map { |column, index| key_width(join.body, column, join.types[index]) }
+      join.probe_work = widths.sum { |width| hash_join_work(width) }
       join.work = bound_scan_estimate(inner, PlanAccess::FULL, nil)
       rows = join.work.rows
       passing, known = existence_build_rows(join.local, inner, rows)
       join.work.add_unit(PlanUnits::OPERATOR_EVAL, EstimateMath.mul(rows, nodes(join.local)))
       join.work.add_unit(PlanUnits::HASH_BUILD, EstimateMath.mul(passing, join.probe_work))
+      if join.candidate
+        # A probe compares the whole key with one row, and tests that.
+        join.probe_work += hash_join_work(widths.sum { |width| 4 + width })
+        join.test_work = nodes(join.candidate)
+      end
       known
     end
 
@@ -144,7 +157,7 @@ module JedNative
 
     # Index probes --------------------------------------------------------
 
-    def index_existence(join, driver)
+    def index_existence(join, driver, residual)
       body = join.body
       access = body.physical.accesses.first
       return nil unless join.inner.length == 1 && access&.kind == :secondary && access.equalities.length == 1 && access.range.nil?
@@ -156,7 +169,7 @@ module JedNative
       return nil unless shape(source).kind == :outer && source.value == [0, join.outer.first]
 
       indexed = join.dup
-      indexed.index = access
+      indexed.index, indexed.local = access, residual
       if body.relations.length == 2
         indexed.target = existence_target(body, driver)
         return nil unless indexed.target

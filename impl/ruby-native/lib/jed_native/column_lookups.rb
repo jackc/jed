@@ -39,7 +39,7 @@ module JedNative
     # The hashed EXISTS nodes of a block over one relation.
     def existence(plan)
       return if plan.relations.length != 1 || plan.physical.existence.empty?
-      plan.physical.existence.reject(&:index).to_h { |join| [join.node, join] }.compare_by_identity
+      plan.physical.existence.reject { |join| join.index || join.candidate }.to_h { |join| [join.node, join] }.compare_by_identity
     end
 
     # The bytes of each part of an EXISTS key, nil for text; nil in place of all when a part has a form

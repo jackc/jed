@@ -7,7 +7,7 @@ module JedNative
   module ExistenceProbes
     def with_existence_probes(plan)
       return yield if plan.physical.existence.empty?
-      probes = plan.physical.existence.to_h { |join| [join.node, (join.index ? IndexProbe : HashProbe).new(self, join)] }
+      probes = plan.physical.existence.to_h { |join| [join.node, (join.index ? IndexProbe : join.candidate ? BucketProbe : HashProbe).new(self, join)] }
       previous = probes.to_h { |node, _| [node.object_id, @plan_run.existence[node]] }
       probes.each { |node, probe| @plan_run.existence[node] = probe }
       yield
@@ -112,6 +112,14 @@ module JedNative
 
       def build
         @keys = SpillStateMap.new(@engine)
+        each_inner_row do |row|
+          key = key_of(row, @join.inner, CostSchedule::HASH_BUILD)
+          @keys.insert(key, @join.inner.map { |slot| row[slot] }) if key
+        end
+      end
+
+      # The rows of the table that pass the conditions of the body's own.
+      def each_inner_row
         body = @join.body
         stored = body.relations.first.stored
         columns = @engine.touched_ordinals(body, 0)
@@ -121,8 +129,7 @@ module JedNative
           @engine.each_primary_row(stored, range, false) do |row|
             @engine.charge
             next if @join.local && @engine.evaluate(@join.local, row) != true
-            key = key_of(row, @join.inner, CostSchedule::HASH_BUILD)
-            @keys.insert(key, @join.inner.map { |slot| row[slot] }) if key
+            yield row
           end
         end
       end
@@ -145,6 +152,28 @@ module JedNative
       end
     end
 
+    # Where the two rows are compared by more than the key, the rows themselves are kept in the buckets of a
+    # hash join, and tested one after another.
+    class BucketProbe < HashProbe
+      def found?(row)
+        @probes += 1
+        build unless built?
+        @engine.correlated(@join.node.extra[:scope], row) do
+          @keys.each_match(row) { |candidate| return true if @engine.evaluate(@join.candidate, candidate) == true }
+        end
+        false
+      end
+
+      private
+
+      def build
+        pairs = @join.inner.each_with_index.map { |slot, part| QueryPlan::HashKey.new(@join.outer[part], slot, @join.types[part]) }
+        @keys = PlanRelations::SpilledJoinTable.new(@engine, pairs, 0)
+        columns, width = @engine.touched_ordinals(@join.body, 0), @join.body.input_width
+        each_inner_row { |row| @keys.build([@engine.place_row(Array.new(width), 0, row, columns)]) }
+      end
+    end
+
     class IndexProbe
       attr_reader :probes
 
@@ -161,10 +190,11 @@ module JedNative
 
       def found?(row)
         @probes += 1
-        range = @engine.correlated(@join.node.extra[:scope], row) { @engine.index_ranges(@stored, @join.index).first } or return false
         name = @join.index.name
-        @engine.debit(@stored[:native_secondary_metadata][name][:height] * CostSchedule::PAGE_READ)
-        @engine.locally do
+        # Comparisons of the two rows are among the conditions that a row from the index has to pass.
+        @engine.correlated(@join.node.extra[:scope], row) do
+          range = @engine.index_ranges(@stored, @join.index).first or return false
+          @engine.debit(@stored[:native_secondary_metadata][name][:height] * CostSchedule::PAGE_READ)
           @engine.send(:secondary_walk_entries, @stored, name, range.lower, range.upper, reverse: false).each do |_, candidate|
             @engine.charge
             return true if @join.index_only?
