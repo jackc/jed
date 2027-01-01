@@ -845,6 +845,8 @@ module JedNative
         validate_type(type, node[:type_mod]) unless type.delete_suffix('[]') == 'record' && node[:expr][:kind] != :row
         operand = compile(node[:expr], columns)
         return operand if operand.type == type && !node[:type_mod] && bare_identity_cast?(operand)
+        # A NULL that nothing gave a type takes the new one as it is; a number or a boolean is converted to.
+        return operand.dup.tap { |null| null.type = type } if %w[null unknown].include?(operand.type) && operand.kind != :literal && !%w[boolean i16 i32 i64 f32 f64 decimal].include?(type)
         # json '…' is a constant, where '…'::json converts at run time (types.md §5).
         return Expression.new(kind: :literal, type: type, value: cast_value(operand.value, type)) if node[:typed_literal] && %w[json jsonb].include?(type)
         Expression.new(kind: kind, type: type, args: [operand], extra: node)
@@ -917,7 +919,9 @@ module JedNative
         end
         extra = node.merge(filter_expr: compile_boolean_value(node[:filter], columns))
         validate_extract_field(args) if name == 'extract'
-        Expression.new(kind: kind, type: type || 'unknown', value: name, args: args, extra: extra)
+        # Only the literal NULL has the type null.
+        type = 'unknown' if type.nil? || type == 'null'
+        Expression.new(kind: kind, type: type, value: name, args: args, extra: extra)
       when :case
         operand = node[:operand] ? compile(node[:operand], columns) : nil
         branches = node[:branches].map do |branch|

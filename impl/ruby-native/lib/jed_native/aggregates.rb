@@ -444,7 +444,7 @@ module JedNative
           raise Error.new('42883', 'percentile_cont requires numeric or interval input') unless NUMERIC.include?(input) || input == 'interval'
           type = input == 'interval' ? 'interval' : 'f64'
         else
-          type = input
+          type = input == 'null' ? 'unknown' : input
         end
         type += '[]' if args.first&.type&.end_with?('[]')
       end

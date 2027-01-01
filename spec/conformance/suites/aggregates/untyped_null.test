@@ -1,0 +1,28 @@
+# An aggregate over a bare NULL has no type of its own, as an untyped string has none: a stored column
+# of it is text. The cost is jed's: a cast gives the NULL its type and converts nothing.
+# Format: ../../../design/conformance.md.
+# requires: ddl.create_table, ddl.create_table_as, ddl.primary_key, dml.insert_multi_row, query.select, query.derived_table, query.aggregates, expr.coalesce, expr.arithmetic, cast.operator, types.i32, types.text, types.date, resource.cost_metering
+
+statement ok
+CREATE TABLE t (id i32 PRIMARY KEY, d date)
+
+statement ok
+INSERT INTO t VALUES (1, '2020-01-01'), (2, NULL)
+
+# cost: 6
+query T nosort
+SELECT max(NULL)::date FROM t
+----
+NULL
+
+# As the column of a derived table it is text.
+statement error 42883
+SELECT c + 1 FROM (SELECT max(NULL) AS c FROM t) z
+
+statement ok
+CREATE TABLE s AS SELECT max(NULL) AS c, 'x' AS e FROM t
+
+query T nosort
+SELECT coalesce(c, e) FROM s
+----
+x

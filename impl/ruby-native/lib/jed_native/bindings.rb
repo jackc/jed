@@ -843,7 +843,7 @@ module JedNative
 
     # Values that are all NULL are text, as PostgreSQL's select_common_type decides.
     def null_text(type, nodes)
-      !known?(type) && nodes.all? { |node| node[:kind] == :literal } ? 'text' : type
+      !known?(type) && (@count.zero? || nodes.all? { |node| node[:kind] == :literal }) ? 'text' : type
     end
 
     def values_type(nodes, scope)
@@ -917,6 +917,7 @@ module JedNative
       if node[:within_group] && %w[mode percentile_disc percentile_cont].include?(name)
         args.each { |arg| expression(arg, scope, { param: 'f64', array: 'f64[]' }[arg[:kind]]) }
         type = expression(node[:within_group].first[:expr], scope)
+        type = UNKNOWN if type == 'null'
         type = 'f64' if name == 'percentile_cont' && type != 'interval'
         type += '[]' if args.first && expression(args.first, scope).end_with?('[]')
         expression(node[:filter], scope, 'boolean') if node[:filter]
@@ -1008,7 +1009,8 @@ module JedNative
       window_expressions(node[:over], scope) if node[:over].is_a?(Hash)
       (node[:order_by] || []).each { |order| expression(order[:expr], scope) }
       types[0] = 'bytea' if name == 'string_agg' && types[1] == 'bytea' && (!known?(types[0]) || Types.untyped_string?(args[0]))
-      text_elements(Functions.return_type(name, types))
+      type = text_elements(Functions.return_type(name, types))
+      type == 'null' ? UNKNOWN : type
     end
 
     # The argument types of a call that matches no row as written but does with converted arguments (arg-coercion.md §4).

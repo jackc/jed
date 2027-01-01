@@ -42,6 +42,20 @@ module NativeApiTests
     end
   end
 
+  # What an aggregate or a window function of a bare NULL is held against gives it a type, as it does a
+  # bare NULL, though PostgreSQL has it as text. The cost is that of the other cores.
+  def untyped_results_take_a_type(db)
+    db.execute('CREATE TABLE untyped (id i32 PRIMARY KEY, d date)')
+    db.execute("INSERT INTO untyped VALUES (1, '2020-01-01'), (2, NULL)")
+    { 'max(NULL) = 1' => [nil, 7], 'max(NULL) = d' => [nil, 33], "CASE max(NULL) WHEN 1 THEN 'one' ELSE 'none' END" => ['none', 8],
+      'nullif(max(NULL), 1)' => [nil, 7], 'coalesce(max(NULL), 7)' => [7, 7], '(lag(NULL) OVER ())::text' => [nil, 7] }.each do |expression, (value, cost)|
+      before = db.lifetime_cost
+      rows = db.query("SELECT #{expression} FROM untyped#{' GROUP BY d' if expression.end_with?('= d')}").to_a
+      found = [rows[0][0], db.lifetime_cost - before]
+      raise "#{expression}: #{found}" unless found == [value, cost]
+    end
+  end
+
   def returned_values_are_parameters(db)
     db.execute('CREATE TABLE texts (id i32 PRIMARY KEY, t text, c char(4), a text[], b char(4)[])')
     db.execute("INSERT INTO texts VALUES (1, 'x' COLLATE \"C\", 'x', '{x}', '{x}')")
@@ -118,6 +132,7 @@ module NativeApiTests
       statement_errors_come_before_values(db)
       null_composites_have_no_operator(db)
       returned_values_are_parameters(db)
+      untyped_results_take_a_type(db)
     end
     puts 'ruby-native API: prepared reuse, binding, schema replacement, transaction and script rollback passed'
   end
