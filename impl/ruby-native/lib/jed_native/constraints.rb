@@ -200,20 +200,22 @@ module JedNative
         end
       when :cast
         source = expression.args[0]
-        target = expression.type
-        crosses_zone = (source.type == 'timestamptz' && %w[date timestamp time text].include?(target)) ||
-                       (%w[date timestamp].include?(source.type) && target == 'timestamptz') ||
-                       (target == 'text' && type_contains_timestamptz?(source.type))
-        runtime_date = source.kind != :literal && (%w[text bpchar].include?(source.type) && %w[date time timestamp timestamptz].include?(target) ||
-                                                   source.type == 'bpchar' && target == 'interval')
-        reject_index_dependency if crosses_zone || runtime_date
-        # An enum's text casts (and their element-wise array forms) read the
-        # catalog: they are stable (enum.md §2).
-        enum_side = ->(type) { respond_to?(:enum_type, true) && enum_type(type.to_s.sub(/(?:\[\])+\z/, '')) }
-        if source.type != target && source.kind != :literal && (enum_side.call(source.type) || enum_side.call(target))
-          reject_index_dependency
-        end
+        reject_index_dependency unless site_bare_literal?(source) || cast_immutable?(source.type, expression.type)
       end
+    end
+
+    # Whether a cast of a value reads neither the session's zone nor the catalog. A literal written bare is
+    # read when the statement resolves, and that reading is judged there.
+    def cast_immutable?(source, target)
+      return true if source == target
+      return cast_immutable?(source.delete_suffix('[]'), target.delete_suffix('[]')) if source.end_with?('[]') && target.end_with?('[]')
+
+      enums = [source, target].any? { |type| enum_type(type.sub(/(?:\[\])+\z/, '')) }
+      return false if enums || source == 'timestamptz' && %w[date timestamp time].include?(target) || %w[date timestamp].include?(source) && target == 'timestamptz'
+      return !type_contains_timestamptz?(source) if %w[text bpchar].include?(target)
+      return !%w[date time timestamp timestamptz interval].include?(target) && !type_contains_timestamptz?(target) if %w[text bpchar].include?(source)
+
+      true
     end
 
     def visit_index_children(value)

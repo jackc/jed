@@ -7,7 +7,6 @@ module JedNative
   # UPDATE recomputes it exactly when a column it references is a SET target.
   module GeneratedColumns
     SET_RETURNING = FunctionCatalog::SET_RETURNING
-    FIXED_ZONE = /\A(?:utc|gmt|z|[+-]\d{1,2}(?::?\d{2})?)\z/i
     FK_UPDATE_WRITES = %i[cascade set_null set_default].freeze
     FK_DELETE_WRITES = %i[set_null set_default].freeze
 
@@ -234,8 +233,8 @@ module JedNative
         raise error unless error.sqlstate == '42P17'
         raise Error.new('42P17', 'generation expression is not immutable')
       end
-      generation_virtual_security(expression) if column[:virtual]
-      generation_unsupported(expression)
+      generation_virtual_security(expression, table) if column[:virtual]
+      raise Error.new('0A000', 'timezone-dependent generation expressions are not supported') if index_timezones({ elements: [{ expr: node }] })
       unless generation_assignable?(expression, column[:type])
         raise Error.new('42804', "column \"#{column[:name]}\" is of type #{column[:type]} but default expression is of type #{expression.type}",
                         hint: ErrorDetails::ASSIGNMENT_HINT)
@@ -279,28 +278,10 @@ module JedNative
       end
     end
 
-    def generation_unsupported(expression)
-      pending = [expression]
-      until pending.empty?
-        item = pending.pop
-        case item
-        when Array then pending.concat(item)
-        when Hash then pending.concat(item.values)
-        when Expression
-          if item.kind == :call && item.value == 'timezone'
-            zone = item.args.first
-            fixed = zone && zone.kind == :literal && zone.value.is_a?(String) && zone.value.strip.match?(FIXED_ZONE)
-            raise Error.new('0A000', 'timezone-dependent generation expressions are not supported') unless fixed
-          end
-          pending << item.args if item.args
-        end
-      end
-    end
-
     # §2.3 step 5 (PostgreSQL's check_virtual_generated_security): a virtual
     # column's expression may not call a host function or use a user-defined
     # type.
-    def generation_virtual_security(expression)
+    def generation_virtual_security(expression, table)
       pending = [expression]
       until pending.empty?
         item = pending.pop
@@ -311,8 +292,8 @@ module JedNative
             raise Error.new('0A000', 'generation expression uses user-defined function',
                             detail: 'Virtual generated columns that make use of user-defined functions are not yet supported.')
           end
-          # A cast to a domain compiles to its base under a domain check.
-          if %i[column cast literal].include?(item.kind) && user_defined_type?(item.type) || item.kind == :domain_check
+          # A domain is not the type of an expression: a cast to one compiles to its base under a check.
+          if user_defined_type?(item.type) || item.kind == :domain_check || item.kind == :column && table[:columns][item.value][:domain]
             raise Error.new('0A000', 'generation expression uses user-defined type', detail: VIRTUAL_TYPE_DETAIL)
           end
           pending << item.args if item.args

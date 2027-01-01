@@ -13,6 +13,9 @@ CREATE TABLE tz (t timestamp, z text, u timestamptz GENERATED ALWAYS AS (t AT TI
 statement error 0A000
 CREATE TABLE tz (t timestamp, z text, u timestamptz GENERATED ALWAYS AS (t AT TIME ZONE z))
 
+statement error 0A000
+CREATE TABLE tz (t timestamptz, z text, u timestamptz GENERATED ALWAYS AS (date_trunc('day', t, z)) STORED)
+
 # UTC has no timezone-data dependency and is admitted
 statement ok
 CREATE TABLE tz (t timestamp, u timestamptz GENERATED ALWAYS AS (t AT TIME ZONE 'UTC') STORED, v timestamptz GENERATED ALWAYS AS (t AT TIME ZONE 'UTC'))

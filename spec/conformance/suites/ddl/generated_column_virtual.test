@@ -75,6 +75,13 @@ CREATE TABLE e (a text, b boolean GENERATED ALWAYS AS (a::mood = 'sad'))
 statement error 0A000
 CREATE TABLE e (a int, b int GENERATED ALWAYS AS ((a::posint) + 1))
 
+# a column of a domain, and a field of a row cast to a composite
+statement error 0A000
+CREATE TABLE e (a posint, b int GENERATED ALWAYS AS (a + 1))
+
+statement error 0A000
+CREATE TABLE e (a int, b int GENERATED ALWAYS AS ((ROW(a, a)::pair).x))
+
 # the stored form admits both
 statement ok
 CREATE TABLE st2 (a mood, b boolean GENERATED ALWAYS AS (a = 'sad') STORED)

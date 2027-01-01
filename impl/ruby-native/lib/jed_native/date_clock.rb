@@ -67,7 +67,7 @@ module JedNative
     end
 
     def validate_index_dependencies(expression)
-      reject_index_dependency if expression.kind == :date_clock || expression.kind == :cast && expression.type == 'interval' && expression.args[0].type == 'text' && expression.args[0].kind != :literal
+      reject_index_dependency if expression.kind == :date_clock
       super
     end
   end

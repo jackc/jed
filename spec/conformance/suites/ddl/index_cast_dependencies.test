@@ -1,0 +1,44 @@
+# The casts an index expression may hold (spec/design/index-dependencies.md): one that reads the catalog
+# or the session's time zone is no constant of its row, whatever its operand is. A string written bare is
+# read once, when the index is created.
+# Format + the `requires` directive: ../../../design/conformance.md.
+# requires: ddl.create_table, ddl.primary_key, ddl.secondary_index, ddl.index_expr, ddl.index_partial, types.i32, types.text, types.enum, types.array, types.composite, types.date, types.timestamp, types.timestamptz, types.interval, cast.explicit, cast.array
+
+statement ok
+CREATE TYPE mood AS ENUM ('sad', 'happy')
+
+statement ok
+CREATE TYPE stamped AS (n i32, at timestamptz)
+
+statement ok
+CREATE TABLE t (id i32 PRIMARY KEY, m mood, x text, tz timestamptz, d date)
+
+statement error 42P17
+CREATE INDEX ON t ((m::text))
+
+statement error 42P17
+CREATE INDEX ON t (('sad'::mood::text))
+
+statement error 42P17
+CREATE INDEX ON t (('sad'::text::mood))
+
+statement ok
+CREATE INDEX ON t (('sad'::mood))
+
+statement error 42P17
+CREATE INDEX ON t (('2024-01-01'::text::timestamp))
+
+statement error 42P17
+CREATE INDEX ON t (('1 day'::text::interval))
+
+statement ok
+CREATE INDEX ON t (('2024-01-01'::timestamp))
+
+statement error 42P17
+CREATE INDEX ON t ((ARRAY[tz]::text[]))
+
+statement error 42P17
+CREATE INDEX ON t ((ARRAY[x]::mood[]))
+
+statement error 42P17
+CREATE INDEX ON t (id) WHERE (x::stamped) IS NULL
