@@ -896,15 +896,16 @@ module JedNative
     def operators(minimum)
       base = @depth
       start = @index
+      # A comparison is the left operand of no operator but a boolean test, and a negation, a conjunction,
+      # a disjunction or an IS DISTINCT FROM of none but AND and OR (grammar.ebnf).
+      compared = at?('not') ? :closed : false
       left = prefix(minimum)
       @depth = base
       rung, chain = nil, 0
-      compared = false
       loop do
         if minimum <= 30 && (at?('is') || at?('between') || at?('in') || at?('like') || at?('ilike') || similar_to?(0) ||
                               (at?('not') && (%w[in between like ilike].any? { |word| at?(word, 1) } || similar_to?(1))))
-          # No operator reads a comparison as its left operand but a boolean test (grammar.ebnf).
-          break if compared && (compared == :distinct || !boolean_test?)
+          break if compared && (compared == :closed || !boolean_test?)
 
           @left_tokens = @index - start
           chain = rung == 30 ? chain + 1 : 0
@@ -912,7 +913,7 @@ module JedNative
           deepen(base + chain)
           at = @index
           left = placed(predicate(left), at)
-          compared = left[:kind] == :binary && left[:op].end_with?('distinct from') ? :distinct : true
+          compared = left[:kind] == :binary && left[:op].end_with?('distinct from') ? :closed : true
         elsif minimum <= 65 && !compared && at?('at') && at?('time', 1) && at?('zone', 2)
           at = @index
           @index += 3
@@ -928,7 +929,7 @@ module JedNative
           break unless precedence && precedence >= minimum
           break if precedence >= 30 && compared
 
-          compared = precedence == 30 if precedence <= 30
+          compared = precedence == 30 ? true : :closed if precedence <= 30
           chain = rung == precedence ? chain + 1 : (precedence == 30 ? 0 : 1)
           rung = precedence
           deepen(base + chain)

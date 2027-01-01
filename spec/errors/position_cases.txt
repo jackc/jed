@@ -3159,3 +3159,20 @@ case: two identities
 run: CREATE TABLE g (a i32, b i32 GENERATED ALWAYS AS IDENTITY GENERATED ALWAYS AS IDENTITY)
 code: 42601
 position: 87
+
+# A chain of comparisons after AND. PostgreSQL 18 refuses it at the same token.
+case: a chain of comparisons after AND
+run: SELECT true AND 1 >= 0 < 3
+code: 42601
+position: 24
+
+# jed: what a negation or a disjunction gives is no left operand of a predicate either.
+case: a predicate over a negated comparison
+run: SELECT NOT 1 = 1 IS NULL
+code: 42601
+position: 21
+
+case: a boolean test over IS DISTINCT FROM after OR
+run: SELECT true OR 1 IS DISTINCT FROM 2 IS TRUE
+code: 42601
+position: 40
