@@ -238,9 +238,6 @@ module JedNative
         result = Types.cast(result, "decimal(#{modifier[:precision]},#{modifier[:scale] || 0})")
       end
       result
-    rescue Error => error
-      raise if error.sqlstate == '2203F' || %w[date timestamp timestamptz interval].include?(type)
-      raise Error.new('2203A', error.message)
     end
 
     def json_column_value(spec, value)

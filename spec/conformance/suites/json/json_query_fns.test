@@ -2,7 +2,7 @@
 # spec/design/json-sql-functions.md §5) over the jsonpath evaluator. Keyword-led primaries with
 # sub-clauses (RETURNING, WRAPPER, constant ON EMPTY / ON ERROR). Output matches the postgres:18
 # oracle. Format: ../../../design/conformance.md.
-# requires: query.select, types.jsonb, types.jsonpath, func.jsonb_path, expr.json_query_fns
+# requires: query.select, types.jsonb, types.jsonpath, func.jsonb_path, expr.json_query_fns, types.i32, types.i16, types.decimal, types.time
 
 # JSON_EXISTS — non-empty sequence → true; a missing member (lax) → false.
 query BB nosort
@@ -89,6 +89,22 @@ SELECT JSON_VALUE('[1, 2]', 'strict $[*]' ERROR ON ERROR)
 
 statement error 22034
 SELECT JSON_QUERY('[1, 2, 3]', '$[*]' ERROR ON ERROR)
+
+# and an item that its type does not read raises that type's own error.
+statement error 22P02
+SELECT JSON_VALUE('{"a": "x"}', '$.a' RETURNING i32 ERROR ON ERROR)
+
+statement error 22P02
+SELECT JSON_VALUE('1.5', '$' RETURNING i32 ERROR ON ERROR)
+
+statement error 22003
+SELECT JSON_VALUE('300000', '$' RETURNING i16 ERROR ON ERROR)
+
+statement error 22P02
+SELECT JSON_VALUE('true', '$' RETURNING numeric ERROR ON ERROR)
+
+statement error 22007
+SELECT JSON_VALUE('"x"', '$' RETURNING time ERROR ON ERROR)
 
 # Lax unwraps an array context before a filter (jsonpath.md §4.1): the filter tests each element.
 # Strict tests the array as a whole, which never equals a scalar.
