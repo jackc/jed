@@ -123,8 +123,8 @@ module JedNative
     # Whether each row can be folded as it comes, into groups of one set of keys.
     def folds_by_row?(plan)
       return false if plan.aggregates.empty? || plan.group_sets != [plan.group_keys] || !plan.groupings.empty?
-      plan.aggregates.all? { |call| lane_aggregate?(call) && call.args.none? { |argument| host_expression?(argument) } } &&
-        plan.group_keys.all? { |slot| lane_key_type?(input_slot_type(plan, slot)) } && plan.group_expressions.all? { |key| discard_safe?(key) }
+      plan.aggregates.all? { |call| lane_aggregate?(call) } && plan.group_keys.all? { |slot| lane_key_type?(input_slot_type(plan, slot)) } &&
+        plan.group_expressions.all? { |key| discard_safe?(key) }
     end
 
     # Whether a group key is of bytes. Groups of a computed relation by such a key hold its rows, which
@@ -136,10 +136,6 @@ module JedNative
         host = host_type(type)
         host ? !TypeDirectory::HOST_INT_CLASSES.key?(host.cls) : %w[bytea uuid].include?(type)
       end
-    end
-
-    def host_expression?(expression)
-      expression_nodes(expression).any? { |node| %i[host_call host_cast].include?(node.kind) }
     end
 
     # Reports each block of a finished pipeline as if it had run alone.

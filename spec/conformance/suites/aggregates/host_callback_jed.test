@@ -1293,3 +1293,13 @@ SELECT k,sum(lane_scale(v+1,3)),count(*) FROM measures WHERE k<2 GROUP BY k ORDE
 1
 4632
 514
+
+# A callback in an operand folds the rows of an inline relation as they come.
+# max_query_memory_bytes: 1024
+query II nosort
+SELECT k,sum(lane_scale(v,3)) FROM (SELECT v,id%2 AS k FROM measures WHERE id<1000) d GROUP BY k ORDER BY k
+----
+0
+1500
+1
+3000
