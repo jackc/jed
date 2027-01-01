@@ -7,7 +7,7 @@
 #   - USING gin is 0A000 and an unknown access method 42704, worded as jed's CREATE INDEX does.
 #   - A GiST exclusion keeps its repeated-column narrowing (42701); a btree one accepts it, as PG does.
 # Format: ../../../design/conformance.md.
-# requires: ddl.create_table, ddl.primary_key, ddl.exclusion_constraint, ddl.exclusion_btree, ddl.exclusion_partial, dml.insert, dml.insert_multi_row, dml.update, query.select, query.order_by, types.i32, types.range, types.array, expr.case, types.boolean, types.boolean_storable
+# requires: ddl.create_table, ddl.primary_key, ddl.exclusion_constraint, ddl.exclusion_btree, ddl.exclusion_partial, dml.insert, dml.insert_multi_row, dml.update, query.select, query.order_by, types.i32, types.range, types.array, expr.case, types.boolean, types.boolean_storable, types.json, types.jsonb, ddl.alter_table
 
 # --- end-state UPDATE over a btree exclusion -------------------------------------------------------------
 statement ok
@@ -64,3 +64,16 @@ CREATE TABLE h (id i32 PRIMARY KEY, a i32, EXCLUDE USING hash (a WITH =))
 
 statement error 42701
 CREATE TABLE d (id i32 PRIMARY KEY, a int4range, EXCLUDE USING gist (a WITH &&, a WITH &&))
+
+# A btree exclusion needs a key of its column, and jsonb has none yet (PostgreSQL accepts jsonb).
+statement error 0A000
+CREATE TABLE j (id i32 PRIMARY KEY, a jsonb, EXCLUDE (a WITH =))
+
+statement error 0A000
+CREATE TABLE j (id i32 PRIMARY KEY, a json[], EXCLUDE (a WITH =))
+
+statement ok
+CREATE TABLE j (id i32 PRIMARY KEY, a jsonb)
+
+statement error 0A000
+ALTER TABLE j ADD EXCLUDE (a WITH =)

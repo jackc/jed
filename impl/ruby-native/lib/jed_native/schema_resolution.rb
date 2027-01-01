@@ -201,7 +201,7 @@ module JedNative
     end
 
     def resolve_ordered_exclusion(element, type)
-      raise Error.new('0A000', 'type has no ordered keys') if %w[json jsonpath].include?(type)
+      key_type_gate(type)
       raise Error.new('42809', 'btree exclusions require equality') unless element[:op] == '='
     end
 
