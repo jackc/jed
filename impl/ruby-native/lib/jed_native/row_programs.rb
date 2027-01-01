@@ -161,11 +161,12 @@ module JedNative
 
     # The places of the rows that pass a filter, paid for, or nil where the evaluator has to test them. The rows are
     # the whole input of the filter, held by the block.
-    def passing_rows(places, filter, rows)
+    def passing_rows(places, filter, rows, held: nil)
       return unless taken_from_rows(places, filter, filter, rows, priced: false, kind: TakenFilter)
       program = places[filter].program(self, rows, rows.length) or return
       return if (cost_limited? || @query_memory) && program.rest.any? { |step| step.is_a?(Expression) && ColumnProgram.uncalled?(step) }
-      return unless first_subqueries_ran?(filter, program, rows)
+      return unless first_subqueries_ran?(filter, program, rows, held: held)
+      rows = held.rows if held
       attempt = meter_mark
       inputs = column_inputs(program) or return discard_column_run(attempt)
       passed, slots = [], []
@@ -185,9 +186,10 @@ module JedNative
 
     # Under a limit, whether the subqueries of a program have run, if need be for the first of these rows as in
     # the row lanes.
-    def first_subqueries_ran?(filter, program, rows)
+    def first_subqueries_ran?(filter, program, rows, held: nil)
       return true unless cost_limited? || @query_memory
       waiting = subqueries_to_run(program)
+      return first_rows_settled?(filter, waiting, held) if held && @query_memory && !waiting.empty?
       waiting.empty? || !filter.nil? && run_first_subqueries(filter, waiting, rows, 0, 0)
     end
 

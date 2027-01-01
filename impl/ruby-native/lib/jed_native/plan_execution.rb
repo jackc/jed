@@ -648,7 +648,7 @@ module JedNative
       if rows.is_a?(RowBuffer)
         kernel = native_compiled_relation_filter(filter, memory: !@query_memory.nil?)
         return rows.arrange(kernel.call(self, rows.rows, @params, rows.owner, nil, rows.mask)) if kernel
-        passed = passing_rows(row_places(plan), filter, rows.rows)
+        passed = passing_rows(row_places(plan), filter, rows.rows, held: rows)
         return rows.pick(passed) if passed
       end
       test = plan_test(plan, filter, rows: rows.length)

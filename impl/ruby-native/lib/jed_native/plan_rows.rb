@@ -49,6 +49,17 @@ module JedNative
       self
     end
 
+    # Gives up the rows at the front that the block answers true for.
+    def drop_while
+      count = @rows.index do |row|
+        next true unless yield row
+        drop(row)
+        false
+      end
+      @rows = @rows.drop(count || @rows.length) unless count == 0
+      self
+    end
+
     # The same for the rows at these places, which are in their order.
     def pick(places)
       return self if places.length == @rows.length

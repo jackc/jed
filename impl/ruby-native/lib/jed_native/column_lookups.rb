@@ -154,16 +154,35 @@ module JedNative
         break if passed && @query_memory || (tested += 1) == FIRST_ROWS
         query_memory_release(owner, input.given_back(row)) if owner && input
       end
-      own = @cost - attempt.cost - (@underway.hoisted_spent || 0) + spent
-      @cost -= own
-      @session_cost.total -= own
-      rewind_values(attempt.values)
+      unpay(attempt, spent)
       query_memory_release(owner) if owner
       ran == true || discard_column_run(attempt)
     rescue Error => error
       # What the rows before this one paid is not counted here, so the row lanes tell where a limit is reached.
       raise if FoldLane::ENDING_STATES.include?(error.sqlstate) && tested.zero?
       discard_column_run(attempt)
+    end
+
+    # Under a memory limit the rows of a buffer that fail before a subquery is asked for are gone by then. So the
+    # evaluator tests the first rows of `held` for good, till the subqueries have run. False where a row passes
+    # before that, which is left to be tested again.
+    def first_rows_settled?(filter, subqueries, held)
+      held.drop_while do |row|
+        next false if subqueries.all? { |subquery| subquery_ran?(subquery) }
+        attempt, spent = meter_mark, @underway.hoisted_spent || 0
+        next true if evaluate(filter, row) != true
+        unpay(attempt, spent)
+        false
+      end
+      subqueries.all? { |subquery| subquery_ran?(subquery) }
+    end
+
+    # Takes back what was paid since `attempt`, except by subqueries.
+    def unpay(attempt, hoisted)
+      own = @cost - attempt.cost - (@underway.hoisted_spent || 0) + hoisted
+      @cost -= own
+      @session_cost.total -= own
+      rewind_values(attempt.values)
     end
 
     # The subqueries in the filter of a plan over one table that have yet to run.

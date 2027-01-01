@@ -406,8 +406,8 @@ module JedNative
         arguments = plan.aggregates.map { |call| call.args.first }.reject { |argument| argument.kind == :star }
         # A text could be held in the group while an index is folded.
         return if exact && arguments.any? { |argument| !JoinFootprint::SIZELESS.include?(argument.type) }
-        # Rows whose arguments are computed are gathered as well.
-        gathers = access.kind == :secondary || !arguments.all? { |argument| argument.kind == :column }
+        # Rows whose arguments or FILTER are computed are gathered as well.
+        gathers = access.kind == :secondary || !arguments.all? { |argument| argument.kind == :column } || plan.aggregates.any? { |call| call.extra[:filter_expr] }
         new(plan, scans: !exact && !gathers, gathers: !exact && gathers)
       end
 
