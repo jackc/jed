@@ -77,6 +77,41 @@ SELECT count(*) FROM probes s WHERE s.k=1 AND NOT EXISTS (SELECT 1 FROM hits d W
 ----
 7
 
+statement ok
+CREATE TABLE runs(id integer PRIMARY KEY,k integer,v integer)
+
+statement ok
+CREATE INDEX run_key ON runs(k)
+
+statement ok
+INSERT INTO runs SELECT g,g%2,0 FROM generate_series(1,800) g
+
+# The entries of a long index run, each paid for up to the first match: none, a late one, NULLs alone, and the
+# first. Without statistics each is a probe of the index.
+# cost: 14408
+query I nosort
+SELECT s.id FROM probes s WHERE s.id=6 AND NOT EXISTS (SELECT 1 FROM runs d WHERE d.k=s.k AND d.v>s.v)
+----
+6
+
+# cost: 5745
+query I nosort
+SELECT s.id FROM probes s WHERE s.id=6 AND EXISTS (SELECT 1 FROM runs d WHERE d.k=s.k AND d.v<>s.v AND d.id>300)
+----
+6
+
+# cost: 14408
+query I nosort
+SELECT s.id FROM probes s WHERE s.id=98 AND NOT EXISTS (SELECT 1 FROM runs d WHERE d.k=s.k AND s.v<>d.v)
+----
+98
+
+# cost: 43
+query I nosort
+SELECT s.id FROM probes s WHERE s.id=6 AND EXISTS (SELECT 1 FROM runs d WHERE d.k=s.k AND d.v<s.v)
+----
+6
+
 # Rejecting every ON candidate must yield exactly one missing right position.
 # max_cost: 5000
 query II nosort
