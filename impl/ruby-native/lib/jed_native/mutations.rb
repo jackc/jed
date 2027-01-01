@@ -724,20 +724,22 @@ module JedNative
           raise Error.new('42704', %(operator class "#{opclass}" does not exist for access method "btree"))
         end
       end
-      unless node[:kind] == :column
+      if node[:kind] == :column
+        column = columns.find { |candidate| candidate[:name] == node[:name] }
+        raise Error.new('42703', "unknown column #{node[:name]}") unless column
+      else
         return [nil, true, nil] unless scope
         schema_expression_structure(node, :conflict)
         expression = compile_index_key(SourcePosition.keep(node, node.except(:opclass)), scope)
-        collation = nil
-        if element[:kind] == :collate
-          resolve_collation(element[:name])
-          collation = element[:name]
-        end
-        check_opclass.call
-        return [nil, true, { expr: expression, collation: collation, opclass: opclass }]
+        # A cast to a column's own type is the column.
+        bare = uncollated(expression)
+        column = columns[bare.value] if node[:kind] == :cast && bare.kind == :column
       end
-      column = columns.find { |candidate| candidate[:name] == node[:name] }
-      raise Error.new('42703', "unknown column #{node[:name]}") unless column
+      unless column
+        resolve_collation(element[:name]) if element[:kind] == :collate
+        check_opclass.call
+        return [nil, true, { expr: expression, collation: (element[:name] if element[:kind] == :collate), opclass: opclass }]
+      end
       matches = true
       if element[:kind] == :collate
         resolve_collation(element[:name])
@@ -745,7 +747,7 @@ module JedNative
       end
       check_opclass.call
       matches &&= opclass == conflict_opclass(column[:type]) if opclass
-      [node[:name], matches]
+      [column[:name], matches]
     end
 
     def conflict_opclass(type)
@@ -760,15 +762,6 @@ module JedNative
       end
       return false if element[:opclass] && element[:opclass] != conflict_opclass(key.type)
       true
-    end
-
-    def predicate_implies?(provided, required)
-      return false unless provided
-      return true if provided == required
-      if provided[:kind] == :binary && provided[:op] == 'and'
-        return predicate_implies?(provided[:left], required) || predicate_implies?(provided[:right], required)
-      end
-      false
     end
 
     # The row a candidate conflicts with, by a unique key before an exclusion. One this statement has not

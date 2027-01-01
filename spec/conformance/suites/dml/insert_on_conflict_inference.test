@@ -5,7 +5,7 @@
 # with a per-arbiter second-affect rule; and through an updatable view the elements and the WHERE
 # index_predicate are written in the view's columns. Rows and error codes are probed against the
 # PostgreSQL 18 oracle. Format: ../../../design/conformance.md.
-# requires: dml.upsert_arbiter_inference, dml.upsert_partial_arbiter, dml.insert_on_conflict_decorations, ddl.create_table, ddl.primary_key, ddl.secondary_index, ddl.index_expr, ddl.index_partial, ddl.collate_column, ddl.view, dml.view_write, dml.view_on_conflict, dml.insert, dml.insert_multi_row, dml.insert_column_list, dml.insert_on_conflict, dml.returning, query.select, query.order_by, query.aggregates, query.subquery_scalar, query.window_ranking, expr.arithmetic, types.i32, types.text, types.boolean
+# requires: dml.upsert_arbiter_inference, dml.upsert_partial_arbiter, dml.insert_on_conflict_decorations, ddl.create_table, ddl.primary_key, ddl.secondary_index, ddl.index_expr, ddl.index_partial, ddl.collate_column, ddl.view, dml.view_write, dml.view_on_conflict, dml.insert, dml.insert_multi_row, dml.insert_column_list, dml.insert_on_conflict, dml.returning, query.select, query.order_by, query.aggregates, query.subquery_scalar, query.window_ranking, expr.arithmetic, types.i32, types.text, types.boolean, ddl.unique, cast.operator
 
 statement ok
 CREATE TABLE u (id i32 PRIMARY KEY, email text, n i32)
@@ -330,3 +330,16 @@ false
 3
 10
 true
+
+# A cast to a column's own type is the column, so its target is the column's index.
+statement ok
+CREATE TABLE ct_same (id i32 PRIMARY KEY, c text UNIQUE)
+
+statement ok
+INSERT INTO ct_same VALUES (1, 'a')
+
+statement ok
+INSERT INTO ct_same VALUES (2, 'a') ON CONFLICT ((c::text)) DO NOTHING
+
+statement error 42P10
+INSERT INTO ct_same VALUES (2, 'a') ON CONFLICT ((lower(c)::text)) DO NOTHING
