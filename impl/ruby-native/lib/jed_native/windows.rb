@@ -92,9 +92,7 @@ module JedNative
           validate_window_key(compile(key, columns))
         end
       end
-      forbidden = [statement[:where], statement[:having], statement[:group_by]]
-      forbidden.concat((statement[:joins] || []).map { |join| join[:on] })
-      refuse_window(forbidden, columns, 'window functions are not allowed in this clause')
+      refuse_window(statement[:having], columns, 'window functions are not allowed in this clause')
       nodes = window_nodes(statement[:columns]) + window_nodes(statement[:order_by])
       nodes.uniq(&:object_id).map do |node|
         spec = resolve_window_spec(node[:over], definitions)

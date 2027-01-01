@@ -543,13 +543,7 @@ module JedNative
       plan.relations, plan.joins = [], []
       scope, star = plan_from(plan, statement)
       frame = { statement: statement, scope: scope, star: star, aliases: output_names(statement, scope, star) }
-      plan_grouping(plan, frame)
-      check_windows(frame)
-      plan_outputs(plan, frame)
-      plan.filter = statement[:where] && compile_filter(statement[:where], scope)
-      plan.filter = order_conjuncts(conjunction([plan.filter, *pushed])) unless pushed.empty?
-      plan_order(plan, frame)
-      @engine.send(:require_distinct_keys, statement, scope)
+      plan_clauses(plan, frame, pushed)
       finish_windows(plan, frame)
       plan.order.each { |slot| slot.slot = plan.order_base + slot.slot - ORDER_EXPRESSION if slot.slot >= ORDER_EXPRESSION }
       plan.limit, plan.offset = page_counts(plan, statement) || row_counts(statement)
@@ -565,6 +559,89 @@ module JedNative
       select_requested_paths(plan, statement)
       fix_page if paged?(plan) && (plan.physical.nearest || !plan.physical.existence.empty?)
       pushed.empty? ? group_before_join(plan, statement) : plan
+    end
+
+    def plan_clauses(plan, frame, pushed)
+      statement, scope = frame[:statement], frame[:scope]
+      raise @clause_errors[statement] if @clause_errors&.key?(statement)
+
+      plan_grouping(plan, frame)
+      @engine.send(:resolve_window_calls, statement, scope)
+      plan_outputs(plan, frame)
+      plan.filter = statement[:where] && compile_filter(statement[:where], scope)
+      plan.filter = order_conjuncts(conjunction([plan.filter, *pushed])) unless pushed.empty?
+      plan_order(plan, frame)
+      @engine.send(:require_distinct_keys, statement, scope)
+    rescue Error => error
+      raise if error.sqlstate.start_with?('53', '54', '57')
+
+      # A clause around this query resolves it again.
+      (@clause_errors ||= {}.compare_by_identity)[statement] ||= @engine.send(:uncharged) { clause_error(plan, frame) } || error
+      raise @clause_errors[statement]
+    end
+
+    # The error of the first clause that has one, in the order clauses resolve, or nil when the error is
+    # between two of them.
+    def clause_error(plan, frame)
+      statement, scope = frame[:statement], frame[:scope]
+      keys = clause_keys(frame)
+      check = lambda do |node|
+        calls = @engine.send(:window_nodes, node)
+        calls.each { |call| @engine.send(:resolve_window_spec, call[:over], statement[:windows] || {}) if call[:over].is_a?(String) }
+        # A call that its clauses do not fit comes before the columns it reads.
+        compile(node, scope) if clauses?(node)
+        if plan.aggregate
+          @engine.send(:resolve_names_before, node, scope) { false }
+          clause = { from: statement[:from], joins: statement[:joins]&.map { |join| join.except(:on) }, columns: [{ expr: node }], group_by: keys }
+          @engine.send(:validate_aggregate_scope, clause, scope, true)
+        end
+        @engine.send(:resolve_window_calls, { windows: statement[:windows], columns: [{ expr: node }] }, scope) unless calls.empty?
+        compile(node, scope)
+      end
+      frame[:aliases].each { |item| check.call(item[:expr]) }
+      if statement[:having]
+        check.call(statement[:having])
+        compile_predicate(statement[:having], scope)
+      end
+      if statement[:where]
+        @engine.send(:refuse_calls, statement[:where], scope)
+        compile_predicate(statement[:where], scope)
+      end
+      (statement[:distinct_on] || []).each { |node| check.call(order_target(node, frame).first) }
+      (statement[:order_by] || []).each { |item| check.call(order_target(item[:expr], frame).first) }
+      nil
+    rescue Error => error
+      error
+    end
+
+    def clauses?(node)
+      pending = [node]
+      while (current = pending.pop)
+        if current.is_a?(Array)
+          current.each { |child| pending << child if child.is_a?(Hash) || child.is_a?(Array) }
+        elsif current.is_a?(Hash)
+          return true if current[:within_group] || current[:over]
+          return true if current[:kind] == :call && !Functions.aggregate_call?(current) &&
+                         (current[:distinct] || current[:filter] || !(current[:order_by] || []).empty? || WindowExecution::WINDOW_ARITIES.key?(current[:name]))
+
+          current.each { |key, child| pending << child if key != :query && (child.is_a?(Hash) || child.is_a?(Array)) }
+        end
+      end
+      false
+    end
+
+    # The grouping keys as they are written.
+    def clause_keys(frame)
+      statement, scope = frame[:statement], frame[:scope]
+      return [] unless statement[:group_by]
+
+      outputs = frame[:aliases].map { |item| { alias: item[:name], expr: item[:expr] } }
+      nodes = @engine.send(:resolve_group_nodes, statement.merge(columns: outputs), scope).first(statement[:group_by].length)
+      @engine.send(:expand_grouping_sets, nodes).flatten(1).uniq.each do |key|
+        @engine.send(:refuse_calls, key, scope)
+        require_equality([compile(key, scope)])
+      end
+      nodes
     end
 
     # A lone reader of a MATERIALIZED body leaves the body as it is.
@@ -602,9 +679,7 @@ module JedNative
       statement = statement.merge(columns: frame[:aliases].map { |item| { alias: item[:name], expr: item[:expr] } }) if plan.aggregate
       # A key's collation is settled before the outputs are held to the keys.
       query_columns(statement) if statement[:group_by] && @engine.send(:labeled_collations?)
-      # A call that its clauses do not fit is reported before the columns it reads.
-      frame[:aliases].each { |item| compile(item[:expr], scope) if call_first?(item[:expr]) } if plan.aggregate
-      hold_to_groups(plan, statement, scope)
+      @engine.send(:validate_aggregate_scope, statement, scope, plan.aggregate)
       plan.group_keys, plan.group_expressions, plan.group_sets = [], [], []
       plan.aggregates, plan.groupings = [], []
       frame[:keys] = []
@@ -641,52 +716,6 @@ module JedNative
       frame[:constant_keys] = frame[:keys].any? { |key| key.kind != :column && @engine.send(:expression_nodes, key).any? { |part| part.kind == :literal } } ||
                               frame[:keys].each_with_index.any? { |key, index| frame[:keys].index { |prior| same_written?(prior, key) } != index }
       frame[:explicit_keys] = explicit.any? { |node| %i[rollup cube grouping_sets].include?(node[:kind]) } ? frame[:keys].length : explicit.map { |node| written_key(node, scope) }.uniq.length
-    end
-
-    # The outputs resolve in their order, each with the windows of its calls.
-    def check_windows(frame)
-      statement, scope = frame[:statement], frame[:scope]
-      @engine.send(:resolve_window_calls, statement, scope)
-    rescue Error
-      frame[:aliases].each do |item|
-        next compile(item[:expr], scope) if @engine.send(:window_nodes, item[:expr]).empty?
-
-        @engine.send(:resolve_window_calls, statement.merge(columns: [item], order_by: []), scope)
-      end
-      raise
-    end
-
-    # Expressions resolve in the order they are written, the keys first, so an
-    # error in one is reported before a grouping rule that a later one breaks.
-    def hold_to_groups(plan, statement, scope)
-      passed = []
-      @engine.send(:validate_aggregate_scope, statement, scope, plan.aggregate) { |node, key| passed << [node, key] }
-    rescue Error => error
-      if %w[42703 42803].include?(error.sqlstate)
-        passed.each do |node, key|
-          expression = compile(node, scope)
-          require_equality([expression]) if key
-        end
-      end
-      raise
-    end
-
-    def call_first?(node)
-      pending = [node]
-      while (current = pending.pop)
-        if current.is_a?(Array)
-          current.each { |child| pending << child if child.is_a?(Hash) || child.is_a?(Array) }
-        elsif current.is_a?(Hash)
-          return true if current[:within_group] || current[:over]
-          if current[:kind] == :call && !Functions.aggregate_call?(current)
-            clauses = current[:distinct] || current[:filter] || !(current[:order_by] || []).empty?
-            return true if clauses || WindowExecution::WINDOW_ARITIES.key?(current[:name])
-          end
-
-          current.each { |key, child| pending << child if key != :query && (child.is_a?(Hash) || child.is_a?(Array)) }
-        end
-      end
-      false
     end
 
     # A column a grouped primary key implies is grouped as its slot. A virtual

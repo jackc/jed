@@ -156,12 +156,15 @@ module JedNative
       end
     end
 
-    # Holds a query to the grouping rules, and yields each key, each output and
-    # HAVING once it has passed them.
+    # Raises for an aggregate or a window call in a clause that reads the rows before they are grouped.
+    def refuse_calls(value, columns)
+      refuse_aggregate(value, columns, 'aggregates are not allowed in this clause')
+      refuse_window(value, columns, 'window functions are not allowed in this clause')
+    end
+
+    # Holds a query to the grouping rules.
     def validate_aggregate_scope(statement, columns, grouped)
-      [statement[:where], *(statement[:joins] || []).map { |join| join[:on] }].each do |value|
-        refuse_aggregate(value, columns, 'aggregates are not allowed in this clause')
-      end
+      [statement[:where], *(statement[:joins] || []).map { |join| join[:on] }].each { |value| refuse_calls(value, columns) }
       projections = expand_stars(statement[:columns] || [], columns)
       unless grouped
         # An aggregate among the others would have made it one.
@@ -171,8 +174,7 @@ module JedNative
       nodes = resolve_group_nodes(statement, columns)
       keys = expand_grouping_sets(nodes).flatten(1).uniq
       keys.each do |key|
-        refuse_aggregate(key, columns, 'GROUP BY cannot contain aggregate functions')
-        yield key, true unless key[:implied]
+        refuse_calls(key, columns)
       end
       allowed = keys.filter_map do |key|
         compile(key, columns).value if key[:kind] == :column
@@ -229,10 +231,7 @@ module JedNative
           value.each { |key, child| validator.call(child) unless %i[query with].include?(key) }
         end
       end
-      [*projections.map { |item| item[:expr] }, statement[:having]].compact.each do |node|
-        validator.call(node)
-        yield node, false
-      end
+      validator.call([projections.map { |item| item[:expr] }, statement[:having]])
       validator.call(statement[:windows])
       aliases = aliased_outputs(projections)
       (statement[:order_by] || []).each do |order|
@@ -282,11 +281,16 @@ module JedNative
       count
     end
 
+    # A rank without WITHIN GROUP is a window function.
+    def groups_rows?(call)
+      Functions.aggregate_call?(call) && !call[:over] && (call[:within_group] || !HYPOTHETICAL.include?(call[:name]))
+    end
+
     def local_aggregate?(value)
       return value.any? { |child| local_aggregate?(child) } if value.is_a?(Array)
       return false unless value.is_a?(Hash)
       return false if %i[subquery exists array_query].include?(value[:kind])
-      return true if value[:kind] == :call && Functions.aggregate_call?(value) && !value[:over]
+      return true if value[:kind] == :call && groups_rows?(value)
       value.any? { |key, child| key != :query && local_aggregate?(child) }
     end
 

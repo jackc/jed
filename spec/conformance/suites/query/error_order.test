@@ -104,3 +104,27 @@ SELECT * FROM (SELECT (nope).*, 1 FROM m UNION SELECT 1, 2) q
 
 statement error 42809
 SELECT (id).* FROM m
+
+# The names within an aggregate before a later output
+statement error 42703
+SELECT sum(nope), id + v FROM m GROUP BY id
+
+statement error 42703
+SELECT sum(nope) + length(v) FROM m
+
+# An output before WHERE
+statement error 42703
+SELECT nope, id FROM m WHERE sum(id) = 1 GROUP BY id
+
+statement error 42883
+SELECT sum(v), d FROM m WHERE rank() IS NULL GROUP BY d
+
+statement error 42883
+SELECT sum(v), id FROM m GROUP BY id HAVING nope = 1
+
+statement error 42703
+SELECT id FROM m WHERE nope = 1 GROUP BY id ORDER BY id + v
+
+# A rank without OVER groups no rows
+statement error 42809
+SELECT id, rank() FROM m

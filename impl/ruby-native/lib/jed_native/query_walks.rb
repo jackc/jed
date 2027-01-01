@@ -14,7 +14,7 @@ module JedNative
         elsif node.is_a?(Hash)
           kind = node[:kind]
           next if kind == :literal || kind == :subquery || kind == :exists || kind == :array_query
-          return true if kind == :call && Functions.aggregate_call?(node) && !node[:over]
+          return true if kind == :call && groups_rows?(node)
           node.each { |key, child| pending << child if key != :query && (child.is_a?(Hash) || child.is_a?(Array)) }
         end
       end
