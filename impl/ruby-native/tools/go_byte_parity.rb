@@ -174,6 +174,13 @@ SCENARIOS = {
     s << 'ALTER TABLE k DROP PRIMARY KEY'
     s << "INSERT INTO k VALUES (1, 'one')"
   },
+  # No index reads a virtual column, so a new type for one leaves the trees of the indexes alone.
+  'virtual_retype' => lambda {
+    ['CREATE TABLE v (a text UNIQUE, b i32, c i32, CONSTRAINT v_b CHECK (b > 0))', 'CREATE INDEX v_c ON v (c)',
+     "INSERT INTO v SELECT 'k' || g::text, g, g % 7 FROM generate_series(1, 900) g",
+     "ALTER TABLE v ADD COLUMN f text GENERATED ALWAYS AS (a || 'x') VIRTUAL", 'ALTER TABLE v ALTER f TYPE varchar(6)',
+     'ALTER TABLE v DROP COLUMN b CASCADE, ALTER f TYPE text', 'ALTER TABLE v ALTER f TYPE varchar(9), ALTER c TYPE i64']
+  },
   'catalog_deep' => lambda {
     s = (0...400).map { |i| format('CREATE TABLE wide_table_name_%03d (id i32 PRIMARY KEY, a_long_column_name text, another_long_column_%03d i64, third_column_with_a_name_%03d text)', i, i, i) }
     s += (0...400).step(5).map { |i| format("INSERT INTO wide_table_name_%03d VALUES (1, 'x', 2, 'y')", i) }

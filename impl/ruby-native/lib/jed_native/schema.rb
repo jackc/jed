@@ -236,7 +236,7 @@ module JedNative
       named = t[:constraints].filter_map { |constraint| constraint[:name] if constraint[:kind] == :unique }
       validate_alter_constraints(original, t, proven.reject { |constraint| constraint[:kind] == :primary_key },
                                  revalidate == :all ? t[:indexes].reject { |index| named.include?(index[:name]) } : [], paid: !!rewrite)
-      discard_rebuilt_trees(original, t, revalidate || rewrite == :keys ? nil : added) if rewrite || !added.empty?
+      discard_rebuilt_trees(original, t, revalidate == :all || rewrite == :keys ? nil : proven) if rewrite || !added.empty?
       @tables[t[:name]] = t
       catalog_changed(t)
       Result.new
@@ -345,8 +345,9 @@ module JedNative
 
     # An index over rewritten values or other row keys, or with the name of a constraint this statement
     # adds, is built as a new tree. The cores decide by the name alone, so a CHECK or a foreign key with
-    # the name of a plain index rebuilds that index too. Every other index keeps its own tree.
-    # `constraints` are the added ones, nil for all.
+    # the name of a plain index rebuilds that index too. Every other index keeps its own tree, also when
+    # a virtual column changes its type: no index reads one. `constraints` are those the statement
+    # proves, nil for all.
     def discard_rebuilt_trees(original, table, constraints)
       table.delete(:native_primary_tree) unless table[:rows].equal?(original[:rows])
       names = constraints&.filter_map { |constraint| constraint[:name] unless constraint[:kind] == :primary_key }
